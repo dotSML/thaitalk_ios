@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'http';
 import type { AddressInfo } from 'net';
+import { connect as connectTcp, type Socket } from 'node:net';
 import { WebSocket } from 'ws';
 import {
   MAX_CLIENT_WS_AUDIO_BUFFERED_BYTES,
@@ -11,6 +12,7 @@ import {
 } from './liveBridge.ts';
 import type {
   LiveDevConfigUpdateResult,
+  LiveGuardrailEvent,
   SonioxLiveBridgeController,
 } from './liveBridgeTypes.ts';
 import type { ServerDevConfig } from './shared/utils/devSettings.ts';
@@ -3073,6 +3075,1058 @@ test('liveBridge parses voiceMatch=1 opt-in and defaults voiceAutoMatch=false wh
       'liveModel=soniox-direct&liveTts=soniox-tts-rt-v2&turnMode=auto&voiceMatch=1&autoClone=1'
     );
     assert.deepEqual(captured, [false, false, true, true]);
+  } finally {
+    cleanup();
+    await closeServer(server);
+  }
+});
+
+
+const VALID_WS_HEADERS = [
+  'Upgrade: websocket',
+  'Connection: Upgrade',
+  'Sec-WebSocket-Version: 13',
+  'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+];
+
+function rawUpgradeStatus(
+  port: number,
+  path: string,
+  headers: string[]
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const socket = connectTcp({ host: '127.0.0.1', port }, () => {
+      socket.write(
+        [
+          `GET ${path} HTTP/1.1`,
+          `Host: 127.0.0.1:${port}`,
+          ...headers,
+          '',
+          '',
+        ].join('\r\n')
+      );
+    });
+    let data = '';
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(data.split('\r\n')[0] ?? '');
+    };
+    socket.on('data', (chunk) => {
+      data += chunk.toString('utf8');
+      if (data.includes('\r\n')) finish();
+    });
+    socket.on('close', finish);
+    socket.on('error', (err) => {
+      if (settled) return;
+      if (data) {
+        finish();
+        return;
+      }
+      settled = true;
+      reject(err);
+    });
+    socket.setTimeout(2_000, finish);
+  });
+}
+
+function expectWsUpgradeHttpStatus(
+  url: string,
+  headers?: Record<string, string>
+): Promise<number> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const ws = new WebSocket(url, headers ? { headers } : undefined);
+    ws.on('open', () => {
+      if (settled) return;
+      settled = true;
+      ws.close();
+      reject(new Error('Expected upgrade rejection but socket opened'));
+    });
+    ws.on('unexpected-response', (_req, res) => {
+      res.resume();
+      if (settled) return;
+      settled = true;
+      const status = res.statusCode ?? 0;
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
+      }
+      resolve(status);
+    });
+    ws.on('error', (err) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+  });
+}
+
+function rawUpgradeSocket(port: number, path: string): Promise<{
+  socket: Socket;
+  getText: () => string;
+  closed: Promise<void>;
+}> {
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1',
+      port,
+      path,
+      headers: {
+        Connection: 'Upgrade',
+        Upgrade: 'websocket',
+        'Sec-WebSocket-Version': '13',
+        'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
+      },
+    });
+    req.on('upgrade', (_res, socket, head) => {
+      let text = head.toString('utf8');
+      socket.on('data', (chunk: Buffer) => {
+        text += chunk.toString('utf8');
+      });
+      const closed = new Promise<void>((resolveClose) => {
+        socket.on('close', () => resolveClose());
+        socket.on('error', () => resolveClose());
+      });
+      resolve({
+        socket,
+        getText: () => text,
+        closed,
+      });
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+function waitForRawReady(
+  raw: { socket: Socket; getText: () => string }
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const check = () => {
+      if (raw.getText().includes('"type":"ready"')) {
+        cleanup();
+        resolve();
+      }
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error('Timed out waiting for raw WS ready frame'));
+    }, 2_000);
+    const cleanup = () => {
+      clearTimeout(timer);
+      raw.socket.off('data', check);
+    };
+    raw.socket.on('data', check);
+    check();
+  });
+}
+
+function waitForWsReady(ws: WebSocket): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const onMessage = (raw: WebSocket.RawData) => {
+      try {
+        const parsed = JSON.parse(wsRawDataToUtf8(raw)) as { type?: string };
+        if (parsed.type === 'ready') {
+          ws.off('message', onMessage);
+          resolve();
+        }
+      } catch {
+        // ignore non-JSON frames
+      }
+    };
+    ws.on('message', onMessage);
+    ws.once('error', reject);
+  });
+}
+
+function waitForWsClose(
+  ws: WebSocket
+): Promise<{ code: number; reason: string }> {
+  return new Promise((resolve) => {
+    ws.once('close', (code, reason) =>
+      resolve({ code, reason: reason.toString('utf8') })
+    );
+  });
+}
+
+test('liveBridge rejects invalid upgrade path, headers, auth, and origin before opening a session', async () => {
+  const server = http.createServer();
+  let unifiedCalls = 0;
+  const cleanup = attachLiveTranslateWebSocket(server, {
+    getSonioxApiKey: () => 'sk_test_valid',
+    getGeminiApiKey: () => 'gm_test_valid',
+    verifyAuth: (req) => req.headers['x-ws-auth'] === 'ok',
+    connectUnified: async () => {
+      unifiedCalls += 1;
+      return createMockController('gemini-4-helium').controller;
+    },
+  });
+  const port = await listenEphemeral(server);
+  try {
+    const path = '/ws/live-translate?liveModel=gemini-4-helium';
+    assert.equal(
+      await rawUpgradeStatus(port, '/not-live', VALID_WS_HEADERS),
+      'HTTP/1.1 404 Not Found'
+    );
+    assert.equal(
+      await rawUpgradeStatus(
+        port,
+        path,
+        VALID_WS_HEADERS.filter((h) => !h.startsWith('Sec-WebSocket-Key'))
+      ),
+      'HTTP/1.1 400 Bad Request'
+    );
+    assert.equal(
+      await rawUpgradeStatus(
+        port,
+        path,
+        VALID_WS_HEADERS.map((h) =>
+          h.startsWith('Upgrade:') ? 'Upgrade: h2c' : h
+        ).concat('X-Ws-Auth: ok')
+      ),
+      'HTTP/1.1 400 Bad Request'
+    );
+    assert.equal(
+      await rawUpgradeStatus(
+        port,
+        path,
+        VALID_WS_HEADERS.map((h) =>
+          h.startsWith('Sec-WebSocket-Version:')
+            ? 'Sec-WebSocket-Version: 12'
+            : h
+        ).concat('X-Ws-Auth: ok')
+      ),
+      'HTTP/1.1 426 Upgrade Required'
+    );
+    assert.equal(
+      await rawUpgradeStatus(
+        port,
+        path,
+        VALID_WS_HEADERS.map((h) =>
+          h.startsWith('Sec-WebSocket-Key:')
+            ? 'Sec-WebSocket-Key: short'
+            : h
+        ).concat('X-Ws-Auth: ok')
+      ),
+      'HTTP/1.1 400 Bad Request'
+    );
+    assert.equal(
+      await rawUpgradeStatus(
+        port,
+        path,
+        [...VALID_WS_HEADERS, 'Content-Type: text/plain', 'X-Ws-Auth: ok']
+      ),
+      'HTTP/1.1 415 Unsupported Media Type'
+    );
+    assert.equal(
+      await rawUpgradeStatus(port, path, VALID_WS_HEADERS),
+      'HTTP/1.1 401 Unauthorized'
+    );
+    assert.equal(
+      await rawUpgradeStatus(port, path, [
+        ...VALID_WS_HEADERS,
+        'X-Ws-Auth: ok',
+        'Origin: https://evil.example',
+      ]),
+      'HTTP/1.1 403 Forbidden'
+    );
+    assert.equal(
+      await rawUpgradeStatus(port, path, [
+        ...VALID_WS_HEADERS,
+        'X-Ws-Auth: ok',
+        'Origin: not a url',
+      ]),
+      'HTTP/1.1 403 Forbidden'
+    );
+    assert.match(
+      await rawUpgradeStatus(port, path, [
+        ...VALID_WS_HEADERS,
+        'X-Ws-Auth: ok',
+        `Origin: http://127.0.0.1:${port}`,
+      ]),
+      /^HTTP\/1\.1 101/
+    );
+    await waitForCondition(
+      () => unifiedCalls >= 1,
+      1_500,
+      'accepted upgrade opened unified session'
+    );
+  } finally {
+    cleanup();
+    await closeServer(server);
+  }
+});
+
+test('liveBridge enforces per-IP 429 and global 503 WebSocket connection limits', async () => {
+  const server = http.createServer();
+  const cleanup = attachLiveTranslateWebSocket(server, {
+    getSonioxApiKey: () => 'sk_test_valid',
+    getGeminiApiKey: () => 'gm_test_valid',
+    connectUnified: async () =>
+      createMockController('gemini-4-helium').controller,
+  });
+  const port = await listenEphemeral(server);
+  const clients: WebSocket[] = [];
+  const openClient = (ip: string): Promise<WebSocket> =>
+    new Promise((resolve, reject) => {
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${port}/ws/live-translate?liveModel=gemini-4-helium`,
+        { headers: { 'x-forwarded-for': ip } }
+      );
+      const timer = setTimeout(() => {
+        ws.terminate();
+        reject(new Error(`Timed out opening WS for ${ip}`));
+      }, 5_000);
+      ws.once('open', () => {
+        clearTimeout(timer);
+        clients.push(ws);
+        resolve(ws);
+      });
+      ws.once('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+  try {
+    for (let i = 0; i < 8; i += 1) {
+      await openClient('10.20.0.1');
+    }
+    const perIpStatus = await expectWsUpgradeHttpStatus(
+      `ws://127.0.0.1:${port}/ws/live-translate?liveModel=gemini-4-helium`,
+      { 'x-forwarded-for': '10.20.0.1' }
+    );
+    assert.equal(perIpStatus, 429);
+
+    const remaining = 100 - clients.length;
+    await Promise.all(
+      Array.from({ length: remaining }, (_, index) => {
+        const group = Math.floor(index / 8) + 2;
+        return openClient(`10.20.${group}.1`);
+      })
+    );
+    assert.equal(clients.length, 100);
+    const globalStatus = await expectWsUpgradeHttpStatus(
+      `ws://127.0.0.1:${port}/ws/live-translate?liveModel=gemini-4-helium`,
+      { 'x-forwarded-for': '10.99.99.99' }
+    );
+    assert.equal(globalStatus, 503);
+  } finally {
+    for (const ws of clients) {
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    cleanup();
+    await closeServer(server);
+  }
+});
+
+test('liveBridge cleanup closes connected clients with 1001 and is idempotent', async () => {
+  const server = http.createServer();
+  const mock = createMockController('gemini-4-helium');
+  const cleanup = attachLiveTranslateWebSocket(server, {
+    getSonioxApiKey: () => 'sk_test_valid',
+    getGeminiApiKey: () => 'gm_test_valid',
+    connectUnified: async () => mock.controller,
+  });
+  const port = await listenEphemeral(server);
+  try {
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${port}/ws/live-translate?liveModel=gemini-4-helium`
+    );
+    const ready = waitForWsReady(ws);
+    const closed = waitForWsClose(ws);
+    await ready;
+    cleanup();
+    assert.deepEqual(await closed, { code: 1001, reason: 'Server restarting' });
+    await waitForCondition(
+      () => mock.events.includes('close'),
+      1_000,
+      'bridge close on cleanup'
+    );
+    assert.doesNotThrow(() => cleanup());
+  } finally {
+    cleanup();
+    await closeServer(server);
+  }
+});
+
+test('liveBridge relays guardrail_event frames and client playbackState/playback_progress frames', async () => {
+  const server = http.createServer();
+  const guardrailHandlers: Array<(event: LiveGuardrailEvent) => void> = [];
+  const playbackStates: unknown[] = [];
+  const playbackProgresses: unknown[] = [];
+  const cleanup = attachLiveTranslateWebSocket(server, {
+    getSonioxApiKey: () => 'sk_test_valid',
+    getGeminiApiKey: () => 'gm_test_valid',
+    connectUnified: async (opts) => {
+      if (opts.onGuardrailEvent) guardrailHandlers.push(opts.onGuardrailEvent);
+      const base = createMockController('gemini-4-helium');
+      return {
+        ...base.controller,
+        onPlaybackState: (event) => playbackStates.push(event),
+        onPlaybackProgress: (event) => playbackProgresses.push(event),
+      };
+    },
+  });
+  const port = await listenEphemeral(server);
+  try {
+    const frames: Array<Record<string, unknown>> = [];
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${port}/ws/live-translate?liveModel=gemini-4-helium`
+    );
+    const ready = new Promise<void>((resolve, reject) => {
+      ws.on('message', (raw) => {
+        const parsed = JSON.parse(wsRawDataToUtf8(raw)) as Record<
+          string,
+          unknown
+        >;
+        frames.push(parsed);
+        if (parsed.type === 'ready') resolve();
+      });
+      ws.on('error', reject);
+    });
+    await ready;
+    assert.equal(guardrailHandlers.length, 1);
+    guardrailHandlers[0]!({
+      turnId: 5,
+      targetLang: 'th',
+      reason: 'meta_commentary',
+      detail: 'interpreter meta',
+      action: 'rejected',
+      atMs: 1234,
+    });
+    guardrailHandlers[0]!({ reason: 'echo', action: 'fallback' });
+    ws.send(
+      JSON.stringify({
+        type: 'playbackState',
+        state: 'started',
+        turnId: 3,
+        remainingMs: 1234.6,
+        hardwareTailMs: 2500,
+        startsInMs: 1700,
+      })
+    );
+    ws.send(
+      JSON.stringify({
+        type: 'playbackState',
+        state: 'ended',
+        turnId: 0,
+        remainingMs: -5,
+        hardwareTailMs: 99999,
+      })
+    );
+    ws.send(JSON.stringify({ type: 'playbackState', state: 'bogus' }));
+    ws.send(
+      JSON.stringify({
+        type: 'playback_progress',
+        turnId: 3,
+        playedMs: 1500.4,
+        durationMs: 999999,
+        characterIndex: 5000,
+        text: 'hello',
+        audioEnded: true,
+      })
+    );
+    ws.send(JSON.stringify({ type: 'playback_progress' }));
+
+    await waitForCondition(
+      () =>
+        frames.filter((f) => f.type === 'guardrail_event').length === 2 &&
+        playbackStates.length === 2 &&
+        playbackProgresses.length === 1,
+      1_500,
+      'relay guardrail/playback events'
+    );
+    const guardrailFrames = frames.filter(
+      (f) => f.type === 'guardrail_event'
+    );
+    assert.deepEqual(guardrailFrames[0], {
+      type: 'guardrail_event',
+      reason: 'meta_commentary',
+      action: 'rejected',
+      turnId: 5,
+      targetLang: 'th',
+      detail: 'interpreter meta',
+      atMs: 1234,
+    });
+    assert.deepEqual(guardrailFrames[1]?.reason, 'echo');
+    assert.deepEqual(guardrailFrames[1]?.action, 'fallback');
+    assert.equal('turnId' in (guardrailFrames[1] ?? {}), false);
+    assert.equal('targetLang' in (guardrailFrames[1] ?? {}), false);
+    assert.equal('detail' in (guardrailFrames[1] ?? {}), false);
+    assert.equal(typeof guardrailFrames[1]?.atMs, 'number');
+    assert.deepEqual(playbackStates, [
+      {
+        state: 'started',
+        turnId: 3,
+        remainingMs: 1235,
+        hardwareTailMs: 1200,
+        startsInMs: 1700,
+      },
+      {
+        state: 'ended',
+        turnId: undefined,
+        remainingMs: 0,
+        hardwareTailMs: 1200,
+      },
+    ]);
+    assert.deepEqual(playbackProgresses, [
+      {
+        turnId: 3,
+        playedMs: 1500,
+        durationMs: 120000,
+        characterIndex: 4000,
+        text: 'hello',
+        audioEnded: true,
+      },
+    ]);
+    await new Promise<void>((resolve) => {
+      ws.once('close', () => resolve());
+      ws.close(1000);
+    });
+  } finally {
+    cleanup();
+    await closeServer(server);
+  }
+});
+
+test('liveBridge ignores malformed JSON frames and binary frames before setup without dropping the session', async () => {
+  const server = http.createServer();
+  const gate = createDeferredGateQueue();
+  const warnings: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(String).join(' '));
+  };
+  const cleanup = attachLiveTranslateWebSocket(server, {
+    getSonioxApiKey: () => 'sk_test_valid',
+    getGeminiApiKey: () => 'gm_test_valid',
+    connectUnified: async () => {
+      await gate.wait();
+      return createMockController('gemini-4-helium').controller;
+    },
+  });
+  const port = await listenEphemeral(server);
+  try {
+    const messages: Array<Record<string, unknown>> = [];
+    let pongCount = 0;
+    let gateReleased = false;
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${port}/ws/live-translate?liveModel=gemini-4-helium&awaitInit=1`
+    );
+    const done = new Promise<void>((resolve, reject) => {
+      ws.on('open', () => {
+        ws.send(Buffer.from('KPA1'));
+        ws.send(JSON.stringify({ type: 'sessionInit', enSpeakerName: 'Sten' }));
+        ws.send(JSON.stringify({ type: 'ping' }));
+      });
+      ws.on('message', (raw) => {
+        const parsed = JSON.parse(wsRawDataToUtf8(raw)) as Record<
+          string,
+          unknown
+        >;
+        messages.push(parsed);
+        if (parsed.type === 'pong') {
+          pongCount += 1;
+          if (!gateReleased) {
+            gateReleased = true;
+            gate.release();
+          } else if (pongCount >= 2) {
+            resolve();
+          }
+        }
+        if (parsed.type === 'ready') {
+          ws.send('{bad json');
+          ws.send('null');
+          ws.send('[]');
+          ws.send('"string"');
+          ws.send('42');
+          ws.send(Buffer.from('BADBINARY'));
+          ws.send(JSON.stringify({ type: 'ping' }));
+        }
+      });
+      ws.on('close', () => resolve());
+      ws.on('error', reject);
+    });
+    await done;
+    assert.ok(messages.some((m) => m.type === 'ready'));
+    assert.ok(pongCount >= 2);
+    assert.ok(
+      warnings.some((line) =>
+        /Dropped binary audio frame \(setup not complete\)/.test(line)
+      ),
+      `Expected setup-not-complete binary rejection log, got: ${warnings.join(' | ')}`
+    );
+    assert.ok(
+      warnings.some((line) => /Ignored client frame error/.test(line)),
+      `Expected malformed JSON warning, got: ${warnings.join(' | ')}`
+    );
+    ws.close(1000);
+  } finally {
+    console.warn = originalWarn;
+    cleanup();
+    await closeServer(server);
+  }
+});
+
+test('liveBridge forwards valid binary audio frames and rejects malformed ones after negotiation', async () => {
+  const server = http.createServer();
+  const accepted: Buffer[] = [];
+  const warnings: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(String).join(' '));
+  };
+  const cleanup = attachLiveTranslateWebSocket(server, {
+    getSonioxApiKey: () => 'sk_test_valid',
+    getGeminiApiKey: () => 'gm_test_valid',
+    connectUnified: async () => {
+      const base = createMockController('gemini-4-helium').controller;
+      return {
+        ...base,
+        binaryAudio: true,
+        sendBinaryAudioFrame: (frame) => {
+          const buffer = Buffer.isBuffer(frame)
+            ? frame
+            : Array.isArray(frame)
+              ? Buffer.concat(frame)
+              : Buffer.from(frame as ArrayBuffer);
+          if (buffer.toString('ascii') !== 'KPA1') {
+            return { accepted: false, reason: 'invalid_magic' };
+          }
+          accepted.push(buffer);
+          return {
+            accepted: true,
+            payloadBytes: buffer.length,
+            sampleRate: 16000,
+            sequence: 1,
+          };
+        },
+      };
+    },
+  });
+  const port = await listenEphemeral(server);
+  try {
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${port}/ws/live-translate?liveModel=gemini-4-helium&binaryAudio=1`
+    );
+    const done = new Promise<void>((resolve, reject) => {
+      ws.on('message', (raw) => {
+        const parsed = JSON.parse(wsRawDataToUtf8(raw)) as {
+          type?: string;
+        };
+        if (parsed.type === 'ready') {
+          ws.send(Buffer.from('NOPE'));
+          ws.send(Buffer.from('KPA1'));
+        }
+      });
+      ws.on('error', reject);
+      const check = setInterval(() => {
+        if (accepted.length > 0) {
+          clearInterval(check);
+          resolve();
+        }
+      }, 10);
+      ws.on('close', () => {
+        clearInterval(check);
+        resolve();
+      });
+    });
+    await done;
+    assert.equal(accepted.length, 1);
+    assert.equal(accepted[0]?.toString('ascii'), 'KPA1');
+    assert.ok(
+      warnings.some((line) =>
+        /Dropped binary audio frame \(invalid_magic\)/.test(line)
+      ),
+      `Expected invalid binary warning, got: ${warnings.join(' | ')}`
+    );
+    ws.close(1000);
+  } finally {
+    console.warn = originalWarn;
+    cleanup();
+    await closeServer(server);
+  }
+});
+
+test('liveBridge buffers pre-ready controls with 64 cap, merges gathering speaker updates with 32 key cap, and applies last pre-ready devConfig', async () => {
+  const server = http.createServer();
+  const gate = createDeferredGateQueue();
+  const tones: string[] = [];
+  const gathering: Array<Record<string, unknown>> = [];
+  const devUpdates: Array<Record<string, unknown>> = [];
+  const cleanup = attachLiveTranslateWebSocket(server, {
+    getSonioxApiKey: () => 'sk_test_valid',
+    getGeminiApiKey: () => 'gm_test_valid',
+    connectUnified: async () => {
+      await gate.wait();
+      const base = createMockController('gemini-4-helium').controller;
+      return {
+        ...base,
+        onToneUpdate: (tone) => {
+          tones.push(tone);
+        },
+        updateGatheringSpeaker: (update) => {
+          gathering.push(update as unknown as Record<string, unknown>);
+        },
+        updateDevConfig: (overrides) => {
+          devUpdates.push(overrides);
+          return { appliedDevConfig: overrides, pendingRestartKeys: [] };
+        },
+      };
+    },
+  });
+  const port = await listenEphemeral(server);
+  try {
+    const frames: Array<Record<string, unknown>> = [];
+    let gateReleased = false;
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${port}/ws/live-translate?liveModel=gemini-4-helium&direction=auto&awaitInit=1`
+    );
+    const done = new Promise<void>((resolve, reject) => {
+      ws.on('open', () => {
+        ws.send(JSON.stringify({ type: 'sessionInit', enSpeakerName: 'Sten' }));
+        for (let i = 0; i < 70; i += 1) {
+          ws.send(JSON.stringify({ type: 'toneUpdate', tone: 'polite' }));
+        }
+        ws.send(
+          JSON.stringify({
+            type: 'gatheringSpeakerUpdate',
+            speakerId: 's1',
+            customName: 'Alice',
+          })
+        );
+        ws.send(
+          JSON.stringify({
+            type: 'gatheringSpeakerUpdate',
+            speakerId: 's1',
+            gender: 'female',
+          })
+        );
+        ws.send(
+          JSON.stringify({
+            type: 'gatheringSpeakerUpdate',
+            speakerId: 's1',
+            customName: 'Alicia',
+          })
+        );
+        for (let i = 2; i <= 35; i += 1) {
+          ws.send(
+            JSON.stringify({
+              type: 'gatheringSpeakerUpdate',
+              speakerId: `s${i}`,
+              customName: `Name${i}`,
+            })
+          );
+        }
+        ws.send(
+          JSON.stringify({
+            type: 'devConfigUpdate',
+            devConfig: { maxContextTurns: 2 },
+          })
+        );
+        ws.send(
+          JSON.stringify({
+            type: 'devConfigUpdate',
+            devConfig: { maxContextTurns: 4, echoGuardEnabled: false },
+          })
+        );
+        ws.send(JSON.stringify({ type: 'ping' }));
+      });
+      ws.on('message', (raw) => {
+        const parsed = JSON.parse(wsRawDataToUtf8(raw)) as Record<
+          string,
+          unknown
+        >;
+        frames.push(parsed);
+        if (parsed.type === 'pong' && !gateReleased) {
+          gateReleased = true;
+          gate.release();
+        }
+        if (parsed.type === 'devConfigAck') resolve();
+      });
+      ws.on('close', () => resolve());
+      ws.on('error', reject);
+    });
+    await done;
+    await waitForCondition(
+      () => tones.length > 0 && gathering.length > 0 && devUpdates.length > 0,
+      1_500,
+      'pre-ready buffered updates applied'
+    );
+    assert.equal(tones.length, 64, 'pre-ready control cap is 64 frames');
+    assert.equal(tones.every((tone) => tone === 'polite'), true);
+    assert.equal(gathering.length, 32, 'gathering speaker buffer caps at 32 keys');
+    assert.deepEqual(gathering[0], {
+      speakerId: 's1',
+      customName: 'Alicia',
+      gender: 'female',
+    });
+    assert.equal(
+      gathering.some((entry) => entry.speakerId === 's33'),
+      false
+    );
+    assert.deepEqual(devUpdates, [
+      { maxContextTurns: 4, echoGuardEnabled: false },
+    ]);
+    const ack = frames.find((f) => f.type === 'devConfigAck');
+    assert.deepEqual(ack, {
+      type: 'devConfigAck',
+      appliedDevConfig: { maxContextTurns: 4, echoGuardEnabled: false },
+      pendingRestartKeys: [],
+    });
+    ws.close(1000);
+  } finally {
+    cleanup();
+    await closeServer(server);
+  }
+});
+
+test('liveBridge setup catch maps runtime rate-limit, timeout, and generic errors into error frames', async () => {
+  const cases: Array<{
+    thrown: string;
+    expectedMessage: RegExp;
+    expectedFatal: boolean | undefined;
+  }> = [
+    {
+      thrown: '429 rate_limit_error',
+      expectedMessage: /rate limit reached/i,
+      expectedFatal: undefined,
+    },
+    {
+      thrown: 'connection timed out',
+      expectedMessage: /timed out/i,
+      expectedFatal: undefined,
+    },
+    {
+      thrown: 'unexpected provider failure',
+      expectedMessage: /Could not connect to live voice service/i,
+      expectedFatal: undefined,
+    },
+    {
+      thrown:
+        'Translation service is not configured on this server (missing GEMINI_API_KEY).',
+      expectedMessage: /missing GEMINI_API_KEY/,
+      expectedFatal: true,
+    },
+  ];
+  const originalError = console.error;
+  console.error = () => {};
+  try {
+    for (const entry of cases) {
+      const server = http.createServer();
+      const cleanup = attachLiveTranslateWebSocket(server, {
+        getSonioxApiKey: () => 'sk_test_valid',
+        getGeminiApiKey: () => 'gm_test_valid',
+        connectUnified: async () => {
+          throw new Error(entry.thrown);
+        },
+      });
+      const port = await listenEphemeral(server);
+      try {
+        const res = await openForClose(port, 'liveModel=gemini-4-helium');
+        assert.equal(res.messages.length, 1);
+        assert.equal(res.messages[0]?.type, 'error');
+        assert.match(errorText(res.messages[0]?.error), entry.expectedMessage);
+        assert.equal(res.messages[0]?.fatal, entry.expectedFatal);
+      } finally {
+        cleanup();
+        await closeServer(server);
+      }
+    }
+  } finally {
+    console.error = originalError;
+  }
+});
+
+
+function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  label: string
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`Timed out waiting for ${label}`));
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+test('liveBridge closes idle sessions after 15 minutes with mode-specific error and 1000 close', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: 50_000_000 });
+  const cases: Array<{ query: string; expectedError: string }> = [
+    {
+      query: 'liveModel=gemini-4-helium&turnMode=auto',
+      expectedError:
+        'Auto Live paused after 15 minutes of silence. Tap Live to resume.',
+    },
+    {
+      query: 'liveModel=gemini-4-helium&turnMode=manual',
+      expectedError: 'Live session paused after 15 minutes of inactivity.',
+    },
+  ];
+  for (const entry of cases) {
+    const server = http.createServer();
+    const cleanup = attachLiveTranslateWebSocket(server, {
+      getSonioxApiKey: () => 'sk_test_valid',
+      getGeminiApiKey: () => 'gm_test_valid',
+      connectUnified: async () =>
+        createMockController('gemini-4-helium').controller,
+    });
+    const port = await listenEphemeral(server);
+    try {
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${port}/ws/live-translate?${entry.query}`
+      );
+      const frames: Array<Record<string, unknown>> = [];
+      ws.on('message', (raw) => {
+        frames.push(
+          JSON.parse(wsRawDataToUtf8(raw)) as Record<string, unknown>
+        );
+      });
+      const closed = waitForWsClose(ws);
+      await waitForWsReady(ws);
+      for (let i = 0; i < 36; i += 1) {
+        t.mock.timers.tick(25_000);
+        await new Promise((resolve) => setImmediate(resolve));
+        await new Promise((resolve) => setTimeout(resolve, 6));
+      }
+      const closeResult = await withTimeout(closed, 2_000, 'idle close');
+      assert.equal(closeResult.code, 1000);
+      assert.equal(closeResult.reason, 'Idle timeout');
+      const errorFrame = frames.find((frame) => frame.type === 'error');
+      assert.ok(errorFrame, 'Expected idle timeout error frame');
+      assert.equal(errorFrame.error, entry.expectedError);
+      assert.equal(errorFrame.fatal, true);
+    } finally {
+      cleanup();
+      await closeServer(server);
+    }
+  }
+});
+
+test('liveBridge max-session-age override kills at 60s with mode-specific error text and 1000 close', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: 70_000_000 });
+  const cases: Array<{
+    mode: 'auto' | 'manual';
+    envKey: 'AUTO_LIVE_MAX_SESSION_AGE_MS' | 'MANUAL_LIVE_MAX_SESSION_AGE_MS';
+    query: string;
+    expectedError: string;
+  }> = [
+    {
+      mode: 'auto',
+      envKey: 'AUTO_LIVE_MAX_SESSION_AGE_MS',
+      query: 'liveModel=gemini-4-helium&turnMode=auto',
+      expectedError:
+        'Auto Live session reached the 90-minute limit. Tap Live to start a fresh session.',
+    },
+    {
+      mode: 'manual',
+      envKey: 'MANUAL_LIVE_MAX_SESSION_AGE_MS',
+      query: 'liveModel=gemini-4-helium&turnMode=manual',
+      expectedError:
+        'Live session reached its time limit. Please tap again to continue.',
+    },
+  ];
+  for (const entry of cases) {
+    const previousEnv = process.env[entry.envKey];
+    process.env[entry.envKey] = '60000';
+    const server = http.createServer();
+    const cleanup = attachLiveTranslateWebSocket(server, {
+      getSonioxApiKey: () => 'sk_test_valid',
+      getGeminiApiKey: () => 'gm_test_valid',
+      connectUnified: async () =>
+        createMockController('gemini-4-helium').controller,
+    });
+    const port = await listenEphemeral(server);
+    try {
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${port}/ws/live-translate?${entry.query}`
+      );
+      const frames: Array<Record<string, unknown>> = [];
+      ws.on('message', (raw) => {
+        frames.push(
+          JSON.parse(wsRawDataToUtf8(raw)) as Record<string, unknown>
+        );
+      });
+      const closed = waitForWsClose(ws);
+      await waitForWsReady(ws);
+      for (let i = 0; i < 3; i += 1) {
+        t.mock.timers.tick(25_000);
+        await new Promise((resolve) => setImmediate(resolve));
+        await new Promise((resolve) => setTimeout(resolve, 6));
+      }
+      const closeResult = await withTimeout(closed, 2_000, 'max-age close');
+      assert.equal(closeResult.code, 1000);
+      assert.equal(closeResult.reason, 'Max session age');
+      const errorFrame = frames.find((frame) => frame.type === 'error');
+      assert.ok(errorFrame, 'Expected max-age error frame');
+      assert.equal(errorFrame.error, entry.expectedError);
+      assert.equal(errorFrame.fatal, true);
+    } finally {
+      if (previousEnv === undefined) {
+        delete process.env[entry.envKey];
+      } else {
+        process.env[entry.envKey] = previousEnv;
+      }
+      cleanup();
+      await closeServer(server);
+    }
+  }
+});
+
+test('liveBridge terminates clients after two unanswered keepalive pings with no error frame', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: 60_000_000 });
+  const server = http.createServer();
+  const mock = createMockController('gemini-4-helium');
+  const cleanup = attachLiveTranslateWebSocket(server, {
+    getSonioxApiKey: () => 'sk_test_valid',
+    getGeminiApiKey: () => 'gm_test_valid',
+    connectUnified: async () => mock.controller,
+  });
+  const port = await listenEphemeral(server);
+  try {
+    const raw = await rawUpgradeSocket(
+      port,
+      '/ws/live-translate?liveModel=gemini-4-helium'
+    );
+    await waitForRawReady(raw);
+    t.mock.timers.tick(25_000);
+    await new Promise((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(25_000);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(mock.events.includes('close'), false);
+    t.mock.timers.tick(25_000);
+    await withTimeout(raw.closed, 2_000, 'missed-pong terminate');
+    await waitForCondition(
+      () => mock.events.includes('close'),
+      1_000,
+      'bridge close on missed pong'
+    );
+    assert.equal(
+      raw.getText().includes('"type":"error"'),
+      false,
+      'missed-pong terminate must not send an error frame'
+    );
+    raw.socket.destroy();
   } finally {
     cleanup();
     await closeServer(server);

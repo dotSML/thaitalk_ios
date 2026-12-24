@@ -667,3 +667,338 @@ test('Duplex bridge cleans input transcripts, rejects foreign noise, and reports
   );
   bridge.close();
 });
+
+test('Duplex bridge maps interaction.failed/error to fatal 1011 closes and interaction.cancelled/completed to fatal 1000', async () => {
+  const cases: Array<{
+    event: Record<string, unknown>;
+    expectedReason: string;
+    expectedRuntimeErrors: string[];
+    expectedCode: number;
+  }> = [
+    {
+      event: {
+        event_type: 'interaction.failed',
+        error: { message: 'quota exceeded' },
+      },
+      expectedReason: 'quota exceeded',
+      expectedRuntimeErrors: ['quota exceeded'],
+      expectedCode: 1011,
+    },
+    {
+      event: { event_type: 'error' },
+      expectedReason: 'Gemini Live Duplex reported an error.',
+      expectedRuntimeErrors: ['Gemini Live Duplex reported an error.'],
+      expectedCode: 1011,
+    },
+    {
+      event: { event_type: 'interaction.cancelled' },
+      expectedReason: 'Gemini Live Duplex interaction ended.',
+      expectedRuntimeErrors: [],
+      expectedCode: 1000,
+    },
+    {
+      event: { event_type: 'interaction.completed' },
+      expectedReason: 'Gemini Live Duplex interaction ended.',
+      expectedRuntimeErrors: [],
+      expectedCode: 1000,
+    },
+  ];
+
+  for (const entry of cases) {
+    const session = new FakeDuplexSession('int_fatal_case');
+    const opened: OpenGeminiLiveDuplexSessionParams[] = [];
+    const { options, captured } = makeOptions([session], opened);
+    const controller = await connectGeminiLiveDuplexBridge(options);
+    session.push(entry.event);
+    await flush();
+
+    assert.deepEqual(captured.runtimeErrors, entry.expectedRuntimeErrors, `runtime errors for ${String(entry.event.event_type)}`);
+    assert.deepEqual(captured.closes, [
+      { code: entry.expectedCode, reason: entry.expectedReason },
+    ]);
+    assert.equal(session.detachCalled, true, 'fatal close must detach the active session');
+
+    // Once closed, subsequent terminal events are ignored.
+    session.push({ event_type: 'interaction.failed', error: { message: 'late' } });
+    await flush();
+    assert.equal(captured.closes.length, 1);
+    controller.close();
+  }
+});
+
+test('Duplex bridge exhausts reconnect delays and reports a fatal 1011 close', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const first = new FakeDuplexSession('int_reconnect_exhaust');
+  const opened: OpenGeminiLiveDuplexSessionParams[] = [];
+  let openCount = 0;
+  const { options, captured } = makeOptions([first], opened);
+  const health: Array<{ code: string; detail?: string }> = [];
+  options.openDuplexSession = async (params) => {
+    opened.push(params);
+    openCount += 1;
+    if (openCount === 1) return first;
+    throw new Error('reconnect failed');
+  };
+  options.onHealthEvent = (event) => health.push({ code: event.code, detail: event.detail });
+  const controller = await connectGeminiLiveDuplexBridge(options);
+
+  first.push({ event_type: 'interaction.requires_reconnection' });
+  await flush();
+  assert.equal(opened.length, 1);
+  assert.equal(health.length, 1);
+  assert.equal(health[0]?.code, 'asr_stall');
+  assert.equal(health[0]?.detail, 'server requested reconnection');
+
+  t.mock.timers.tick(200);
+  await flush();
+  await flush();
+  assert.equal(opened.length, 2);
+  assert.equal(health.length, 2);
+  assert.equal(health[1]?.detail, 'reconnect failed');
+
+  t.mock.timers.tick(600);
+  await flush();
+  await flush();
+  assert.equal(opened.length, 3);
+  assert.equal(health.length, 3);
+  assert.equal(health[2]?.detail, 'reconnect failed');
+
+  t.mock.timers.tick(1200);
+  await flush();
+  await flush();
+  assert.equal(opened.length, 4);
+  assert.equal(health.length, 3, JSON.stringify({ health, opened: opened.length }));
+  assert.equal(captured.runtimeErrors.length, 1);
+  assert.match(captured.runtimeErrors[0] ?? '', /Gemini Live Duplex connection lost: reconnect failed/);
+  assert.deepEqual(captured.closes, [
+    { code: 1011, reason: 'reconnect failed' },
+  ]);
+  controller.close();
+});
+
+test('Duplex bridge output.interrupted cancels the active turn, drops its stream tail, and releases a fresh stream', async () => {
+  const session = new FakeDuplexSession('int_interrupt_event');
+  const opened: OpenGeminiLiveDuplexSessionParams[] = [];
+  const { options, captured } = makeOptions([session], opened);
+  const controller = await connectGeminiLiveDuplexBridge(options);
+
+  session.push({ event_type: 'output.transcript.start', transcript_id: 'u1', source: 'user' });
+  session.push({
+    event_type: 'output.transcript.delta',
+    transcript_id: 'u1',
+    text: 'Hello',
+    transcription_type: 'final',
+  });
+  session.push({ event_type: 'output.transcript.stop', transcript_id: 'u1' });
+  session.push({ event_type: 'output.transcript.start', transcript_id: 'm1', source: 'model' });
+  session.push({
+    event_type: 'output.transcript.delta',
+    transcript_id: 'm1',
+    text: 'สวัสดีครับ',
+    transcription_type: 'final',
+  });
+  session.push({ event_type: 'output.transcript.stop', transcript_id: 'm1' });
+  session.push({ event_type: 'output.audio.start', stream_id: 's1' });
+  session.push({ event_type: 'output.audio.append', stream_id: 's1', data: 'QUJD' });
+  session.push({ event_type: 'output.audio.stop', stream_id: 's1' });
+  await flush();
+  assert.equal(captured.audioChunks.length, 1);
+  const firstTurnId = captured.audioChunks[0]!.turnId;
+
+  session.push({ event_type: 'output.interrupted' });
+  session.push({ event_type: 'output.audio.append', stream_id: 's1', data: 'RFJPUA==' });
+  session.push({ event_type: 'output.audio.stop', stream_id: 's1' });
+  await flush();
+  assert.equal(captured.audioChunks.length, 1, 'trailing bytes on the interrupted stream must be dropped');
+
+  // After the interrupted stream is released, the same stream id can carry a fresh turn.
+  session.push({ event_type: 'output.transcript.start', transcript_id: 'm2', source: 'model' });
+  session.push({
+    event_type: 'output.transcript.delta',
+    transcript_id: 'm2',
+    text: 'ขอบคุณครับ',
+    transcription_type: 'final',
+  });
+  session.push({ event_type: 'output.transcript.stop', transcript_id: 'm2' });
+  session.push({ event_type: 'output.audio.start', stream_id: 's1' });
+  session.push({ event_type: 'output.audio.append', stream_id: 's1', data: 'TkVX' });
+  await flush();
+  assert.equal(captured.audioChunks.length, 2);
+  assert.notEqual(captured.audioChunks[1]?.turnId, firstTurnId);
+  assert.equal(captured.audioChunks[1]?.data, 'TkVX');
+  assert.equal(captured.outputTranscripts.length, 2);
+  assert.equal(captured.outputTranscripts[1]?.text, 'ขอบคุณครับ');
+  controller.close();
+});
+
+test('Duplex bridge onVoiceOutputUpdate(true) clears held pending audio and later unmute resumes emission', async () => {
+  const session = new FakeDuplexSession('int_mute_pending');
+  const opened: OpenGeminiLiveDuplexSessionParams[] = [];
+  const { options, captured } = makeOptions([session], opened);
+  const controller = await connectGeminiLiveDuplexBridge(options);
+
+  session.push({ event_type: 'output.transcript.start', transcript_id: 'u1', source: 'user' });
+  session.push({
+    event_type: 'output.transcript.delta',
+    transcript_id: 'u1',
+    text: 'Hello',
+    transcription_type: 'final',
+  });
+  session.push({ event_type: 'output.transcript.stop', transcript_id: 'u1' });
+  // Audio arrives before the matching output transcript, so it is held.
+  session.push({ event_type: 'output.audio.start', stream_id: 's1' });
+  session.push({ event_type: 'output.audio.append', stream_id: 's1', data: 'QUJD' });
+  await flush();
+  assert.equal(captured.audioChunks.length, 0);
+
+  controller.onVoiceOutputUpdate(true);
+  session.push({ event_type: 'output.transcript.start', transcript_id: 'm1', source: 'model' });
+  session.push({
+    event_type: 'output.transcript.delta',
+    transcript_id: 'm1',
+    text: 'สวัสดีครับ',
+    transcription_type: 'final',
+  });
+  session.push({ event_type: 'output.transcript.stop', transcript_id: 'm1' });
+  await flush();
+  assert.equal(captured.audioChunks.length, 0, 'muted turn must never flush pre-mute held audio');
+
+  controller.onVoiceOutputUpdate(false);
+  session.push({ event_type: 'output.audio.append', stream_id: 's1', data: 'TkVX' });
+  await flush();
+  assert.equal(captured.audioChunks.length, 1);
+  assert.equal(captured.audioChunks[0]?.data, 'TkVX');
+  controller.close();
+});
+
+test('Duplex bridge idle rotation triggers after 10 minutes only when no turn is incomplete', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout', 'Date'], now: 1_000_000 });
+  const first = new FakeDuplexSession('int_idle');
+  const second = new FakeDuplexSession('int_idle_next');
+  const opened: OpenGeminiLiveDuplexSessionParams[] = [];
+  let count = 0;
+  const { options, captured } = makeOptions([first], opened);
+  const health: Array<{ code: string; detail?: string }> = [];
+  options.openDuplexSession = async (params) => {
+    opened.push(params);
+    count += 1;
+    return count === 1 ? first : second;
+  };
+  options.onHealthEvent = (event) => health.push({ code: event.code, detail: event.detail });
+  const controller = await connectGeminiLiveDuplexBridge(options);
+
+  // Complete a short turn so it is not left active before the idle window.
+  first.push({ event_type: 'output.transcript.start', transcript_id: 'u1', source: 'user' });
+  first.push({
+    event_type: 'output.transcript.delta',
+    transcript_id: 'u1',
+    text: 'Hello',
+    transcription_type: 'final',
+  });
+  first.push({ event_type: 'output.transcript.stop', transcript_id: 'u1' });
+  first.push({ event_type: 'output.transcript.start', transcript_id: 'm1', source: 'model' });
+  first.push({
+    event_type: 'output.transcript.delta',
+    transcript_id: 'm1',
+    text: 'สวัสดีครับ',
+    transcription_type: 'final',
+  });
+  first.push({ event_type: 'output.transcript.stop', transcript_id: 'm1' });
+  await flush();
+
+  t.mock.timers.tick(10 * 60 * 1000);
+  await flush();
+  t.mock.timers.tick(200);
+  await flush();
+  await flush();
+  assert.equal(opened.length, 2, 'idle rotation opens a fresh session');
+  assert.equal(opened[1]?.interactionId, undefined, 'idle rotation must not resume the old interaction');
+  assert.equal(captured.closes.length, 0);
+  assert.ok(health.some((event) => event.detail === 'idle session rotation'));
+  controller.close();
+
+  // Active/incomplete turn blocks idle rotation.
+  const activeSession = new FakeDuplexSession('int_idle_blocked');
+  const blockedOpened: OpenGeminiLiveDuplexSessionParams[] = [];
+  const blocked = makeOptions([activeSession], blockedOpened);
+  const blockedController = await connectGeminiLiveDuplexBridge(blocked.options);
+  activeSession.push({ event_type: 'output.transcript.start', transcript_id: 'u2', source: 'user' });
+  activeSession.push({
+    event_type: 'output.transcript.delta',
+    transcript_id: 'u2',
+    text: 'Hello',
+    transcription_type: 'interim',
+  });
+  await flush();
+  t.mock.timers.tick(10 * 60 * 1000 + 2_000);
+  await flush();
+  assert.equal(blockedOpened.length, 1, 'incomplete turn must defer idle rotation');
+  assert.equal(blocked.captured.closes.length, 0);
+  blockedController.close();
+});
+
+test('Duplex bridge close waits for complete() to settle before detach and falls back when completion fails', async () => {
+  const pendingSession = new FakeDuplexSession('int_close_pending');
+  const completeResolvers: Array<() => void> = [];
+  let completeCalls = 0;
+  let detachCalls = 0;
+  pendingSession.complete = () => {
+    completeCalls += 1;
+    return new Promise<void>((resolve) => {
+      completeResolvers.push(resolve);
+    });
+  };
+  const baseDetach = pendingSession.detach.bind(pendingSession);
+  pendingSession.detach = () => {
+    detachCalls += 1;
+    baseDetach();
+  };
+  const openedPending: OpenGeminiLiveDuplexSessionParams[] = [];
+  const pendingOpts = makeOptions([pendingSession], openedPending);
+  const pendingController = await connectGeminiLiveDuplexBridge(pendingOpts.options);
+  pendingController.close();
+  assert.equal(completeCalls, 1);
+  assert.equal(detachCalls, 0, 'detach must wait for completion promise to settle');
+  assert.equal(completeResolvers.length, 1);
+  completeResolvers[0]!();
+  await flush();
+  await flush();
+  assert.equal(detachCalls, 1);
+  pendingController.close();
+  assert.equal(completeCalls, 1, 'second close is a no-op');
+  assert.equal(detachCalls, 1);
+
+  // Rejecting completion still detaches via .finally().
+  const rejecting = new FakeDuplexSession('int_close_reject');
+  let rejectDetachCalls = 0;
+  rejecting.complete = () => Promise.reject(new Error('complete failed'));
+  const baseRejectDetach = rejecting.detach.bind(rejecting);
+  rejecting.detach = () => {
+    rejectDetachCalls += 1;
+    baseRejectDetach();
+  };
+  const openedReject: OpenGeminiLiveDuplexSessionParams[] = [];
+  const rejectOptions = makeOptions([rejecting], openedReject).options;
+  const rejectController = await connectGeminiLiveDuplexBridge(rejectOptions);
+  rejectController.close();
+  await flush();
+  await flush();
+  assert.equal(rejectDetachCalls, 1);
+
+  // Synchronous throw from complete() falls back to detach immediately.
+  const throwing = new FakeDuplexSession('int_close_throw');
+  let throwDetachCalls = 0;
+  throwing.complete = () => {
+    throw new Error('complete threw');
+  };
+  const baseThrowDetach = throwing.detach.bind(throwing);
+  throwing.detach = () => {
+    throwDetachCalls += 1;
+    baseThrowDetach();
+  };
+  const openedThrow: OpenGeminiLiveDuplexSessionParams[] = [];
+  const throwOptions = makeOptions([throwing], openedThrow).options;
+  const throwController = await connectGeminiLiveDuplexBridge(throwOptions);
+  throwController.close();
+  assert.equal(throwDetachCalls, 1);
+});

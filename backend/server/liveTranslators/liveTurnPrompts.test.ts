@@ -3,7 +3,14 @@ import test from 'node:test';
 import {
   applyPartnerProfileToInstruction,
   buildLiveLlmTurnPrompts,
+  formatLivePartnerProfilePromptBlock,
 } from './liveTurnPrompts.ts';
+import type { LivePartnerProfileInput } from './liveTurnPrompts.ts';
+
+const profileWithGlossary = (
+  customGlossary: Record<string, string>
+): LivePartnerProfileInput =>
+  ({ customGlossary } as LivePartnerProfileInput);
 
 test('buildLiveLlmTurnPrompts includes partnerProfile register, particle, and glossary in systemInstruction', () => {
   const { systemInstruction, turnPrompt } = buildLiveLlmTurnPrompts({
@@ -293,4 +300,165 @@ test('elder/service relationship presets with untouched default profile never em
     });
     assert.doesNotMatch(neutral.systemInstruction, /Polite particle: none\./);
   }
+});
+
+test('formatLivePartnerProfilePromptBlock resolves Thai target context fallback branches', () => {
+  const profile = {
+    register: 'formal' as const,
+    politeParticle: 'kha' as const,
+    customGlossary: {},
+  };
+  const withParticle = (context?: Parameters<typeof formatLivePartnerProfilePromptBlock>[1]) =>
+    formatLivePartnerProfilePromptBlock(profile, context);
+
+  // Missing context defaults to Thai target and resolves from speaker gender.
+  assert.match(withParticle(undefined), /Register: formal\./);
+  assert.match(withParticle({ speakerGender: 'male' }), /Polite particle: ครับ\./);
+  assert.match(withParticle({ speakerGender: 'female' }), /Polite particle: ค่ะ\./);
+  assert.match(withParticle({}), /Polite particle: ค่ะ\./);
+
+  // targetLang wins over directionLock and direction.
+  assert.doesNotMatch(
+    withParticle({ targetLang: 'en', directionLock: 'to-th', direction: 'en-to-th' }),
+    /Polite particle:/
+  );
+  assert.match(
+    withParticle({ targetLang: 'th', directionLock: 'to-partner', direction: 'th-to-en' }),
+    /Polite particle: ค่ะ\./
+  );
+  assert.doesNotMatch(
+    withParticle({ targetLang: 'et', directionLock: 'to-th' }),
+    /Polite particle:/
+  );
+
+  // directionLock fallback when targetLang is absent.
+  assert.match(
+    withParticle({ directionLock: 'to-th', direction: 'th-to-en' }),
+    /Polite particle: ค่ะ\./
+  );
+  assert.doesNotMatch(
+    withParticle({ directionLock: 'to-partner', direction: 'auto' }),
+    /Polite particle:/
+  );
+
+  // direction fallback when both targetLang and directionLock are absent.
+  for (const direction of ['auto', 'en-to-th', 'et-to-th'] as const) {
+    assert.match(
+      withParticle({ direction }),
+      /Polite particle: ค่ะ\./,
+      `expected ${direction} to target Thai`
+    );
+  }
+  for (const direction of ['th-to-en', 'th-to-et'] as const) {
+    assert.doesNotMatch(
+      withParticle({ direction }),
+      /Polite particle:/,
+      `expected ${direction} not to target Thai`
+    );
+  }
+});
+
+test('formatLivePartnerProfilePromptBlock suppresses untouched default particle only for non-casual couple/polite tones and neutral speakers omit it', () => {
+  const untouched = {
+    register: 'casual' as const,
+    politeParticle: 'none' as const,
+    customGlossary: {},
+  };
+  // Couple tone suppresses the untouched default "none" particle.
+  assert.equal(
+    formatLivePartnerProfilePromptBlock(untouched, {
+      targetLang: 'th',
+      tone: 'couple',
+      speakerGender: 'male',
+    }),
+    'Register: couple.'
+  );
+  // Polite tone derives a speaker-specific particle.
+  assert.equal(
+    formatLivePartnerProfilePromptBlock(untouched, {
+      targetLang: 'th',
+      tone: 'polite',
+      speakerGender: 'male',
+    }),
+    'Register: polite.\nPolite particle: ครับ.'
+  );
+  // Explicit casual tone keeps the raw "none" label.
+  assert.equal(
+    formatLivePartnerProfilePromptBlock(untouched, {
+      targetLang: 'th',
+      tone: 'casual',
+      speakerGender: 'male',
+    }),
+    'Register: casual.\nPolite particle: none.'
+  );
+  // Elder/service mandates polite endings, but a neutral/unspecified speaker
+  // produces no fallback particle line instead of "none".
+  assert.equal(
+    formatLivePartnerProfilePromptBlock(
+      { ...untouched, relationshipPreset: 'elder' },
+      { targetLang: 'th', speakerGender: 'neutral' }
+    ),
+    'Register: polite.'
+  );
+  assert.equal(
+    formatLivePartnerProfilePromptBlock(
+      { ...untouched, relationshipPreset: 'service' },
+      { targetLang: 'th' }
+    ),
+    'Register: polite.'
+  );
+  // Pristine untouched default (no tone) keeps casual + none.
+  assert.equal(
+    formatLivePartnerProfilePromptBlock(untouched, {
+      targetLang: 'th',
+      speakerGender: 'female',
+    }),
+    'Register: casual.\nPolite particle: none.'
+  );
+  // Missing particle on a neutral speaker leaves particle line omitted.
+  assert.equal(
+    formatLivePartnerProfilePromptBlock(
+      { register: 'formal', customGlossary: {} },
+      { targetLang: 'th', speakerGender: 'neutral' }
+    ),
+    'Register: formal.'
+  );
+});
+
+test('formatLivePartnerProfilePromptBlock truncates and filters glossary entries at exact boundaries', () => {
+  assert.equal(formatLivePartnerProfilePromptBlock(profileWithGlossary({})), '');
+  // Empty source + non-empty target is 9 chars and passes the >8 filter;
+  // fully empty line is exactly 8 chars and is dropped.
+  assert.equal(
+    formatLivePartnerProfilePromptBlock(profileWithGlossary({ '': 'B' })),
+    'Preferred glossary: "" -> "B".'
+  );
+  assert.equal(
+    formatLivePartnerProfilePromptBlock(profileWithGlossary({ '': '', A: 'B' })),
+    'Preferred glossary: "A" -> "B".'
+  );
+
+  const longSource = 'S'.repeat(60);
+  const longTarget = 'T'.repeat(60);
+  const truncated = formatLivePartnerProfilePromptBlock(
+    profileWithGlossary({ [longSource]: longTarget })
+  );
+  assert.equal(
+    truncated,
+    `Preferred glossary: "${'S'.repeat(48)}" -> "${'T'.repeat(48)}".`
+  );
+
+  const glossary: Record<string, string> = {};
+  for (let i = 1; i <= 26; i += 1) {
+    glossary[`src${String(i).padStart(2, '0')}`] = `dst${String(i).padStart(2, '0')}`;
+  }
+  const many = formatLivePartnerProfilePromptBlock({
+    customGlossary: glossary,
+  } as LivePartnerProfileInput);
+  assert.doesNotMatch(many, /src25|src26/);
+  assert.match(many, /src24/);
+  const entries = many.split('; ');
+  assert.equal(entries.length, 24);
+  assert.ok(entries[0]?.startsWith('Preferred glossary: "src01" -> "dst01"'));
+  assert.ok(entries[23]?.endsWith('"src24" -> "dst24".'));
 });
