@@ -38,24 +38,35 @@ function synthVoicedPcm16(
 function buildWavFromPcm16(
   pcm: Buffer,
   sampleRate: number,
-  channels: 1 | 2 = 1
+  channels: 1 | 2 = 1,
+  options: { dataBeforeFmt?: boolean; declaredDataSize?: number } = {}
 ): Buffer {
   const dataBytes = pcm.byteLength;
-  const header = Buffer.alloc(44);
+  const declaredDataSize = options.declaredDataSize ?? dataBytes;
+
+  const fmtChunk = Buffer.alloc(24);
+  fmtChunk.write('fmt ', 0, 'ascii');
+  fmtChunk.writeUInt32LE(16, 4);
+  fmtChunk.writeUInt16LE(1, 8); // PCM
+  fmtChunk.writeUInt16LE(channels, 10);
+  fmtChunk.writeUInt32LE(sampleRate, 12);
+  fmtChunk.writeUInt32LE(sampleRate * channels * 2, 16);
+  fmtChunk.writeUInt16LE(channels * 2, 20);
+  fmtChunk.writeUInt16LE(16, 22);
+
+  const dataChunk = Buffer.alloc(8 + dataBytes);
+  dataChunk.write('data', 0, 'ascii');
+  dataChunk.writeUInt32LE(declaredDataSize, 4);
+  pcm.copy(dataChunk, 8);
+
+  const header = Buffer.alloc(12);
   header.write('RIFF', 0, 'ascii');
-  header.writeUInt32LE(36 + dataBytes, 4);
+  header.writeUInt32LE(4 + fmtChunk.length + dataChunk.length, 4);
   header.write('WAVE', 8, 'ascii');
-  header.write('fmt ', 12, 'ascii');
-  header.writeUInt32LE(16, 16);
-  header.writeUInt16LE(1, 20); // PCM
-  header.writeUInt16LE(channels, 22);
-  header.writeUInt32LE(sampleRate, 24);
-  header.writeUInt32LE(sampleRate * channels * 2, 28);
-  header.writeUInt16LE(channels * 2, 32);
-  header.writeUInt16LE(16, 34);
-  header.write('data', 36, 'ascii');
-  header.writeUInt32LE(dataBytes, 40);
-  return Buffer.concat([header, pcm]);
+  const chunks = options.dataBeforeFmt
+    ? [dataChunk, fmtChunk]
+    : [fmtChunk, dataChunk];
+  return Buffer.concat([header, ...chunks]);
 }
 
 function profile(overrides: Partial<VoiceAcousticProfile>): VoiceAcousticProfile {
@@ -674,9 +685,9 @@ test('extractVoiceAcousticProfileFromWav handles out-of-order, truncated, odd, s
   assert.ok(baseProfile);
 
   // data-before-fmt returns null (scanner breaks on first data chunk before fmt is seen)
-  const fmtChunk = vmChunk('fmt ', vmFmtBody(16000));
-  const dataChunk = vmChunk('data', pcm400);
-  const dataFirstWav = vmRiff(dataChunk, fmtChunk);
+  const dataFirstWav = buildWavFromPcm16(pcm400, 16000, 1, {
+    dataBeforeFmt: true,
+  });
   assert.equal(extractVoiceAcousticProfileFromWav(dataFirstWav), null);
 
   // fmt chunk declaring <16 bytes is rejected even though the total buffer is >=44 bytes
@@ -698,16 +709,9 @@ test('extractVoiceAcousticProfileFromWav handles out-of-order, truncated, odd, s
   assert.equal(extractVoiceAcousticProfileFromWav(lateShortFmtWav), null);
 
   // data chunk declaring huge size uses all available truncated bytes (even-aligned)
-  const truncatedDataHeader = Buffer.alloc(44);
-  truncatedDataHeader.write('RIFF', 0, 'ascii');
-  truncatedDataHeader.writeUInt32LE(36 + pcm400.byteLength, 4);
-  truncatedDataHeader.write('WAVE', 8, 'ascii');
-  truncatedDataHeader.write('fmt ', 12, 'ascii');
-  truncatedDataHeader.writeUInt32LE(16, 16);
-  vmFmtBody(16000).copy(truncatedDataHeader, 20);
-  truncatedDataHeader.write('data', 36, 'ascii');
-  truncatedDataHeader.writeUInt32LE(999999, 40);
-  const truncatedHugeDataWav = Buffer.concat([truncatedDataHeader, pcm400]);
+  const truncatedHugeDataWav = buildWavFromPcm16(pcm400, 16000, 1, {
+    declaredDataSize: 999999,
+  });
   const fromHugeData = extractVoiceAcousticProfileFromWav(truncatedHugeDataWav);
   assert.deepEqual(fromHugeData, baseProfile);
 

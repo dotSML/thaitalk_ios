@@ -726,11 +726,14 @@ test('SonioxLiveTurnAssembler tracks revised provisional language hints and flus
 });
 
 function createCoalescerHarness(opts?: {
-  direction?: 'auto' | 'en-to-th' | 'th-to-en';
+  direction?: 'auto' | 'en-to-th' | 'th-to-en' | 'et-to-th' | 'th-to-et';
   partnerLang?: 'en' | 'et';
   turnMode?: 'auto' | 'manual';
+  splitOnSpeakerChange?: boolean;
+  initialNowMs?: number;
+  onProvisionalTranscript?: (text: string, turnId: number) => void;
 }) {
-  let nowMs = 0;
+  let nowMs = opts?.initialNowMs ?? 0;
   let nextTimerId = 1;
   const timers = new Map<number, { fireAt: number; fn: () => void }>();
   const transcripts: Array<{ turnId: number; text: string }> = [];
@@ -742,6 +745,7 @@ function createCoalescerHarness(opts?: {
     direction: opts?.direction ?? 'auto',
     partnerLang: opts?.partnerLang ?? 'en',
     turnMode: opts?.turnMode ?? 'auto',
+    splitOnSpeakerChange: opts?.splitOnSpeakerChange ?? false,
     now: () => nowMs,
     setTimer: (fn, ms) => {
       const id = nextTimerId++;
@@ -753,6 +757,9 @@ function createCoalescerHarness(opts?: {
     },
     callbacks: {
       onInputTranscript: (text, turnId) => transcripts.push({ turnId, text }),
+      ...(opts?.onProvisionalTranscript
+        ? { onProvisionalTranscript: opts.onProvisionalTranscript }
+        : {}),
       onDispatchTurn: (turn, turnId) => dispatched.push({ turnId, turn }),
       onEmptyTurnComplete: (turnId) => emptyCompleted.push(turnId),
       flushFinalizedContinuation: () => assembler.flushFinalizedNow(),
@@ -2610,30 +2617,18 @@ test('SonioxLiveTurnAssembler and SonioxAutoTurnCoalescer emit empty provisional
   assert.equal(manualAsm.hasProvisionalText(), true);
 
   // 4. Coalescer: forwards non-empty provisional, emits '' once on retraction, and skips '' on normal finalization
-  const coalescerAsm = new SonioxLiveTurnAssembler('auto', 'en');
   const provisionalEvents: Array<{ text: string; turnId: number }> = [];
-  const inputEvents: Array<{ text: string; turnId: number }> = [];
-  const coalescer = new SonioxAutoTurnCoalescer({
+  const h = createCoalescerHarness({
     direction: 'en-to-th',
-    partnerLang: 'en',
-    turnMode: 'auto',
-    callbacks: {
-      onInputTranscript: (text, turnId) => inputEvents.push({ text, turnId }),
-      onProvisionalTranscript: (text, turnId) =>
-        provisionalEvents.push({ text, turnId }),
-      onDispatchTurn: () => {},
-      onEmptyTurnComplete: () => {},
-      flushFinalizedContinuation: () => null,
-    },
+    onProvisionalTranscript: (text, turnId) =>
+      provisionalEvents.push({ text, turnId }),
   });
 
-  coalescer.handleAssembleResult(
-    coalescerAsm.pushMessage({
-      tokens: [{ text: 'cough', is_final: false, language: 'en' }],
-    })
-  );
-  coalescer.handleAssembleResult(coalescerAsm.pushMessage({ tokens: [] }));
-  coalescer.handleAssembleResult(coalescerAsm.pushMessage({ tokens: [] }));
+  h.push({
+    tokens: [{ text: 'cough', is_final: false, language: 'en' }],
+  });
+  h.push({ tokens: [] });
+  h.push({ tokens: [] });
 
   assert.deepEqual(provisionalEvents, [
     { text: 'cough', turnId: 1 },
@@ -2642,19 +2637,15 @@ test('SonioxLiveTurnAssembler and SonioxAutoTurnCoalescer emit empty provisional
 
   // Normal finalization must NOT emit a redundant empty provisional clear
   provisionalEvents.length = 0;
-  coalescer.handleAssembleResult(
-    coalescerAsm.pushMessage({
-      tokens: [{ text: 'hel', is_final: false, language: 'en' }],
-    })
-  );
-  coalescer.handleAssembleResult(
-    coalescerAsm.pushMessage({
-      tokens: [{ text: 'hello', is_final: true, language: 'en' }],
-    })
-  );
+  h.push({
+    tokens: [{ text: 'hel', is_final: false, language: 'en' }],
+  });
+  h.push({
+    tokens: [{ text: 'hello', is_final: true, language: 'en' }],
+  });
   assert.deepEqual(provisionalEvents, [{ text: 'hel', turnId: 1 }]);
-  assert.deepEqual(inputEvents, [{ text: 'hello', turnId: 1 }]);
-  coalescer.dispose();
+  assert.deepEqual(h.transcripts, [{ text: 'hello', turnId: 1 }]);
+  h.coalescer.dispose();
 });
 
 test('SonioxLiveTurnAssembler preserves turnStartMs/turnEndMs, merges bounds, and splits turns on speaker_change when splitOnSpeakerChange is enabled', () => {
@@ -2719,35 +2710,14 @@ test('SonioxLiveTurnAssembler preserves turnStartMs/turnEndMs, merges bounds, an
 });
 
 test('SonioxAutoTurnCoalescer never merges held turn with a different speaker ID and dispatches both cleanly', () => {
-  const dispatched: Array<{ turnId: number; text: string; speaker?: string }> = [];
-  const inputs: Array<{ turnId: number; text: string }> = [];
-  let timerFn: (() => void) | null = null;
-  let now = 1000;
-
-  const coalescer = new SonioxAutoTurnCoalescer({
+  const h = createCoalescerHarness({
     direction: 'en-to-th',
-    partnerLang: 'en',
-    turnMode: 'auto',
     splitOnSpeakerChange: true,
-    now: () => now,
-    setTimer: (fn) => {
-      timerFn = fn;
-      return 1;
-    },
-    clearTimer: () => {
-      timerFn = null;
-    },
-    callbacks: {
-      onInputTranscript: (text, turnId) => inputs.push({ turnId, text }),
-      onDispatchTurn: (turn, turnId) =>
-        dispatched.push({ turnId, text: turn.text, speaker: turn.speaker }),
-      onEmptyTurnComplete: () => {},
-      flushFinalizedContinuation: () => null,
-    },
+    initialNowMs: 1000,
   });
 
   // Speaker 1 ends on dangling connector ("because.") -> held
-  coalescer.handleAssembleResult({
+  h.coalescer.handleAssembleResult({
     inputDelta: 'I want to go because.',
     completedTurn: {
       text: 'I want to go because.',
@@ -2760,12 +2730,12 @@ test('SonioxAutoTurnCoalescer never merges held turn with a different speaker ID
     activeSpeechLangHint: 'en',
     activeSpeechSpeaker: '1',
   });
-  assert.equal(coalescer.hasPendingHold(), true);
-  assert.equal(dispatched.length, 0);
+  assert.equal(h.coalescer.hasPendingHold(), true);
+  assert.equal(h.dispatched.length, 0);
 
   // Speaker 2 jumps in before timer fires -> Speaker 1 dispatches immediately, Speaker 2 gets fresh turnId!
-  now += 200;
-  coalescer.handleCompletedTurn(
+  h.advance(200);
+  h.coalescer.handleCompletedTurn(
     {
       text: 'Let us eat first!',
       speaker: '2',
@@ -2773,15 +2743,15 @@ test('SonioxAutoTurnCoalescer never merges held turn with a different speaker ID
     },
     false
   );
-  assert.equal(timerFn, null);
-  assert.equal(dispatched.length, 2);
-  assert.equal(dispatched[0]?.text, 'I want to go because.');
-  assert.equal(dispatched[0]?.speaker, '1');
-  assert.equal(dispatched[1]?.text, 'Let us eat first!');
-  assert.equal(dispatched[1]?.speaker, '2');
-  assert.notEqual(dispatched[0]?.turnId, dispatched[1]?.turnId);
-  assert.ok(inputs.some((i) => i.turnId === dispatched[1]?.turnId && i.text === 'Let us eat first!'));
-  coalescer.dispose();
+  assert.equal(h.activeTimerCount(), 0);
+  assert.equal(h.dispatched.length, 2);
+  assert.equal(h.dispatched[0]?.turn.text, 'I want to go because.');
+  assert.equal(h.dispatched[0]?.turn.speaker, '1');
+  assert.equal(h.dispatched[1]?.turn.text, 'Let us eat first!');
+  assert.equal(h.dispatched[1]?.turn.speaker, '2');
+  assert.notEqual(h.dispatched[0]?.turnId, h.dispatched[1]?.turnId);
+  assert.ok(h.transcripts.some((i) => i.turnId === h.dispatched[1]?.turnId && i.text === 'Let us eat first!'));
+  h.coalescer.dispose();
 });
 
 test('Gathering Mode system instruction, SonioxSessionContextTracker speakerLabel, and turn prompt gender override render multi-speaker context cleanly', () => {
@@ -2908,28 +2878,15 @@ test('canMergeAutoLiveTurns and SonioxAutoTurnCoalescer ignore diarization flick
 
   // 2. Hands-free Thai lane (splitOnSpeakerChange: false) merges continuation cleanly despite speaker flicker
   //    both when continuation deltas stream before <end> AND when continuation completes in one frame.
-  const thDispatched: Array<{ turnId: number; text: string }> = [];
-  const thInputs: Array<{ turnId: number; text: string }> = [];
-  let thNow = 1000;
-  const thCoalescer = new SonioxAutoTurnCoalescer({
+  const th = createCoalescerHarness({
     direction: 'th-to-et',
     partnerLang: 'et',
-    turnMode: 'auto',
     splitOnSpeakerChange: false,
-    now: () => thNow,
-    setTimer: () => 1,
-    clearTimer: () => {},
-    callbacks: {
-      onInputTranscript: (text, turnId) => thInputs.push({ turnId, text }),
-      onDispatchTurn: (turn, turnId) =>
-        thDispatched.push({ turnId, text: turn.text }),
-      onEmptyTurnComplete: () => {},
-      flushFinalizedContinuation: () => null,
-    },
+    initialNowMs: 1000,
   });
 
   // Case 2a: Held Thai fragment (speaker '1') -> streamed continuation delta (speaker '2') -> <end> (speaker '2')
-  thCoalescer.handleAssembleResult({
+  th.coalescer.handleAssembleResult({
     inputDelta: 'เมื่อวานเค้าไป',
     completedTurn: thFrag1,
     receivedFinalizeAck: false,
@@ -2938,11 +2895,11 @@ test('canMergeAutoLiveTurns and SonioxAutoTurnCoalescer ignore diarization flick
     activeSpeechLangHint: 'th',
     activeSpeechSpeaker: '1',
   });
-  assert.equal(thCoalescer.hasPendingHold(), true);
-  assert.equal(thDispatched.length, 0);
+  assert.equal(th.coalescer.hasPendingHold(), true);
+  assert.equal(th.dispatched.length, 0);
 
-  thNow += 150;
-  thCoalescer.handleAssembleResult({
+  th.advance(150);
+  th.coalescer.handleAssembleResult({
     inputDelta: 'ตลาดกับเพื่อนนะ',
     completedTurn: null,
     receivedFinalizeAck: false,
@@ -2951,25 +2908,25 @@ test('canMergeAutoLiveTurns and SonioxAutoTurnCoalescer ignore diarization flick
     activeSpeechLangHint: 'th',
     activeSpeechSpeaker: '2',
   });
-  thNow += 100;
-  thCoalescer.handleAssembleResult({
+  th.advance(100);
+  th.coalescer.handleAssembleResult({
     inputDelta: '',
     completedTurn: thFrag2,
     receivedFinalizeAck: false,
     hasActiveSpeechTokens: false,
   });
 
-  assert.equal(thDispatched.length, 1, 'Thai lane must merge despite diarization flicker');
-  assert.equal(thDispatched[0]?.turnId, 1);
-  assert.equal(thDispatched[0]?.text, 'เมื่อวานเค้าไปตลาดกับเพื่อนนะ');
-  assert.deepEqual(thInputs, [
+  assert.equal(th.dispatched.length, 1, 'Thai lane must merge despite diarization flicker');
+  assert.equal(th.dispatched[0]?.turnId, 1);
+  assert.equal(th.dispatched[0]?.turn.text, 'เมื่อวานเค้าไปตลาดกับเพื่อนนะ');
+  assert.deepEqual(th.transcripts, [
     { turnId: 1, text: 'เมื่อวานเค้าไป' },
     { turnId: 1, text: 'ตลาดกับเพื่อนนะ' },
   ]);
 
   // Case 2b: Held Thai fragment (speaker '1') -> single-frame continuation (emittedContinuationText=false) with speaker '2'
-  thNow += 500;
-  thCoalescer.handleAssembleResult({
+  th.advance(500);
+  th.coalescer.handleAssembleResult({
     inputDelta: 'พรุ่งนี้จะไป',
     completedTurn: {
       text: 'พรุ่งนี้จะไป',
@@ -2983,10 +2940,10 @@ test('canMergeAutoLiveTurns and SonioxAutoTurnCoalescer ignore diarization flick
     activeSpeechLangHint: 'th',
     activeSpeechSpeaker: '1',
   });
-  assert.equal(thCoalescer.hasPendingHold(), true);
+  assert.equal(th.coalescer.hasPendingHold(), true);
 
-  thNow += 200;
-  thCoalescer.handleCompletedTurn(
+  th.advance(200);
+  th.coalescer.handleCompletedTurn(
     {
       text: 'ทะเลกันไหมคะ',
       detectedLangHint: 'th',
@@ -2995,34 +2952,21 @@ test('canMergeAutoLiveTurns and SonioxAutoTurnCoalescer ignore diarization flick
     },
     false
   );
-  assert.equal(thDispatched.length, 2);
-  assert.equal(thDispatched[1]?.text, 'พรุ่งนี้จะไปทะเลกันไหมคะ');
-  thCoalescer.dispose();
+  assert.equal(th.dispatched.length, 2);
+  assert.equal(th.dispatched[1]?.turn.text, 'พรุ่งนี้จะไปทะเลกันไหมคะ');
+  th.coalescer.dispose();
 
   // 3. Partner lane (splitOnSpeakerChange: true) STILL splits Speaker 1 vs Speaker 2 cleanly,
   //    while staying merged if untagged continuation text was already emitted onto held.turnId.
-  const partnerDispatched: Array<{ turnId: number; text: string; speaker?: string }> = [];
-  const partnerInputs: Array<{ turnId: number; text: string }> = [];
-  let partnerNow = 2000;
-  const partnerCoalescer = new SonioxAutoTurnCoalescer({
+  const partner = createCoalescerHarness({
     direction: 'et-to-th',
     partnerLang: 'et',
-    turnMode: 'auto',
     splitOnSpeakerChange: true,
-    now: () => partnerNow,
-    setTimer: () => 1,
-    clearTimer: () => {},
-    callbacks: {
-      onInputTranscript: (text, turnId) => partnerInputs.push({ turnId, text }),
-      onDispatchTurn: (turn, turnId) =>
-        partnerDispatched.push({ turnId, text: turn.text, speaker: turn.speaker }),
-      onEmptyTurnComplete: () => {},
-      flushFinalizedContinuation: () => null,
-    },
+    initialNowMs: 2000,
   });
 
   // Case 3a: Speaker 1 held ("Ma tahan") -> Speaker 2 jumps in -> splits into 2 turns
-  partnerCoalescer.handleAssembleResult({
+  partner.coalescer.handleAssembleResult({
     inputDelta: 'Ma tahan',
     completedTurn: {
       text: 'Ma tahan',
@@ -3036,10 +2980,10 @@ test('canMergeAutoLiveTurns and SonioxAutoTurnCoalescer ignore diarization flick
     activeSpeechLangHint: 'et',
     activeSpeechSpeaker: '1',
   });
-  assert.equal(partnerCoalescer.hasPendingHold(), true);
+  assert.equal(partner.coalescer.hasPendingHold(), true);
 
-  partnerNow += 150;
-  partnerCoalescer.handleAssembleResult({
+  partner.advance(150);
+  partner.coalescer.handleAssembleResult({
     inputDelta: 'Lähme sööma!',
     completedTurn: {
       text: 'Lähme sööma!',
@@ -3054,17 +2998,17 @@ test('canMergeAutoLiveTurns and SonioxAutoTurnCoalescer ignore diarization flick
     activeSpeechSpeaker: '2',
   });
 
-  assert.equal(partnerDispatched.length, 2, 'Partner lane with splitOnSpeakerChange: true must split Speaker 1 vs Speaker 2');
-  assert.equal(partnerDispatched[0]?.text, 'Ma tahan');
-  assert.equal(partnerDispatched[0]?.speaker, '1');
-  assert.equal(partnerDispatched[1]?.text, 'Lähme sööma!');
-  assert.equal(partnerDispatched[1]?.speaker, '2');
-  assert.notEqual(partnerDispatched[0]?.turnId, partnerDispatched[1]?.turnId);
+  assert.equal(partner.dispatched.length, 2, 'Partner lane with splitOnSpeakerChange: true must split Speaker 1 vs Speaker 2');
+  assert.equal(partner.dispatched[0]?.turn.text, 'Ma tahan');
+  assert.equal(partner.dispatched[0]?.turn.speaker, '1');
+  assert.equal(partner.dispatched[1]?.turn.text, 'Lähme sööma!');
+  assert.equal(partner.dispatched[1]?.turn.speaker, '2');
+  assert.notEqual(partner.dispatched[0]?.turnId, partner.dispatched[1]?.turnId);
 
   // Case 3b: Partner lane where untagged continuation delta already streamed onto held.turnId ->
   // late flickered speaker tag on <end> MUST stay merged onto held.turnId (no split/duplicate bubble)
-  partnerNow += 500;
-  partnerCoalescer.handleAssembleResult({
+  partner.advance(500);
+  partner.coalescer.handleAssembleResult({
     inputDelta: 'Ma tahan',
     completedTurn: {
       text: 'Ma tahan',
@@ -3078,9 +3022,9 @@ test('canMergeAutoLiveTurns and SonioxAutoTurnCoalescer ignore diarization flick
     activeSpeechLangHint: 'et',
     activeSpeechSpeaker: '1',
   });
-  const heldTurnId = partnerInputs[partnerInputs.length - 1]?.turnId;
-  partnerNow += 100;
-  partnerCoalescer.handleAssembleResult({
+  const heldTurnId = partner.transcripts[partner.transcripts.length - 1]?.turnId;
+  partner.advance(100);
+  partner.coalescer.handleAssembleResult({
     inputDelta: 'kohvi palun.',
     completedTurn: null,
     receivedFinalizeAck: false,
@@ -3089,8 +3033,8 @@ test('canMergeAutoLiveTurns and SonioxAutoTurnCoalescer ignore diarization flick
     activeSpeechLangHint: 'et',
     // No speaker tag yet during streaming
   });
-  partnerNow += 100;
-  partnerCoalescer.handleAssembleResult({
+  partner.advance(100);
+  partner.coalescer.handleAssembleResult({
     inputDelta: '',
     completedTurn: {
       text: 'kohvi palun.',
@@ -3102,10 +3046,10 @@ test('canMergeAutoLiveTurns and SonioxAutoTurnCoalescer ignore diarization flick
     hasActiveSpeechTokens: false,
   });
 
-  assert.equal(partnerDispatched.length, 3);
-  assert.equal(partnerDispatched[2]?.turnId, heldTurnId);
-  assert.equal(partnerDispatched[2]?.text, 'Ma tahan kohvi palun.');
-  partnerCoalescer.dispose();
+  assert.equal(partner.dispatched.length, 3);
+  assert.equal(partner.dispatched[2]?.turnId, heldTurnId);
+  assert.equal(partner.dispatched[2]?.turn.text, 'Ma tahan kohvi palun.');
+  partner.coalescer.dispose();
 });
 
 test('buildSonioxToGeminiLiveSystemInstruction appends relationship preset policy only when present', () => {

@@ -49,6 +49,8 @@ const SIMULTANEOUS_CLAUSE_PUNCT_RE = /[.!?…,;:—–\n]/;
 const SIMULTANEOUS_THAI_COMBINING_MARK_RE =
   /(?:\u0E30|\u0E32|\u0E33|\u0E45|\u0E46|[\u0E31\u0E34-\u0E3A\u0E47-\u0E4E])/;
 const SIMULTANEOUS_COMPACT_CHAR_RE = /[\p{L}\p{M}\p{N}]/gu;
+const SIMULTANEOUS_THAI_MAX_CHARS_HEADROOM = 12;
+const SIMULTANEOUS_THAI_MAX_CHARS_FLOOR = 36;
 
 const THAI_SCRIPT_RE = /[\u0E00-\u0E7F]/;
 const THAI_SCRIPT_GLOBAL_RE = /[\u0E00-\u0E7F]/g;
@@ -202,6 +204,15 @@ export function buildSonioxTtsCancelMessage(
   };
 }
 
+function parseFiniteNumberArray(value: unknown): number[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const numbers = value.filter(
+    (entry): entry is number =>
+      typeof entry === 'number' && Number.isFinite(entry)
+  );
+  return numbers.length > 0 ? numbers : undefined;
+}
+
 export function parseSonioxTtsServerMessage(
   raw: string
 ): SonioxTtsServerMessage | null {
@@ -230,25 +241,17 @@ export function parseSonioxTtsServerMessage(
       typeof obj.error_message === 'string' && obj.error_message.trim()
         ? obj.error_message.trim()
         : undefined;
-    const parseNumberArray = (value: unknown): number[] | undefined => {
-      if (!Array.isArray(value)) return undefined;
-      const numbers = value.filter(
-        (entry): entry is number =>
-          typeof entry === 'number' && Number.isFinite(entry)
-      );
-      return numbers.length > 0 ? numbers : undefined;
-    };
     const nestedTimestamps =
       obj.timestamps &&
       typeof obj.timestamps === 'object' &&
       !Array.isArray(obj.timestamps)
         ? (obj.timestamps as Record<string, unknown>)
         : null;
-    const characterStartTimesSeconds = parseNumberArray(
+    const characterStartTimesSeconds = parseFiniteNumberArray(
       obj.character_start_times_seconds ??
         nestedTimestamps?.character_start_times_seconds
     );
-    const characterEndTimesSeconds = parseNumberArray(
+    const characterEndTimesSeconds = parseFiniteNumberArray(
       obj.character_end_times_seconds ??
         nestedTimestamps?.character_end_times_seconds
     );
@@ -340,6 +343,31 @@ function isExplicitThirdLanguageTranslationSource(
   return true;
 }
 
+function resolveFinalizedTranslationDelta(
+  tok: SonioxStreamToken,
+  partnerLang: PartnerLanguage,
+  laneMode: boolean,
+  fallbackLane: SonioxLaneId
+): { lane: SonioxLaneId; text: string } | null {
+  if (!tok.is_final) return null;
+  if (isExplicitThirdLanguageTranslationSource(tok, partnerLang)) return null;
+  const text = typeof tok.text === 'string' ? tok.text : '';
+  return {
+    lane:
+      classifyTranslationTokenSourceLane(tok, partnerLang, laneMode) ??
+      fallbackLane,
+    text,
+  };
+}
+
+function appendMapText(
+  map: Map<SonioxLaneId, string>,
+  lane: SonioxLaneId,
+  text: string
+): void {
+  map.set(lane, (map.get(lane) ?? '') + text);
+}
+
 /**
  * Separates a Soniox `stt-rt-v6` message's tokens into:
  * 1. Original spoken tokens + `<end>`/`<fin>` markers (fed to `SonioxLanguageLaneRouter`), and
@@ -361,16 +389,15 @@ export function splitSonioxFastFrameTokens(
     if (!text) continue;
 
     if (tok.translation_status === 'translation') {
-      if (!tok.is_final) continue;
-      if (isExplicitThirdLanguageTranslationSource(tok, partnerLang)) continue;
-      const lane =
-        classifyTranslationTokenSourceLane(tok, partnerLang, laneMode) ??
-        lastLane;
-      lastLane = lane;
-      finalizedTranslationsByLane.set(
-        lane,
-        (finalizedTranslationsByLane.get(lane) ?? '') + text
+      const resolved = resolveFinalizedTranslationDelta(
+        tok,
+        partnerLang,
+        laneMode,
+        lastLane
       );
+      if (!resolved) continue;
+      lastLane = resolved.lane;
+      appendMapText(finalizedTranslationsByLane, resolved.lane, resolved.text);
       continue;
     }
 
@@ -436,16 +463,15 @@ export function segmentSonioxFastFrameTokens(
     if (!text) continue;
 
     if (tok.translation_status === 'translation') {
-      if (!tok.is_final) continue;
-      if (isExplicitThirdLanguageTranslationSource(tok, partnerLang)) continue;
-      const lane =
-        classifyTranslationTokenSourceLane(tok, partnerLang, laneMode) ??
-        lastLane;
-      lastLane = lane;
-      currentTranslationsByLane.set(
-        lane,
-        (currentTranslationsByLane.get(lane) ?? '') + text
+      const resolved = resolveFinalizedTranslationDelta(
+        tok,
+        partnerLang,
+        laneMode,
+        lastLane
       );
+      if (!resolved) continue;
+      lastLane = resolved.lane;
+      appendMapText(currentTranslationsByLane, resolved.lane, resolved.text);
       if (sawBoundary) {
         sawPostBoundaryTranslation = true;
       }
@@ -578,7 +604,10 @@ export function extractSimultaneousStartChunk(
 
   return extractStreamingTtsChunk(pending, targetLang, {
     minBreakChars: safeMinStartChars,
-    thaiMaxChars: Math.max(safeMinStartChars + 12, 36),
+    thaiMaxChars: Math.max(
+      safeMinStartChars + SIMULTANEOUS_THAI_MAX_CHARS_HEADROOM,
+      SIMULTANEOUS_THAI_MAX_CHARS_FLOOR
+    ),
   });
 }
 
@@ -656,19 +685,6 @@ export function isInvalidFastTranslationFinal(params: {
   ) {
     return true;
   }
-  const thaiCount = outClean.match(THAI_SCRIPT_GLOBAL_RE)?.length ?? 0;
-  const latinCount = outClean.match(LATIN_SCRIPT_GLOBAL_RE)?.length ?? 0;
-  // Catch short pure-Thai echoes (2-3 chars like "ใช่") when target is English/Estonian
-  if (params.targetLang !== 'th' && thaiCount >= 2 && latinCount === 0) {
-    return true;
-  }
-  // Catch short-input hallucination bloat
-  const srcCompact = params.sourceText
-    .toLowerCase()
-    .replace(/[^\p{L}\p{M}\p{N}]/gu, '');
-  if (srcCompact.length > 0 && srcCompact.length <= 8 && outClean.length > 95) {
-    return true;
-  }
   return false;
 }
 
@@ -701,7 +717,6 @@ interface DispatchedFastTurnState {
   sourceLang: LanguageCode;
   targetLang: LanguageCode;
   totalText: string;
-  emittedPreviewText: string;
   ttsOpened: boolean;
   ttsFinished: boolean;
   dispatchedAt: number;
@@ -740,7 +755,6 @@ export interface FastTranslationCoordinatorOptions {
 }
 
 interface RecentlyFlushedFastTurn {
-  laneId: SonioxLaneId;
   turnId: number;
   sourceLang: LanguageCode;
   targetLang: LanguageCode;
@@ -926,7 +940,6 @@ export class FastLiveTranslationCoordinator {
     lane.dispatched = null;
     this.clearDispatchedTimers(d);
     this.recentlyFlushedByLane.set(laneId, {
-      laneId,
       turnId: d.turnId,
       sourceLang: d.sourceLang,
       targetLang: d.targetLang,
@@ -1059,6 +1072,70 @@ export class FastLiveTranslationCoordinator {
     lane.suppressEchoUntilMs = this.now() + FAST_ECHO_SUPPRESS_WINDOW_MS;
   }
 
+  private attachDeltaToDispatchedTurn(
+    laneId: SonioxLaneId,
+    delta: string
+  ): boolean {
+    const lane = this.getLane(laneId);
+    if (
+      !lane.dispatched ||
+      lane.activeUnheldTurnId !== null ||
+      lane.hasActiveSpeech
+    ) {
+      return false;
+    }
+    const d = lane.dispatched;
+    const hadText = d.totalText.trim().length > 0;
+    d.totalText += delta;
+    if (!hadText && !d.totalText.trim()) {
+      return true;
+    }
+    if (d.firstTextAt === 0) {
+      d.firstTextAt = this.now();
+    }
+    this.callbacks.onOutputTranscript(delta, d.turnId, {
+      sourceLang: d.sourceLang,
+      targetLang: d.targetLang,
+    });
+    if (!d.ttsOpened) {
+      const cleanInitial = d.totalText.trim();
+      if (cleanInitial) {
+        d.ttsOpened = true;
+        this.callbacks.onStartTts({
+          turnId: d.turnId,
+          sourceLang: d.sourceLang,
+          targetLang: d.targetLang,
+          initialText: cleanInitial,
+        });
+      }
+    } else {
+      this.callbacks.onAppendTts(d.turnId, delta);
+    }
+    this.armTrailingSettle(laneId, d);
+    return true;
+  }
+
+  private attachDeltaToRecentlyFlushedTurn(
+    laneId: SonioxLaneId,
+    delta: string
+  ): boolean {
+    const recent = this.recentlyFlushedByLane.get(laneId);
+    if (!recent) return false;
+    if (this.now() - recent.flushedAt > FAST_RECENTLY_FLUSHED_TURN_MS) {
+      this.recentlyFlushedByLane.delete(laneId);
+      return false;
+    }
+    const lane = this.getLane(laneId);
+    if (!lane.hasActiveSpeech && lane.activeUnheldTurnId === null) {
+      this.callbacks.onOutputTranscript(delta, recent.turnId, {
+        sourceLang: recent.sourceLang,
+        targetLang: recent.targetLang,
+      });
+      return true;
+    }
+    return false;
+  }
+
   /**
    * Feeds a finalized translation text delta emitted by Soniox `stt-rt-v6` for `laneId`.
    */
@@ -1079,56 +1156,15 @@ export class FastLiveTranslationCoordinator {
 
     // 2. If a recently dispatched turn is still settling / awaiting its translation
     //    and no new utterance has started speaking yet, attach trailing tokens to it.
-    if (
-      lane.dispatched &&
-      lane.activeUnheldTurnId === null &&
-      !lane.hasActiveSpeech
-    ) {
-      const d = lane.dispatched;
-      const hadText = d.totalText.trim().length > 0;
-      d.totalText += delta;
-      if (!hadText && !d.totalText.trim()) {
-        return;
-      }
-      if (d.firstTextAt === 0) {
-        d.firstTextAt = this.now();
-      }
-      this.callbacks.onOutputTranscript(delta, d.turnId, {
-        sourceLang: d.sourceLang,
-        targetLang: d.targetLang,
-      });
-      if (!d.ttsOpened) {
-        const cleanInitial = d.totalText.trim();
-        if (cleanInitial) {
-          d.ttsOpened = true;
-          this.callbacks.onStartTts({
-            turnId: d.turnId,
-            sourceLang: d.sourceLang,
-            targetLang: d.targetLang,
-            initialText: cleanInitial,
-          });
-        }
-      } else {
-        this.callbacks.onAppendTts(d.turnId, delta);
-      }
-      this.armTrailingSettle(laneId, d);
+    if (this.attachDeltaToDispatchedTurn(laneId, delta)) {
       return;
     }
 
     // 3. Trailing translation delta for a briefly-recently-flushed turn (including
     //    across an STT stream rotation reset): keep it attached to that turn's caption
     //    stream instead of discarding it as an orphan.
-    const recent = this.recentlyFlushedByLane.get(laneId);
-    if (recent) {
-      if (this.now() - recent.flushedAt > FAST_RECENTLY_FLUSHED_TURN_MS) {
-        this.recentlyFlushedByLane.delete(laneId);
-      } else if (!lane.hasActiveSpeech && lane.activeUnheldTurnId === null) {
-        this.callbacks.onOutputTranscript(delta, recent.turnId, {
-          sourceLang: recent.sourceLang,
-          targetLang: recent.targetLang,
-        });
-        return;
-      }
+    if (this.attachDeltaToRecentlyFlushedTurn(laneId, delta)) {
+      return;
     }
 
     // 4. Discard orphaned trailing translation tokens arriving while the lane is idle
@@ -1137,7 +1173,7 @@ export class FastLiveTranslationCoordinator {
       return;
     }
 
-    // 4. Accumulate for the currently speaking turn; stream live captions if unheld
+    // 5. Accumulate for the currently speaking turn; stream live captions if unheld
     lane.pendingTranslation += delta;
     lane.pendingTranslationUpdatedAt = this.now();
     if (lane.activeUnheldTurnId !== null) {
@@ -1195,7 +1231,6 @@ export class FastLiveTranslationCoordinator {
       sourceLang,
       targetLang,
       totalText: accumulated,
-      emittedPreviewText: alreadyEmitted,
       ttsOpened: alreadyOpenedMidTurn,
       ttsFinished: false,
       dispatchedAt: nowMs,

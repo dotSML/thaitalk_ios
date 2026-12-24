@@ -147,6 +147,24 @@ const YIN_FALLBACK_THRESHOLD = 0.25;
 const SPEECH_BEARING_RMS_MIN = 0.008;
 const F2F_DEFAULT_MATCH_MIN_SPEECH_MS = 1800;
 const F2F_DEFAULT_MAX_BUFFERED_AUDIO_MS = 6000;
+const PCM_SUBFORMAT_GUID = Buffer.from(
+  '0100000000001000800000aa00389b71',
+  'hex'
+);
+const MALE_LOW_PITCH_MAX_HZ = 114;
+const MALE_MID_PITCH_MAX_HZ = 138;
+const FEMALE_LOW_PITCH_MAX_HZ = 192;
+const FEMALE_MID_PITCH_MAX_HZ = 225;
+const WIDE_SPREAD_SEMITONES = 2.5;
+const NARROW_SPREAD_SEMITONES = 1.2;
+const BRIGHT_BRIGHTNESS_HZ = 1800;
+const MID_BRIGHTNESS_HZ = 1000;
+const LOW_VOICED_RATIO_THRESHOLD = 0.35;
+const BRIGHT_ENERGY_SCORE_THRESHOLD = 2;
+const HIGH_ENERGY_SCORE = 2;
+const MID_ENERGY_SCORE = 1;
+const LOW_ENERGY_SCORE = 0;
+const LOW_VOICED_RATIO_PENALTY = -1;
 
 function computeMedian(values: number[]): number {
   if (values.length === 0) return 0;
@@ -394,10 +412,6 @@ export function extractVoiceAcousticProfileFromWav(
     let dataOffset = -1;
     let dataSize = 0;
     // KSDATAFORMAT_SUBTYPE_PCM: {00000001-0000-0010-8000-00AA00389B71}
-    const PCM_SUBFORMAT_GUID = Buffer.from(
-      '0100000000001000800000aa00389b71',
-      'hex'
-    );
 
     let offset = 12;
     while (offset + 8 <= wavBuffer.byteLength) {
@@ -527,10 +541,7 @@ function getCatalogEntryByVoiceId(
 function toExcludedSet(
   excludeVoices?: ReadonlySet<string> | readonly string[]
 ): Set<string> {
-  if (!excludeVoices) return new Set();
-  return excludeVoices instanceof Set
-    ? new Set(excludeVoices)
-    : new Set(excludeVoices);
+  return new Set(excludeVoices);
 }
 
 function getCandidates(
@@ -551,12 +562,12 @@ function resolvePitchBand(
   medianPitchHz: number
 ): SonioxVoicePitchBand {
   if (gender === 'male') {
-    if (medianPitchHz < 114) return 'low';
-    if (medianPitchHz <= 138) return 'mid';
+    if (medianPitchHz < MALE_LOW_PITCH_MAX_HZ) return 'low';
+    if (medianPitchHz <= MALE_MID_PITCH_MAX_HZ) return 'mid';
     return 'high';
   }
-  if (medianPitchHz < 192) return 'low';
-  if (medianPitchHz <= 225) return 'mid';
+  if (medianPitchHz < FEMALE_LOW_PITCH_MAX_HZ) return 'low';
+  if (medianPitchHz <= FEMALE_MID_PITCH_MAX_HZ) return 'mid';
   return 'high';
 }
 
@@ -564,12 +575,25 @@ function resolveEnergyTarget(profile: VoiceAcousticProfile): SonioxVoiceEnergy {
   const spread = profile.pitchSpreadSemitones;
   const brightness = profile.spectralBrightness;
   const voicedRatio = profile.voicedRatio;
-  const spreadScore = spread >= 2.5 ? 2 : spread >= 1.2 ? 1 : 0;
-  const brightScore = brightness >= 1800 ? 2 : brightness >= 1000 ? 1 : 0;
-  const ratioScore = voicedRatio < 0.35 ? -1 : 0;
+  const spreadScore =
+    spread >= WIDE_SPREAD_SEMITONES
+      ? HIGH_ENERGY_SCORE
+      : spread >= NARROW_SPREAD_SEMITONES
+      ? MID_ENERGY_SCORE
+      : LOW_ENERGY_SCORE;
+  const brightScore =
+    brightness >= BRIGHT_BRIGHTNESS_HZ
+      ? HIGH_ENERGY_SCORE
+      : brightness >= MID_BRIGHTNESS_HZ
+      ? MID_ENERGY_SCORE
+      : LOW_ENERGY_SCORE;
+  const ratioScore =
+    voicedRatio < LOW_VOICED_RATIO_THRESHOLD ? LOW_VOICED_RATIO_PENALTY : LOW_ENERGY_SCORE;
   const total = spreadScore + brightScore + ratioScore;
-  if (total >= 2) return 'bright';
-  if (spread < 1.2 && brightness < 1000) return 'calm';
+  if (total >= BRIGHT_ENERGY_SCORE_THRESHOLD) return 'bright';
+  if (spread < NARROW_SPREAD_SEMITONES && brightness < MID_BRIGHTNESS_HZ) {
+    return 'calm';
+  }
   return 'balanced';
 }
 
@@ -760,6 +784,54 @@ export class FaceToFacePresetVoiceMatcher {
         : F2F_DEFAULT_MAX_BUFFERED_AUDIO_MS;
   }
 
+  private resetSlotBufferForRate(
+    state: FaceToFacePresetSlotState,
+    rate: number
+  ): void {
+    state.pcmChunks = [];
+    state.bufferedBytes = 0;
+    state.accumulatedMs = 0;
+    state.sampleRate = rate;
+  }
+
+  private appendSpeechPcm(
+    state: FaceToFacePresetSlotState,
+    pcm: Buffer | Uint8Array,
+    evenBytes: number,
+    rate: number,
+    maxTotalBytes: number
+  ): void {
+    const remainingBytes = Math.max(0, maxTotalBytes - state.bufferedBytes);
+    const takeBytes = Math.min(evenBytes, remainingBytes - (remainingBytes % 2));
+    if (takeBytes > 0) {
+      state.pcmChunks.push(Buffer.from(pcm.subarray(0, takeBytes)));
+      state.bufferedBytes += takeBytes;
+      state.accumulatedMs = (state.bufferedBytes / 2 / rate) * 1000;
+    }
+  }
+
+  private trimNoisyPresetBuffer(
+    state: FaceToFacePresetSlotState,
+    maxTotalBytes: number
+  ): void {
+    if (state.bufferedBytes >= maxTotalBytes) {
+      const dropBytes = Math.max(
+        2,
+        Math.floor(maxTotalBytes / 2) & ~1
+      );
+      const keptBytes = Math.max(0, state.bufferedBytes - dropBytes);
+      const alignedKept = keptBytes - (keptBytes % 2);
+      const all = Buffer.concat(state.pcmChunks, state.bufferedBytes);
+      state.pcmChunks =
+        alignedKept > 0
+          ? [Buffer.from(all.subarray(all.byteLength - alignedKept))]
+          : [];
+      state.bufferedBytes = alignedKept;
+      state.accumulatedMs =
+        (state.bufferedBytes / 2 / state.sampleRate) * 1000;
+    }
+  }
+
   recordSpeech(
     slot: FaceToFacePresetSlot,
     pcm: Buffer | Uint8Array,
@@ -782,21 +854,12 @@ export class FaceToFacePresetVoiceMatcher {
     }
 
     if (state.sampleRate !== validSampleRate) {
-      state.pcmChunks = [];
-      state.bufferedBytes = 0;
-      state.accumulatedMs = 0;
-      state.sampleRate = validSampleRate;
+      this.resetSlotBufferForRate(state, validSampleRate);
     }
 
     const maxTotalBytes =
       Math.floor((this.maxBufferedAudioMs / 1000) * validSampleRate) * 2;
-    const remainingBytes = Math.max(0, maxTotalBytes - state.bufferedBytes);
-    const takeBytes = Math.min(evenBytes, remainingBytes - (remainingBytes % 2));
-    if (takeBytes > 0) {
-      state.pcmChunks.push(Buffer.from(pcm.subarray(0, takeBytes)));
-      state.bufferedBytes += takeBytes;
-      state.accumulatedMs = (state.bufferedBytes / 2 / validSampleRate) * 1000;
-    }
+    this.appendSpeechPcm(state, pcm, evenBytes, validSampleRate, maxTotalBytes);
 
     if (state.accumulatedMs < this.matchMinSpeechMs) {
       return { newlyMatched: false };
@@ -819,22 +882,7 @@ export class FaceToFacePresetVoiceMatcher {
       // Never permanently lock a voice from noisy/unvoiced speech or a short voiced
       // blip. If the recording buffer is at capacity, trim the oldest half so the
       // next speech chunk can replace stale noise and retry the acoustic match.
-      if (remainingBytes <= 0 || state.bufferedBytes >= maxTotalBytes) {
-        const dropBytes = Math.max(
-          2,
-          Math.floor(maxTotalBytes / 2) & ~1
-        );
-        const keptBytes = Math.max(0, state.bufferedBytes - dropBytes);
-        const alignedKept = keptBytes - (keptBytes % 2);
-        const all = Buffer.concat(state.pcmChunks, state.bufferedBytes);
-        state.pcmChunks =
-          alignedKept > 0
-            ? [Buffer.from(all.subarray(all.byteLength - alignedKept))]
-            : [];
-        state.bufferedBytes = alignedKept;
-        state.accumulatedMs =
-          (state.bufferedBytes / 2 / state.sampleRate) * 1000;
-      }
+      this.trimNoisyPresetBuffer(state, maxTotalBytes);
       return { newlyMatched: false, profile };
     }
 

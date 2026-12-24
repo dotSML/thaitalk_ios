@@ -21,6 +21,14 @@ function createRouterHarness(opts?: {
   partnerLang?: 'en' | 'et';
   turnMode?: 'auto' | 'manual';
   withEchoTracker?: boolean;
+  networkLeadMs?: number;
+  tailMs?: number;
+  onProvisionalTranscript?: (
+    text: string,
+    turnId: number,
+    lane?: SonioxLaneId
+  ) => void;
+  onTurnActivity?: (lane: SonioxLaneId) => void;
 }) {
   let nowMs = 1000;
   let nextTimerId = 1;
@@ -31,7 +39,11 @@ function createRouterHarness(opts?: {
   const echoDropped: number[] = [];
   const now = () => nowMs;
   const tracker = opts?.withEchoTracker
-    ? new SpokenOutputEchoTracker({ now, networkLeadMs: 200, tailMs: 1500 })
+    ? new SpokenOutputEchoTracker({
+        now,
+        networkLeadMs: opts.networkLeadMs ?? 200,
+        tailMs: opts.tailMs ?? 1500,
+      })
     : undefined;
 
   const router = new SonioxLanguageLaneRouter({
@@ -50,9 +62,15 @@ function createRouterHarness(opts?: {
     },
     callbacks: {
       onInputTranscript: (text, turnId) => transcripts.push({ turnId, text }),
+      ...(opts?.onProvisionalTranscript
+        ? { onProvisionalTranscript: opts.onProvisionalTranscript }
+        : {}),
       onDispatchTurn: (turn, turnId, lane) => dispatched.push({ turnId, turn, lane }),
       onEmptyTurnComplete: (turnId) => emptyCompleted.push(turnId),
       onEchoDropped: (_turn, turnId) => echoDropped.push(turnId),
+      ...(opts?.onTurnActivity
+        ? { onTurnActivity: opts.onTurnActivity }
+        : {}),
     },
   });
 
@@ -1107,46 +1125,30 @@ test('SpokenOutputEchoTracker recognizes polite Thai question endings (ไหม
 });
 
 test('SonioxLanguageLaneRouter ignores leading whitespace tokens during echo risk so later speech is not poisoned', () => {
-  let now = 1000;
-  const tracker = new SpokenOutputEchoTracker({
-    now: () => now,
+  const h = createRouterHarness({
+    withEchoTracker: true,
     networkLeadMs: 100,
     tailMs: 1200,
   });
-  const inputs: Array<{ text: string; turnId: number }> = [];
-  const router = new SonioxLanguageLaneRouter({
-    direction: 'auto',
-    partnerLang: 'en',
-    turnMode: 'auto',
-    echoGuard: tracker,
-    now: () => now,
-    setTimer: () => 1,
-    clearTimer: () => {},
-    callbacks: {
-      onInputTranscript: (text, turnId) => inputs.push({ text, turnId }),
-      onDispatchTurn: () => {},
-      onEmptyTurnComplete: () => {},
-    },
-  });
 
   // Playback active -> echo risk high
-  tracker.noteOutputText(1, 'partner', 'Hello there');
-  tracker.noteAudioEmitted(1, 'partner', 1500);
-  now = 1300;
+  h.tracker!.noteOutputText(1, 'partner', 'Hello there');
+  h.tracker!.noteAudioEmitted(1, 'partner', 1500);
+  h.advance(300);
 
   // Leading whitespace-only finalized token must NOT create a held caption entry
-  router.pushMessage({
+  h.router.pushMessage({
     tokens: [{ text: ' ', is_final: true, language: 'en' }],
   });
-  assert.equal(inputs.length, 0);
+  assert.equal(h.transcripts.length, 0);
 
   // 4s later, playback long finished -> real speech must stream immediately unheld
-  now = 6500;
-  router.pushMessage({
+  h.advance(5200);
+  h.router.pushMessage({
     tokens: [{ text: 'Thanks!', is_final: true, language: 'en' }],
   });
-  assert.equal(inputs.length, 1);
-  assert.equal(inputs[0]?.text, 'Thanks!');
+  assert.equal(h.transcripts.length, 1);
+  assert.equal(h.transcripts[0]?.text, 'Thanks!');
 });
 
 test('SpokenAudioTurnSequencer drains cleanly when complete() is invoked re-entrantly during advance()', () => {
@@ -1304,18 +1306,10 @@ test('SonioxLanguageLaneRouter bridges sentence-final Thai loanwords and capital
   assert.equal(hTheMallEnd.dispatched[1]?.lane, 'partner');
 
   // Optional onTurnActivity fires for each lane receiving speech tokens
-  const routerWithActivity = new SonioxLanguageLaneRouter({
-    direction: 'auto',
-    partnerLang: 'en',
-    turnMode: 'auto',
-    callbacks: {
-      onInputTranscript: () => {},
-      onDispatchTurn: () => {},
-      onEmptyTurnComplete: () => {},
-      onTurnActivity: (lane) => activities.push(lane),
-    },
+  const routerWithActivity = createRouterHarness({
+    onTurnActivity: (lane) => activities.push(lane),
   });
-  routerWithActivity.pushMessage({
+  routerWithActivity.router.pushMessage({
     tokens: [
       { text: 'สวัสดี', is_final: false, language: 'th' },
       { text: 'Hello', is_final: false, language: 'en' },

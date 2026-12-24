@@ -17,6 +17,9 @@ export const FAST_SPEAKING_RATE_WPM_THRESHOLD = 180;
 export const MIN_SPEAKING_RATE_DURATION_MS = 1200;
 
 const PROB_EPSILON = 1e-4;
+const DEFAULT_TOKEN_TEMPERATURE = 1.3;
+const SENTENCE_END_RE = /[.!?]["'”’)\]]*$/;
+const WORD_EDGE_PUNCT_RE = /^[.,!?;:"'“”‘’()[\]]+|[.,!?;:"'“”‘’()[\]]+$/g;
 const ALPHANUM_RE = /[\p{L}\p{N}]/u;
 const THAI_CHAR_RE = /[\u0E00-\u0E7F]/;
 const THAI_CHAR_GLOBAL_RE = /[\u0E00-\u0E7F]/g;
@@ -166,11 +169,10 @@ export function calibrateTokenConfidence(
     return 0.5;
   }
   const clamped = Math.max(PROB_EPSILON, Math.min(1 - PROB_EPSILON, rawProb));
-  const langTemperatures: Record<string, number> = DEFAULT_LANG_TEMPERATURES;
   const temp =
     typeof temperature === 'number' && Number.isFinite(temperature) && temperature > 0
       ? temperature
-      : langTemperatures[lang] ?? 1.3;
+      : DEFAULT_LANG_TEMPERATURES[lang as LanguageCode] ?? DEFAULT_TOKEN_TEMPERATURE;
   const logit = Math.log(clamped / (1 - clamped));
   return 1 / (1 + Math.exp(-logit / temp));
 }
@@ -201,12 +203,9 @@ export function isEntityOrNumericText(
   const rawWords = trimmed.split(/\s+/).filter(Boolean);
   let atSentenceStart = Boolean(options?.isSentenceStart);
   for (const rawWord of rawWords) {
-    const word = rawWord.replace(
-      /^[.,!?;:"'“”‘’()[\]]+|[.,!?;:"'“”‘’()[\]]+$/g,
-      ''
-    );
+    const word = rawWord.replace(WORD_EDGE_PUNCT_RE, '');
     const isCurrentSentenceStart = atSentenceStart;
-    atSentenceStart = /[.!?]["'”’)\]]*$/.test(rawWord);
+    atSentenceStart = SENTENCE_END_RE.test(rawWord);
     if (!word) continue;
     if (CAMEL_OR_ACRONYM_RE.test(word)) {
       if (!COMMON_CAPITALIZED_NON_ENTITIES.has(word.toLowerCase())) {
@@ -228,7 +227,7 @@ export function isEntityOrNumericText(
 function isPositionAtSentenceStart(fullText: string, charOffset: number): boolean {
   if (charOffset <= 0) return true;
   const preceding = fullText.slice(0, charOffset).trimEnd();
-  return preceding.length === 0 || /[.!?]["'”’)\]]*$/.test(preceding);
+  return preceding.length === 0 || SENTENCE_END_RE.test(preceding);
 }
 
 function resolveTokenLang(
@@ -254,32 +253,18 @@ interface PositionedToken {
   hasSpeech: boolean;
 }
 
-/**
- * Extracts merged uncertain character spans from a sequence of streaming ASR tokens.
- * Uses calibrated probabilities averaged at the word-group level and applies a stricter
- * threshold (`entityThreshold`, default `0.68`) to numbers, currencies, times/dates,
- * and proper nouns compared to ordinary words (`threshold`, default `0.58`).
- *
- * All returned `{ start, end }` offsets slice cleanly into the concatenated token string
- * (`tokens.map((t) => t.text).join('').slice(span.start, span.end) === span.text`).
- */
-export function extractUncertainSpans(
+interface UncertainWordGroup {
+  start: number;
+  end: number;
+  calibrated: number;
+  weight: number;
+  isEntity: boolean;
+}
+
+function positionTokens(
   tokens: ConfidenceTokenInput[],
-  lang: string,
-  options?: { threshold?: number; entityThreshold?: number }
-): UncertainSpan[] {
-  if (!Array.isArray(tokens) || tokens.length === 0) return [];
-
-  const threshold =
-    typeof options?.threshold === 'number' && Number.isFinite(options.threshold)
-      ? options.threshold
-      : DEFAULT_UNCERTAIN_THRESHOLD;
-  const entityThreshold =
-    typeof options?.entityThreshold === 'number' &&
-    Number.isFinite(options.entityThreshold)
-      ? options.entityThreshold
-      : DEFAULT_ENTITY_UNCERTAIN_THRESHOLD;
-
+  lang: string
+): { fullText: string; positioned: PositionedToken[] } {
   let fullText = '';
   const positioned: PositionedToken[] = [];
   for (const tok of tokens) {
@@ -312,106 +297,105 @@ export function extractUncertainSpans(
     }
     positioned.push({ text, start, end, calibrated, hasSpeech });
   }
+  return { fullText, positioned };
+}
 
-  if (positioned.length === 0) return [];
-
-  // Group contiguous non-whitespace tokens into words so subword pieces like
-  // "Star" + "bucks", "un" + "derstand", or "5" + "00" share entity classification
-  // and char-weighted confidence (avoiding false alarms when one short BPE subword
-  // dips slightly). Thai tokens have no inter-word spaces, so adjacent Thai tokens
-  // stay separate groups unless the next token is a pure Thai combining mark.
-  const uncertainWordGroups: Array<{
-    start: number;
-    end: number;
-    calibrated: number;
-    weight: number;
-    isEntity: boolean;
-  }> = [];
-
-  let idx = 0;
-  while (idx < positioned.length) {
-    const cur = positioned[idx]!;
-    if (!/\S/.test(cur.text)) {
-      idx += 1;
-      continue;
+function findWordRunEnd(
+  positioned: PositionedToken[],
+  startIdx: number
+): number {
+  const cur = positioned[startIdx]!;
+  let groupEnd = startIdx;
+  let groupText = cur.text;
+  while (groupEnd + 1 < positioned.length) {
+    const next = positioned[groupEnd + 1]!;
+    const prevHasThai = THAI_CHAR_RE.test(groupText);
+    const nextHasThai = THAI_CHAR_RE.test(next.text);
+    const canContinueWord =
+      !/\s$/.test(groupText) &&
+      !/^\s/.test(next.text) &&
+      /\S/.test(next.text) &&
+      ((!prevHasThai && !nextHasThai) ||
+        (prevHasThai && THAI_COMBINING_MARK_ONLY_RE.test(next.text)));
+    if (canContinueWord) {
+      groupEnd += 1;
+      groupText += next.text;
+    } else {
+      break;
     }
-    let groupEnd = idx;
-    let groupText = cur.text;
-    while (groupEnd + 1 < positioned.length) {
-      const next = positioned[groupEnd + 1]!;
-      const prevHasThai = THAI_CHAR_RE.test(groupText);
-      const nextHasThai = THAI_CHAR_RE.test(next.text);
-      const canContinueWord =
-        !/\s$/.test(groupText) &&
-        !/^\s/.test(next.text) &&
-        /\S/.test(next.text) &&
-        ((!prevHasThai && !nextHasThai) ||
-          (prevHasThai && THAI_COMBINING_MARK_ONLY_RE.test(next.text)));
-      if (canContinueWord) {
-        groupEnd += 1;
-        groupText += next.text;
-      } else {
-        break;
-      }
+  }
+  return groupEnd;
+}
+
+function scoreWordGroup(
+  positioned: PositionedToken[],
+  startIdx: number,
+  groupEnd: number,
+  fullText: string,
+  threshold: number,
+  entityThreshold: number
+): UncertainWordGroup | null {
+  const cur = positioned[startIdx]!;
+  let groupText = '';
+  for (let k = startIdx; k <= groupEnd; k++) {
+    groupText += positioned[k]!.text;
+  }
+  const firstLeadingSpaces = cur.text.length - cur.text.trimStart().length;
+  const groupStartChar = cur.start + firstLeadingSpaces;
+  const isSentenceStart = isPositionAtSentenceStart(fullText, groupStartChar);
+  const groupIsEntity = isEntityOrNumericText(groupText, { isSentenceStart });
+
+  let groupConfSum = 0;
+  let groupConfWeight = 0;
+  let minSubwordConf = Infinity;
+  let groupSpanStart = -1;
+  let groupSpanEnd = -1;
+
+  for (let k = startIdx; k <= groupEnd; k++) {
+    const p = positioned[k]!;
+    if (!p.hasSpeech || p.calibrated === undefined) continue;
+    const leadingSpaces = p.text.length - p.text.trimStart().length;
+    const trailingSpaces = p.text.length - p.text.trimEnd().length;
+    const trimmedStart = p.start + leadingSpaces;
+    const trimmedEnd = p.end - trailingSpaces;
+    if (trimmedEnd <= trimmedStart) continue;
+    const weight = Math.max(1, trimmedEnd - trimmedStart);
+    groupConfSum += p.calibrated * weight;
+    groupConfWeight += weight;
+    if (p.calibrated < minSubwordConf) {
+      minSubwordConf = p.calibrated;
     }
-
-    const firstLeadingSpaces = cur.text.length - cur.text.trimStart().length;
-    const groupStartChar = cur.start + firstLeadingSpaces;
-    const isSentenceStart = isPositionAtSentenceStart(fullText, groupStartChar);
-    const groupIsEntity = isEntityOrNumericText(groupText, { isSentenceStart });
-
-    let groupConfSum = 0;
-    let groupConfWeight = 0;
-    let minSubwordConf = Infinity;
-    let groupSpanStart = -1;
-    let groupSpanEnd = -1;
-
-    for (let k = idx; k <= groupEnd; k++) {
-      const p = positioned[k]!;
-      if (!p.hasSpeech || p.calibrated === undefined) continue;
-      const leadingSpaces = p.text.length - p.text.trimStart().length;
-      const trailingSpaces = p.text.length - p.text.trimEnd().length;
-      const trimmedStart = p.start + leadingSpaces;
-      const trimmedEnd = p.end - trailingSpaces;
-      if (trimmedEnd <= trimmedStart) continue;
-      const weight = Math.max(1, trimmedEnd - trimmedStart);
-      groupConfSum += p.calibrated * weight;
-      groupConfWeight += weight;
-      if (p.calibrated < minSubwordConf) {
-        minSubwordConf = p.calibrated;
-      }
-      if (groupSpanStart === -1) {
-        groupSpanStart = trimmedStart;
-      }
-      groupSpanEnd = trimmedEnd;
+    if (groupSpanStart === -1) {
+      groupSpanStart = trimmedStart;
     }
-
-    if (groupConfWeight > 0 && groupSpanStart >= 0 && groupSpanEnd > groupSpanStart) {
-      const weightedConf = groupConfSum / groupConfWeight;
-      const cutoff = groupIsEntity ? entityThreshold : threshold;
-      const belowEntitySubwordFloor =
-        groupIsEntity && minSubwordConf < DEFAULT_ENTITY_MIN_SUBWORD_CONFIDENCE;
-      if (weightedConf < cutoff || belowEntitySubwordFloor) {
-        uncertainWordGroups.push({
-          start: groupSpanStart,
-          end: groupSpanEnd,
-          calibrated:
-            weightedConf < cutoff
-              ? weightedConf
-              : Math.min(weightedConf, minSubwordConf),
-          weight: groupConfWeight,
-          isEntity: groupIsEntity,
-        });
-      }
-    }
-
-    idx = groupEnd + 1;
+    groupSpanEnd = trimmedEnd;
   }
 
-  if (uncertainWordGroups.length === 0) return [];
+  if (groupConfWeight > 0 && groupSpanStart >= 0 && groupSpanEnd > groupSpanStart) {
+    const weightedConf = groupConfSum / groupConfWeight;
+    const cutoff = groupIsEntity ? entityThreshold : threshold;
+    const belowEntitySubwordFloor =
+      groupIsEntity && minSubwordConf < DEFAULT_ENTITY_MIN_SUBWORD_CONFIDENCE;
+    if (weightedConf < cutoff || belowEntitySubwordFloor) {
+      return {
+        start: groupSpanStart,
+        end: groupSpanEnd,
+        calibrated:
+          weightedConf < cutoff
+            ? weightedConf
+            : Math.min(weightedConf, minSubwordConf),
+        weight: groupConfWeight,
+        isEntity: groupIsEntity,
+      };
+    }
+  }
+  return null;
+}
 
-  // Merge adjacent uncertain word groups (contiguous OR separated solely by single
-  // whitespace / hyphen / slash / colon / currency symbol).
+function mergeUncertainGroups(
+  fullText: string,
+  uncertainWordGroups: UncertainWordGroup[]
+): UncertainSpan[] {
   const spans: UncertainSpan[] = [];
   let runStart = uncertainWordGroups[0]!.start;
   let runEnd = uncertainWordGroups[0]!.end;
@@ -467,6 +451,68 @@ export function extractUncertainSpans(
   flushRun();
 
   return spans;
+}
+
+/**
+ * Extracts merged uncertain character spans from a sequence of streaming ASR tokens.
+ * Uses calibrated probabilities averaged at the word-group level and applies a stricter
+ * threshold (`entityThreshold`, default `0.68`) to numbers, currencies, times/dates,
+ * and proper nouns compared to ordinary words (`threshold`, default `0.58`).
+ *
+ * All returned `{ start, end }` offsets slice cleanly into the concatenated token string
+ * (`tokens.map((t) => t.text).join('').slice(span.start, span.end) === span.text`).
+ */
+export function extractUncertainSpans(
+  tokens: ConfidenceTokenInput[],
+  lang: string,
+  options?: { threshold?: number; entityThreshold?: number }
+): UncertainSpan[] {
+  if (!Array.isArray(tokens) || tokens.length === 0) return [];
+
+  const threshold =
+    typeof options?.threshold === 'number' && Number.isFinite(options.threshold)
+      ? options.threshold
+      : DEFAULT_UNCERTAIN_THRESHOLD;
+  const entityThreshold =
+    typeof options?.entityThreshold === 'number' &&
+    Number.isFinite(options.entityThreshold)
+      ? options.entityThreshold
+      : DEFAULT_ENTITY_UNCERTAIN_THRESHOLD;
+
+  const { fullText, positioned } = positionTokens(tokens, lang);
+  if (positioned.length === 0) return [];
+
+  // Group contiguous non-whitespace tokens into words so subword pieces like
+  // "Star" + "bucks", "un" + "derstand", or "5" + "00" share entity classification
+  // and char-weighted confidence (avoiding false alarms when one short BPE subword
+  // dips slightly). Thai tokens have no inter-word spaces, so adjacent Thai tokens
+  // stay separate groups unless the next token is a pure Thai combining mark.
+  const uncertainWordGroups: UncertainWordGroup[] = [];
+
+  let idx = 0;
+  while (idx < positioned.length) {
+    const cur = positioned[idx]!;
+    if (!/\S/.test(cur.text)) {
+      idx += 1;
+      continue;
+    }
+    const groupEnd = findWordRunEnd(positioned, idx);
+    const group = scoreWordGroup(
+      positioned,
+      idx,
+      groupEnd,
+      fullText,
+      threshold,
+      entityThreshold
+    );
+    if (group) {
+      uncertainWordGroups.push(group);
+    }
+    idx = groupEnd + 1;
+  }
+
+  if (uncertainWordGroups.length === 0) return [];
+  return mergeUncertainGroups(fullText, uncertainWordGroups);
 }
 
 /**

@@ -444,17 +444,9 @@ test('getEffectiveClientDevConfig, getEffectiveServerDevOverrides, and countModi
   });
 });
 
-test('loadDevSettings and saveDevSettings are SSR-safe and round-trip sparse overrides via localStorage', () => {
-  // In Node without window, load returns fresh defaults and save is a no-op
-  assert.deepEqual(loadDevSettings(), DEFAULT_DEV_SETTINGS_STATE);
-  saveDevSettings({
-    enabled: true,
-    showHud: true,
-    client: { highPassCutoffHz: 90 },
-    server: { maxEndpointDelayMs: 1100 },
-  });
-
-  // Mock browser window.localStorage
+function withMockWindowLocalStorage(
+  fn: (store: Map<string, string>) => void
+): void {
   const store = new Map<string, string>();
   const mockWindow = {
     localStorage: {
@@ -470,6 +462,28 @@ test('loadDevSettings and saveDevSettings are SSR-safe and round-trip sparse ove
   globalRecord.window = mockWindow;
 
   try {
+    fn(store);
+  } finally {
+    if (hadWindow) {
+      globalRecord.window = prevWindow;
+    } else {
+      delete globalRecord.window;
+    }
+  }
+}
+
+test('loadDevSettings and saveDevSettings are SSR-safe and round-trip sparse overrides via localStorage', () => {
+  // In Node without window, load returns fresh defaults and save is a no-op
+  assert.deepEqual(loadDevSettings(), DEFAULT_DEV_SETTINGS_STATE);
+  saveDevSettings({
+    enabled: true,
+    showHud: true,
+    client: { highPassCutoffHz: 90 },
+    server: { maxEndpointDelayMs: 1100 },
+  });
+
+  // Mock browser window.localStorage
+  withMockWindowLocalStorage((store) => {
     assert.deepEqual(loadDevSettings(), DEFAULT_DEV_SETTINGS_STATE);
 
     saveDevSettings({
@@ -507,13 +521,7 @@ test('loadDevSettings and saveDevSettings are SSR-safe and round-trip sparse ove
 
     // sanitizeDevSettingsState handles non-objects
     assert.deepEqual(sanitizeDevSettingsState('corrupt'), DEFAULT_DEV_SETTINGS_STATE);
-  } finally {
-    if (hadWindow) {
-      globalRecord.window = prevWindow;
-    } else {
-      delete globalRecord.window;
-    }
-  }
+  });
 });
 
 test('exportDevSettingsJson and parseImportedDevSettingsJson round-trip, clamp values, accept flat JSON, and report ignored keys', () => {

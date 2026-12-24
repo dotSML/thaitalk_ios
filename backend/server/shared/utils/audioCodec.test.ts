@@ -21,6 +21,17 @@ import {
   prepareLiveTurnCommit,
 } from './liveTranscriptLogic.ts';
 
+function assertPcm16WavHeader(
+  bytes: Buffer,
+  sampleRate: number,
+  dataLength: number
+): void {
+  assert.equal(bytes.subarray(0, 4).toString('ascii'), 'RIFF');
+  assert.equal(bytes.subarray(8, 12).toString('ascii'), 'WAVE');
+  assert.equal(bytes.readUInt32LE(24), sampleRate);
+  assert.equal(bytes.readUInt32LE(40), dataLength);
+}
+
 test('pcmChunksToWavBase64 produces valid 16kHz RIFF/WAVE base64 for captured manual mic audio', () => {
   const chunk1 = float32ToInt16Base64(new Float32Array(1600).fill(0.25)); // 100ms @ 16kHz
   const chunk2 = float32ToInt16Base64(new Float32Array(1600).fill(-0.25)); // 100ms @ 16kHz
@@ -30,10 +41,7 @@ test('pcmChunksToWavBase64 produces valid 16kHz RIFF/WAVE base64 for captured ma
   const wavB64 = pcmChunksToWavBase64([chunk1, chunk2], 16000);
   assert.ok(wavB64);
   const bytes = Buffer.from(wavB64, 'base64');
-  assert.equal(bytes.subarray(0, 4).toString('ascii'), 'RIFF');
-  assert.equal(bytes.subarray(8, 12).toString('ascii'), 'WAVE');
-  assert.equal(bytes.readUInt32LE(24), 16000);
-  assert.equal(bytes.readUInt32LE(40), 6400); // 3200 samples * 2 bytes
+  assertPcm16WavHeader(bytes, 16000, 6400); // 3200 samples * 2 bytes
 });
 
 test('assembleWavFromAudioParts preserves single WAV and stitches multi-part WAV clips cleanly', () => {
@@ -49,18 +57,14 @@ test('assembleWavFromAudioParts preserves single WAV and stitches multi-part WAV
   const stitched = assembleWavFromAudioParts([wav1, wav2], 24000);
   assert.ok(stitched);
   const bytes = Buffer.from(stitched, 'base64');
-  assert.equal(bytes.subarray(0, 4).toString('ascii'), 'RIFF');
-  assert.equal(bytes.subarray(8, 12).toString('ascii'), 'WAVE');
-  assert.equal(bytes.readUInt32LE(24), 24000);
-  assert.equal(bytes.readUInt32LE(40), 9600);
+  assertPcm16WavHeader(bytes, 24000, 9600);
   assert.equal(bytes.byteLength, 44 + 9600);
 
   // Raw PCM part gets wrapped in a valid 24kHz WAV header
   const wrapped = assembleWavFromAudioParts([pcm1], 24000);
   assert.ok(wrapped);
   const wrappedBytes = Buffer.from(wrapped, 'base64');
-  assert.equal(wrappedBytes.subarray(0, 4).toString('ascii'), 'RIFF');
-  assert.equal(wrappedBytes.readUInt32LE(40), 4800);
+  assertPcm16WavHeader(wrappedBytes, 24000, 4800);
 });
 
 test('createSilencePcm16Base64 generates exact zeroed trailing silence for short words', () => {

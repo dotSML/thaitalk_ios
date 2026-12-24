@@ -1550,6 +1550,12 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
+const NUMERIC_ROUND_SCALE = 10_000;
+
+type SanitizedSpecValue =
+  | { valid: true; value: boolean | number | string | null }
+  | { valid: false };
+
 function clampNumericValue(
   value: number,
   min: number,
@@ -1559,43 +1565,41 @@ function clampNumericValue(
   const clamped = Math.max(min, Math.min(max, value));
   const rounded = integer
     ? Math.round(clamped)
-    : Math.round(clamped * 10_000) / 10_000;
+    : Math.round(clamped * NUMERIC_ROUND_SCALE) / NUMERIC_ROUND_SCALE;
   return rounded === 0 ? 0 : rounded;
+}
+
+function parseBoundedSpecNumber(
+  spec: DevSettingSpec,
+  rawValue: unknown
+): SanitizedSpecValue {
+  if (typeof rawValue !== 'number' || !Number.isFinite(rawValue)) {
+    return { valid: false };
+  }
+  const min = spec.min ?? -Infinity;
+  const max = spec.max ?? Infinity;
+  return {
+    valid: true,
+    value: clampNumericValue(rawValue, min, max, Boolean(spec.integer)),
+  };
 }
 
 function sanitizeSpecValue(
   spec: DevSettingSpec,
   rawValue: unknown
-): { valid: true; value: boolean | number | string | null } | { valid: false } {
+): SanitizedSpecValue {
   switch (spec.control) {
     case 'boolean':
       return typeof rawValue === 'boolean'
         ? { valid: true, value: rawValue }
         : { valid: false };
-    case 'number': {
-      if (typeof rawValue !== 'number' || !Number.isFinite(rawValue)) {
-        return { valid: false };
-      }
-      const min = spec.min ?? -Infinity;
-      const max = spec.max ?? Infinity;
-      return {
-        valid: true,
-        value: clampNumericValue(rawValue, min, max, Boolean(spec.integer)),
-      };
-    }
+    case 'number':
+      return parseBoundedSpecNumber(spec, rawValue);
     case 'nullable-number': {
       if (rawValue === null) {
         return { valid: true, value: null };
       }
-      if (typeof rawValue !== 'number' || !Number.isFinite(rawValue)) {
-        return { valid: false };
-      }
-      const min = spec.min ?? -Infinity;
-      const max = spec.max ?? Infinity;
-      return {
-        valid: true,
-        value: clampNumericValue(rawValue, min, max, Boolean(spec.integer)),
-      };
+      return parseBoundedSpecNumber(spec, rawValue);
     }
     case 'select': {
       if (!spec.options) return { valid: false };
@@ -1609,20 +1613,44 @@ function sanitizeSpecValue(
   }
 }
 
+function sanitizeKnownSpecFields<Config extends object>(
+  raw: Record<string, unknown>,
+  specs: readonly Extract<DevSettingSpec, { key: keyof Config }>[]
+): Partial<Config> {
+  const out: Partial<Config> = {};
+  const writable = out as Record<string, unknown>;
+  for (const spec of specs) {
+    const key = spec.key as string;
+    if (!Object.prototype.hasOwnProperty.call(raw, key)) continue;
+    const parsed = sanitizeSpecValue(spec, raw[key]);
+    if (!parsed.valid) continue;
+    writable[key] = parsed.value;
+  }
+  return out;
+}
+
+function stripDefaultSpecFields<Config extends object>(
+  out: Partial<Config>,
+  specs: readonly Extract<DevSettingSpec, { key: keyof Config }>[],
+  defaults: Readonly<Config>
+): void {
+  const writable = out as Record<string, unknown>;
+  for (const spec of specs) {
+    if (
+      Object.prototype.hasOwnProperty.call(out, spec.key) &&
+      writable[spec.key as string] === defaults[spec.key]
+    ) {
+      delete writable[spec.key as string];
+    }
+  }
+}
+
 export function sanitizeClientDevConfig(
   raw: unknown,
   options?: SanitizeDevConfigOptions
 ): Partial<ClientDevConfig> {
   if (!isPlainObject(raw)) return {};
-  const out: Partial<ClientDevConfig> = {};
-  const writable = out as Record<string, unknown>;
-
-  for (const spec of CLIENT_DEV_SPECS) {
-    if (!Object.prototype.hasOwnProperty.call(raw, spec.key)) continue;
-    const parsed = sanitizeSpecValue(spec, raw[spec.key]);
-    if (!parsed.valid) continue;
-    writable[spec.key] = parsed.value;
-  }
+  const out = sanitizeKnownSpecFields<ClientDevConfig>(raw, CLIENT_DEV_SPECS);
 
   // Cross-field invariant when both bounds are specified
   if (
@@ -1634,14 +1662,11 @@ export function sanitizeClientDevConfig(
   }
 
   if (options?.stripDefaults) {
-    for (const spec of CLIENT_DEV_SPECS) {
-      if (
-        Object.prototype.hasOwnProperty.call(out, spec.key) &&
-        writable[spec.key] === DEFAULT_CLIENT_DEV_CONFIG[spec.key]
-      ) {
-        delete writable[spec.key];
-      }
-    }
+    stripDefaultSpecFields(
+      out,
+      CLIENT_DEV_SPECS,
+      DEFAULT_CLIENT_DEV_CONFIG
+    );
   }
 
   return out;
@@ -1652,15 +1677,7 @@ export function sanitizeServerDevConfig(
   options?: SanitizeDevConfigOptions
 ): Partial<ServerDevConfig> {
   if (!isPlainObject(raw)) return {};
-  const out: Partial<ServerDevConfig> = {};
-  const writable = out as Record<string, unknown>;
-
-  for (const spec of SERVER_DEV_SPECS) {
-    if (!Object.prototype.hasOwnProperty.call(raw, spec.key)) continue;
-    const parsed = sanitizeSpecValue(spec, raw[spec.key]);
-    if (!parsed.valid) continue;
-    writable[spec.key] = parsed.value;
-  }
+  const out = sanitizeKnownSpecFields<ServerDevConfig>(raw, SERVER_DEV_SPECS);
 
   // Cross-field invariants when both fields in a pair are specified
   if (
@@ -1680,17 +1697,32 @@ export function sanitizeServerDevConfig(
   }
 
   if (options?.stripDefaults) {
-    for (const spec of SERVER_DEV_SPECS) {
-      if (
-        Object.prototype.hasOwnProperty.call(out, spec.key) &&
-        writable[spec.key] === DEFAULT_SERVER_DEV_CONFIG[spec.key]
-      ) {
-        delete writable[spec.key];
-      }
-    }
+    stripDefaultSpecFields(
+      out,
+      SERVER_DEV_SPECS,
+      DEFAULT_SERVER_DEV_CONFIG
+    );
   }
 
   return out;
+}
+
+function resolveMinMaxPair<Config extends object>(
+  resolved: Config,
+  sanitized: Partial<Config>,
+  minKey: keyof Config,
+  maxKey: keyof Config
+): void {
+  const minValue = resolved[minKey];
+  const maxValue = resolved[maxKey];
+  if (typeof minValue !== 'number' || typeof maxValue !== 'number') return;
+  if (maxValue < minValue) {
+    if (sanitized[maxKey] !== undefined && sanitized[minKey] === undefined) {
+      (resolved as Record<keyof Config, unknown>)[minKey] = maxValue;
+    } else {
+      (resolved as Record<keyof Config, unknown>)[maxKey] = minValue;
+    }
+  }
 }
 
 export function resolveClientDevConfig(
@@ -1702,16 +1734,12 @@ export function resolveClientDevConfig(
     ...sanitized,
   };
 
-  if (resolved.echoDecayMaxMs < resolved.echoDecayMinMs) {
-    if (
-      sanitized.echoDecayMaxMs !== undefined &&
-      sanitized.echoDecayMinMs === undefined
-    ) {
-      resolved.echoDecayMinMs = resolved.echoDecayMaxMs;
-    } else {
-      resolved.echoDecayMaxMs = resolved.echoDecayMinMs;
-    }
-  }
+  resolveMinMaxPair(
+    resolved,
+    sanitized,
+    'echoDecayMinMs',
+    'echoDecayMaxMs'
+  );
 
   return resolved;
 }
@@ -1725,27 +1753,18 @@ export function resolveServerDevConfig(
     ...sanitized,
   };
 
-  if (resolved.streamingTtsThaiMaxChars < resolved.streamingTtsMinBreakChars) {
-    if (
-      sanitized.streamingTtsThaiMaxChars !== undefined &&
-      sanitized.streamingTtsMinBreakChars === undefined
-    ) {
-      resolved.streamingTtsMinBreakChars = resolved.streamingTtsThaiMaxChars;
-    } else {
-      resolved.streamingTtsThaiMaxChars = resolved.streamingTtsMinBreakChars;
-    }
-  }
-
-  if (resolved.fastMaxSettleMs < resolved.fastTrailingSettleMs) {
-    if (
-      sanitized.fastMaxSettleMs !== undefined &&
-      sanitized.fastTrailingSettleMs === undefined
-    ) {
-      resolved.fastTrailingSettleMs = resolved.fastMaxSettleMs;
-    } else {
-      resolved.fastMaxSettleMs = resolved.fastTrailingSettleMs;
-    }
-  }
+  resolveMinMaxPair(
+    resolved,
+    sanitized,
+    'streamingTtsMinBreakChars',
+    'streamingTtsThaiMaxChars'
+  );
+  resolveMinMaxPair(
+    resolved,
+    sanitized,
+    'fastTrailingSettleMs',
+    'fastMaxSettleMs'
+  );
 
   return resolved;
 }
@@ -1869,6 +1888,49 @@ export type DevSettingsImportResult =
 const MAX_IMPORT_JSON_CHARS = 100_000;
 const IGNORED_META_KEYS = new Set(['version', 'enabled', 'showHud']);
 
+function finalizeImportedConfig(
+  rawClient: Record<string, unknown>,
+  rawServer: Record<string, unknown>,
+  ignoredKeys: string[],
+  keyPrefix: 'scoped' | 'flat'
+): DevSettingsImportResult {
+  const clientPrefix = keyPrefix === 'scoped' ? 'client.' : '';
+  const serverPrefix = keyPrefix === 'scoped' ? 'server.' : '';
+
+  const validatedClient = sanitizeClientDevConfig(rawClient, {
+    stripDefaults: false,
+  });
+  for (const key of Object.keys(rawClient)) {
+    if (!Object.prototype.hasOwnProperty.call(validatedClient, key)) {
+      ignoredKeys.push(`${clientPrefix}${key}`);
+    }
+  }
+
+  const validatedServer = sanitizeServerDevConfig(rawServer, {
+    stripDefaults: false,
+  });
+  for (const key of Object.keys(rawServer)) {
+    if (!Object.prototype.hasOwnProperty.call(validatedServer, key)) {
+      ignoredKeys.push(`${serverPrefix}${key}`);
+    }
+  }
+
+  const client = sanitizeClientDevConfig(validatedClient, {
+    stripDefaults: true,
+  });
+  const server = sanitizeServerDevConfig(validatedServer, {
+    stripDefaults: true,
+  });
+
+  return {
+    ok: true,
+    client,
+    server,
+    appliedCount: Object.keys(client).length + Object.keys(server).length,
+    ignoredKeys,
+  };
+}
+
 export function parseImportedDevSettingsJson(
   rawText: string
 ): DevSettingsImportResult {
@@ -1928,38 +1990,7 @@ export function parseImportedDevSettingsJson(
       }
     }
 
-    const validatedClient = sanitizeClientDevConfig(rawClient, {
-      stripDefaults: false,
-    });
-    for (const key of Object.keys(rawClient)) {
-      if (!Object.prototype.hasOwnProperty.call(validatedClient, key)) {
-        ignoredKeys.push(`client.${key}`);
-      }
-    }
-
-    const validatedServer = sanitizeServerDevConfig(rawServer, {
-      stripDefaults: false,
-    });
-    for (const key of Object.keys(rawServer)) {
-      if (!Object.prototype.hasOwnProperty.call(validatedServer, key)) {
-        ignoredKeys.push(`server.${key}`);
-      }
-    }
-
-    const client = sanitizeClientDevConfig(validatedClient, {
-      stripDefaults: true,
-    });
-    const server = sanitizeServerDevConfig(validatedServer, {
-      stripDefaults: true,
-    });
-
-    return {
-      ok: true,
-      client,
-      server,
-      appliedCount: Object.keys(client).length + Object.keys(server).length,
-      ignoredKeys,
-    };
+    return finalizeImportedConfig(rawClient, rawServer, ignoredKeys, 'scoped');
   }
 
   // Flat object fallback: partition known client/server keys cleanly
@@ -1973,36 +2004,5 @@ export function parseImportedDevSettingsJson(
     }
   }
 
-  const validatedClient = sanitizeClientDevConfig(rawClient, {
-    stripDefaults: false,
-  });
-  for (const key of Object.keys(rawClient)) {
-    if (!Object.prototype.hasOwnProperty.call(validatedClient, key)) {
-      ignoredKeys.push(key);
-    }
-  }
-
-  const validatedServer = sanitizeServerDevConfig(rawServer, {
-    stripDefaults: false,
-  });
-  for (const key of Object.keys(rawServer)) {
-    if (!Object.prototype.hasOwnProperty.call(validatedServer, key)) {
-      ignoredKeys.push(key);
-    }
-  }
-
-  const client = sanitizeClientDevConfig(validatedClient, {
-    stripDefaults: true,
-  });
-  const server = sanitizeServerDevConfig(validatedServer, {
-    stripDefaults: true,
-  });
-
-  return {
-    ok: true,
-    client,
-    server,
-    appliedCount: Object.keys(client).length + Object.keys(server).length,
-    ignoredKeys,
-  };
+  return finalizeImportedConfig(rawClient, rawServer, ignoredKeys, 'flat');
 }
