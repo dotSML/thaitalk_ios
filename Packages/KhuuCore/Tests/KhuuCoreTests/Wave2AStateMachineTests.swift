@@ -115,19 +115,23 @@ struct Wave2AStateMachineTests {
             nowMs: Double,
             playbackEndedAtMs: Double = 1_000,
             forcedHoldUntilMs: Double = 0,
-            turnMode: String = "auto"
+            turnMode: String = "auto",
+            modelResponding: Bool = false,
+            modelRespondingAtMs: Double = 0,
+            activeLiveSourcesCount: Int = 0,
+            frameRms: Double = 0.5
         ) -> EchoShieldInput {
             EchoShieldInput(
                 nowMs: nowMs,
                 turnMode: turnMode,
                 voiceOutputMuted: false,
-                modelResponding: false,
-                modelRespondingAtMs: 0,
-                activeLiveSourcesCount: 0,
+                modelResponding: modelResponding,
+                modelRespondingAtMs: modelRespondingAtMs,
+                activeLiveSourcesCount: activeLiveSourcesCount,
                 isExternalPlaybackActive: false,
                 playbackEndedAtMs: playbackEndedAtMs,
                 forcedHoldUntilMs: forcedHoldUntilMs,
-                frameRms: 0.5,
+                frameRms: frameRms,
                 noiseFloor: 0.005
             )
         }
@@ -173,34 +177,22 @@ struct Wave2AStateMachineTests {
         let manual = AdaptiveEchoShield()
         #expect(manual.evaluate(input(nowMs: 1_000, playbackEndedAtMs: 0)).reason == .open)
         _ = manual.evaluate(
-            EchoShieldInput(
+            input(
                 nowMs: 1_020,
+                playbackEndedAtMs: 0,
                 turnMode: "auto",
-                voiceOutputMuted: false,
                 modelResponding: true,
                 modelRespondingAtMs: 1_020,
-                activeLiveSourcesCount: 0,
-                isExternalPlaybackActive: false,
-                playbackEndedAtMs: 0,
-                forcedHoldUntilMs: 0,
-                frameRms: 0.001,
-                noiseFloor: 0.005
+                frameRms: 0.001
             )
         )
         #expect(
             manual.evaluate(
-                EchoShieldInput(
+                input(
                     nowMs: 1_040,
-                    turnMode: "manual",
-                    voiceOutputMuted: false,
-                    modelResponding: false,
-                    modelRespondingAtMs: 0,
-                    activeLiveSourcesCount: 0,
-                    isExternalPlaybackActive: false,
                     playbackEndedAtMs: 0,
-                    forcedHoldUntilMs: 0,
-                    frameRms: 0.001,
-                    noiseFloor: 0.005
+                    turnMode: "manual",
+                    frameRms: 0.001
                 )
             )
                 == EchoShieldDecision(shielded: false, reason: .open, justReopened: false)

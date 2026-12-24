@@ -3,12 +3,55 @@ import Foundation
 
 /// Pure noise-floor + clipping window accumulator extracted from `LiveAudioEngine`.
 public struct LiveAudioMeterState: Sendable, Equatable {
+    private enum NoiseFloor {
+        static let minValue = 0.0004
+        static let maxValue = 0.06
+        static let speechRatioGate = 1.25
+        static let quietDecayRate = 0.96
+        static let quietInputRate = 0.04
+        static let nearFloorDecayRate = 0.992
+        static let nearFloorInputRate = 0.008
+    }
+
     public var noiseFloor: Double
     public var totalSamplesWindow: Int = 0
     public var clippedSamplesWindow: Int = 0
 
     public init(noiseFloor: Double = 0.005) {
         self.noiseFloor = noiseFloor
+    }
+
+    private mutating func adaptNoiseFloor(
+        frameRms: Double,
+        freezeNoiseFloor: Bool,
+        isSpeech: Bool,
+        freezeUpwardAdaptation: Bool
+    ) {
+        guard !freezeNoiseFloor && !isSpeech else { return }
+        let isHighSnrUnGated = frameRms > noiseFloor * NoiseFloor.speechRatioGate
+        let shouldFreezeUpward = freezeUpwardAdaptation || isHighSnrUnGated
+        if frameRms < noiseFloor {
+            // Quiet-room downward decay stays brisk so the floor tracks real silence.
+            noiseFloor = max(
+                NoiseFloor.minValue,
+                min(
+                    NoiseFloor.maxValue,
+                    noiseFloor * NoiseFloor.quietDecayRate + frameRms * NoiseFloor.quietInputRate
+                )
+            )
+        } else if shouldFreezeUpward {
+            // Hold the floor steady rather than dragging it up toward soft far-field speech
+            // or louder foreground audio (anything > 1.25x floor is treated as speech signal).
+        } else {
+            // Only tiny near-floor fluctuations (< 1.25x) adapt upward, and very slowly.
+            noiseFloor = max(
+                NoiseFloor.minValue,
+                min(
+                    NoiseFloor.maxValue,
+                    noiseFloor * NoiseFloor.nearFloorDecayRate + frameRms * NoiseFloor.nearFloorInputRate
+                )
+            )
+        }
     }
 
     public mutating func update(
@@ -24,20 +67,12 @@ public struct LiveAudioMeterState: Sendable, Equatable {
         // playback gate thresholds until real speech could no longer open the gate.
         // High-SNR un-gated frames (e.g. speech during the pre-open onset window) must
         // also not ratchet the floor upward; quiet-room downward decay still tracks.
-        if !freezeNoiseFloor && !isSpeech {
-            let isHighSnrUnGated = frameRms > noiseFloor * 1.25
-            let shouldFreezeUpward = freezeUpwardAdaptation || isHighSnrUnGated
-            if frameRms < noiseFloor {
-                // Quiet-room downward decay stays brisk so the floor tracks real silence.
-                noiseFloor = max(0.0004, min(0.06, noiseFloor * 0.96 + frameRms * 0.04))
-            } else if shouldFreezeUpward {
-                // Hold the floor steady rather than dragging it up toward soft far-field speech
-                // or louder foreground audio (anything > 1.25x floor is treated as speech signal).
-            } else {
-                // Only tiny near-floor fluctuations (< 1.25x) adapt upward, and very slowly.
-                noiseFloor = max(0.0004, min(0.06, noiseFloor * 0.992 + frameRms * 0.008))
-            }
-        }
+        adaptNoiseFloor(
+            frameRms: frameRms,
+            freezeNoiseFloor: freezeNoiseFloor,
+            isSpeech: isSpeech,
+            freezeUpwardAdaptation: freezeUpwardAdaptation
+        )
         totalSamplesWindow = max(1, (totalSamplesWindow * 95) / 100 + sampleCount)
         clippedSamplesWindow = max(0, (clippedSamplesWindow * 95) / 100 + clippedSamples)
         let ratio = min(1.0, Double(clippedSamplesWindow) / Double(totalSamplesWindow))
@@ -83,13 +118,16 @@ public struct LiveAudioMeterThrottle: Sendable, Equatable {
 }
 
 public enum LiveAudioLevel {
+    private static let normalizedGain = 12.0
+    private static let closedGateAttenuation = 0.25
+
     public static func normalizedLevel(rms: Double) -> Double {
-        min(1.0, max(0.0, rms * 12.0))
+        min(1.0, max(0.0, rms * normalizedGain))
     }
 
     public static func gateLevel(rms: Double, gateOpen: Bool) -> Double {
         let level = normalizedLevel(rms: rms)
-        return gateOpen ? level : level * 0.25
+        return gateOpen ? level : level * closedGateAttenuation
     }
 }
 
@@ -102,6 +140,8 @@ public struct SimultaneousDuckingEnvelope: Sendable, Equatable {
     public static let maxGain: Double = 1.0
     public static let attackMs: Double = 60
     public static let releaseMs: Double = 280
+    private static let maxStepDurationMs = 1_000.0
+    private static let envelopeSnapEpsilon: Float = 0.0005
 
     private var currentGain: Float = 1.0
 
@@ -127,14 +167,14 @@ public struct SimultaneousDuckingEnvelope: Sendable, Equatable {
         let sanitizedTarget = targetDuckGain.isFinite ? targetDuckGain : Self.maxGain
         let clampedTarget = min(Self.maxGain, max(Self.minGain, sanitizedTarget))
         let target = Float(shouldDuck ? clampedTarget : Self.maxGain)
-        let safeFrameMs = (frameMs.isFinite && frameMs > 0) ? min(frameMs, 1_000) : 0
+        let safeFrameMs = (frameMs.isFinite && frameMs > 0) ? min(frameMs, Self.maxStepDurationMs) : 0
         let timeConstantMs = shouldDuck ? Self.attackMs : Self.releaseMs
         let alpha = safeFrameMs > 0
             ? Float(1.0 - exp(-safeFrameMs / timeConstantMs))
             : 0
         currentGain += (target - currentGain) * alpha
         currentGain = min(Float(Self.maxGain), max(Float(Self.minGain), currentGain))
-        if abs(target - currentGain) < 0.0005 {
+        if abs(target - currentGain) < Self.envelopeSnapEpsilon {
             currentGain = target
         }
         return currentGain

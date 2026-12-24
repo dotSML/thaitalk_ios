@@ -115,131 +115,148 @@ public final class LiveSessionLifecycleReducer {
 
     @discardableResult
     public func apply(_ event: LiveSessionLifecycleEvent) -> LifecycleStepResult {
-        var effects: [String] = []
+        let effects = applyEvent(event)
+        return LifecycleStepResult(snapshot: snapshot(), effects: effects)
+    }
+
+    private func applyEvent(_ event: LiveSessionLifecycleEvent) -> [String] {
         switch event {
         case .start(let nextMode, let nextPartnerLang):
-            guard let parsedMode = LiveSessionMode(rawValue: nextMode), parsedMode.isStartable else {
-                effects = ["noop"]
-                return LifecycleStepResult(snapshot: snapshot(), effects: effects)
-            }
-            mode = parsedMode
-            if let nextPartnerLang { partnerLang = nextPartnerLang }
-            buffer.clear()
-            committed = []
-            pendingPhonetics = []
-            latePhoneticsDropped = 0
-            effects = ["session_started"]
-
+            return handleStart(mode: nextMode, partnerLang: nextPartnerLang)
         case .inputTranscript(let turnId, let text):
-            if mode == .idle {
-                effects = ["ignore_idle"]
-            } else {
-                // Never create an empty turn entry from an empty transcript frame.
-                if !text.isEmpty || buffer.getTurn(turnId) != nil {
-                    buffer.appendInput(text: text, turnId: turnId)
-                }
-                effects = text.isEmpty ? ["noop"] : ["input_appended"]
-            }
-
+            return handleInputTranscript(turnId: turnId, text: text)
         case .interimTranscript(let turnId, let text):
-            if mode == .idle {
-                effects = ["ignore_idle"]
-            } else {
-                // Empty interim text clears an existing provisional tail but must not
-                // materialize a brand-new empty turn.
-                if !text.isEmpty || buffer.getTurn(turnId) != nil {
-                    buffer.setProvisionalInput(turnId: turnId, text: text)
-                }
-                effects = ["interim_updated"]
-            }
-
+            return handleInterimTranscript(turnId: turnId, text: text)
         case .outputTranscript(let turnId, let text):
-            if mode == .idle {
-                effects = ["ignore_idle"]
-            } else {
-                if !text.isEmpty || buffer.getTurn(turnId) != nil {
-                    buffer.appendOutput(text: text, turnId: turnId)
-                }
-                effects = text.isEmpty ? ["noop"] : ["output_appended"]
-            }
-
+            return handleOutputTranscript(turnId: turnId, text: text)
         case .turnComplete(let turnId, let hintSource, let hintTarget, let speaker):
-            if mode == .idle {
-                effects = ["ignore_idle"]
-            } else {
-                let completed = buffer.completeTurnOrDrain(turnId: turnId, drainWhenMissing: false)
-                let cleanInput = LiveTranscriptLogic.cleanLiveTranscript(completed.input)
-                let cleanOutput = LiveTranscriptLogic.cleanLiveTranscript(completed.output)
-                if cleanOutput.isEmpty {
-                    effects = ["drop_empty"]
-                } else {
-                    let speakerCode = speaker.flatMap(LanguageCode.init(rawValue:))
-                    let partnerCode: LanguageCode = partnerLang == .et ? .et : .en
-                    let resolved = LiveTurnLanguageResolver.resolveLanguages(
-                        input: cleanInput,
-                        output: cleanOutput,
-                        hintSource: hintSource ?? completed.sourceLang,
-                        hintTarget: hintTarget ?? completed.targetLang,
-                        partner: partnerCode,
-                        speaker: speakerCode
-                    )
-                    let originalText = cleanInput.isEmpty ? "(Spoken turn)" : cleanInput
-                    // Use the completed snapshot's turn id (which may come from a drained
-                    // buffered turn when the event omitted turnId) instead of collapsing
-                    // to 0 and colliding phonetic callbacks across turns.
-                    let id = completed.turnId
-                    committed.append(
-                        CommittedLiveTurn(
-                            turnId: id,
-                            originalText: originalText,
-                            translatedText: cleanOutput,
-                            sourceLang: resolved.source,
-                            targetLang: resolved.target
-                        )
-                    )
-                    effects = ["commit_turn"]
-                    if resolved.target == .th {
-                        pendingPhonetics.insert(id)
-                        effects.append("start_phonetic")
-                    }
-                }
-            }
-
+            return handleTurnComplete(
+                turnId: turnId,
+                hintSource: hintSource,
+                hintTarget: hintTarget,
+                speaker: speaker
+            )
         case .phoneticCompleted(let turnId, let phonetic):
-            if pendingPhonetics.contains(turnId) {
-                pendingPhonetics.remove(turnId)
-                if let idx = committed.firstIndex(where: { $0.turnId == turnId }) {
-                    committed[idx].phonetic = phonetic
-                }
-                effects = ["phonetic_applied"]
-            } else {
-                latePhoneticsDropped += 1
-                effects = ["phonetic_dropped"]
-            }
-
+            return handlePhoneticCompleted(turnId: turnId, phonetic: phonetic)
         case .becameIdle:
-            if mode == .idle {
-                effects = ["noop"]
-            } else {
-                let cancelled = pendingPhonetics.count
-                buffer.clear()
-                pendingPhonetics.removeAll()
-                mode = .idle
-                effects = ["clear_interim", "cancel_phonetic:\(cancelled)", "became_idle"]
-            }
-
+            return handleBecameIdle()
         case .stop:
-            if mode == .idle {
-                effects = ["noop"]
-            } else {
-                let activeCount = buffer.getActiveTurns().count
-                let cancelled = pendingPhonetics.count
-                buffer.clear()
-                pendingPhonetics.removeAll()
-                mode = .idle
-                effects = ["discard_buffered:\(activeCount)", "cancel_phonetic:\(cancelled)", "stop_live"]
-            }
+            return handleStop()
         }
-        return LifecycleStepResult(snapshot: snapshot(), effects: effects)
+    }
+
+    private func handleStart(mode nextMode: String, partnerLang nextPartnerLang: PartnerLanguage?) -> [String] {
+        guard let parsedMode = LiveSessionMode(rawValue: nextMode), parsedMode.isStartable else {
+            return ["noop"]
+        }
+        mode = parsedMode
+        if let nextPartnerLang { partnerLang = nextPartnerLang }
+        buffer.clear()
+        committed = []
+        pendingPhonetics = []
+        latePhoneticsDropped = 0
+        return ["session_started"]
+    }
+
+    private func handleInputTranscript(turnId: Int, text: String) -> [String] {
+        guard mode != .idle else { return ["ignore_idle"] }
+        // Never create an empty turn entry from an empty transcript frame.
+        if !text.isEmpty || buffer.getTurn(turnId) != nil {
+            buffer.appendInput(text: text, turnId: turnId)
+        }
+        return text.isEmpty ? ["noop"] : ["input_appended"]
+    }
+
+    private func handleInterimTranscript(turnId: Int, text: String) -> [String] {
+        guard mode != .idle else { return ["ignore_idle"] }
+        // Empty interim text clears an existing provisional tail but must not
+        // materialize a brand-new empty turn.
+        if !text.isEmpty || buffer.getTurn(turnId) != nil {
+            buffer.setProvisionalInput(turnId: turnId, text: text)
+        }
+        return ["interim_updated"]
+    }
+
+    private func handleOutputTranscript(turnId: Int, text: String) -> [String] {
+        guard mode != .idle else { return ["ignore_idle"] }
+        if !text.isEmpty || buffer.getTurn(turnId) != nil {
+            buffer.appendOutput(text: text, turnId: turnId)
+        }
+        return text.isEmpty ? ["noop"] : ["output_appended"]
+    }
+
+    private func handleTurnComplete(
+        turnId: Int?,
+        hintSource: LanguageCode?,
+        hintTarget: LanguageCode?,
+        speaker: String?
+    ) -> [String] {
+        guard mode != .idle else { return ["ignore_idle"] }
+        let completed = buffer.completeTurnOrDrain(turnId: turnId, drainWhenMissing: false)
+        let cleanInput = LiveTranscriptLogic.cleanLiveTranscript(completed.input)
+        let cleanOutput = LiveTranscriptLogic.cleanLiveTranscript(completed.output)
+        guard !cleanOutput.isEmpty else { return ["drop_empty"] }
+
+        let speakerCode = speaker.flatMap(LanguageCode.init(rawValue:))
+        let partnerCode: LanguageCode = partnerLang == .et ? .et : .en
+        let resolved = LiveTurnLanguageResolver.resolveLanguages(
+            input: cleanInput,
+            output: cleanOutput,
+            hintSource: hintSource ?? completed.sourceLang,
+            hintTarget: hintTarget ?? completed.targetLang,
+            partner: partnerCode,
+            speaker: speakerCode
+        )
+        let originalText = cleanInput.isEmpty ? "(Spoken turn)" : cleanInput
+        // Use the completed snapshot's turn id (which may come from a drained
+        // buffered turn when the event omitted turnId) instead of collapsing
+        // to 0 and colliding phonetic callbacks across turns.
+        let id = completed.turnId
+        committed.append(
+            CommittedLiveTurn(
+                turnId: id,
+                originalText: originalText,
+                translatedText: cleanOutput,
+                sourceLang: resolved.source,
+                targetLang: resolved.target
+            )
+        )
+        var effects = ["commit_turn"]
+        if resolved.target == .th {
+            pendingPhonetics.insert(id)
+            effects.append("start_phonetic")
+        }
+        return effects
+    }
+
+    private func handlePhoneticCompleted(turnId: Int, phonetic: String) -> [String] {
+        if pendingPhonetics.contains(turnId) {
+            pendingPhonetics.remove(turnId)
+            if let idx = committed.firstIndex(where: { $0.turnId == turnId }) {
+                committed[idx].phonetic = phonetic
+            }
+            return ["phonetic_applied"]
+        }
+        latePhoneticsDropped += 1
+        return ["phonetic_dropped"]
+    }
+
+    private func handleBecameIdle() -> [String] {
+        guard mode != .idle else { return ["noop"] }
+        let cancelled = pendingPhonetics.count
+        buffer.clear()
+        pendingPhonetics.removeAll()
+        mode = .idle
+        return ["clear_interim", "cancel_phonetic:\(cancelled)", "became_idle"]
+    }
+
+    private func handleStop() -> [String] {
+        guard mode != .idle else { return ["noop"] }
+        let activeCount = buffer.getActiveTurns().count
+        let cancelled = pendingPhonetics.count
+        buffer.clear()
+        pendingPhonetics.removeAll()
+        mode = .idle
+        return ["discard_buffered:\(activeCount)", "cancel_phonetic:\(cancelled)", "stop_live"]
     }
 }

@@ -13,6 +13,26 @@ private final class LiveSequencerRecorder {
 
 @Suite("Mutation hardening — Live")
 struct MutationHardeningLiveTests {
+    private func makeClockAndTracker() -> (
+        clock: LiveMutationClock,
+        tracker: SpokenOutputEchoTracker
+    ) {
+        let clock = LiveMutationClock()
+        let tracker = SpokenOutputEchoTracker(
+            options: SpokenOutputEchoTrackerOptions(
+                now: { clock.nowMs },
+                partnerLang: .en
+            )
+        )
+        return (clock: clock, tracker: tracker)
+    }
+
+    private func provisionalTokens(_ parts: [String]) -> [SonioxStreamToken] {
+        parts.map {
+            SonioxStreamToken(text: $0 + " ", isFinal: false, language: "en")
+        }
+    }
+
     @Test("LIVE-02 lifecycle commits the real input text, not placeholder")
     func live02LifecycleOriginalText() {
         let lifecycle = LiveSessionLifecycleReducer()
@@ -52,13 +72,7 @@ struct MutationHardeningLiveTests {
 
     @Test("LIVE-11 updateTuning clamps small dropMinScore up to 0.05")
     func live11DropMinScoreLowerClamp() {
-        let clock = LiveMutationClock()
-        let tracker = SpokenOutputEchoTracker(
-            options: SpokenOutputEchoTrackerOptions(
-                now: { clock.nowMs },
-                partnerLang: .en
-            )
-        )
+        let (_, tracker) = makeClockAndTracker()
         tracker.updateTuning(dropMinScore: 0.01)
         tracker.noteOutputText(turnId: 1, lane: .th, text: "hello")
         tracker.noteAudioEmitted(turnId: 1, lane: .th, durationMs: 1_000)
@@ -69,13 +83,7 @@ struct MutationHardeningLiveTests {
 
     @Test("LIVE-12 confirmed tail scales when tailMs is above 1800 ms")
     func live12ConfirmedTailScalingThreshold() {
-        let clock = LiveMutationClock()
-        let tracker = SpokenOutputEchoTracker(
-            options: SpokenOutputEchoTrackerOptions(
-                now: { clock.nowMs },
-                partnerLang: .en
-            )
-        )
+        let (_, tracker) = makeClockAndTracker()
         tracker.updateTuning(tailMs: 1_900)
         tracker.noteOutputText(turnId: 1, lane: .th, text: "hello")
         tracker.noteAudioEmitted(turnId: 1, lane: .th, durationMs: 1_000)
@@ -86,13 +94,7 @@ struct MutationHardeningLiveTests {
 
     @Test("LIVE-13 playback-started clamps low hardware tail to 80 ms")
     func live13HardwareTailClamp() {
-        let clock = LiveMutationClock()
-        let tracker = SpokenOutputEchoTracker(
-            options: SpokenOutputEchoTrackerOptions(
-                now: { clock.nowMs },
-                partnerLang: .en
-            )
-        )
+        let (_, tracker) = makeClockAndTracker()
         tracker.noteOutputText(turnId: 1, lane: .th, text: "hello")
         tracker.noteAudioEmitted(turnId: 1, lane: .th, durationMs: 100)
         tracker.noteClientPlaybackStarted(
@@ -145,9 +147,7 @@ struct MutationHardeningLiveTests {
     func live18ProvisionalTokenCap() {
         let assembler = SonioxLiveTurnAssembler(turnMode: "auto")
         let letters = Array("abcdefghijklmno").map(String.init)
-        let tokens = letters.map {
-            SonioxStreamToken(text: $0 + " ", isFinal: false, language: "en")
-        }
+        let tokens = provisionalTokens(letters)
         let result = assembler.pushMessage(SonioxStreamMessage(tokens: tokens))
         #expect(result.provisionalText == letters.joined(separator: " "))
     }
@@ -157,9 +157,7 @@ struct MutationHardeningLiveTests {
         let assembler = SonioxLiveTurnAssembler(turnMode: "auto")
         let letters = Array("abcdefghijkl")
         let parts = letters.map { String(repeating: String($0), count: 10) }
-        let tokens = parts.map {
-            SonioxStreamToken(text: $0 + " ", isFinal: false, language: "en")
-        }
+        let tokens = provisionalTokens(parts)
         let full = parts.joined(separator: " ")
         #expect(full.utf16.count > 120)
         let result = assembler.pushMessage(SonioxStreamMessage(tokens: tokens))
@@ -170,9 +168,7 @@ struct MutationHardeningLiveTests {
     func live23ProvisionalKeepsSuffix() {
         let assembler = SonioxLiveTurnAssembler(turnMode: "auto")
         let letters = Array("abcdefghijklmnop").map(String.init)
-        let tokens = letters.map {
-            SonioxStreamToken(text: $0 + " ", isFinal: false, language: "en")
-        }
+        let tokens = provisionalTokens(letters)
         let result = assembler.pushMessage(SonioxStreamMessage(tokens: tokens))
         #expect(result.provisionalText == letters.dropFirst().joined(separator: " "))
     }

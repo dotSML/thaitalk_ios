@@ -44,6 +44,40 @@ public enum ManualTurnResilience {
     public static let reconnectAudioMaxFrames = 512
     public static let reconnectAudioMaxBytes = 512_000
 
+    private enum Base64ByteConstants {
+        static let padding: UInt8 = 61
+        static let plus: UInt8 = 43
+        static let slash: UInt8 = 47
+        static let digitLower: UInt8 = 48
+        static let digitUpper: UInt8 = 57
+        static let uppercaseLower: UInt8 = 65
+        static let uppercaseUpper: UInt8 = 90
+        static let lowercaseLower: UInt8 = 97
+        static let lowercaseUpper: UInt8 = 122
+        static let trailingPaddingSlots = 2
+        static let maxPaddingCount = 2
+    }
+
+    private enum Base64ByteClass {
+        case padding
+        case data
+        case invalid
+    }
+
+    private static func classifyBase64Byte(_ byte: UInt8) -> Base64ByteClass {
+        if byte == Base64ByteConstants.padding {
+            return .padding
+        }
+        if (byte >= Base64ByteConstants.uppercaseLower && byte <= Base64ByteConstants.uppercaseUpper)
+            || (byte >= Base64ByteConstants.lowercaseLower && byte <= Base64ByteConstants.lowercaseUpper)
+            || (byte >= Base64ByteConstants.digitLower && byte <= Base64ByteConstants.digitUpper)
+            || byte == Base64ByteConstants.plus
+            || byte == Base64ByteConstants.slash {
+            return .data
+        }
+        return .invalid
+    }
+
     private static let permissionDeniedMessage = try! NSRegularExpression(
         pattern: "permission denied|not allowed",
         options: [.caseInsensitive]
@@ -114,16 +148,16 @@ public enum ManualTurnResilience {
         guard bytes.count % 4 == 0 else { return 0 }
         var padding = 0
         for (index, byte) in bytes.enumerated() {
-            if byte == 61 { // "="
-                guard index >= bytes.count - 2, padding < 2 else { return 0 }
+            switch classifyBase64Byte(byte) {
+            case .padding:
+                guard index >= bytes.count - Base64ByteConstants.trailingPaddingSlots,
+                      padding < Base64ByteConstants.maxPaddingCount else {
+                    return 0
+                }
                 padding += 1
-            } else if (byte >= 65 && byte <= 90)
-                || (byte >= 97 && byte <= 122)
-                || (byte >= 48 && byte <= 57)
-                || byte == 43
-                || byte == 47 {
+            case .data:
                 guard padding == 0 else { return 0 }
-            } else {
+            case .invalid:
                 return 0
             }
         }
@@ -205,14 +239,17 @@ public enum ManualTurnResilience {
 
 /// Mirrors `BoundedManualPcmBuffer` in `manualTurnResilience.ts`.
 public final class BoundedManualPcmBuffer {
+    private static let minDurationMs = 1_000.0
+    private static let fallbackMaxDurationMs = 30_000.0
+
     public let maxDurationMs: Double
     private var chunks: [String] = []
     private var durationMs: Double = 0
     private var overflowed = false
 
     public init(maxDurationMs: Double) {
-        let safeMax = maxDurationMs.isFinite ? maxDurationMs : 30_000
-        self.maxDurationMs = max(1000, floor(safeMax))
+        let safeMax = maxDurationMs.isFinite ? maxDurationMs : Self.fallbackMaxDurationMs
+        self.maxDurationMs = max(Self.minDurationMs, floor(safeMax))
     }
 
     public var length: Int { chunks.count }

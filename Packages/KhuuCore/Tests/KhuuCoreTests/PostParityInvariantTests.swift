@@ -669,6 +669,23 @@ struct PostParityAssemblerTests {
 
 @Suite("Post-parity harvested invariants — Duplex echo and sequencer")
 struct PostParityDuplexTests {
+    private func makeEchoTracker(
+        clock: PostParityClock,
+        tailMs: Double = 1800,
+        dropMinScore: Double = 0.55,
+        retentionMs: Double = 20_000
+    ) -> SpokenOutputEchoTracker {
+        SpokenOutputEchoTracker(
+            options: SpokenOutputEchoTrackerOptions(
+                now: { clock.nowMs },
+                partnerLang: .en,
+                tailMs: tailMs,
+                dropMinScore: dropMinScore,
+                retentionMs: retentionMs
+            )
+        )
+    }
+
     private func makeSequencer(
         _ recorder: PostParitySequencerRecorder
     ) -> SpokenAudioTurnSequencer {
@@ -736,14 +753,7 @@ struct PostParityDuplexTests {
     @Test("Echo tracker risk window covers lead-in, playback end, and inclusive tail boundaries")
     func echoTrackerPlaybackWindows() {
         let clock = PostParityClock(10_000)
-        let tracker = SpokenOutputEchoTracker(
-            options: SpokenOutputEchoTrackerOptions(
-                now: { clock.nowMs },
-                partnerLang: .en,
-                tailMs: 1800,
-                dropMinScore: 0.55
-            )
-        )
+        let tracker = makeEchoTracker(clock: clock)
         tracker.noteOutputText(turnId: 1, lane: .th, text: "สวัสดีครับ")
         tracker.noteAudioEmitted(turnId: 1, lane: .th, durationMs: 1_000)
         // firstAudioAt=10000, playbackEnd=10000+250+1000=11250, tail 1800.
@@ -776,13 +786,7 @@ struct PostParityDuplexTests {
     @Test("Ending one turn confirms earlier turns and reflows later queued turns")
     func echoTrackerConfirmAndReflow() {
         let clock = PostParityClock(10_000)
-        let tracker = SpokenOutputEchoTracker(
-            options: SpokenOutputEchoTrackerOptions(
-                now: { clock.nowMs },
-                partnerLang: .en,
-                tailMs: 1800
-            )
-        )
+        let tracker = makeEchoTracker(clock: clock)
         tracker.noteOutputText(turnId: 1, lane: .th, text: "first")
         tracker.noteAudioEmitted(turnId: 1, lane: .th, durationMs: 1_000)
         tracker.noteOutputText(turnId: 2, lane: .partner, text: "second")
@@ -804,13 +808,7 @@ struct PostParityDuplexTests {
     @Test("Cancellation shortens tail, forget preserves audio entries, reset clears, and tuning clamps")
     func echoTrackerCancellationForgetAndTuning() {
         let clock = PostParityClock(10_000)
-        let tracker = SpokenOutputEchoTracker(
-            options: SpokenOutputEchoTrackerOptions(
-                now: { clock.nowMs },
-                partnerLang: .en,
-                tailMs: 1800
-            )
-        )
+        let tracker = makeEchoTracker(clock: clock)
         tracker.noteOutputText(turnId: 1, lane: .th, text: "hello")
         tracker.noteAudioEmitted(turnId: 1, lane: .th, durationMs: 1_000)
         clock.nowMs = 10_500
@@ -827,13 +825,7 @@ struct PostParityDuplexTests {
 
         // updateTuning rounds tailMs and clamps dropMinScore; invalid values are ignored.
         clock.nowMs = 10_000
-        let tuned = SpokenOutputEchoTracker(
-            options: SpokenOutputEchoTrackerOptions(
-                now: { clock.nowMs },
-                partnerLang: .en,
-                tailMs: 1800
-            )
-        )
+        let tuned = makeEchoTracker(clock: clock)
         tuned.updateTuning(tailMs: 1_000.6, dropMinScore: 2.0)
         tuned.noteOutputText(turnId: 1, lane: .th, text: "hello")
         tuned.noteAudioEmitted(turnId: 1, lane: .th, durationMs: 1_000)
@@ -848,14 +840,7 @@ struct PostParityDuplexTests {
     func echoTrackerDropRules() {
         let clock = PostParityClock(10_000)
         func makeTracker(text: String, lane: SpeechLaneId = .partner) -> SpokenOutputEchoTracker {
-            let tracker = SpokenOutputEchoTracker(
-                options: SpokenOutputEchoTrackerOptions(
-                    now: { clock.nowMs },
-                    partnerLang: .en,
-                    tailMs: 1800,
-                    dropMinScore: 0.55
-                )
-            )
+            let tracker = makeEchoTracker(clock: clock)
             tracker.noteOutputText(turnId: 1, lane: lane, text: text)
             tracker.noteAudioEmitted(turnId: 1, lane: lane, durationMs: 500)
             tracker.noteClientPlaybackEnded(turnId: 1, hardwareTailMs: 200)
@@ -919,13 +904,7 @@ struct PostParityDuplexTests {
     @Test("Cross-lane echo, unpopulated audio, echo score, and stateless token/oscillation helpers")
     func echoTrackerLaneAndStatelessHelpers() {
         let clock = PostParityClock(10_000)
-        let tracker = SpokenOutputEchoTracker(
-            options: SpokenOutputEchoTrackerOptions(
-                now: { clock.nowMs },
-                partnerLang: .en,
-                tailMs: 1800
-            )
-        )
+        let tracker = makeEchoTracker(clock: clock)
         tracker.noteOutputText(turnId: 1, lane: .partner, text: "อร่อยมาก")
         tracker.noteAudioEmitted(turnId: 1, lane: .partner, durationMs: 500)
         #expect(tracker.shouldDropCrossLaneEcho(lane: .th, text: "อร่อยมาก", sinceMs: 0, untilMs: 20_000))
@@ -935,13 +914,7 @@ struct PostParityDuplexTests {
         #expect(tracker.echoScore(lane: .partner, text: "อร่อยมาก", sinceMs: 0) > 0.99)
         #expect(tracker.echoScore(lane: .th, text: "อร่อยมาก", sinceMs: 0) == 0)
 
-        let unpopulated = SpokenOutputEchoTracker(
-            options: SpokenOutputEchoTrackerOptions(
-                now: { clock.nowMs },
-                partnerLang: .en,
-                tailMs: 1800
-            )
-        )
+        let unpopulated = makeEchoTracker(clock: clock)
         unpopulated.noteAudioEmitted(turnId: 5, lane: .th, durationMs: 1_000)
         // playbackEnd=11250, tail -> 13050.
         #expect(unpopulated.hasUnpopulatedAudio(lane: .th, sinceMs: 13_050))
@@ -1020,14 +993,7 @@ struct PostParityDuplexTests {
     func echoTrackerDropEdgeBranches() {
         let clock = PostParityClock(10_000)
         func endedTracker(text: String, lane: SpeechLaneId = .partner) -> SpokenOutputEchoTracker {
-            let tracker = SpokenOutputEchoTracker(
-                options: SpokenOutputEchoTrackerOptions(
-                    now: { clock.nowMs },
-                    partnerLang: .en,
-                    tailMs: 1800,
-                    dropMinScore: 0.55
-                )
-            )
+            let tracker = makeEchoTracker(clock: clock)
             tracker.noteOutputText(turnId: 1, lane: lane, text: text)
             tracker.noteAudioEmitted(turnId: 1, lane: lane, durationMs: 500)
             tracker.noteClientPlaybackEnded(turnId: 1, hardwareTailMs: 200)
@@ -1170,13 +1136,7 @@ struct PostParityDuplexTests {
     @Test("Playback-start fallback targets the last active entry and normalizes startsInMs")
     func echoTrackerPlaybackStartedFallbackAndStartsInMs() {
         let clock = PostParityClock(10_000)
-        let tracker = SpokenOutputEchoTracker(
-            options: SpokenOutputEchoTrackerOptions(
-                now: { clock.nowMs },
-                partnerLang: .en,
-                tailMs: 1800
-            )
-        )
+        let tracker = makeEchoTracker(clock: clock)
         tracker.noteOutputText(turnId: 1, lane: .th, text: "one")
         tracker.noteAudioEmitted(turnId: 1, lane: .th, durationMs: 1_000)
         tracker.noteOutputText(turnId: 2, lane: .partner, text: "two")
@@ -1209,13 +1169,7 @@ struct PostParityDuplexTests {
 
         func freshTrackedTurn(startsInMs: Double?) -> SpokenOutputEchoTracker {
             let localClock = PostParityClock(10_000)
-            let local = SpokenOutputEchoTracker(
-                options: SpokenOutputEchoTrackerOptions(
-                    now: { localClock.nowMs },
-                    partnerLang: .en,
-                    tailMs: 1800
-                )
-            )
+            let local = makeEchoTracker(clock: localClock)
             local.noteOutputText(turnId: 1, lane: .th, text: "first")
             local.noteAudioEmitted(turnId: 1, lane: .th, durationMs: 1_000)
             local.noteOutputText(turnId: 2, lane: .partner, text: "second")
@@ -1239,13 +1193,7 @@ struct PostParityDuplexTests {
     @Test("Multi-queued playback end reflows in emitOrder and preserves cancelled exact turns")
     func echoTrackerMultiReflowAndCancelledExact() {
         let clock = PostParityClock(10_000)
-        let tracker = SpokenOutputEchoTracker(
-            options: SpokenOutputEchoTrackerOptions(
-                now: { clock.nowMs },
-                partnerLang: .en,
-                tailMs: 1800
-            )
-        )
+        let tracker = makeEchoTracker(clock: clock)
         // Order array is [1, 2, 3], but audio emitOrder is 1, 3, 2.
         tracker.noteOutputText(turnId: 1, lane: .th, text: "one")
         tracker.noteAudioEmitted(turnId: 1, lane: .th, durationMs: 1_000)
@@ -1270,13 +1218,7 @@ struct PostParityDuplexTests {
 
         // Cancelled exact turn remains cancelled when client playback ended arrives.
         let cancelledClock = PostParityClock(10_000)
-        let cancelledTracker = SpokenOutputEchoTracker(
-            options: SpokenOutputEchoTrackerOptions(
-                now: { cancelledClock.nowMs },
-                partnerLang: .en,
-                tailMs: 1800
-            )
-        )
+        let cancelledTracker = makeEchoTracker(clock: cancelledClock)
         cancelledTracker.noteOutputText(turnId: 1, lane: .th, text: "hello")
         cancelledTracker.noteAudioEmitted(turnId: 1, lane: .th, durationMs: 1_000)
         cancelledClock.nowMs = 10_500
@@ -1292,13 +1234,7 @@ struct PostParityDuplexTests {
     func echoTrackerNoExactConfirmationBranch() {
         func makeTracker(turnId: Int?) -> SpokenOutputEchoTracker {
             let clock = PostParityClock(10_000)
-            let tracker = SpokenOutputEchoTracker(
-                options: SpokenOutputEchoTrackerOptions(
-                    now: { clock.nowMs },
-                    partnerLang: .en,
-                    tailMs: 1800
-                )
-            )
+            let tracker = makeEchoTracker(clock: clock)
             tracker.noteOutputText(turnId: 1, lane: .th, text: "one")
             tracker.noteAudioEmitted(turnId: 1, lane: .th, durationMs: 1_000)
             clock.nowMs = 11_000
@@ -1330,13 +1266,7 @@ struct PostParityDuplexTests {
     func echoTrackerCancelReclassifiesConfirmedWithinTail() {
         func makeEndedTracker() -> (SpokenOutputEchoTracker, PostParityClock) {
             let clock = PostParityClock(10_000)
-            let tracker = SpokenOutputEchoTracker(
-                options: SpokenOutputEchoTrackerOptions(
-                    now: { clock.nowMs },
-                    partnerLang: .en,
-                    tailMs: 1800
-                )
-            )
+            let tracker = makeEchoTracker(clock: clock)
             tracker.noteOutputText(turnId: 1, lane: .th, text: "hello")
             tracker.noteAudioEmitted(turnId: 1, lane: .th, durationMs: 500)
             tracker.noteClientPlaybackEnded(turnId: 1, hardwareTailMs: 200)
@@ -1362,14 +1292,7 @@ struct PostParityDuplexTests {
     @Test("Prune retention boundary, >32 cleanup stopping at 24, and forget semantics")
     func echoTrackerPruneAndForgetBranches() {
         func makeRetainedTracker(clock: PostParityClock) -> SpokenOutputEchoTracker {
-            let tracker = SpokenOutputEchoTracker(
-                options: SpokenOutputEchoTrackerOptions(
-                    now: { clock.nowMs },
-                    partnerLang: .en,
-                    tailMs: 1800,
-                    retentionMs: 1000
-                )
-            )
+            let tracker = makeEchoTracker(clock: clock, retentionMs: 1000)
             tracker.noteOutputText(turnId: 1, lane: .th, text: "hello")
             tracker.noteAudioEmitted(turnId: 1, lane: .th, durationMs: 500)
             // playbackEndAt = 10_750; tail end = 12_550; retention boundary = 13_550.
@@ -1393,14 +1316,7 @@ struct PostParityDuplexTests {
 
         // No-audio entries are exempt from retention pruning.
         let noAudioClock = PostParityClock(10_000)
-        let noAudioTracker = SpokenOutputEchoTracker(
-            options: SpokenOutputEchoTrackerOptions(
-                now: { noAudioClock.nowMs },
-                partnerLang: .en,
-                tailMs: 1800,
-                retentionMs: 1000
-            )
-        )
+        let noAudioTracker = makeEchoTracker(clock: noAudioClock, retentionMs: 1000)
         noAudioTracker.noteOutputText(turnId: 1, lane: .th, text: "noaudio")
         noAudioClock.nowMs = 1_000_000
         noAudioTracker.noteOutputText(turnId: 2, lane: .partner, text: "probe")
@@ -1410,14 +1326,7 @@ struct PostParityDuplexTests {
 
         // >32 cleanup removes no-audio entries in order and breaks at <=24, leaving the 10th.
         let cleanupClock = PostParityClock(10_000)
-        let cleanup = SpokenOutputEchoTracker(
-            options: SpokenOutputEchoTrackerOptions(
-                now: { cleanupClock.nowMs },
-                partnerLang: .en,
-                tailMs: 1800,
-                retentionMs: 20_000
-            )
-        )
+        let cleanup = makeEchoTracker(clock: cleanupClock)
         for id in 1...23 {
             cleanup.noteOutputText(turnId: id, lane: .th, text: "A\(id)")
             cleanup.noteAudioEmitted(turnId: id, lane: .th, durationMs: 10)
@@ -1439,13 +1348,7 @@ struct PostParityDuplexTests {
 
         // forget removes only no-audio entries; audio entries remain addressable.
         let forgetClock = PostParityClock(10_000)
-        let forgettable = SpokenOutputEchoTracker(
-            options: SpokenOutputEchoTrackerOptions(
-                now: { forgetClock.nowMs },
-                partnerLang: .en,
-                tailMs: 1800
-            )
-        )
+        let forgettable = makeEchoTracker(clock: forgetClock)
         forgettable.noteOutputText(turnId: 1, lane: .th, text: "old")
         forgettable.forget(turnId: 1)
         forgettable.noteAudioEmitted(turnId: 1, lane: .th, durationMs: 500)
@@ -3205,10 +3108,8 @@ struct PostParityLogicInvariantTests {
         let sameUidBase = params(myUid: "u1", creatorUid: "u1", partnerUid: "u1")
         #expect(
             WalkieLogic.resolveMyWalkieSlot(
-                WalkieSlotParams(
-                    myUid: "u1",
+                params(
                     myDeviceId: "d2",
-                    creatorUid: "u1",
                     partnerUid: "u1",
                     creatorDeviceId: "d1",
                     partnerDeviceId: "d2"
@@ -3217,10 +3118,7 @@ struct PostParityLogicInvariantTests {
         )
         #expect(
             WalkieLogic.resolveMyWalkieSlot(
-                WalkieSlotParams(
-                    myUid: "u1",
-                    myDeviceId: "d1",
-                    creatorUid: "u1",
+                params(
                     partnerUid: "u1",
                     creatorDeviceId: "d1",
                     partnerDeviceId: "d2"
@@ -3229,10 +3127,8 @@ struct PostParityLogicInvariantTests {
         )
         #expect(
             WalkieLogic.resolveMyWalkieSlot(
-                WalkieSlotParams(
-                    myUid: "u1",
+                params(
                     myDeviceId: "d9",
-                    creatorUid: "u1",
                     partnerUid: "u1",
                     creatorDeviceId: "d1",
                     partnerDeviceId: "d2"
@@ -3241,10 +3137,8 @@ struct PostParityLogicInvariantTests {
         )
         #expect(
             WalkieLogic.resolveMyWalkieSlot(
-                WalkieSlotParams(
-                    myUid: "u1",
+                params(
                     myDeviceId: "d9",
-                    creatorUid: "u1",
                     partnerUid: "u1",
                     creatorDeviceId: "d1",
                     partnerDeviceId: "d2",
@@ -3254,10 +3148,8 @@ struct PostParityLogicInvariantTests {
         )
         #expect(
             WalkieLogic.resolveMyWalkieSlot(
-                WalkieSlotParams(
-                    myUid: "u1",
+                params(
                     myDeviceId: "d9",
-                    creatorUid: "u1",
                     partnerUid: "u1",
                     creatorDeviceId: "",
                     partnerDeviceId: "",
@@ -3268,10 +3160,8 @@ struct PostParityLogicInvariantTests {
         #expect(WalkieLogic.resolveMyWalkieSlot(sameUidBase) == "creator")
         #expect(
             WalkieLogic.resolveMyWalkieSlot(
-                WalkieSlotParams(
-                    myUid: "u1",
+                params(
                     myDeviceId: "d9",
-                    creatorUid: "u1",
                     partnerUid: "u1",
                     savedSlotHint: "creator"
                 )
@@ -3279,10 +3169,8 @@ struct PostParityLogicInvariantTests {
         )
         #expect(
             WalkieLogic.resolveMyWalkieSlot(
-                WalkieSlotParams(
-                    myUid: "u1",
+                params(
                     myDeviceId: "d9",
-                    creatorUid: "u1",
                     partnerUid: "u1",
                     creatorDeviceId: "d1",
                     savedSlotHint: "creator"

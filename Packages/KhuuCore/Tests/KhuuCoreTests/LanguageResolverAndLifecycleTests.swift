@@ -4,14 +4,49 @@ import Testing
 
 @Suite("Language resolver and lifecycle hardening")
 struct LanguageResolverAndLifecycleTests {
+    private enum LifecycleCompleteTurn {
+        case eventTurn
+        case explicit(Int?)
+    }
+
+    private func applyLifecycleTurn(
+        _ reducer: LiveSessionLifecycleReducer,
+        start: (mode: String, partnerLang: PartnerLanguage?)? = ("auto", nil),
+        eventTurnId: Int,
+        input: String,
+        output: String,
+        completeTurn: LifecycleCompleteTurn = .eventTurn
+    ) -> LifecycleStepResult {
+        if let start {
+            _ = reducer.apply(.start(mode: start.mode, partnerLang: start.partnerLang))
+        }
+        _ = reducer.apply(.inputTranscript(turnId: eventTurnId, text: input))
+        _ = reducer.apply(.outputTranscript(turnId: eventTurnId, text: output))
+        let completeTurnId: Int?
+        switch completeTurn {
+        case .eventTurn:
+            completeTurnId = eventTurnId
+        case .explicit(let turnId):
+            completeTurnId = turnId
+        }
+        return reducer.apply(
+            .turnComplete(
+                turnId: completeTurnId,
+                sourceLang: nil,
+                targetLang: nil,
+                speaker: nil
+            )
+        )
+    }
+
     @Test("Lifecycle reducer legacy default uses English partner language")
     func lifecycleLegacyDefaultPartner() {
         let reducer = LiveSessionLifecycleReducer()
-        _ = reducer.apply(.start(mode: "auto"))
-        _ = reducer.apply(.inputTranscript(turnId: 1, text: "Hello"))
-        _ = reducer.apply(.outputTranscript(turnId: 1, text: "สวัสดี"))
-        let result = reducer.apply(
-            .turnComplete(turnId: 1, sourceLang: nil, targetLang: nil, speaker: nil)
+        let result = applyLifecycleTurn(
+            reducer,
+            eventTurnId: 1,
+            input: "Hello",
+            output: "สวัสดี"
         )
         let committed = result.snapshot.committed.last
         #expect(committed?.sourceLang == .en)
@@ -24,19 +59,21 @@ struct LanguageResolverAndLifecycleTests {
     @Test("Lifecycle reducer honors Estonian partner language for Thai and Estonian directions")
     func lifecycleEstonianPartner() {
         let reducer = LiveSessionLifecycleReducer(partnerLang: .et)
-        _ = reducer.apply(.start(mode: "auto"))
-        _ = reducer.apply(.inputTranscript(turnId: 2, text: "Tere hommikust"))
-        _ = reducer.apply(.outputTranscript(turnId: 2, text: "สวัสดีตอนเช้า"))
-        let estonian = reducer.apply(
-            .turnComplete(turnId: 2, sourceLang: nil, targetLang: nil, speaker: nil)
+        let estonian = applyLifecycleTurn(
+            reducer,
+            eventTurnId: 2,
+            input: "Tere hommikust",
+            output: "สวัสดีตอนเช้า"
         ).snapshot.committed.last
         #expect(estonian?.sourceLang == .et)
         #expect(estonian?.targetLang == .th)
 
-        _ = reducer.apply(.inputTranscript(turnId: 3, text: "สวัสดี"))
-        _ = reducer.apply(.outputTranscript(turnId: 3, text: "Tere"))
-        let thai = reducer.apply(
-            .turnComplete(turnId: 3, sourceLang: nil, targetLang: nil, speaker: nil)
+        let thai = applyLifecycleTurn(
+            reducer,
+            start: nil,
+            eventTurnId: 3,
+            input: "สวัสดี",
+            output: "Tere"
         ).snapshot.committed.last
         #expect(thai?.sourceLang == .th)
         #expect(thai?.targetLang == .et)
@@ -45,22 +82,23 @@ struct LanguageResolverAndLifecycleTests {
     @Test("Lifecycle start event can override partner language without breaking defaults")
     func lifecycleStartOverride() {
         let reducer = LiveSessionLifecycleReducer()
-        _ = reducer.apply(.start(mode: "manual", partnerLang: .et))
-        _ = reducer.apply(.inputTranscript(turnId: 5, text: "Tere"))
-        _ = reducer.apply(.outputTranscript(turnId: 5, text: "สวัสดี"))
-        let committed = reducer.apply(
-            .turnComplete(turnId: 5, sourceLang: nil, targetLang: nil, speaker: nil)
+        let committed = applyLifecycleTurn(
+            reducer,
+            start: (mode: "manual", partnerLang: .et),
+            eventTurnId: 5,
+            input: "Tere",
+            output: "สวัสดี"
         ).snapshot.committed.last
         #expect(committed?.sourceLang == .et)
         #expect(committed?.targetLang == .th)
 
         // A later start without partnerLang keeps the configured language.
         let explicit = LiveSessionLifecycleReducer(partnerLang: .et)
-        _ = explicit.apply(.start(mode: "auto"))
-        _ = explicit.apply(.inputTranscript(turnId: 6, text: "Tere"))
-        _ = explicit.apply(.outputTranscript(turnId: 6, text: "สวัสดี"))
-        let kept = explicit.apply(
-            .turnComplete(turnId: 6, sourceLang: nil, targetLang: nil, speaker: nil)
+        let kept = applyLifecycleTurn(
+            explicit,
+            eventTurnId: 6,
+            input: "Tere",
+            output: "สวัสดี"
         ).snapshot.committed.last
         #expect(kept?.sourceLang == .et)
     }
@@ -68,11 +106,13 @@ struct LanguageResolverAndLifecycleTests {
     @Test("Lifecycle drained completion uses completed turnId instead of collapsing to zero")
     func lifecycleDrainedTurnId() {
         let reducer = LiveSessionLifecycleReducer()
-        _ = reducer.apply(.start(mode: "manual"))
-        _ = reducer.apply(.inputTranscript(turnId: 7, text: "Hello"))
-        _ = reducer.apply(.outputTranscript(turnId: 7, text: "สวัสดี"))
-        let result = reducer.apply(
-            .turnComplete(turnId: nil, sourceLang: nil, targetLang: nil, speaker: nil)
+        let result = applyLifecycleTurn(
+            reducer,
+            start: (mode: "manual", partnerLang: nil),
+            eventTurnId: 7,
+            input: "Hello",
+            output: "สวัสดี",
+            completeTurn: .explicit(nil)
         )
         let committed = result.snapshot.committed.last
         #expect(committed?.turnId == 7)
@@ -227,40 +267,49 @@ struct LanguageResolverAndLifecycleTests {
 struct SpeakerMemoryCorrectionPairTests {
     @Test("extractCorrectionPair isolates the narrowest changed word or phrase")
     func correctionPairIsolation() {
-        let english = SpeakerMemoryLogic.extractCorrectionPair(
-            originalText: "Hey Laura, are you ready?",
-            correctedText: "Hey Laur, are you ready?"
-        )
-        #expect(english?.heard == "Laura")
-        #expect(english?.meant == "Laur")
+        func expectPair(original: String, corrected: String, heard: String, meant: String) {
+            let pair = SpeakerMemoryLogic.extractCorrectionPair(
+                originalText: original,
+                correctedText: corrected
+            )
+            #expect(pair?.heard == heard)
+            #expect(pair?.meant == meant)
+        }
 
-        let englishPhrase = SpeakerMemoryLogic.extractCorrectionPair(
-            originalText: "Let us eat at Tonkatsu",
-            correctedText: "Let us eat at Thonglor"
+        expectPair(
+            original: "Hey Laura, are you ready?",
+            corrected: "Hey Laur, are you ready?",
+            heard: "Laura",
+            meant: "Laur"
         )
-        #expect(englishPhrase?.heard == "Tonkatsu")
-        #expect(englishPhrase?.meant == "Thonglor")
 
-        let thai = SpeakerMemoryLogic.extractCorrectionPair(
-            originalText: "พอยหิวไหม",
-            correctedText: "พลอยหิวไหม"
+        expectPair(
+            original: "Let us eat at Tonkatsu",
+            corrected: "Let us eat at Thonglor",
+            heard: "Tonkatsu",
+            meant: "Thonglor"
         )
-        #expect(thai?.heard == "พอย")
-        #expect(thai?.meant == "พลอย")
 
-        let longThai = SpeakerMemoryLogic.extractCorrectionPair(
-            originalText: "วันนี้ตอนเย็นเราไปกินข้าวแถวทองหล่อกับพอยกันไหมเธอ",
-            correctedText: "วันนี้ตอนเย็นเราไปกินข้าวแถวทองหล่อกับพลอยกันไหมเธอ"
+        expectPair(
+            original: "พอยหิวไหม",
+            corrected: "พลอยหิวไหม",
+            heard: "พอย",
+            meant: "พลอย"
         )
-        #expect(longThai?.heard == "พอย")
-        #expect(longThai?.meant == "พลอย")
 
-        let compoundThai = SpeakerMemoryLogic.extractCorrectionPair(
-            originalText: "ไปทองรอกันไหม",
-            correctedText: "ไปทองหล่อกันไหม"
+        expectPair(
+            original: "วันนี้ตอนเย็นเราไปกินข้าวแถวทองหล่อกับพอยกันไหมเธอ",
+            corrected: "วันนี้ตอนเย็นเราไปกินข้าวแถวทองหล่อกับพลอยกันไหมเธอ",
+            heard: "พอย",
+            meant: "พลอย"
         )
-        #expect(compoundThai?.heard == "ทองรอ")
-        #expect(compoundThai?.meant == "ทองหล่อ")
+
+        expectPair(
+            original: "ไปทองรอกันไหม",
+            corrected: "ไปทองหล่อกันไหม",
+            heard: "ทองรอ",
+            meant: "ทองหล่อ"
+        )
 
         #expect(SpeakerMemoryLogic.extractCorrectionPair(originalText: "Same sentence", correctedText: "same sentence") == nil)
         #expect(SpeakerMemoryLogic.extractCorrectionPair(originalText: "...", correctedText: "?") == nil)

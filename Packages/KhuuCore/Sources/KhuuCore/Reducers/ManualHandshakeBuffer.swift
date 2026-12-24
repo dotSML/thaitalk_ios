@@ -60,16 +60,22 @@ public final class ManualHandshakeBuffer: @unchecked Sendable {
         var coalescedChunksSent: Int = 0
     }
 
+    private static let autoMaxBufferedFrames = 75
+    private static let manualMaxBufferedFrames = 250
+    private static let autoMaxBufferedBytes = 180_000
+    private static let manualMaxBufferedBytes = 640_000
+    private static let coalesceMaxBytes = 6_400
+
     private let lock = KhuuStateLock(initialState: State())
 
     public init() {}
 
     private static func maxBufferedFrames(for mode: String?) -> Int {
-        mode == "auto" ? 75 : 250
+        mode == "auto" ? autoMaxBufferedFrames : manualMaxBufferedFrames
     }
 
     private static func maxBufferedBytes(for mode: String?) -> Int {
-        mode == "auto" ? 180_000 : 640_000
+        mode == "auto" ? autoMaxBufferedBytes : manualMaxBufferedBytes
     }
 
     /// Estimates decoded PCM byte length without allocating a full Data buffer.
@@ -89,6 +95,11 @@ public final class ManualHandshakeBuffer: @unchecked Sendable {
         var trimmedBytes: Int
     }
 
+    private struct AlignedCoalesceSlices {
+        var slices: [Data]
+        var trimmedBytes: Int
+    }
+
     private enum DrainBatch {
         case base64([String])
         case raw([Data])
@@ -101,7 +112,30 @@ public final class ManualHandshakeBuffer: @unchecked Sendable {
         }
     }
 
-    private static func coalesceFrames(_ frames: [String], maxBytes: Int = 6_400) -> CoalesceResult {
+    private static func alignedCoalesceSlices(
+        _ combined: Data,
+        maxBytes: Int
+    ) -> AlignedCoalesceSlices {
+        let evenCount = combined.count - (combined.count % 2)
+        let trimmedBytes = combined.count - evenCount
+        guard evenCount > 0 else {
+            return AlignedCoalesceSlices(slices: [], trimmedBytes: combined.count)
+        }
+        let alignedMax = max(2, maxBytes - (maxBytes % 2))
+        var slices: [Data] = []
+        var offset = 0
+        while offset < evenCount {
+            let end = min(evenCount, offset + alignedMax)
+            slices.append(combined.subdata(in: offset..<end))
+            offset = end
+        }
+        return AlignedCoalesceSlices(slices: slices, trimmedBytes: trimmedBytes)
+    }
+
+    private static func coalesceFrames(
+        _ frames: [String],
+        maxBytes: Int = ManualHandshakeBuffer.coalesceMaxBytes
+    ) -> CoalesceResult {
         guard !frames.isEmpty else {
             return CoalesceResult(chunks: [], malformedFrames: 0, trimmedBytes: 0)
         }
@@ -114,31 +148,18 @@ public final class ManualHandshakeBuffer: @unchecked Sendable {
                 malformedFrames += 1
             }
         }
-        let evenCount = combined.count - (combined.count % 2)
-        let trimmedBytes = combined.count - evenCount
-        guard evenCount > 0 else {
-            return CoalesceResult(
-                chunks: [],
-                malformedFrames: malformedFrames,
-                trimmedBytes: combined.count
-            )
-        }
-        let alignedMax = max(2, maxBytes - (maxBytes % 2))
-        var output: [String] = []
-        var offset = 0
-        while offset < evenCount {
-            let end = min(evenCount, offset + alignedMax)
-            output.append(combined.subdata(in: offset..<end).base64EncodedString())
-            offset = end
-        }
+        let aligned = alignedCoalesceSlices(combined, maxBytes: maxBytes)
         return CoalesceResult(
-            chunks: output,
+            chunks: aligned.slices.map { $0.base64EncodedString() },
             malformedFrames: malformedFrames,
-            trimmedBytes: trimmedBytes
+            trimmedBytes: aligned.trimmedBytes
         )
     }
 
-    private static func coalesceRawFrames(_ frames: [Data], maxBytes: Int = 6_400) -> RawCoalesceResult {
+    private static func coalesceRawFrames(
+        _ frames: [Data],
+        maxBytes: Int = ManualHandshakeBuffer.coalesceMaxBytes
+    ) -> RawCoalesceResult {
         guard !frames.isEmpty else {
             return RawCoalesceResult(chunks: [], malformedFrames: 0, trimmedBytes: 0)
         }
@@ -151,27 +172,11 @@ public final class ManualHandshakeBuffer: @unchecked Sendable {
                 malformedFrames += 1
             }
         }
-        let evenCount = combined.count - (combined.count % 2)
-        let trimmedBytes = combined.count - evenCount
-        guard evenCount > 0 else {
-            return RawCoalesceResult(
-                chunks: [],
-                malformedFrames: malformedFrames,
-                trimmedBytes: combined.count
-            )
-        }
-        let alignedMax = max(2, maxBytes - (maxBytes % 2))
-        var output: [Data] = []
-        var offset = 0
-        while offset < evenCount {
-            let end = min(evenCount, offset + alignedMax)
-            output.append(combined.subdata(in: offset..<end))
-            offset = end
-        }
+        let aligned = alignedCoalesceSlices(combined, maxBytes: maxBytes)
         return RawCoalesceResult(
-            chunks: output,
+            chunks: aligned.slices,
             malformedFrames: malformedFrames,
-            trimmedBytes: trimmedBytes
+            trimmedBytes: aligned.trimmedBytes
         )
     }
 
@@ -211,29 +216,49 @@ public final class ManualHandshakeBuffer: @unchecked Sendable {
         }
     }
 
+    private static func acceptsPreReadyAudioMode(_ mode: String?) -> Bool {
+        mode == "manual" || mode == "auto"
+    }
+
+    private static func bufferPreReadyFrames<Element: Collection>(
+        _ frames: [Element],
+        state: inout State,
+        frameCap: Int,
+        byteCap: Int,
+        makeFrame: (Element) -> BufferedPCMFrame,
+        estimatedBytes: (Element) -> Int
+    ) {
+        for frame in frames where !frame.isEmpty {
+            let frameBytes = estimatedBytes(frame)
+            state.bufferedFrames.append(makeFrame(frame))
+            state.bufferedBytes += frameBytes
+            // Keep the newest pre-ready audio (evict oldest) so a slow ready/reconnect
+            // never clips the current utterance while replaying stale opening audio.
+            while state.bufferedFrames.count > frameCap
+                || (state.bufferedBytes > byteCap && state.bufferedFrames.count > 1) {
+                let removed = state.bufferedFrames.removeFirst()
+                let removedBytes = Self.byteCount(of: removed)
+                state.bufferedBytes = max(0, state.bufferedBytes - removedBytes)
+                state.droppedFrames += 1
+                state.droppedBytes += removedBytes
+            }
+        }
+    }
+
     /// Returns frames that should be sent immediately over WS (empty when buffered pre-ready).
     public func acceptCapturedFrames(_ frames: [String]) -> [String] {
         lock.withLock { state in
-            guard (state.mode == "manual" || state.mode == "auto"), !state.isReady else {
+            guard Self.acceptsPreReadyAudioMode(state.mode), !state.isReady else {
                 return frames
             }
-            let frameCap = Self.maxBufferedFrames(for: state.mode)
-            let byteCap = Self.maxBufferedBytes(for: state.mode)
-            for frame in frames where !frame.isEmpty {
-                let frameBytes = Self.estimatedDecodedBytes(frame)
-                state.bufferedFrames.append(.base64(frame))
-                state.bufferedBytes += frameBytes
-                // Keep the newest pre-ready audio (evict oldest) so a slow ready/reconnect
-                // never clips the current utterance while replaying stale opening audio.
-                while state.bufferedFrames.count > frameCap
-                    || (state.bufferedBytes > byteCap && state.bufferedFrames.count > 1) {
-                    let removed = state.bufferedFrames.removeFirst()
-                    let removedBytes = Self.byteCount(of: removed)
-                    state.bufferedBytes = max(0, state.bufferedBytes - removedBytes)
-                    state.droppedFrames += 1
-                    state.droppedBytes += removedBytes
-                }
-            }
+            Self.bufferPreReadyFrames(
+                frames,
+                state: &state,
+                frameCap: Self.maxBufferedFrames(for: state.mode),
+                byteCap: Self.maxBufferedBytes(for: state.mode),
+                makeFrame: { .base64($0) },
+                estimatedBytes: { Self.estimatedDecodedBytes($0) }
+            )
             return []
         }
     }
@@ -242,23 +267,17 @@ public final class ManualHandshakeBuffer: @unchecked Sendable {
     /// retains them without Base64 encode/decode churn.
     public func acceptCapturedPCM16Frames(_ frames: [Data]) -> [Data] {
         lock.withLock { state in
-            guard (state.mode == "manual" || state.mode == "auto"), !state.isReady else {
+            guard Self.acceptsPreReadyAudioMode(state.mode), !state.isReady else {
                 return frames
             }
-            let frameCap = Self.maxBufferedFrames(for: state.mode)
-            let byteCap = Self.maxBufferedBytes(for: state.mode)
-            for frame in frames where !frame.isEmpty {
-                state.bufferedFrames.append(.raw(frame))
-                state.bufferedBytes += frame.count
-                while state.bufferedFrames.count > frameCap
-                    || (state.bufferedBytes > byteCap && state.bufferedFrames.count > 1) {
-                    let removed = state.bufferedFrames.removeFirst()
-                    let removedBytes = Self.byteCount(of: removed)
-                    state.bufferedBytes = max(0, state.bufferedBytes - removedBytes)
-                    state.droppedFrames += 1
-                    state.droppedBytes += removedBytes
-                }
-            }
+            Self.bufferPreReadyFrames(
+                frames,
+                state: &state,
+                frameCap: Self.maxBufferedFrames(for: state.mode),
+                byteCap: Self.maxBufferedBytes(for: state.mode),
+                makeFrame: { .raw($0) },
+                estimatedBytes: { $0.count }
+            )
             return []
         }
     }
@@ -305,6 +324,19 @@ public final class ManualHandshakeBuffer: @unchecked Sendable {
         return batches
     }
 
+    private func dispatchDrainBatches(
+        _ batches: [DrainBatch],
+        sendBase64: ([String]) -> Void,
+        sendPCM16: ([Data]) -> Void
+    ) {
+        for batch in batches {
+            switch batch {
+            case .base64(let chunks): sendBase64(chunks)
+            case .raw(let chunks): sendPCM16(chunks)
+            }
+        }
+    }
+
     private func drainReadyPayloads(
         deliverControl: () -> Void,
         sendBase64: ([String]) -> Void,
@@ -322,12 +354,7 @@ public final class ManualHandshakeBuffer: @unchecked Sendable {
         if initialBatches.isEmpty {
             sendBase64([])
         } else {
-            for batch in initialBatches {
-                switch batch {
-                case .base64(let chunks): sendBase64(chunks)
-                case .raw(let chunks): sendPCM16(chunks)
-                }
-            }
+            dispatchDrainBatches(initialBatches, sendBase64: sendBase64, sendPCM16: sendPCM16)
         }
 
         while true {
@@ -342,12 +369,7 @@ public final class ManualHandshakeBuffer: @unchecked Sendable {
                 nextBatches = Self.takeBatchesLocked(&state)
             }
             guard let nextBatches else { break }
-            for batch in nextBatches {
-                switch batch {
-                case .base64(let chunks): sendBase64(chunks)
-                case .raw(let chunks): sendPCM16(chunks)
-                }
-            }
+            dispatchDrainBatches(nextBatches, sendBase64: sendBase64, sendPCM16: sendPCM16)
         }
     }
 
@@ -495,8 +517,9 @@ public struct OutboundBufferHealth: Sendable, Equatable {
 
 /// Strictly bounded FIFO buffer for in-flight PCM audio and manual turn boundaries while a
 /// Live WebSocket reconnects. Capacity is capped by frames, bytes, and audio duration; audio
-/// frames are evicted oldest-first (control/turn-boundary frames stay ordered and are only
-/// dropped when the total frame cap itself is exceeded).
+/// frames are evicted oldest-first, and control/turn-boundary frames stay ordered and are
+/// only evicted when the total frame cap is exceeded or byte/duration pressure persists with
+/// no audio frame left to evict.
 public struct BoundedOutboundRingBuffer: Sendable, Equatable {
     public static let defaultMaxFrames = ManualTurnResilience.reconnectAudioMaxFrames
     public static let defaultMaxBytes = ManualTurnResilience.reconnectAudioMaxBytes
@@ -610,38 +633,33 @@ public struct BoundedOutboundRingBuffer: Sendable, Equatable {
         return frame
     }
 
-    /// Drains all buffered frames in FIFO order. Cumulative drop counters are retained for
-    /// health reporting until `reset()` starts a brand-new session.
-    public mutating func drain() -> [BufferedOutboundFrame] {
-        guard head < storage.count else {
-            storage.removeAll(keepingCapacity: false)
-            head = 0
-            bufferedBytes = 0
-            bufferedDurationMs = 0
-            return []
-        }
-        let out = Array(storage[head...])
+    private mutating func clearBufferedStorage() {
         storage.removeAll(keepingCapacity: false)
         head = 0
         bufferedBytes = 0
         bufferedDurationMs = 0
+    }
+
+    /// Drains all buffered frames in FIFO order. Cumulative drop counters are retained for
+    /// health reporting until `reset()` starts a brand-new session.
+    public mutating func drain() -> [BufferedOutboundFrame] {
+        guard head < storage.count else {
+            clearBufferedStorage()
+            return []
+        }
+        let out = Array(storage[head...])
+        clearBufferedStorage()
         return out
     }
 
     /// Releases queued memory while preserving cumulative health/drop counters.
     public mutating func clearQueue() {
-        storage.removeAll(keepingCapacity: false)
-        head = 0
-        bufferedBytes = 0
-        bufferedDurationMs = 0
+        clearBufferedStorage()
     }
 
     /// Clears queued frames and cumulative counters for a new session.
     public mutating func reset() {
-        storage.removeAll(keepingCapacity: false)
-        head = 0
-        bufferedBytes = 0
-        bufferedDurationMs = 0
+        clearBufferedStorage()
         droppedFrames = 0
         droppedBytes = 0
         droppedDurationMs = 0

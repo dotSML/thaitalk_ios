@@ -1008,37 +1008,40 @@ struct CoreReducerTests {
 
     @Test("WalkieLogic store helpers sort, upsert, and resolve target language")
     func walkieMessageStoreHelpers() {
-        let newer = WalkieMessage(
+        func message(
+            id: String,
+            originalText: String,
+            translatedText: String,
+            clientCreatedAtMs: Double
+        ) -> WalkieMessage {
+            WalkieMessage(
+                id: id,
+                senderUid: "u1",
+                senderSlot: .creator,
+                senderName: "Alex",
+                sourceLang: .en,
+                targetLang: .th,
+                originalText: originalText,
+                translatedText: translatedText,
+                clientCreatedAtMs: clientCreatedAtMs
+            )
+        }
+        let newer = message(
             id: "a",
-            senderUid: "u1",
-            senderSlot: .creator,
-            senderName: "Alex",
-            sourceLang: .en,
-            targetLang: .th,
             originalText: "a",
             translatedText: "ก",
             clientCreatedAtMs: 2000
         )
-        let older = WalkieMessage(
+        let older = message(
             id: "b",
-            senderUid: "u1",
-            senderSlot: .creator,
-            senderName: "Alex",
-            sourceLang: .en,
-            targetLang: .th,
             originalText: "b",
             translatedText: "ข",
             clientCreatedAtMs: 1000
         )
         #expect(WalkieLogic.sortedMessages([newer, older]).map(\.id) == ["b", "a"])
         #expect(WalkieMessageStore.sortedMessages([newer, older]).map(\.id) == ["b", "a"])
-        let updatedMessage = WalkieMessage(
+        let updatedMessage = message(
             id: "b",
-            senderUid: "u1",
-            senderSlot: .creator,
-            senderName: "Alex",
-            sourceLang: .en,
-            targetLang: .th,
             originalText: "b",
             translatedText: "updated",
             clientCreatedAtMs: 1000

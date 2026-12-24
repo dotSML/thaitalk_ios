@@ -63,17 +63,22 @@ public struct WalkieSlotParams: Sendable, Equatable {
 public enum WalkieLogic {
     private static let roomCodeRegex = try! NSRegularExpression(pattern: "^[A-Z0-9]{6}$")
     private static let deviceIdRegex = try! NSRegularExpression(pattern: "^dev_[a-z0-9]{10}$")
+    private static let creatorSlot = "creator"
+    private static let partnerSlot = "partner"
 
     private static func matches(_ regex: NSRegularExpression, _ text: String) -> Bool {
         regex.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) != nil
     }
 
-    public static func normalizeRoomCode(_ raw: String) -> String {
+    private static func filteredRoomCode(_ raw: String) -> String {
         let upper = raw.uppercased()
-        let filtered = String(upper.unicodeScalars.filter { scalar in
+        return String(upper.unicodeScalars.filter { scalar in
             (scalar.value >= 0x41 && scalar.value <= 0x5A) || (scalar.value >= 0x30 && scalar.value <= 0x39)
         })
-        return String(filtered.prefix(6))
+    }
+
+    public static func normalizeRoomCode(_ raw: String) -> String {
+        String(filteredRoomCode(raw).prefix(6))
     }
 
     public static func isValidRoomCode(_ code: String) -> Bool {
@@ -99,10 +104,7 @@ public enum WalkieLogic {
     }
 
     private static func normalizeRoomCodeKeepingLength(_ raw: String) -> String {
-        let upper = raw.uppercased()
-        return String(upper.unicodeScalars.filter { scalar in
-            (scalar.value >= 0x41 && scalar.value <= 0x5A) || (scalar.value >= 0x30 && scalar.value <= 0x39)
-        })
+        filteredRoomCode(raw)
     }
 
     private static func decodeQueryComponent(_ raw: String) -> String {
@@ -136,13 +138,14 @@ public enum WalkieLogic {
         partnerNonThaiLang: PartnerLanguage
     ) -> (sourceLang: LanguageCode, targetLang: LanguageCode) {
         let nonThai: PartnerLanguage = partnerNonThaiLang == .et ? .et : .en
+        let nonThaiLanguageCode = LanguageCode(rawValue: nonThai.rawValue) ?? .en
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if !clean.isEmpty && LiveTurnLanguageResolver.hasLetters(clean) {
-            let detected = LiveTurnLanguageResolver.detectPrimaryLanguage(clean, partner: nonThai == .et ? .et : .en)
+            let detected = LiveTurnLanguageResolver.detectPrimaryLanguage(clean, partner: nonThaiLanguageCode)
             if detected == .th {
-                return (.th, nonThai == .et ? .et : .en)
+                return (.th, nonThaiLanguageCode)
             }
-            let source: LanguageCode = (myLang == .en || myLang == .et) ? myLang : (nonThai == .et ? .et : .en)
+            let source: LanguageCode = (myLang == .en || myLang == .et) ? myLang : nonThaiLanguageCode
             return (source, .th)
         }
         return resolveWalkieLanguages(myLang: myLang, partnerNonThaiLang: nonThai)
@@ -178,12 +181,12 @@ public enum WalkieLogic {
     }
 
     public static func buildRoomAllowedUids(creatorUid: String, partnerUid: String) -> [String] {
-        let c = creatorUid.trimmingCharacters(in: .whitespacesAndNewlines)
-        let p = partnerUid.trimmingCharacters(in: .whitespacesAndNewlines)
-        if c.isEmpty && p.isEmpty { return [] }
-        if p.isEmpty || p == c { return [c] }
-        if c.isEmpty { return [p] }
-        return [c, p]
+        let cleanCreator = creatorUid.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPartner = partnerUid.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanCreator.isEmpty && cleanPartner.isEmpty { return [] }
+        if cleanPartner.isEmpty || cleanPartner == cleanCreator { return [cleanCreator] }
+        if cleanCreator.isEmpty { return [cleanPartner] }
+        return [cleanCreator, cleanPartner]
     }
 
     public static func resolveMyWalkieSlot(_ params: WalkieSlotParams) -> String? {
@@ -197,22 +200,22 @@ public enum WalkieLogic {
 
         if myUid.isEmpty { return nil }
         if !partnerUid.isEmpty && partnerUid != creatorUid {
-            if myUid == creatorUid { return "creator" }
-            if myUid == partnerUid { return "partner" }
+            if myUid == creatorUid { return creatorSlot }
+            if myUid == partnerUid { return partnerSlot }
             return nil
         }
         if myUid != creatorUid && myUid != partnerUid { return nil }
-        if !partnerDeviceId.isEmpty && myDeviceId == partnerDeviceId { return "partner" }
-        if !creatorDeviceId.isEmpty && myDeviceId == creatorDeviceId { return "creator" }
-        if savedSlotHint == "partner" && partnerUid == myUid { return "partner" }
-        if savedSlotHint == "creator" && creatorUid == myUid && (creatorDeviceId.isEmpty || myDeviceId == creatorDeviceId) {
-            return "creator"
+        if !partnerDeviceId.isEmpty && myDeviceId == partnerDeviceId { return partnerSlot }
+        if !creatorDeviceId.isEmpty && myDeviceId == creatorDeviceId { return creatorSlot }
+        if savedSlotHint == partnerSlot && partnerUid == myUid { return partnerSlot }
+        if savedSlotHint == creatorSlot && creatorUid == myUid && (creatorDeviceId.isEmpty || myDeviceId == creatorDeviceId) {
+            return creatorSlot
         }
         if !creatorDeviceId.isEmpty && !partnerDeviceId.isEmpty &&
             myDeviceId != creatorDeviceId && myDeviceId != partnerDeviceId {
             return nil
         }
-        return myUid == creatorUid ? "creator" : "partner"
+        return myUid == creatorUid ? creatorSlot : partnerSlot
     }
 
     /// Client-generated message id matching the backend `/^[a-zA-Z0-9_-]{1,128}$/` contract,
