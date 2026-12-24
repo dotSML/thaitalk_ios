@@ -265,3 +265,241 @@ test('register audit ignores Thai particles inside quoted/reported speech', () =
   );
   assert.deepEqual(quotedSingle, []);
 });
+
+test('register audit enforces exact trivial thresholds and stable same-offset ordering', () => {
+  const sixLetters = auditThaiRegister(
+    input({
+      thaiText: 'ขอบคุณม',
+      speakerGender: 'male',
+      relationshipPreset: 'service',
+      register: 'polite',
+      politeParticle: 'khrap',
+    })
+  );
+  assert.deepEqual(sixLetters, [
+    { issue: 'missingPoliteEnding', token: 'ขอบคุณม', offset: 0 },
+  ]);
+
+  const fiveLettersOneToken = auditThaiRegister(
+    input({
+      thaiText: 'ขอบคณ',
+      speakerGender: 'male',
+      relationshipPreset: 'service',
+      register: 'polite',
+      politeParticle: 'khrap',
+    })
+  );
+  assert.deepEqual(fiveLettersOneToken, []);
+
+  const twoTokens = auditThaiRegister(
+    input({
+      thaiText: 'ขอบ ดี',
+      speakerGender: 'male',
+      relationshipPreset: 'service',
+      register: 'polite',
+      politeParticle: 'khrap',
+    })
+  );
+  assert.deepEqual(twoTokens, [
+    { issue: 'missingPoliteEnding', token: 'ดี', offset: 4 },
+  ]);
+
+  const sameOffset = auditThaiRegister(
+    input({
+      thaiText: 'กินข้าวด้วยกันอ่ะ',
+      speakerGender: 'male',
+      relationshipPreset: 'elder',
+      register: 'polite',
+      politeParticle: 'khrap',
+    })
+  );
+  assert.deepEqual(sameOffset, [
+    { issue: 'missingPoliteEnding', token: 'กินข้าวด้วยกันอ่ะ', offset: 0 },
+    { issue: 'intimateParticleInFormalPreset', token: 'กินข้าวด้วยกันอ่ะ', offset: 0 },
+  ]);
+});
+
+test('register audit handles unclosed mismatched quotes and friend/partner/neutral policy branches', () => {
+  const unclosedDouble = 'ขอบคุณค่ะ "ไม่เป็นไร';
+  const unclosedDoubleResult = auditThaiRegister(
+    input({
+      thaiText: unclosedDouble,
+      speakerGender: 'male',
+      relationshipPreset: 'service',
+      register: 'polite',
+      politeParticle: 'khrap',
+    })
+  );
+  assert.deepEqual(unclosedDoubleResult, [
+    { issue: 'maleFemaleParticle', token: 'ขอบคุณค่ะ', offset: 0 },
+    {
+      issue: 'missingPoliteEnding',
+      token: 'ไม่เป็นไร',
+      offset: unclosedDouble.indexOf('ไม่เป็นไร'),
+    },
+  ]);
+
+  const mismatched = '“ขอบคุณค่ะ" ครับ';
+  const mismatchedResult = auditThaiRegister(
+    input({
+      thaiText: mismatched,
+      speakerGender: 'male',
+      relationshipPreset: 'service',
+      register: 'polite',
+      politeParticle: 'khrap',
+    })
+  );
+  assert.deepEqual(mismatchedResult, [
+    { issue: 'maleFemaleParticle', token: 'ขอบคุณค่ะ', offset: 1 },
+    {
+      issue: 'mixedGenderParticles',
+      token: 'ครับ',
+      offset: mismatched.indexOf('ครับ'),
+    },
+  ]);
+
+  const unclosedSingle = "'ไม่เป็นไรค่ะ ครับ";
+  const unclosedSingleResult = auditThaiRegister(
+    input({
+      thaiText: unclosedSingle,
+      speakerGender: 'male',
+      relationshipPreset: 'service',
+      register: 'polite',
+      politeParticle: 'khrap',
+    })
+  );
+  assert.deepEqual(unclosedSingleResult, [
+    { issue: 'maleFemaleParticle', token: 'ไม่เป็นไรค่ะ', offset: 1 },
+    {
+      issue: 'mixedGenderParticles',
+      token: 'ครับ',
+      offset: unclosedSingle.indexOf('ครับ'),
+    },
+  ]);
+
+  const maleFriend = auditThaiRegister(
+    input({
+      thaiText: 'ขอบคุณค่ะ',
+      speakerGender: 'male',
+      relationshipPreset: 'friend',
+      register: 'casual',
+      politeParticle: 'none',
+    })
+  );
+  assert.deepEqual(maleFriend, [
+    { issue: 'maleFemaleParticle', token: 'ขอบคุณค่ะ', offset: 0 },
+  ]);
+  assert.equal(
+    isThaiRegisterClean(
+      input({
+        thaiText: 'ขอบคุณค่ะ',
+        speakerGender: 'male',
+        relationshipPreset: 'friend',
+        register: 'casual',
+        politeParticle: 'none',
+      })
+    ),
+    false
+  );
+
+  const femalePartner = auditThaiRegister(
+    input({
+      thaiText: 'ขอบคุณครับ',
+      speakerGender: 'female',
+      relationshipPreset: 'partner',
+      register: 'casual',
+      politeParticle: 'none',
+    })
+  );
+  assert.deepEqual(femalePartner, [
+    { issue: 'femaleMaleParticle', token: 'ขอบคุณครับ', offset: 0 },
+  ]);
+
+  for (const preset of ['friend', 'partner'] as const) {
+    assert.deepEqual(
+      auditThaiRegister(
+        input({
+          thaiText: 'มากินข้าวด้วยกันจ๊ะ',
+          speakerGender: 'male',
+          relationshipPreset: preset,
+          register: 'casual',
+          politeParticle: 'none',
+        })
+      ),
+      []
+    );
+  }
+
+  assert.deepEqual(
+    auditThaiRegister(
+      input({
+        thaiText: 'ขอบคุณค่ะ',
+        speakerGender: 'neutral',
+        relationshipPreset: 'friend',
+        register: 'casual',
+        politeParticle: 'khrap',
+      })
+    ),
+    [{ issue: 'politeParticleMismatch', token: 'ขอบคุณค่ะ', offset: 0 }]
+  );
+  assert.deepEqual(
+    auditThaiRegister(
+      input({
+        thaiText: 'ขอบคุณครับ',
+        speakerGender: 'neutral',
+        relationshipPreset: 'partner',
+        register: 'casual',
+        politeParticle: 'kha',
+      })
+    ),
+    [{ issue: 'politeParticleMismatch', token: 'ขอบคุณครับ', offset: 0 }]
+  );
+  assert.deepEqual(
+    auditThaiRegister(
+      input({
+        thaiText: 'ขอบคุณค่ะ',
+        speakerGender: 'neutral',
+        relationshipPreset: 'friend',
+        register: 'casual',
+        politeParticle: 'none',
+      })
+    ),
+    []
+  );
+  assert.deepEqual(
+    auditThaiRegister(
+      input({
+        thaiText: 'ขอบคุณครับ',
+        speakerGender: 'neutral',
+        relationshipPreset: 'friend',
+        register: 'casual',
+        politeParticle: 'khrap',
+      })
+    ),
+    []
+  );
+  assert.deepEqual(
+    auditThaiRegister(
+      input({
+        thaiText: '   ',
+        speakerGender: 'male',
+        relationshipPreset: 'service',
+        register: 'polite',
+        politeParticle: 'khrap',
+      })
+    ),
+    []
+  );
+  assert.equal(
+    isThaiRegisterClean(
+      input({
+        thaiText: '   ',
+        speakerGender: 'male',
+        relationshipPreset: 'service',
+        register: 'polite',
+        politeParticle: 'khrap',
+      })
+    ),
+    true
+  );
+});

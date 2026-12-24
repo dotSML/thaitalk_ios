@@ -7,8 +7,10 @@ import {
   detectPrimaryLanguage,
   isConfidenceGatedPhantom,
   isForeignOrNoiseHallucination,
+  isLikelyPlaybackEcho,
   isRepeatedTokenHallucinationLoop,
   isShortTurnRatePhantom,
+  prepareLiveTurnCommit,
 } from './liveTranscriptLogic.ts';
 
 test('deloopTranscript handles unspaced Thai loops, 1-4 word n-gram repeats, trailing loops, and preserves valid speech', () => {
@@ -275,5 +277,272 @@ test('detectPrimaryLanguage treats Thai-matrix speech with English loanwords as 
   assert.equal(
     detectPrimaryLanguage('ร้าน Starbucks Central World เปิดกี่โมง', 'en'),
     'th'
+  );
+});
+
+test('deloopTranscript enforces n-gram span boundaries, punctuation normalization, and unspaced loops', () => {
+  assert.deepEqual(
+    deloopTranscript(
+      'alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta'
+    ),
+    { text: '', hadLoop: true, droppedEntirely: true }
+  );
+  assert.deepEqual(deloopTranscript('a b c a b c'), {
+    text: 'a b c a b c',
+    hadLoop: false,
+    droppedEntirely: false,
+  });
+  assert.deepEqual(
+    deloopTranscript('a b c d e a b c d e a b c d e'),
+    {
+      text: 'a b c d e a b c d e a b c d e',
+      hadLoop: false,
+      droppedEntirely: false,
+    }
+  );
+  assert.deepEqual(deloopTranscript('Thank you! thank YOU, thank you?'), {
+    text: '',
+    hadLoop: true,
+    droppedEntirely: true,
+  });
+  assert.deepEqual(
+    deloopTranscript(
+      'ok go now x one two three four one two three four one two three four'
+    ),
+    { text: 'ok go now x', hadLoop: true, droppedEntirely: false }
+  );
+  assert.deepEqual(
+    deloopTranscript('one two three four one two three four'),
+    {
+      text: 'one two three four one two three four',
+      hadLoop: false,
+      droppedEntirely: false,
+    }
+  );
+  assert.deepEqual(deloopTranscript('hellohellohello'), {
+    text: '',
+    hadLoop: true,
+    droppedEntirely: true,
+  });
+  assert.deepEqual(deloopTranscript('hellohello'), {
+    text: 'hellohello',
+    hadLoop: false,
+    droppedEntirely: false,
+  });
+  assert.deepEqual(deloopTranscript('go hellohellohello now'), {
+    text: 'go hello now',
+    hadLoop: true,
+    droppedEntirely: false,
+  });
+  assert.deepEqual(deloopTranscript('ไป ขอบคุณขอบคุณขอบคุณ นะ'), {
+    text: 'ไป ขอบคุณ นะ',
+    hadLoop: true,
+    droppedEntirely: false,
+  });
+  assert.deepEqual(deloopTranscript('   '), {
+    text: '',
+    hadLoop: false,
+    droppedEntirely: false,
+  });
+});
+
+test('isConfidenceGatedPhantom enforces threshold, custom cutoff, and short-auto boundaries', () => {
+  assert.equal(isConfidenceGatedPhantom('Gracias', { calibratedConfidence: 0.72 }), false);
+  assert.equal(isConfidenceGatedPhantom('Gracias', { calibratedConfidence: 0.719 }), true);
+  assert.equal(
+    isConfidenceGatedPhantom('Gracias', {
+      calibratedConfidence: 0.85,
+      durationMs: 1999,
+      isAuto: true,
+    }),
+    false
+  );
+  assert.equal(
+    isConfidenceGatedPhantom('Gracias', {
+      calibratedConfidence: 0.849,
+      durationMs: 1999,
+      isAuto: true,
+    }),
+    true
+  );
+  assert.equal(
+    isConfidenceGatedPhantom('Gracias', {
+      calibratedConfidence: 0.8,
+      durationMs: 2000,
+      isAuto: true,
+    }),
+    false
+  );
+  assert.equal(
+    isConfidenceGatedPhantom('Gracias', {
+      calibratedConfidence: 0.8,
+      durationMs: 1999,
+    }),
+    false
+  );
+  assert.equal(isConfidenceGatedPhantom('Gracias', { durationMs: 1500, isAuto: true }), true);
+  assert.equal(isConfidenceGatedPhantom('Gracias', {}), true);
+  assert.equal(isConfidenceGatedPhantom('Gracias', { durationMs: 1500 }), true);
+  assert.equal(
+    isConfidenceGatedPhantom('Gracias', {
+      calibratedConfidence: 0.5,
+      phantomFilterConfidence: 0,
+    }),
+    false
+  );
+  assert.equal(
+    isConfidenceGatedPhantom('Gracias', {
+      calibratedConfidence: 0.5,
+      phantomFilterConfidence: Number.NaN,
+    }),
+    true
+  );
+  assert.equal(
+    isConfidenceGatedPhantom('Thank you', { calibratedConfidence: 0.42 }),
+    false
+  );
+  assert.equal(
+    isConfidenceGatedPhantom('Thank you', { calibratedConfidence: 0.419 }),
+    true
+  );
+  assert.equal(
+    isConfidenceGatedPhantom('Thank you', {
+      calibratedConfidence: 0.3,
+      phantomFilterConfidence: 0.3,
+    }),
+    false
+  );
+  assert.equal(
+    isConfidenceGatedPhantom('Thank you', {
+      calibratedConfidence: 0.299,
+      phantomFilterConfidence: 0.3,
+    }),
+    true
+  );
+  assert.equal(
+    isConfidenceGatedPhantom('Thank you', { durationMs: 100, isAuto: true }),
+    false
+  );
+  assert.equal(
+    isConfidenceGatedPhantom('Gracias', {
+      calibratedConfidence: 0.8,
+      durationMs: Number.NaN,
+      isAuto: true,
+    }),
+    false
+  );
+  assert.equal(isConfidenceGatedPhantom('hello', { calibratedConfidence: 0.1 }), false);
+});
+
+test('isLikelyPlaybackEcho applies timing, compact containment, and word-overlap boundaries', () => {
+  assert.equal(isLikelyPlaybackEcho('Hello', 'Hello', -1), false);
+  assert.equal(isLikelyPlaybackEcho('Hello', 'Hello', 5001), false);
+  assert.equal(isLikelyPlaybackEcho('Hello', 'Hello', 0), true);
+  assert.equal(isLikelyPlaybackEcho('Yes', 'Oh yes', 900), true);
+  assert.equal(isLikelyPlaybackEcho('Yes', 'Oh yes', 901), false);
+  assert.equal(isLikelyPlaybackEcho('นะ', 'สวัสดีนะ', 2500), true);
+  assert.equal(isLikelyPlaybackEcho('นะ', 'สวัสดีนะ', 2501), false);
+  assert.equal(isLikelyPlaybackEcho('Coffee', 'I want coffee', 2200), true);
+  assert.equal(isLikelyPlaybackEcho('Coffee', 'I want coffee', 2201), false);
+  assert.equal(
+    isLikelyPlaybackEcho('want coffee', 'i want coffee now', 4000),
+    true
+  );
+  assert.equal(
+    isLikelyPlaybackEcho('want coffee', 'i want coffee now', 5001),
+    false
+  );
+  assert.equal(isLikelyPlaybackEcho('big dog bird fish', 'big dog cat', 1000), false);
+  assert.equal(isLikelyPlaybackEcho('big dog bird', 'big dog cat', 1000), true);
+  assert.equal(isLikelyPlaybackEcho('ไปหาเค้า', 'ไปหาเขา', 1000), true);
+  assert.equal(isLikelyPlaybackEcho('ขอบคุณคับ', 'ขอบคุณครับ', 1000), true);
+  assert.equal(isLikelyPlaybackEcho('ไปมั้ย', 'ไปไหม', 1000), true);
+  assert.equal(isLikelyPlaybackEcho('a', 'a', 0), false);
+  assert.equal(isLikelyPlaybackEcho('abc', 'ab', 0), false);
+  assert.equal(isLikelyPlaybackEcho('', 'something', 0), false);
+  assert.equal(isLikelyPlaybackEcho('Hello', '', 0), false);
+});
+
+test('prepareLiveTurnCommit recovers Thai prefixes, trusts authoritative codes, and rejects bad targets', () => {
+  assert.deepEqual(
+    prepareLiveTurnCommit({
+      speaker: 'en',
+      rawIn: 'Hello',
+      rawOut: 'البحث عن: สวัสดีครับ',
+      partnerLang: 'en',
+    }),
+    {
+      sourceLang: 'en',
+      targetLang: 'th',
+      originalText: 'Hello',
+      translatedText: 'สวัสดีครับ',
+    }
+  );
+  assert.equal(
+    prepareLiveTurnCommit({
+      speaker: 'en',
+      rawIn: 'Hello',
+      rawOut: 'البحث عن: Hello',
+      partnerLang: 'en',
+    }),
+    null
+  );
+  assert.equal(
+    prepareLiveTurnCommit({
+      speaker: 'auto',
+      rawIn: 'Hello',
+      rawOut: '',
+      partnerLang: 'en',
+    }),
+    null
+  );
+  assert.deepEqual(
+    prepareLiveTurnCommit({
+      speaker: 'th',
+      rawIn: 'ซื้อ iPhone',
+      rawOut: 'Buy iPhone',
+      partnerLang: 'en',
+      sourceLang: 'th',
+      targetLang: 'en',
+    }),
+    {
+      sourceLang: 'th',
+      targetLang: 'en',
+      originalText: 'ซื้อ iPhone',
+      translatedText: 'Buy iPhone',
+    }
+  );
+  assert.equal(
+    prepareLiveTurnCommit({
+      speaker: 'en',
+      rawIn: 'Hello',
+      rawOut: 'Hello',
+      partnerLang: 'en',
+      sourceLang: 'en',
+      targetLang: 'th',
+    }),
+    null
+  );
+  assert.equal(
+    prepareLiveTurnCommit({
+      speaker: 'auto',
+      rawIn: 'Hi',
+      rawOut: 'Hello',
+      partnerLang: 'en',
+      sourceLang: 'en',
+      targetLang: 'th',
+    }),
+    null
+  );
+  assert.equal(
+    prepareLiveTurnCommit({
+      speaker: 'th',
+      rawIn: 'สวัสดี',
+      rawOut: 'สวัสดีครับ',
+      partnerLang: 'en',
+      sourceLang: 'th',
+      targetLang: 'en',
+    }),
+    null
   );
 });

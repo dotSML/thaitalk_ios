@@ -6,7 +6,21 @@ import {
   judgeTranslation,
   parseJudgeResponse,
 } from './judge.ts';
+import { RequestTimeoutError } from '../../server/shared/utils/requestResilience.ts';
 import { makeResolvedCase } from './testSupport.ts';
+
+function validJudgePayload(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    accuracy: 5,
+    naturalness: 4,
+    toneFit: 5,
+    meaningPreserved: true,
+    criticalError: false,
+    issues: [],
+    rationale: 'Faithful and natural.',
+    ...overrides,
+  };
+}
 
 const VALID_JUDGE_JSON = JSON.stringify({
   accuracy: 5,
@@ -170,4 +184,244 @@ test('judgeTranslation supports Anthropic stream opener injection', async () => 
   assert.ok(capturedParams);
   assert.equal((capturedParams as Record<string, unknown>).model, 'claude-haiku-5-5');
   assert.equal((capturedParams as Record<string, unknown>).maxTokens, 1024);
+});
+
+test('parseJudgeResponse trims and slices issues and rejects non-string/non-finite fields', () => {
+  const manyIssues = [
+    '  one  ',
+    '',
+    '   ',
+    ...Array.from({ length: 14 }, (_, i) => `  issue ${i}  `),
+  ];
+  const parsed = parseJudgeResponse(
+    JSON.stringify(validJudgePayload({ issues: manyIssues }))
+  );
+  assert.equal(parsed.issues.length, 12);
+  assert.deepEqual(parsed.issues.slice(0, 3), ['one', 'issue 0', 'issue 1']);
+  assert.ok(parsed.issues.every((issue) => issue === issue.trim() && issue.length > 0));
+
+  for (const [needle, payload] of [
+    ['"issues" must be an array of strings', validJudgePayload({ issues: [1] })],
+    ['"issues" must be an array of strings', validJudgePayload({ issues: ['ok', null] })],
+    ['"accuracy" must be a number', validJudgePayload({ accuracy: Number.NaN })],
+    ['"accuracy" must be a number', validJudgePayload({ accuracy: '5' })],
+    ['"accuracy" must be a number', validJudgePayload({ accuracy: undefined })],
+    ['"naturalness" must be between 1 and 5', validJudgePayload({ naturalness: 0.99 })],
+    ['"toneFit" must be between 1 and 5', validJudgePayload({ toneFit: 5.01 })],
+    ['"meaningPreserved" must be a boolean', validJudgePayload({ meaningPreserved: 'true' })],
+    ['"criticalError" must be a boolean', validJudgePayload({ criticalError: 1 })],
+    ['"rationale" must be a string', validJudgePayload({ rationale: null })],
+  ] as const) {
+    assert.throws(() => parseJudgeResponse(JSON.stringify(payload)), (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.ok(err.message.includes(needle), `${err.message} should include ${needle}`);
+      return true;
+    });
+  }
+});
+
+test('judgeTranslation rejects Anthropic streams over 32k chars and enforces pass threshold', async () => {
+  await assert.rejects(
+    () =>
+      judgeTranslation({
+        evalCase: makeResolvedCase(),
+        candidateText: 'สวัสดี',
+        provider: 'anthropic',
+        model: 'claude-haiku-5-5',
+        deps: {
+          anthropicStreamOpener: async () =>
+            (async function* () {
+              yield 'a'.repeat(32_001);
+            })(),
+        },
+      }),
+    /Judge response exceeded maximum length/
+  );
+
+  const evalCase = makeResolvedCase();
+  let payload = validJudgePayload({ accuracy: 3, criticalError: false });
+  const pass = await judgeTranslation({
+    evalCase,
+    candidateText: 'สวัสดี',
+    provider: 'gemini',
+    model: 'gemini-4-helium',
+    deps: {
+      aiClient: {
+        models: {
+          generateContent: async () => ({ text: JSON.stringify(payload) }),
+        },
+      },
+    },
+  });
+  assert.equal(pass.passed, false);
+  assert.equal(pass.accuracy, 3);
+
+  payload = validJudgePayload({ accuracy: 4, criticalError: false });
+  const threshold = await judgeTranslation({
+    evalCase,
+    candidateText: 'สวัสดี',
+    provider: 'gemini',
+    model: 'gemini-4-helium',
+    deps: {
+      aiClient: {
+        models: {
+          generateContent: async () => ({ text: JSON.stringify(payload) }),
+        },
+      },
+    },
+  });
+  assert.equal(threshold.passed, true);
+
+  payload = validJudgePayload({ accuracy: 5, criticalError: true });
+  const critical = await judgeTranslation({
+    evalCase,
+    candidateText: 'สวัสดี',
+    provider: 'gemini',
+    model: 'gemini-4-helium',
+    deps: {
+      aiClient: {
+        models: {
+          generateContent: async () => ({ text: JSON.stringify(payload) }),
+        },
+      },
+    },
+  });
+  assert.equal(critical.passed, false);
+});
+
+test('judgeTranslation propagates timeout for both providers and external abort signals', async () => {
+  let anthropicSignal: AbortSignal | undefined;
+  await assert.rejects(
+    () =>
+      judgeTranslation({
+        evalCase: makeResolvedCase(),
+        candidateText: 'สวัสดี',
+        provider: 'anthropic',
+        model: 'claude-timeout',
+        timeoutMs: 25,
+        deps: {
+          anthropicStreamOpener: async (params) => {
+            anthropicSignal = params.signal;
+            const fallback = params.signal;
+            return {
+              [Symbol.asyncIterator]() {
+                return {
+                  next: () =>
+                    new Promise<IteratorResult<string>>((_resolve, reject) => {
+                      fallback?.addEventListener(
+                        'abort',
+                        () => reject(fallback.reason ?? new Error('aborted')),
+                        { once: true }
+                      );
+                    }),
+                };
+              },
+            } as AsyncIterable<string>;
+          },
+        },
+      }),
+    (err: unknown) =>
+      err instanceof RequestTimeoutError &&
+      err.timeoutMs === 25 &&
+      /Judge request \(claude-timeout\) timed out\./.test(err.message)
+  );
+  assert.equal(anthropicSignal?.aborted, true);
+
+  let geminiSignal: AbortSignal | undefined;
+  await assert.rejects(
+    () =>
+      judgeTranslation({
+        evalCase: makeResolvedCase(),
+        candidateText: 'สวัสดี',
+        provider: 'gemini',
+        model: 'gemini-timeout',
+        timeoutMs: 25,
+        deps: {
+          aiClient: {
+            models: {
+              generateContent: (req: unknown) => {
+                const config = (req as { config?: { abortSignal?: AbortSignal } }).config;
+                geminiSignal = config?.abortSignal;
+                return new Promise<{ text?: string }>((_resolve, reject) => {
+                  config?.abortSignal?.addEventListener(
+                    'abort',
+                    () => reject(config.abortSignal?.reason ?? new Error('aborted')),
+                    { once: true }
+                  );
+                });
+              },
+            },
+          },
+        },
+      }),
+    (err: unknown) =>
+      err instanceof RequestTimeoutError &&
+      /Judge request \(gemini-timeout\) timed out\./.test(err.message)
+  );
+  assert.equal(geminiSignal?.aborted, true);
+
+  const controller = new AbortController();
+  const reason = new Error('judge cancelled');
+  let externalSignal: AbortSignal | undefined;
+  await assert.rejects(
+    () =>
+      judgeTranslation({
+        evalCase: makeResolvedCase(),
+        candidateText: 'สวัสดี',
+        provider: 'anthropic',
+        model: 'claude-abort',
+        timeoutMs: 1000,
+        signal: controller.signal,
+        deps: {
+          anthropicStreamOpener: async (params) => {
+            externalSignal = params.signal;
+            const streamSignal = params.signal;
+            setTimeout(() => controller.abort(reason), 10);
+            return {
+              [Symbol.asyncIterator]() {
+                return {
+                  next: () =>
+                    new Promise<IteratorResult<string>>((_resolve, reject) => {
+                      streamSignal?.addEventListener(
+                        'abort',
+                        () => reject(streamSignal.reason ?? new Error('aborted')),
+                        { once: true }
+                      );
+                    }),
+                };
+              },
+            } as AsyncIterable<string>;
+          },
+        },
+      }),
+    (err: unknown) => err === reason
+  );
+  assert.equal(externalSignal?.aborted, true);
+
+  const preAborted = new AbortController();
+  preAborted.abort('already stopped');
+  await assert.rejects(
+    () =>
+      judgeTranslation({
+        evalCase: makeResolvedCase(),
+        candidateText: 'สวัสดี',
+        provider: 'anthropic',
+        model: 'claude-pre-abort',
+        timeoutMs: 1000,
+        signal: preAborted.signal,
+        deps: {
+          anthropicStreamOpener: async () => ({
+            [Symbol.asyncIterator]() {
+              return {
+                next: () => new Promise<IteratorResult<string>>(() => {}),
+              };
+            },
+          }) as AsyncIterable<string>,
+        },
+      }),
+    (err: unknown) =>
+      err instanceof Error &&
+      err.name === 'AbortError' &&
+      err.message === 'already stopped'
+  );
 });

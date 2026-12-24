@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import type { ContextMessage } from '../types/translator.ts';
 import {
   DEV_CONFIG_UPDATE_MAX_PER_WINDOW,
   DEV_CONFIG_UPDATE_WINDOW_MS,
@@ -18,6 +19,7 @@ import {
   sanitizeMemoryUpdateFrame,
   sanitizePartnerProfile,
   sanitizeSessionInitFrame,
+  type ClientLiveFrame,
 } from './liveProtocolLogic.ts';
 
 test('manual mode blocks 0-byte activityEnd and emits clean empty turnComplete without crashing gemini-4-live', () => {
@@ -1055,4 +1057,266 @@ test('recordBinaryAudioBytes rejects frames before setupComplete and invalid siz
 
   assert.equal(guard.recordBinaryAudioBytes(262_144), true);
   assert.equal(guard.getAudioBytesInTurn(), 262_144);
+});
+
+test('sanitizeContextSeedTurns scans only last 50 entries, sanitizes labels, and caps text/turns', () => {
+  const raw: ContextMessage[] = [
+    { speaker: 'en', originalText: 'too old', translatedText: 'เก่า' },
+  ];
+  for (let i = 0; i < 58; i++) {
+    raw.push({
+      speaker: 'en',
+      originalText: '(Spoken turn)',
+      translatedText: 'skip',
+    });
+  }
+  raw.push({
+    speaker: 'th',
+    originalText: `  บรรทัดหนึ่ง\nบรรทัดสอง\t${'ก'.repeat(220)}`,
+    translatedText: '  Line one  ',
+    speakerLabel: `  Label\nwith\tcontrol\u0007  ${'x'.repeat(40)}`,
+  });
+  raw.push({
+    speaker: 'en',
+    originalText: 'Hi',
+    translatedText: 'สวัสดี',
+    speakerLabel: '   ',
+  });
+  raw.push({ speaker: 'et', originalText: 'Tere', translatedText: 'สวัสดี' });
+
+  const result = sanitizeContextSeedTurns(raw);
+  assert.equal(result.length, 3);
+  assert.equal(result[0]?.speaker, 'th');
+  const expectedPrefix = 'บรรทัดหนึ่ง บรรทัดสอง ';
+  assert.equal(
+    result[0]?.originalText,
+    expectedPrefix + 'ก'.repeat(200 - expectedPrefix.length)
+  );
+  assert.equal(result[0]?.originalText.length, 200);
+  assert.equal(result[0]?.translatedText, 'Line one');
+  assert.equal(result[0]?.speakerLabel, `Label with control ${'x'.repeat(13)}`);
+  assert.equal(result[0]?.speakerLabel?.length, 32);
+  assert.deepEqual(result[1], {
+    speaker: 'en',
+    originalText: 'Hi',
+    translatedText: 'สวัสดี',
+  });
+  assert.deepEqual(result[2], {
+    speaker: 'et',
+    originalText: 'Tere',
+    translatedText: 'สวัสดี',
+  });
+
+  const many: ContextMessage[] = Array.from({ length: 6 }, (_, i) => ({
+    speaker: 'en',
+    originalText: `Turn ${i}`,
+    translatedText: `เลี้ยว ${i}`,
+  }));
+  assert.deepEqual(
+    sanitizeContextSeedTurns(many).map((turn) => turn.originalText),
+    ['Turn 2', 'Turn 3', 'Turn 4', 'Turn 5']
+  );
+  assert.deepEqual(sanitizeContextSeedTurns('nope'), []);
+  assert.deepEqual(sanitizeContextSeedTurns(null), []);
+});
+
+test('session glossary/partnerProfile caps, top-level fallback, protos, and devConfig budget lock behavior', () => {
+  const customGlossary: Record<string, string> = {
+    badNumber: 7 as unknown as string,
+    '   ': 'empty-key',
+    ok: '  fine  ',
+  };
+  for (let i = 0; i < 30; i++) {
+    customGlossary[`Key_${i}_${'k'.repeat(60)}`] = `Val_${i}_${'z'.repeat(100)}`;
+  }
+  const init = sanitizeSessionInitFrame({
+    sessionGlossary: 'g'.repeat(450),
+    partnerProfile: {
+      politeParticle: 'khrap',
+      register: 'polite',
+      customGlossary,
+    },
+  });
+  assert.equal(init.sessionGlossary?.length, 400);
+  const profile = init.partnerProfile!;
+  assert.equal(Object.keys(profile.customGlossary).length, 24);
+  assert.equal(profile.customGlossary.ok, 'fine');
+  assert.equal('badNumber' in profile.customGlossary, false);
+  assert.equal('   ' in profile.customGlossary, false);
+  const keys = Object.keys(profile.customGlossary);
+  const secondKey = keys[1];
+  assert.ok(secondKey);
+  assert.equal(secondKey.length, 48);
+  assert.equal(profile.customGlossary[secondKey]?.length, 80);
+  assert.equal(keys.some((key) => key.startsWith('Key_23_') && key.length > 48), false);
+  assert.equal(keys.some((key) => key.startsWith('Key_24_')), false);
+
+  const guard = new LiveSessionProtocolGuard('auto');
+  guard.markSetupComplete();
+  const topLevel = guard.handleClientFrame({
+    type: 'partner_profile',
+    politeParticle: 'kha',
+    register: 'formal',
+    customGlossary: { A: 'B' },
+    relationshipPreset: 'elder',
+  });
+  assert.deepEqual(topLevel.partnerProfileUpdate, {
+    politeParticle: 'kha',
+    register: 'formal',
+    customGlossary: { A: 'B' },
+    relationshipPreset: 'elder',
+  });
+  assert.deepEqual(
+    guard.handleClientFrame({ type: 'partner_profile' }).partnerProfileUpdate,
+    { politeParticle: 'none', register: 'casual', customGlossary: {} }
+  );
+  const invalidProfile = guard.handleClientFrame({
+    type: 'partner_profile',
+    partnerProfile: 'nope' as unknown as undefined,
+  });
+  assert.deepEqual(invalidProfile.inputs, []);
+  assert.equal(invalidProfile.partnerProfileUpdate, undefined);
+
+  const created = Object.create({ maxEndpointDelayMs: 1200 }) as Record<
+    string,
+    unknown
+  >;
+  assert.equal(
+    sanitizeDevConfigUpdateFrame({ type: 'devConfigUpdate', devConfig: created }),
+    undefined
+  );
+  class DevBox {
+    maxEndpointDelayMs = 1200;
+  }
+  assert.equal(
+    sanitizeDevConfigUpdateFrame({
+      type: 'devConfigUpdate',
+      devConfig: new DevBox() as unknown as Record<string, unknown>,
+    }),
+    undefined
+  );
+  const nullProto = Object.create(null) as Record<string, unknown>;
+  nullProto.maxEndpointDelayMs = 1200;
+  assert.deepEqual(
+    sanitizeDevConfigUpdateFrame({ type: 'devConfigUpdate', devConfig: nullProto }),
+    { maxEndpointDelayMs: 1200 }
+  );
+
+  let now = 1000;
+  const budgetGuard = new LiveSessionProtocolGuard('auto', { now: () => now });
+  budgetGuard.markSetupComplete();
+  for (let i = 0; i < 29; i++) {
+    now += 10;
+    const res = budgetGuard.handleClientFrame({
+      type: 'devConfigUpdate',
+      devConfig: { maxEndpointDelayMs: 500 + i },
+    });
+    assert.deepEqual(res.devConfigUpdate, { maxEndpointDelayMs: 500 + i });
+  }
+  const invalidFrames = [
+    { type: 'devConfigUpdate' as const },
+    { type: 'devConfigUpdate' as const, devConfig: 'bad' as unknown as Record<string, unknown> },
+    { type: 'devConfigUpdate' as const, devConfig: [] as unknown as Record<string, unknown> },
+    { type: 'devConfigUpdate' as const, devConfig: created },
+    { type: 'devConfigUpdate' as const, devConfig: new DevBox() as unknown as Record<string, unknown> },
+  ] as unknown as ClientLiveFrame[];
+  for (const invalid of invalidFrames) {
+    assert.equal(
+      budgetGuard.handleClientFrame(invalid).devConfigUpdate,
+      undefined
+    );
+  }
+  const thirtieth = budgetGuard.handleClientFrame({
+    type: 'devConfigUpdate',
+    devConfig: { emitTurnTelemetry: true },
+  });
+  assert.deepEqual(thirtieth.devConfigUpdate, { emitTurnTelemetry: true });
+  const overBudget = budgetGuard.handleClientFrame({
+    type: 'devConfigUpdate',
+    devConfig: { emitTurnTelemetry: false },
+  });
+  assert.equal(overBudget.devConfigUpdate, undefined);
+});
+
+test('playbackState startsInMs and playback_progress text sanitization clamp exactly', () => {
+  const guard = new LiveSessionProtocolGuard('auto');
+  guard.markSetupComplete();
+
+  assert.deepEqual(
+    guard.handleClientFrame({
+      type: 'playbackState',
+      state: 'started',
+      turnId: 1,
+      remainingMs: -5,
+      hardwareTailMs: -3,
+      startsInMs: -10,
+    }).playbackState,
+    {
+      state: 'started',
+      turnId: 1,
+      remainingMs: 0,
+      hardwareTailMs: 0,
+      startsInMs: 0,
+    }
+  );
+  assert.deepEqual(
+    guard.handleClientFrame({
+      type: 'playbackState',
+      state: 'ended',
+      turnId: 2,
+      remainingMs: 999_999,
+      hardwareTailMs: 9999,
+      startsInMs: 999_999,
+    }).playbackState,
+    {
+      state: 'ended',
+      turnId: 2,
+      remainingMs: 60_000,
+      hardwareTailMs: 1200,
+      startsInMs: 30_000,
+    }
+  );
+  assert.deepEqual(
+    guard.handleClientFrame({
+      type: 'playbackState',
+      state: 'started',
+      turnId: 1.5,
+      remainingMs: Number.NaN,
+      hardwareTailMs: Number.POSITIVE_INFINITY,
+      startsInMs: Number.NaN,
+    }).playbackState,
+    {
+      state: 'started',
+      turnId: undefined,
+      remainingMs: undefined,
+      hardwareTailMs: undefined,
+    }
+  );
+
+  const longText = guard.handleClientFrame({
+    type: 'playback_progress',
+    turnId: 1,
+    text: 'a'.repeat(2500),
+  });
+  assert.equal(longText.playbackProgress?.text?.length, 2000);
+  assert.equal(longText.playbackProgress?.text, 'a'.repeat(2000));
+
+  const controlled = guard.handleClientFrame({
+    type: 'playback_progress',
+    text: 'a\u0001\u0002b\n\tc',
+    audioEnded: true,
+  });
+  assert.deepEqual(controlled.playbackProgress, {
+    text: 'a b c',
+    audioEnded: true,
+  });
+  assert.equal(
+    guard.handleClientFrame({ type: 'playback_progress' }).playbackProgress,
+    undefined
+  );
+  assert.deepEqual(
+    guard.handleClientFrame({ type: 'playback_progress', audioEnded: true })
+      .playbackProgress,
+    { audioEnded: true }
+  );
 });

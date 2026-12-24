@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { ThinkingLevel } from '@google/genai';
 import {
   parseTextVariant,
   runTextVariant,
   type TextAdapterDeps,
+  type TextVariantSpec,
 } from './textAdapters.ts';
 import { resolveVariantSelection } from './index.ts';
 import { makeResolvedCase } from '../testSupport.ts';
@@ -342,4 +344,245 @@ test('buildLiveLlmTurnPrompts includes memory/glossary/context and respects dire
   assert.match(prompts.systemInstruction, /ตังค์/);
   assert.match(prompts.turnPrompt, /Translate English -> Thai/);
   assert.match(prompts.turnPrompt, /Are you hungry\?/);
+});
+
+test('runTextVariant classifies config, timeout, and provider errors including non-Error strings', async () => {
+  const variant = parseTextVariant('native:custom-model').variant!;
+  const cases: Array<[unknown, string]> = [
+    [new Error('authentication_error: invalid bearer'), 'config'],
+    [new Error('permission_error: workspace denied'), 'config'],
+    [new Error('API_KEY_INVALID'), 'config'],
+    [new Error('provider is not configured'), 'config'],
+    ['401 Unauthorized', 'config'],
+    [new Error('timed out waiting for model'), 'timeout'],
+    [new Error('upstream stalled'), 'timeout'],
+    [new Error('random upstream explosion'), 'provider_error'],
+    ['plain string failure', 'provider_error'],
+  ];
+  for (const [thrown, category] of cases) {
+    const attempt = await runTextVariant({
+      variant,
+      evalCase: makeResolvedCase(),
+      deps: {
+        aiClient: {
+          models: {
+            generateContent: async () => {
+              throw thrown;
+            },
+            generateContentStream: async () => {
+              throw new Error('unused');
+            },
+          },
+        },
+      },
+    });
+    assert.equal(attempt.outputText, '');
+    assert.equal(attempt.modelUsed, 'custom-model');
+    assert.equal(attempt.error?.category, category, String(thrown));
+    const expectedText = thrown instanceof Error ? thrown.message : String(thrown);
+    assert.equal(attempt.error?.message, expectedText);
+  }
+});
+
+test('runTextVariant llm-tts rejects a manually built variant missing liveModelId', async () => {
+  const parsed = parseTextVariant('llm-tts:gemini-4-helium').variant!;
+  const missing: TextVariantSpec = {
+    id: 'llm-tts:missing',
+    kind: 'llm-tts',
+    apiModelId: 'gemini-4-helium',
+    info: { ...parsed.info, id: 'llm-tts:missing' },
+  };
+  const attempt = await runTextVariant({
+    variant: missing,
+    evalCase: makeResolvedCase(),
+  });
+  assert.equal(attempt.outputText, '');
+  assert.equal(attempt.error?.category, 'config');
+  assert.equal(attempt.error?.message, 'llm-tts variant is missing a liveModelId.');
+});
+
+test('runTextVariant merges session glossary with speaker memory and partner profile without duplicates', async () => {
+  const nativeMock = makeMockClient({ translation: 'สวัสดี' });
+  const nativeProfile = {
+    politeParticle: 'none' as const,
+    register: 'casual' as const,
+    customGlossary: { Mom: 'แม่' },
+  };
+  const nativeCase = makeResolvedCase({
+    sourceText: 'Say hello',
+    speakerMemory: { vocabulary: ['ploy'], corrections: [] },
+    partnerProfile: nativeProfile,
+    sessionGlossary: ' mom , MOM , แม่ , Ploy , ploy , Suvarnabhumi ,   , Suvarnabhumi ',
+  });
+  const nativeAttempt = await runTextVariant({
+    variant: parseTextVariant('native:gemini-3.5-flash-lite').variant!,
+    evalCase: nativeCase,
+    deps: nativeMock.deps,
+  });
+  assert.equal(nativeAttempt.error, undefined);
+  const nativeSystem = String(
+    (nativeMock.generateContentCalls[0]!.config as Record<string, unknown>)
+      .systemInstruction
+  );
+  assert.match(
+    nativeSystem,
+    /Known names, nicknames & favorite terms: ploy, mom, แม่, Suvarnabhumi/
+  );
+  assert.equal((nativeSystem.match(/Suvarnabhumi/g) ?? []).length, 1);
+  assert.equal((nativeSystem.match(/\bploy\b/gi) ?? []).length, 1);
+  assert.equal(JSON.stringify(nativeCase.partnerProfile), JSON.stringify(nativeProfile));
+
+  const polishMock = makeMockClient({ translation: 'สวัสดี' });
+  const polishAttempt = await runTextVariant({
+    variant: parseTextVariant('polish:gemini-3.5-flash-lite').variant!,
+    evalCase: nativeCase,
+    deps: polishMock.deps,
+  });
+  assert.equal(polishAttempt.error, undefined);
+  const polishSystem = String(
+    (polishMock.generateContentCalls[0]!.config as Record<string, unknown>)
+      .systemInstruction
+  );
+  assert.match(polishSystem, /"Mom" -> "แม่"/);
+  assert.match(polishSystem, /"Suvarnabhumi" -> "Suvarnabhumi"/);
+  assert.equal((polishSystem.match(/"Suvarnabhumi"/g) ?? []).length, 2);
+  assert.equal(/"[Mm][Oo][Mm]" -> "แม่"/.test(polishSystem), true);
+  assert.equal(JSON.stringify(nativeCase.partnerProfile), JSON.stringify(nativeProfile));
+
+  const noProfileMock = makeMockClient({ translation: 'สวัสดี' });
+  const noProfileAttempt = await runTextVariant({
+    variant: parseTextVariant('polish:gemini-3.5-flash-lite').variant!,
+    evalCase: makeResolvedCase({
+      sourceText: 'Say hello',
+      sessionGlossary: 'Suvarnabhumi',
+    }),
+    deps: noProfileMock.deps,
+  });
+  assert.equal(noProfileAttempt.error, undefined);
+  const noProfileSystem = String(
+    (noProfileMock.generateContentCalls[0]!.config as Record<string, unknown>)
+      .systemInstruction
+  );
+  assert.match(noProfileSystem, /"Suvarnabhumi" -> "Suvarnabhumi"/);
+});
+
+test('runTextVariant llm-tts maps Anthropic, OpenRouter, and Gemini provider/thinking/fallback params', async () => {
+  const claudeVariant = parseTextVariant('llm-tts:claude-haiku-5-5').variant!;
+  let anthropicParams: Record<string, unknown> | null = null;
+  let claudeFallbackReq: Record<string, unknown> | null = null;
+  const claudeAttempt = await runTextVariant({
+    variant: claudeVariant,
+    evalCase: makeResolvedCase({ sourceText: 'Hello', references: ['สวัสดี'] }),
+    deps: {
+      anthropicStreamOpener: async (params) => {
+        anthropicParams = params as unknown as Record<string, unknown>;
+        throw new Error('503 UNAVAILABLE');
+      },
+      aiClient: {
+        models: {
+          generateContent: async () => {
+            throw new Error('unused');
+          },
+          generateContentStream: async (req) => {
+            claudeFallbackReq = req as Record<string, unknown>;
+            return (async function* () {
+              yield { text: 'สวัสดี' };
+            })();
+          },
+        },
+      },
+    },
+  });
+  assert.equal(claudeAttempt.error, undefined);
+  assert.equal(claudeAttempt.outputText, 'สวัสดี');
+  assert.equal(claudeAttempt.modelUsed, 'gemini-4-helium');
+  assert.equal(claudeAttempt.usedFallback, true);
+  assert.ok(anthropicParams);
+  const anthropicCaptured = anthropicParams as Record<string, unknown>;
+  assert.equal(anthropicCaptured.model, 'claude-haiku-5-5');
+  assert.equal(anthropicCaptured.maxTokens, 1024);
+  assert.equal(anthropicCaptured.thinkingMode, 'disabled');
+  assert.ok(anthropicCaptured.signal instanceof AbortSignal);
+  assert.match(String(anthropicCaptured.userPrompt), /Hello/);
+  assert.ok(claudeFallbackReq);
+  const claudeFallback = claudeFallbackReq as Record<string, unknown>;
+  assert.equal(claudeFallback.model, 'gemini-4-helium');
+  const claudeFallbackConfig = claudeFallback.config as {
+    thinkingConfig?: { thinkingLevel?: string };
+  };
+  assert.equal(claudeFallbackConfig.thinkingConfig?.thinkingLevel, ThinkingLevel.LOW);
+
+  const lunaVariant = parseTextVariant('llm-tts:gpt-6-luna-fast').variant!;
+  let openrouterParams: Record<string, unknown> | null = null;
+  let lunaFallbackReq: Record<string, unknown> | null = null;
+  const lunaAttempt = await runTextVariant({
+    variant: lunaVariant,
+    evalCase: makeResolvedCase({ sourceText: 'Hello', references: ['สวัสดี'] }),
+    deps: {
+      openrouterStreamOpener: async (params) => {
+        openrouterParams = params as unknown as Record<string, unknown>;
+        throw new Error('500 api_error');
+      },
+      aiClient: {
+        models: {
+          generateContent: async () => {
+            throw new Error('unused');
+          },
+          generateContentStream: async (req) => {
+            lunaFallbackReq = req as Record<string, unknown>;
+            return (async function* () {
+              yield { text: 'สวัสดี' };
+            })();
+          },
+        },
+      },
+    },
+  });
+  assert.equal(lunaAttempt.error, undefined);
+  assert.equal(lunaAttempt.outputText, 'สวัสดี');
+  assert.equal(lunaAttempt.modelUsed, 'gemini-4-helium');
+  assert.equal(lunaAttempt.usedFallback, true);
+  assert.ok(openrouterParams);
+  const openrouterCaptured = openrouterParams as Record<string, unknown>;
+  assert.equal(openrouterCaptured.model, 'openai/gpt-6-luna');
+  assert.equal(openrouterCaptured.serviceTier, 'priority');
+  assert.equal(openrouterCaptured.maxTokens, 1024);
+  assert.ok(lunaFallbackReq);
+  const lunaFallback = lunaFallbackReq as Record<string, unknown>;
+  assert.equal(lunaFallback.model, 'gemini-4-helium');
+  const lunaFallbackConfig = lunaFallback.config as {
+    thinkingConfig?: { thinkingLevel?: string };
+  };
+  assert.equal(lunaFallbackConfig.thinkingConfig?.thinkingLevel, ThinkingLevel.LOW);
+
+  const neonVariant = parseTextVariant('llm-tts:gemini-4-neon').variant!;
+  const neonReqs: Array<Record<string, unknown>> = [];
+  const neonAttempt = await runTextVariant({
+    variant: neonVariant,
+    evalCase: makeResolvedCase({ sourceText: 'Hello', references: ['สวัสดี'] }),
+    deps: {
+      aiClient: {
+        models: {
+          generateContent: async () => {
+            throw new Error('unused');
+          },
+          generateContentStream: async (req) => {
+            neonReqs.push(req as Record<string, unknown>);
+            return (async function* () {
+              yield { text: 'สวัสดี' };
+            })();
+          },
+        },
+      },
+    },
+  });
+  assert.equal(neonAttempt.error, undefined);
+  assert.equal(neonAttempt.modelUsed, 'gemini-4-neon');
+  assert.equal(neonAttempt.usedFallback, false);
+  assert.equal(neonReqs.length, 1);
+  assert.equal(neonReqs[0]!.model, 'gemini-4-neon');
+  const neonConfig = neonReqs[0]!.config as {
+    thinkingConfig?: { thinkingLevel?: string };
+  };
+  assert.equal(neonConfig.thinkingConfig?.thinkingLevel, ThinkingLevel.LOW);
 });
