@@ -1974,7 +1974,7 @@ export async function connectUnifiedLiveBridge(
     turn: CompletedSonioxTurn,
     turnId: number,
     dropReason: string,
-    timestamp: number
+    timestamp?: number
   ): void => {
     const sttRegion = getCurrentSttRegion();
     emitTurnTelemetry({
@@ -1992,7 +1992,7 @@ export async function connectUnifiedLiveBridge(
         ? { turnDurationMs: turn.durationMs }
         : {}),
       sttLagMs: Math.round(sttSession.getCurrentSttLagMs()),
-      timestamp,
+      timestamp: timestamp ?? Date.now(),
     });
   };
 
@@ -2655,7 +2655,7 @@ export async function connectUnifiedLiveBridge(
         console.info(
           `[UnifiedLiveBridge] Dropped speaker echo (${lane}, turn ${turnId}, ${turn.text.length} chars).`
         );
-        emitDroppedTurnTelemetry(turn, turnId, 'echo', Date.now());
+        emitDroppedTurnTelemetry(turn, turnId, 'echo');
         // In manual mode, if captions were held during playback drain and dropped as echo,
         // SonioxLanguageLaneRouter skips onEmptyTurnComplete; settle turnId cleanly so the
         // client's finishing-turn wait never stalls. In auto mode, an unheld dropped caption
