@@ -3,13 +3,18 @@ import http from 'node:http';
 import net from 'node:net';
 import test from 'node:test';
 import express from 'express';
-import { WebSocket } from 'ws';
+import { WebSocket, type RawData } from 'ws';
 import { wsRawDataToUtf8 } from './httpSecurity.ts';
 import { createWalkieHub } from './walkieBridge.ts';
 import { WalkieStore } from './walkieStore.ts';
 
 async function withWalkieServer(
-  run: (ctx: { baseUrl: string; wsUrl: string; store: WalkieStore }) => Promise<void>,
+  run: (ctx: {
+    baseUrl: string;
+    wsUrl: string;
+    store: WalkieStore;
+    hub: ReturnType<typeof createWalkieHub>;
+  }) => Promise<void>,
   hubOptions?: Parameters<typeof createWalkieHub>[1],
   storeOptions?: ConstructorParameters<typeof WalkieStore>[1]
 ): Promise<void> {
@@ -41,6 +46,7 @@ async function withWalkieServer(
       baseUrl: `http://127.0.0.1:${address.port}`,
       wsUrl: `ws://127.0.0.1:${address.port}`,
       store,
+      hub,
     });
   } finally {
     hub.close();
@@ -1077,4 +1083,955 @@ test('Walkie bridge periodic cleanup skips room deletion when TTLs are 0/disable
       },
     }
   );
+});
+
+function parseWsMessage(raw: RawData): Record<string, unknown> {
+  return JSON.parse(wsRawDataToUtf8(raw)) as Record<string, unknown>;
+}
+
+function waitForWsMessage(
+  ws: WebSocket,
+  predicate: (event: Record<string, unknown>) => boolean,
+  timeoutMs = 2_000
+): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error('Timed out waiting for WebSocket message.'));
+    }, timeoutMs);
+    const onMessage = (raw: RawData) => {
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = parseWsMessage(raw);
+      } catch {
+        return;
+      }
+      if (predicate(parsed)) {
+        cleanup();
+        resolve(parsed);
+      }
+    };
+    const onError = (err: Error) => {
+      cleanup();
+      reject(err);
+    };
+    const cleanup = () => {
+      clearTimeout(timer);
+      ws.off('message', onMessage);
+      ws.off('error', onError);
+    };
+    ws.on('message', onMessage);
+    ws.on('error', onError);
+  });
+}
+
+function waitForWsClose(
+  ws: WebSocket,
+  timeoutMs = 2_000
+): Promise<{ code: number; reason: string }> {
+  return new Promise((resolve, reject) => {
+    if (ws.readyState === WebSocket.CLOSED) {
+      resolve({ code: 1000, reason: '' });
+      return;
+    }
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error('Timed out waiting for WebSocket close.'));
+    }, timeoutMs);
+    const onClose = (code: number, reason: Buffer) => {
+      cleanup();
+      resolve({ code, reason: reason.toString('utf8') });
+    };
+    const onError = (err: Error) => {
+      if (ws.readyState === WebSocket.CLOSED) return;
+      cleanup();
+      reject(err);
+    };
+    const cleanup = () => {
+      clearTimeout(timer);
+      ws.off('close', onClose);
+      ws.off('error', onError);
+    };
+    ws.on('close', onClose);
+    ws.on('error', onError);
+  });
+}
+
+function waitForWsSnapshot(
+  ws: WebSocket,
+  timeoutMs = 2_000
+): Promise<Record<string, unknown>> {
+  return waitForWsMessage(
+    ws,
+    (event) => event.type === 'snapshot',
+    timeoutMs
+  );
+}
+
+function rawUpgradeRequest(
+  wsUrl: string,
+  pathWithQuery: string,
+  headers: Record<string, string>
+): Promise<string> {
+  const url = new URL(wsUrl);
+  return new Promise((resolve, reject) => {
+    const socket = net.connect(
+      Number(url.port),
+      url.hostname,
+      () => {
+        const lines = [
+          `GET ${pathWithQuery} HTTP/1.1`,
+          ...Object.entries(headers).map(([key, value]) => `${key}: ${value}`),
+          '',
+          '',
+        ];
+        socket.write(lines.join('\r\n'));
+      }
+    );
+    let data = '';
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve(data);
+      socket.destroy();
+    };
+    socket.setEncoding('utf8');
+    socket.on('data', (chunk: string) => {
+      data += chunk;
+      if (data.includes('\r\n\r\n')) finish();
+    });
+    socket.on('close', finish);
+    socket.on('error', (err) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+  });
+}
+
+test('Walkie REST PATCH room/message, DELETE messages, invalid rooms/tokens, and unexpected store errors', async () => {
+  const prevToken = process.env.KHUU_API_TOKEN;
+  process.env.KHUU_API_TOKEN = 'walkie-mutation-routes-token';
+  const originalConsoleError = console.error;
+  const errorLogs: string[] = [];
+  console.error = (...args: unknown[]) => {
+    errorLogs.push(args.map(String).join(' '));
+  };
+  try {
+    await withWalkieServer(async ({ baseUrl, wsUrl, store }) => {
+      const { roomCode, creatorToken, partnerToken } =
+        await createAndJoinRoom(
+          baseUrl,
+          process.env.KHUU_API_TOKEN as string,
+          'dev_mutation01',
+          'dev_mutation02'
+        );
+      const ws = new WebSocket(`${wsUrl}/ws/walkie?room=${roomCode}`, {
+        headers: { 'X-Walkie-Token': partnerToken },
+      });
+      await waitForWsSnapshot(ws);
+
+      const invalidRoom = await fetch(`${baseUrl}/api/walkie/rooms/bad`, {
+        headers: { 'X-Walkie-Token': creatorToken },
+      });
+      assert.equal(invalidRoom.status, 400);
+      assert.deepEqual(await invalidRoom.json(), {
+        error: 'Invalid 6-character room code.',
+      });
+
+      const missingAuth = await fetch(
+        `${baseUrl}/api/walkie/rooms/${roomCode}`,
+        { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: '{}' }
+      );
+      assert.equal(missingAuth.status, 401);
+      assert.deepEqual(await missingAuth.json(), {
+        error: 'Valid Walkie room member token required.',
+      });
+
+      const mismatchedRoom = await fetch(
+        `${baseUrl}/api/walkie/rooms/ZZZZZZ`,
+        { headers: { 'X-Walkie-Token': creatorToken } }
+      );
+      assert.equal(mismatchedRoom.status, 401);
+      assert.deepEqual(await mismatchedRoom.json(), {
+        error: 'Valid Walkie room member token required.',
+      });
+
+      const roomUpdatedPromise = waitForWsMessage(
+        ws,
+        (event) => event.type === 'roomUpdated'
+      );
+      const patchRoomRes = await fetch(
+        `${baseUrl}/api/walkie/rooms/${roomCode}`,
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Walkie-Token': creatorToken,
+          },
+          body: JSON.stringify({
+            name: '  Renamed Room  ',
+            tone: 'casual',
+            partnerLanguage: 'et',
+          }),
+        }
+      );
+      assert.equal(patchRoomRes.status, 200);
+      const patchRoomBody = (await patchRoomRes.json()) as {
+        room: { name: string; tone: string; partnerLanguage: string };
+      };
+      assert.equal(patchRoomBody.room.name, 'Renamed Room');
+      assert.equal(patchRoomBody.room.tone, 'casual');
+      assert.equal(patchRoomBody.room.partnerLanguage, 'et');
+      const roomUpdated = await roomUpdatedPromise;
+      assert.equal(
+        (roomUpdated.room as { name?: string }).name,
+        'Renamed Room'
+      );
+
+      const invalidMetaRes = await fetch(
+        `${baseUrl}/api/walkie/rooms/${roomCode}`,
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Walkie-Token': creatorToken,
+          },
+          body: JSON.stringify({
+            name: '   ',
+            tone: 'invalid',
+            partnerLanguage: 'fr',
+          }),
+        }
+      );
+      assert.equal(invalidMetaRes.status, 200);
+      const invalidMetaBody = (await invalidMetaRes.json()) as {
+        room: { name: string; tone: string; partnerLanguage: string };
+      };
+      assert.equal(invalidMetaBody.room.name, 'Renamed Room');
+      assert.equal(invalidMetaBody.room.tone, 'casual');
+      assert.equal(invalidMetaBody.room.partnerLanguage, 'et');
+
+      const messageCreatedPromise = waitForWsMessage(
+        ws,
+        (event) => event.type === 'messageCreated'
+      );
+      const createMsgRes = await fetch(
+        `${baseUrl}/api/walkie/rooms/${roomCode}/messages`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Walkie-Token': creatorToken,
+          },
+          body: JSON.stringify({
+            sourceLang: 'en',
+            targetLang: 'th',
+            originalText: 'hello',
+            translatedText: 'สวัสดี',
+            inputMode: 'text',
+            id: 'msg_bridge_mutate_1',
+          }),
+        }
+      );
+      assert.equal(createMsgRes.status, 201);
+      await messageCreatedPromise;
+
+      const partnerEditRes = await fetch(
+        `${baseUrl}/api/walkie/rooms/${roomCode}/messages/msg_bridge_mutate_1`,
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Walkie-Token': partnerToken,
+          },
+          body: JSON.stringify({ originalText: 'spoof', translatedText: 'spoof' }),
+        }
+      );
+      assert.equal(partnerEditRes.status, 403);
+      assert.deepEqual(await partnerEditRes.json(), {
+        error: 'Only the message author can correct it.',
+      });
+
+      const messageUpdatedPromise = waitForWsMessage(
+        ws,
+        (event) => event.type === 'messageUpdated'
+      );
+      const editRes = await fetch(
+        `${baseUrl}/api/walkie/rooms/${roomCode}/messages/msg_bridge_mutate_1`,
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Walkie-Token': creatorToken,
+          },
+          body: JSON.stringify({
+            originalText: '  corrected  ',
+            translatedText: '  แก้ไข  ',
+            phonetic: 'khor-rae',
+          }),
+        }
+      );
+      assert.equal(editRes.status, 200);
+      const editBody = (await editRes.json()) as {
+        message: { originalText: string; translatedText: string; phonetic: string };
+      };
+      assert.equal(editBody.message.originalText, 'corrected');
+      assert.equal(editBody.message.translatedText, 'แก้ไข');
+      assert.equal(editBody.message.phonetic, 'khor-rae');
+      const updatedEvent = await messageUpdatedPromise;
+      assert.equal(
+        (updatedEvent.message as { translatedText?: string }).translatedText,
+        'แก้ไข'
+      );
+
+      const missingMessageEdit = await fetch(
+        `${baseUrl}/api/walkie/rooms/${roomCode}/messages/msg_missing`,
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Walkie-Token': creatorToken,
+          },
+          body: JSON.stringify({ originalText: 'a', translatedText: 'b' }),
+        }
+      );
+      assert.equal(missingMessageEdit.status, 404);
+      assert.deepEqual(await missingMessageEdit.json(), {
+        error: 'Message not found.',
+      });
+
+      const emptyEdit = await fetch(
+        `${baseUrl}/api/walkie/rooms/${roomCode}/messages/msg_bridge_mutate_1`,
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Walkie-Token': creatorToken,
+          },
+          body: JSON.stringify({ originalText: '   ', translatedText: 'x' }),
+        }
+      );
+      assert.equal(emptyEdit.status, 400);
+      assert.deepEqual(await emptyEdit.json(), {
+        error: 'Corrected original and translated text are required.',
+      });
+
+      const clearedPromise = waitForWsMessage(
+        ws,
+        (event) => event.type === 'messagesCleared'
+      );
+      const clearRes = await fetch(
+        `${baseUrl}/api/walkie/rooms/${roomCode}/messages`,
+        {
+          method: 'DELETE',
+          headers: { 'X-Walkie-Token': partnerToken },
+        }
+      );
+      assert.equal(clearRes.status, 200);
+      assert.deepEqual(await clearRes.json(), { ok: true });
+      await clearedPromise;
+      assert.equal(
+        store.getRoomSnapshot(roomCode)?.messages.length,
+        0
+      );
+
+      const storeRecord = store as unknown as {
+        upsertMember: typeof store.upsertMember;
+      };
+      const originalUpsert = storeRecord.upsertMember;
+      storeRecord.upsertMember = () => {
+        throw new Error('unexpected store failure');
+      };
+      try {
+        const errorRes = await fetch(
+          `${baseUrl}/api/walkie/rooms/${roomCode}/member`,
+          {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Walkie-Token': creatorToken,
+            },
+            body: JSON.stringify({ displayName: 'Boom' }),
+          }
+        );
+        assert.equal(errorRes.status, 500);
+        assert.deepEqual(await errorRes.json(), {
+          error: 'Walkie service encountered an error.',
+        });
+      } finally {
+        storeRecord.upsertMember = originalUpsert;
+      }
+      assert.ok(
+        errorLogs.some(
+          (line) =>
+            line.includes('[WalkieBridge] Unexpected error:') &&
+            line.includes('unexpected store failure')
+        )
+      );
+      ws.close();
+    });
+  } finally {
+    console.error = originalConsoleError;
+    if (prevToken === undefined) delete process.env.KHUU_API_TOKEN;
+    else process.env.KHUU_API_TOKEN = prevToken;
+  }
+});
+
+test('Walkie bridge rate limits join, room mutations, and messages with 429 responses', async () => {
+  await withWalkieServer(async ({ baseUrl, store }) => {
+    for (let attempt = 1; attempt <= 30; attempt += 1) {
+      const res = await fetch(`${baseUrl}/api/walkie/rooms/ZZZZZZ/join`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(res.status, 404, `join attempt ${attempt}`);
+    }
+    const joinLimited = await fetch(
+      `${baseUrl}/api/walkie/rooms/ZZZZZZ/join`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      }
+    );
+    assert.equal(joinLimited.status, 429);
+    assert.equal(joinLimited.headers.get('retry-after'), null);
+    assert.deepEqual(await joinLimited.json(), {
+      error: 'Too many join attempts. Please wait.',
+    });
+
+    const created = store.createRoom({
+      deviceId: 'dev_rlimit0001',
+      displayName: 'Alex',
+      lang: 'en',
+    });
+    const roomCode = created.room.roomCode;
+
+    for (let attempt = 1; attempt <= 60; attempt += 1) {
+      const res = await fetch(`${baseUrl}/api/walkie/rooms/${roomCode}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Walkie-Token': created.memberToken,
+        },
+        body: JSON.stringify({ name: `Room ${attempt}` }),
+      });
+      assert.equal(res.status, 200, `room patch ${attempt}`);
+    }
+    const mutationLimited = await fetch(
+      `${baseUrl}/api/walkie/rooms/${roomCode}`,
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Walkie-Token': created.memberToken,
+        },
+        body: JSON.stringify({ name: 'Blocked' }),
+      }
+    );
+    assert.equal(mutationLimited.status, 429);
+    const retryAfter = mutationLimited.headers.get('retry-after');
+    assert.ok(retryAfter);
+    assert.ok(Number(retryAfter) >= 1);
+    assert.deepEqual(await mutationLimited.json(), {
+      error: 'Too many room updates. Please slow down.',
+    });
+
+    for (let attempt = 1; attempt <= 120; attempt += 1) {
+      const res = await fetch(
+        `${baseUrl}/api/walkie/rooms/${roomCode}/messages`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Walkie-Token': created.memberToken,
+          },
+          body: JSON.stringify({ originalText: '', translatedText: '' }),
+        }
+      );
+      assert.equal(res.status, 400, `message attempt ${attempt}`);
+    }
+    const messageLimited = await fetch(
+      `${baseUrl}/api/walkie/rooms/${roomCode}/messages`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Walkie-Token': created.memberToken,
+        },
+        body: JSON.stringify({ originalText: '', translatedText: '' }),
+      }
+    );
+    assert.equal(messageLimited.status, 429);
+    assert.equal(messageLimited.headers.get('retry-after'), null);
+    assert.deepEqual(await messageLimited.json(), {
+      error: 'Too many messages. Please slow down.',
+    });
+  });
+});
+
+test('Walkie WS authenticates via message, rejects invalid tokens, handles pings/presence, and tracks multiple sockets per slot', async () => {
+  await withWalkieServer(async ({ wsUrl, store }) => {
+    const created = store.createRoom({
+      deviceId: 'dev_wsflow0001',
+      displayName: 'Alex',
+      lang: 'en',
+    });
+    const joined = store.joinRoom({
+      roomCode: created.room.roomCode,
+      deviceId: 'dev_wsflow0002',
+      displayName: 'May',
+      lang: 'th',
+    });
+    const roomCode = created.room.roomCode;
+
+    // Invalid token in an auth message closes immediately with 1008.
+    const invalidWs = new WebSocket(`${wsUrl}/ws/walkie?room=${roomCode}`);
+    const invalidClosePromise = waitForWsClose(invalidWs);
+    const invalidErrors: Array<Record<string, unknown>> = [];
+    invalidWs.on('message', (raw) => {
+      invalidErrors.push(parseWsMessage(raw));
+    });
+    await new Promise<void>((resolve, reject) => {
+      invalidWs.once('open', () => resolve());
+      invalidWs.once('error', reject);
+    });
+    invalidWs.send(JSON.stringify({ type: 'ping' }));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.ok(invalidErrors.some((event) => event.type === 'pong'));
+    invalidWs.send('not-json');
+    invalidWs.send(JSON.stringify([]));
+    invalidWs.send(JSON.stringify({ type: 'presence', status: 'speaking' }));
+    invalidWs.send(JSON.stringify({ type: 'auth', memberToken: 'wrong-token' }));
+    const invalidClose = await invalidClosePromise;
+    assert.equal(invalidClose.code, 1008);
+    assert.equal(invalidClose.reason, 'Invalid token');
+    assert.ok(
+      invalidErrors.some(
+        (event) =>
+          event.type === 'error' &&
+          event.error === 'Invalid Walkie member token.'
+      )
+    );
+
+    // Valid auth via message; presence updates broadcast; multiple sockets in
+    // the same slot keep the member online until the last socket closes.
+    const creator1 = new WebSocket(`${wsUrl}/ws/walkie?room=${roomCode}`, {
+      headers: { 'X-Walkie-Token': created.memberToken },
+    });
+    await waitForWsSnapshot(creator1);
+    const creator2 = new WebSocket(`${wsUrl}/ws/walkie?room=${roomCode}`, {
+      headers: { 'X-Walkie-Token': created.memberToken },
+    });
+    await waitForWsSnapshot(creator2);
+
+    const partner = new WebSocket(`${wsUrl}/ws/walkie?room=${roomCode}`);
+    await new Promise<void>((resolve, reject) => {
+      partner.once('open', () => resolve());
+      partner.once('error', reject);
+    });
+    const partnerEvents: Array<Record<string, unknown>> = [];
+    partner.on('message', (raw) => {
+      partnerEvents.push(parseWsMessage(raw));
+    });
+    const partnerSnapshotPromise = waitForWsMessage(
+      partner,
+      (event) => event.type === 'snapshot'
+    );
+    partner.send(
+      JSON.stringify({ type: 'auth', memberToken: joined.memberToken })
+    );
+    const partnerSnapshot = await partnerSnapshotPromise;
+    assert.equal(partnerSnapshot.slot, 'partner');
+
+    const presenceBroadcast = waitForWsMessage(
+      partner,
+      (event) =>
+        event.type === 'memberUpdated' &&
+        (event.member as { status?: string }).status === 'speaking'
+    );
+    partner.send(JSON.stringify({ type: 'presence', status: 'speaking' }));
+    const presenceEvent = await presenceBroadcast;
+    assert.equal(
+      (presenceEvent.member as { slot?: string }).slot,
+      'partner'
+    );
+    partner.send(
+      JSON.stringify({ type: 'presence', status: 'not-a-status' })
+    );
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(
+      store.getRoomSnapshot(roomCode)?.members.partner?.status,
+      'speaking'
+    );
+
+    const creator1Closed = waitForWsClose(creator1);
+    creator1.close();
+    await creator1Closed;
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(
+      store.getRoomSnapshot(roomCode)?.members.creator?.status,
+      'online'
+    );
+    assert.equal(
+      partnerEvents.some(
+        (event) =>
+          event.type === 'memberUpdated' &&
+          (event.member as { slot?: string }).slot === 'creator' &&
+          (event.member as { status?: string }).status === 'offline'
+      ),
+      false
+    );
+
+    const offlineBroadcast = waitForWsMessage(
+      partner,
+      (event) =>
+        event.type === 'memberUpdated' &&
+        (event.member as { slot?: string }).slot === 'creator' &&
+        (event.member as { status?: string }).status === 'offline'
+    );
+    creator2.close();
+    const offlineEvent = await offlineBroadcast;
+    assert.equal(
+      (offlineEvent.member as { status?: string }).status,
+      'offline'
+    );
+    assert.equal(
+      store.getRoomSnapshot(roomCode)?.members.creator?.status,
+      'offline'
+    );
+    partner.close();
+  });
+});
+
+function withRealTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error('Timed out waiting for WebSocket event.'));
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err: unknown) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+test('Walkie WS auth timeout closes unauthenticated sockets with 1008 and protocol ping terminates missed pongs', async (t) => {
+  await withWalkieServer(async ({ wsUrl, store }) => {
+    const created = store.createRoom({
+      deviceId: 'dev_wstime0001',
+      displayName: 'Alex',
+      lang: 'en',
+    });
+    const roomCode = created.room.roomCode;
+
+    t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+    try {
+      // Auth timeout with mocked timers.
+      const unauthWs = new WebSocket(`${wsUrl}/ws/walkie?room=${roomCode}`);
+      const errors: Array<Record<string, unknown>> = [];
+      const closePromise = new Promise<{ code: number; reason: string }>(
+        (resolve) => {
+          unauthWs.on('close', (code, reason) => {
+            resolve({ code, reason: reason.toString('utf8') });
+          });
+        }
+      );
+      unauthWs.on('message', (raw) => {
+        errors.push(parseWsMessage(raw));
+      });
+      await new Promise<void>((resolve, reject) => {
+        unauthWs.once('open', () => resolve());
+        unauthWs.once('error', reject);
+      });
+      t.mock.timers.tick(5_000);
+      const closeResult = await closePromise;
+      assert.equal(closeResult.code, 1008);
+      assert.equal(closeResult.reason, 'Authentication timeout');
+      assert.ok(
+        errors.some(
+          (event) =>
+            event.type === 'error' &&
+            event.error === 'Walkie authentication timed out.'
+        )
+      );
+
+      // Missed protocol pongs terminate the socket on the third ping interval.
+      const pingWs = new WebSocket(`${wsUrl}/ws/walkie?room=${roomCode}`, {
+        headers: { 'X-Walkie-Token': created.memberToken },
+        autoPong: false,
+      });
+      const pingClosePromise = new Promise<{ code: number; reason: string }>(
+        (resolve) => {
+          pingWs.on('close', (code, reason) => {
+            resolve({ code, reason: reason.toString('utf8') });
+          });
+        }
+      );
+      await waitForWsSnapshot(pingWs);
+      t.mock.timers.tick(25_000);
+      t.mock.timers.tick(25_000);
+      t.mock.timers.tick(25_000);
+      const pingCloseResult = await pingClosePromise;
+      assert.equal(pingCloseResult.code, 1006);
+    } finally {
+      t.mock.timers.reset();
+    }
+  });
+});
+
+test('Walkie WS production origin rejection and ALLOWED_WS_ORIGINS allowlist', async () => {
+  const prevNodeEnv = process.env.NODE_ENV;
+  const prevAllowed = process.env.ALLOWED_WS_ORIGINS;
+  try {
+    await withWalkieServer(async ({ wsUrl, store }) => {
+      const created = store.createRoom({
+        deviceId: 'dev_origin00001',
+        displayName: 'Alex',
+        lang: 'en',
+      });
+      const roomCode = created.room.roomCode;
+      const baseHeaders = {
+        Host: 'api.khuu.example',
+        Connection: 'Upgrade',
+        Upgrade: 'websocket',
+        'Sec-WebSocket-Version': '13',
+        'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
+      };
+
+      process.env.NODE_ENV = 'production';
+      delete process.env.ALLOWED_WS_ORIGINS;
+      const evil = await rawUpgradeRequest(
+        wsUrl,
+        `/ws/walkie?room=${roomCode}`,
+        { ...baseHeaders, Origin: 'https://evil.example' }
+      );
+      assert.match(evil, /^HTTP\/1\.1 403 Forbidden/);
+      const downgrade = await rawUpgradeRequest(
+        wsUrl,
+        `/ws/walkie?room=${roomCode}`,
+        { ...baseHeaders, Origin: 'http://api.khuu.example' }
+      );
+      assert.match(downgrade, /^HTTP\/1\.1 403 Forbidden/);
+      const sameOrigin = await rawUpgradeRequest(
+        wsUrl,
+        `/ws/walkie?room=${roomCode}`,
+        { ...baseHeaders, Origin: 'https://api.khuu.example' }
+      );
+      assert.match(sameOrigin, /^HTTP\/1\.1 101 Switching Protocols/);
+
+      process.env.ALLOWED_WS_ORIGINS =
+        ' https://allowed.example/ , https://other.example ';
+      const allowlisted = await rawUpgradeRequest(
+        wsUrl,
+        `/ws/walkie?room=${roomCode}`,
+        { ...baseHeaders, Origin: 'https://allowed.example' }
+      );
+      assert.match(allowlisted, /^HTTP\/1\.1 101 Switching Protocols/);
+
+      process.env.NODE_ENV = 'development';
+      delete process.env.ALLOWED_WS_ORIGINS;
+      const devEvil = await rawUpgradeRequest(
+        wsUrl,
+        `/ws/walkie?room=${roomCode}`,
+        { ...baseHeaders, Origin: 'https://evil.example' }
+      );
+      assert.match(devEvil, /^HTTP\/1\.1 403 Forbidden/);
+      const devLocalOrigin = await rawUpgradeRequest(
+        wsUrl,
+        `/ws/walkie?room=${roomCode}`,
+        { ...baseHeaders, Origin: 'http://localhost:5173' }
+      );
+      assert.match(devLocalOrigin, /^HTTP\/1\.1 101 Switching Protocols/);
+
+      const badRoom = await rawUpgradeRequest(wsUrl, '/ws/walkie?room=BAD', {
+        ...baseHeaders,
+        Origin: 'https://api.khuu.example',
+      });
+      assert.match(badRoom, /^HTTP\/1\.1 400 Bad Request/);
+    });
+  } finally {
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+    if (prevAllowed === undefined) delete process.env.ALLOWED_WS_ORIGINS;
+    else process.env.ALLOWED_WS_ORIGINS = prevAllowed;
+  }
+});
+
+test('Walkie bridge periodic cleanup broadcasts presence expiry and room deletion/close', async () => {
+  // Presence expiry branch: room survives, member transitions offline.
+  await withWalkieServer(
+    async ({ wsUrl, store }) => {
+      const created = store.createRoom({
+        deviceId: 'dev_cleanupbr1',
+        displayName: 'Alex',
+        lang: 'en',
+      });
+      const ws = new WebSocket(`${wsUrl}/ws/walkie?room=${created.room.roomCode}`, {
+        headers: { 'X-Walkie-Token': created.memberToken },
+      });
+      await waitForWsSnapshot(ws);
+      const offlineEvent = await withRealTimeout(
+        waitForWsMessage(
+          ws,
+          (event) =>
+            event.type === 'memberUpdated' &&
+            (event.member as { status?: string }).status === 'offline',
+          5_000
+        ),
+        5_000
+      );
+      assert.equal((offlineEvent.member as { slot?: string }).slot, 'creator');
+      assert.ok(store.getRoomSnapshot(created.room.roomCode));
+      ws.close();
+    },
+    { roomCleanupIntervalMs: 10, roomMaxIdleMs: 0, roomMaxLifetimeMs: 0 },
+    {
+      policy: {
+        roomIdleTtlMs: 0,
+        roomMaxLifetimeMs: 0,
+        participantHeartbeatTimeoutMs: 1,
+      },
+    }
+  );
+
+  // Room idle deletion branch: broadcasts roomDeleted and closes sockets.
+  await withWalkieServer(
+    async ({ wsUrl, store }) => {
+      const created = store.createRoom({
+        deviceId: 'dev_cleanupbr2',
+        displayName: 'Alex',
+        lang: 'en',
+      });
+      const roomCode = created.room.roomCode;
+      const ws = new WebSocket(`${wsUrl}/ws/walkie?room=${roomCode}`, {
+        headers: { 'X-Walkie-Token': created.memberToken },
+      });
+      await waitForWsSnapshot(ws);
+      const deletedPromise = waitForWsMessage(
+        ws,
+        (event) => event.type === 'roomDeleted' && event.roomCode === roomCode,
+        5_000
+      );
+      const closePromise = waitForWsClose(ws, 5_000);
+      const [deletedEvent, closeResult] = await withRealTimeout(
+        Promise.all([deletedPromise, closePromise]),
+        5_000
+      );
+      assert.equal(deletedEvent.roomCode, roomCode);
+      assert.equal(closeResult.code, 1000);
+      assert.equal(closeResult.reason, 'Room deleted');
+      assert.equal(store.getRoomSnapshot(roomCode), null);
+    },
+    { roomCleanupIntervalMs: 10, roomMaxIdleMs: 5, roomMaxLifetimeMs: 0 },
+    {
+      policy: {
+        roomIdleTtlMs: 5,
+        roomMaxLifetimeMs: 0,
+        participantHeartbeatTimeoutMs: 10,
+      },
+    }
+  );
+});
+
+test('Walkie bridge warns on non-delivered notifications', async () => {
+  const prevToken = process.env.KHUU_API_TOKEN;
+  const prevWarn = console.warn;
+  process.env.KHUU_API_TOKEN = 'walkie-notify-warning-token';
+  const warnings: string[] = [];
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(String).join(' '));
+  };
+  try {
+    const notifierFetch = (async (): Promise<Response> =>
+      new Response('down', { status: 503 })) as typeof fetch;
+    await withWalkieServer(
+      async ({ baseUrl }) => {
+        const { roomCode, creatorToken } = await createAndJoinRoom(
+          baseUrl,
+          process.env.KHUU_API_TOKEN as string,
+          'dev_notifywarn1',
+          'dev_notifywarn2'
+        );
+        const sendRes = await fetch(
+          `${baseUrl}/api/walkie/rooms/${roomCode}/messages`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Walkie-Token': creatorToken,
+            },
+            body: JSON.stringify({
+              sourceLang: 'en',
+              targetLang: 'th',
+              originalText: 'warn me',
+              translatedText: 'warn me',
+              inputMode: 'text',
+              id: 'msg_notify_warning_1',
+            }),
+          }
+        );
+        assert.equal(sendRes.status, 201);
+        const deadline = Date.now() + 2_000;
+        while (
+          !warnings.some((line) =>
+            line.includes('Walkie notification not delivered (http_error)')
+          ) &&
+          Date.now() < deadline
+        ) {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        assert.ok(
+          warnings.some((line) =>
+            line.includes('Walkie notification not delivered (http_error)')
+          ),
+          warnings.join('\n')
+        );
+      },
+      {
+        notification: {
+          env: {
+            ENABLE_APNS: 'true',
+            APNS_WEBHOOK_URL: 'https://hooks.example.test/khuu/walkie',
+            APNS_BEARER_TOKEN: 'bridge-secret-token',
+          },
+          fetchImpl: notifierFetch,
+        },
+      }
+    );
+  } finally {
+    console.warn = prevWarn;
+    if (prevToken === undefined) delete process.env.KHUU_API_TOKEN;
+    else process.env.KHUU_API_TOKEN = prevToken;
+  }
+});
+
+test('Walkie hub close() closes open clients with 1001 and is idempotent', async () => {
+  await withWalkieServer(async ({ wsUrl, store, hub }) => {
+    const created = store.createRoom({
+      deviceId: 'dev_hubclose001',
+      displayName: 'Alex',
+      lang: 'en',
+    });
+    const ws = new WebSocket(`${wsUrl}/ws/walkie?room=${created.room.roomCode}`, {
+      headers: { 'X-Walkie-Token': created.memberToken },
+    });
+    await waitForWsSnapshot(ws);
+    const closePromise = waitForWsClose(ws, 2_000);
+    hub.close();
+    const closeResult = await closePromise;
+    assert.equal(closeResult.code, 1001);
+    assert.equal(closeResult.reason, 'Server restarting');
+    hub.close();
+  });
 });

@@ -356,3 +356,382 @@ test('sendWalkieNotification rejects invalid payloads before any network call', 
   }
   assert.equal(calls.length, 0);
 });
+
+function resolveWebhookUrlConfig(url: string, token = 'token') {
+  return resolveApnsConfig({
+    ENABLE_APNS: 'true',
+    APNS_WEBHOOK_URL: url,
+    APNS_BEARER_TOKEN: token,
+  });
+}
+
+test('resolveApnsConfig rejects private/local IPv4 and IPv6 hosts while preserving current loopback-mapped IPv6 behavior', () => {
+  const rejected = [
+    'https://localhost/hook',
+    'https://sub.localhost/hook',
+    'https://printer.local/hook',
+    'https://0.0.0.0/hook',
+    'https://10.0.0.1/hook',
+    'https://127.0.0.1/hook',
+    'https://169.254.10.1/hook',
+    'https://172.16.0.1/hook',
+    'https://172.31.255.255/hook',
+    'https://192.168.1.1/hook',
+    'https://[::1]/hook',
+    'https://[::]/hook',
+    'https://[fe80::1]/hook',
+    'https://[fc00::1]/hook',
+    'https://[fd12::1]/hook',
+  ];
+  for (const url of rejected) {
+    const config = resolveWebhookUrlConfig(url);
+    assert.equal(config.configured, false, `${url} should be rejected`);
+    assert.equal(config.webhookUrl, null);
+    assert.equal(config.bearerToken, null);
+  }
+
+  const accepted = [
+    'https://hooks.example.test/hook',
+    'https://8.8.8.8/hook',
+    'https://[2001:db8::1]/hook',
+    // Current characterization of the known IPv6 edge gap: Node normalizes
+    // [::ffff:127.0.0.1] to [::ffff:7f00:1], and fe90::/10 is not matched.
+    'https://[::ffff:127.0.0.1]/hook',
+    'https://[fe90::1]/hook',
+  ];
+  for (const url of accepted) {
+    const config = resolveWebhookUrlConfig(url);
+    assert.equal(config.configured, true, `${url} should be accepted`);
+    assert.ok(config.webhookUrl);
+  }
+  const mapped = resolveWebhookUrlConfig('https://[::ffff:127.0.0.1]/hook');
+  assert.equal(mapped.webhookUrl, 'https://[::ffff:7f00:1]/hook');
+});
+
+test('resolveApnsConfig enforces URL hash, length, whitespace/control, and token boundaries', () => {
+  assert.equal(
+    resolveWebhookUrlConfig('https://hooks.example.test/hook#frag').configured,
+    false
+  );
+  assert.equal(
+    resolveWebhookUrlConfig('https://hooks.example.test/hook#').configured,
+    true
+  );
+  const prefix = 'https://hooks.example.test/';
+  const exact = `${prefix}${'a'.repeat(2048 - prefix.length)}`;
+  assert.equal(exact.length, 2048);
+  assert.equal(resolveWebhookUrlConfig(exact).configured, true);
+  assert.equal(resolveWebhookUrlConfig(`${exact}a`).configured, false);
+
+  assert.equal(
+    resolveWebhookUrlConfig('  https://hooks.example.test/hook  ').webhookUrl,
+    'https://hooks.example.test/hook'
+  );
+  for (const bad of [
+    'https://hooks.example.test/pa th',
+    'https://hooks.example.test/hook\nnext',
+    'https://hooks.example.test/hook\u007f',
+    'https://hooks.example.test/hook\u0000',
+    'https://user@hooks.example.test/hook',
+  ]) {
+    const config = resolveWebhookUrlConfig(bad);
+    assert.equal(config.configured, false, `${JSON.stringify(bad)} should be rejected`);
+  }
+
+  assert.equal(
+    resolveWebhookUrlConfig(
+      'https://hooks.example.test/hook',
+      't'.repeat(4096)
+    ).configured,
+    true
+  );
+  assert.equal(
+    resolveWebhookUrlConfig(
+      'https://hooks.example.test/hook',
+      't'.repeat(4097)
+    ).configured,
+    false
+  );
+  assert.equal(
+    resolveWebhookUrlConfig(
+      'https://hooks.example.test/hook',
+      'bad\u0000token'
+    ).configured,
+    false
+  );
+});
+
+interface CapturedNotification {
+  result: Awaited<ReturnType<typeof sendWalkieNotification>>;
+  payload: Record<string, unknown>;
+  headers: Record<string, string>;
+  url: string;
+}
+
+async function captureNotification(
+  input: WalkieNotificationInput,
+  options: {
+    nowMs?: number;
+    createdAtMs?: number;
+    env?: Record<string, string>;
+    responseBody?: string;
+  } = {}
+): Promise<CapturedNotification> {
+  let capturedUrl = '';
+  let capturedHeaders: Record<string, string> = {};
+  let capturedPayload: Record<string, unknown> = {};
+  const { fetchImpl } = createFetchSpy(async (url, init) => {
+    capturedUrl = url;
+    capturedHeaders = init?.headers as Record<string, string>;
+    const raw = typeof init?.body === 'string' ? init.body : '{}';
+    capturedPayload = JSON.parse(raw) as Record<string, unknown>;
+    return new Response(options.responseBody ?? JSON.stringify({ delivered: true }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  });
+  const effectiveInput: WalkieNotificationInput = {
+    ...input,
+    ...(options.createdAtMs !== undefined
+      ? { createdAtMs: options.createdAtMs }
+      : {}),
+  };
+  const result = await sendWalkieNotification(effectiveInput, {
+    env: options.env ?? CONFIGURED_ENV,
+    fetchImpl,
+    ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
+  });
+  return {
+    result,
+    payload: capturedPayload,
+    headers: capturedHeaders,
+    url: capturedUrl,
+  };
+}
+
+test('sendWalkieNotification omits invalid messageIds and sanitizes/omits language labels', async () => {
+  for (const badId of ['', '   ', 'has space', 'bad/slash', 'm'.repeat(129)]) {
+    const captured = await captureNotification({
+      ...VALID_INPUT,
+      messageId: badId,
+    });
+    assert.equal('messageId' in captured.payload, false);
+    assert.equal('Idempotency-Key' in captured.headers, false);
+  }
+
+  const trimmed = await captureNotification({
+    ...VALID_INPUT,
+    messageId: '  msg_ok_1  ',
+  });
+  assert.equal(trimmed.payload.messageId, 'msg_ok_1');
+  assert.equal(
+    trimmed.headers['Idempotency-Key'],
+    'walkie:KH7M4P:partner:msg_ok_1'
+  );
+
+  const langs = await captureNotification({
+    ...VALID_INPUT,
+    sourceLang: 'fr' as WalkieNotificationInput['sourceLang'],
+    targetLang: 'th',
+  });
+  assert.equal('sourceLang' in langs.payload, false);
+  assert.equal(langs.payload.targetLang, 'th');
+
+  const langs2 = await captureNotification({
+    ...VALID_INPUT,
+    sourceLang: 'et',
+    targetLang: 'xx' as WalkieNotificationInput['targetLang'],
+  });
+  assert.equal(langs2.payload.sourceLang, 'et');
+  assert.equal('targetLang' in langs2.payload, false);
+
+  const noLangs = await captureNotification({
+    ...VALID_INPUT,
+    sourceLang: undefined,
+    targetLang: undefined,
+  });
+  assert.equal('sourceLang' in noLangs.payload, false);
+  assert.equal('targetLang' in noLangs.payload, false);
+});
+
+test('sendWalkieNotification clamps names/previews and applies nowMs/createdAtMs fallbacks', async () => {
+  const named = await captureNotification(
+    {
+      ...VALID_INPUT,
+      senderName: '  A\u0000\n  ',
+      translatedText: `  hello\tworld ${'x'.repeat(300)}  `,
+    },
+    { nowMs: 1234.9, createdAtMs: 9999 }
+  );
+  assert.equal(named.payload.senderName, 'A');
+  assert.equal(named.payload.createdAtMs, 1234);
+  assert.equal((named.payload.preview as string).length, 240);
+  assert.ok((named.payload.preview as string).startsWith('hello world xxx'));
+
+  const emptyName = await captureNotification(
+    { ...VALID_INPUT, senderName: ' \u0000 \n ' },
+    { nowMs: undefined, createdAtMs: 2000.8 }
+  );
+  assert.equal(emptyName.payload.senderName, 'Khuu');
+  assert.equal(emptyName.payload.createdAtMs, 2000);
+
+  const longName = await captureNotification(
+    { ...VALID_INPUT, senderName: 'N'.repeat(80) },
+    { nowMs: 500 }
+  );
+  assert.equal((longName.payload.senderName as string).length, 60);
+  assert.equal(longName.payload.createdAtMs, 500);
+
+  const before = Date.now();
+  const nanNow = await captureNotification(VALID_INPUT, {
+    nowMs: Number.NaN,
+    createdAtMs: 2000,
+  });
+  const after = Date.now();
+  assert.ok(
+    typeof nanNow.payload.createdAtMs === 'number' &&
+      nanNow.payload.createdAtMs >= before &&
+      nanNow.payload.createdAtMs <= after,
+    `NaN nowMs must fall back to Date.now(), got ${String(nanNow.payload.createdAtMs)}`
+  );
+
+  const beforeInf = Date.now();
+  const infNow = await captureNotification(VALID_INPUT, {
+    nowMs: Number.POSITIVE_INFINITY,
+    createdAtMs: 2000,
+  });
+  assert.ok(
+    typeof infNow.payload.createdAtMs === 'number' &&
+      infNow.payload.createdAtMs >= beforeInf
+  );
+
+  const beforeNanCreated = Date.now();
+  const nanCreated = await captureNotification(
+    { ...VALID_INPUT, createdAtMs: Number.NaN },
+    {}
+  );
+  const afterNanCreated = Date.now();
+  assert.ok(
+    typeof nanCreated.payload.createdAtMs === 'number' &&
+      nanCreated.payload.createdAtMs >= beforeNanCreated &&
+      nanCreated.payload.createdAtMs <= afterNanCreated
+  );
+});
+
+test('sendWalkieNotification returns network_error when fetch is unavailable', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    Reflect.deleteProperty(globalThis, 'fetch');
+    const result = await sendWalkieNotification(VALID_INPUT, {
+      env: CONFIGURED_ENV,
+    });
+    assert.deepEqual(result, { delivered: false, reason: 'network_error' });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('sendWalkieNotification normalizes non-integer statuses and rejects malformed delivered/ok types', async () => {
+  const nonIntegerStatuses = [200.5, Number.NaN, Number.POSITIVE_INFINITY, undefined];
+  for (const status of nonIntegerStatuses) {
+    const fakeResponse = {
+      status,
+      text: async (): Promise<string> => '',
+    } as unknown as Response;
+    const { fetchImpl } = createFetchSpy(async () => fakeResponse);
+    assert.deepEqual(
+      await sendWalkieNotification(VALID_INPUT, {
+        env: CONFIGURED_ENV,
+        fetchImpl,
+      }),
+      { delivered: false, reason: 'http_error', status: 0 }
+    );
+  }
+
+  const malformedBodies = [
+    JSON.stringify({ delivered: 'yes' }),
+    JSON.stringify({ delivered: null }),
+    JSON.stringify({ delivered: 0 }),
+    JSON.stringify({ ok: 1 }),
+    JSON.stringify({ ok: null }),
+    JSON.stringify({ delivered: true, ok: 'true' }),
+    'null',
+    '"text"',
+    '123',
+    'true',
+  ];
+  for (const body of malformedBodies) {
+    const { fetchImpl } = createFetchSpy(
+      async () => new Response(body, { status: 200 })
+    );
+    assert.deepEqual(
+      await sendWalkieNotification(VALID_INPUT, {
+        env: CONFIGURED_ENV,
+        fetchImpl,
+      }),
+      { delivered: false, reason: 'malformed_response', status: 200 },
+      body
+    );
+  }
+
+  const acceptedEmptyObject = await captureNotification(VALID_INPUT, {
+    responseBody: '{}',
+  });
+  assert.deepEqual(acceptedEmptyObject.result, {
+    delivered: true,
+    provider: 'apns-webhook',
+    status: 200,
+  });
+  const deliveredFalse = await captureNotification(VALID_INPUT, {
+    responseBody: JSON.stringify({ delivered: false }),
+  });
+  assert.deepEqual(deliveredFalse.result, {
+    delivered: false,
+    reason: 'provider_rejected',
+    status: 200,
+  });
+  const mixedFalse = await captureNotification(VALID_INPUT, {
+    responseBody: JSON.stringify({ delivered: true, ok: false }),
+  });
+  assert.deepEqual(mixedFalse.result, {
+    delivered: false,
+    reason: 'provider_rejected',
+    status: 200,
+  });
+});
+
+test('sendWalkieNotification truncates response text to 16 KB and tolerates non-string/missing text methods', async () => {
+  const paddedValid = await captureNotification(VALID_INPUT, {
+    responseBody: `${JSON.stringify({ delivered: true })}${' '.repeat(20_000)}`,
+  });
+  assert.deepEqual(paddedValid.result, {
+    delivered: true,
+    provider: 'apns-webhook',
+    status: 200,
+  });
+
+  const truncatedJson = await captureNotification(VALID_INPUT, {
+    responseBody: `{"delivered":true,"pad":"${'x'.repeat(20_000)}"}`,
+  });
+  assert.deepEqual(truncatedJson.result, {
+    delivered: false,
+    reason: 'malformed_response',
+    status: 200,
+  });
+
+  const nonStringText = {
+    status: 200,
+    text: async (): Promise<unknown> => 123,
+  } as unknown as Response;
+  const missingText = { status: 200 } as unknown as Response;
+  for (const fake of [nonStringText, missingText]) {
+    const { fetchImpl } = createFetchSpy(async () => fake);
+    assert.deepEqual(
+      await sendWalkieNotification(VALID_INPUT, {
+        env: CONFIGURED_ENV,
+        fetchImpl,
+      }),
+      { delivered: true, provider: 'apns-webhook', status: 200 }
+    );
+  }
+});

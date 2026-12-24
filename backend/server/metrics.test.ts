@@ -2,13 +2,18 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   createMetricsRegistry,
+  defaultMetricsRegistry,
   escapePrometheusHelp,
   escapePrometheusLabelValue,
+  evaluateMetricsAccess,
   formatPrometheusLabels,
   formatPrometheusNumber,
   isPrivateOrLoopbackIp,
+  metricsLanguagePair,
+  metricsRegistry,
   normalizeLanguagePairLabel,
   normalizeProviderLabel,
+  resetDefaultMetrics,
   resolveMetricsToken,
   verifyMetricsToken,
 } from './metrics.ts';
@@ -273,4 +278,324 @@ test('metrics auth helpers enforce bearer token and private/loopback IP policy',
   for (const ip of publicIps) {
     assert.equal(isPrivateOrLoopbackIp(ip), false, `${ip} should be public`);
   }
+});
+
+test('metricsLanguagePair rejects empty, non-string, unknown, and malformed pairs', () => {
+  assert.equal(metricsLanguagePair('en', 'th'), 'en-th');
+  assert.equal(metricsLanguagePair(' th ', ' en '), 'en-th');
+  assert.equal(metricsLanguagePair('ET', 'en'), 'en-et');
+  assert.equal(metricsLanguagePair('th', 'et'), 'et-th');
+  assert.equal(metricsLanguagePair('th', 'th'), 'other');
+  assert.equal(metricsLanguagePair('xx', 'th'), 'other');
+  assert.equal(metricsLanguagePair('th', 'xx'), 'other');
+  assert.equal(metricsLanguagePair('en-US', 'th'), 'other');
+  assert.equal(metricsLanguagePair('en-to-th', 'th'), 'other');
+  assert.equal(metricsLanguagePair('', 'th'), 'other');
+  assert.equal(metricsLanguagePair('   ', 'th'), 'other');
+  assert.equal(metricsLanguagePair('en', ''), 'other');
+  assert.equal(metricsLanguagePair(undefined, 'th'), 'other');
+  assert.equal(metricsLanguagePair('en', null), 'other');
+  assert.equal(metricsLanguagePair(123, 456), 'other');
+  assert.equal(normalizeLanguagePairLabel(' en__th '), 'en-th');
+  assert.equal(normalizeLanguagePairLabel(''), 'other');
+  assert.equal(normalizeLanguagePairLabel(null), 'other');
+});
+
+test('invalid or empty custom histogram buckets fall back to defaults while sorted unique valid buckets are kept', () => {
+  for (const invalid of [
+    [],
+    [Number.NaN, -1, Number.POSITIVE_INFINITY],
+    'not-an-array' as unknown as readonly number[],
+    null as unknown as readonly number[],
+  ]) {
+    const registry = createMetricsRegistry({
+      liveTtftBucketsMs: invalid,
+      turnTranslationDurationBucketsMs: invalid,
+    });
+    registry.observeLiveTtft('other', 'xx-yy', 10);
+    registry.observeTurnTranslationDuration('other', 'xx-yy', 10);
+    const output = registry.render();
+    assert.match(output, /khuu_live_ttft_ms_bucket\{language_pair="other",le="25",provider="other"\} 1/);
+    assert.match(output, /khuu_turn_translation_duration_ms_bucket\{language_pair="other",le="50",provider="other"\} 1/);
+  }
+
+  const custom = createMetricsRegistry({
+    liveTtftBucketsMs: [10, 0, 10, 5, -1],
+    turnTranslationDurationBucketsMs: [20],
+  });
+  custom.observeLiveTtft('gemini', 'en-th', 0);
+  custom.observeLiveTtft('gemini', 'en-th', 10);
+  custom.observeLiveTtft('gemini', 'en-th', 10.5);
+  const output = custom.render();
+  assert.match(output, /^khuu_live_ttft_ms_bucket\{language_pair="en-th",le="0",provider="gemini"\} 1$/m);
+  assert.match(output, /^khuu_live_ttft_ms_bucket\{language_pair="en-th",le="5",provider="gemini"\} 1$/m);
+  assert.match(output, /^khuu_live_ttft_ms_bucket\{language_pair="en-th",le="10",provider="gemini"\} 2$/m);
+  assert.match(output, /^khuu_live_ttft_ms_bucket\{language_pair="en-th",le="\+Inf",provider="gemini"\} 3$/m);
+  assert.match(output, /^khuu_live_ttft_ms_sum\{language_pair="en-th",provider="gemini"\} 20\.5$/m);
+  assert.match(output, /^khuu_live_ttft_ms_count\{language_pair="en-th",provider="gemini"\} 3$/m);
+  assert.doesNotMatch(output, /le="-1"/);
+});
+
+test('histogram boundaries use <= equality at bucket upper bounds', () => {
+  const registry = createMetricsRegistry({
+    liveTtftBucketsMs: [10, 20, 30],
+  });
+  registry.observeLiveTtft({
+    provider: 'gemini',
+    languagePair: 'en-th',
+    ttftMs: 10,
+  });
+  let output = registry.render();
+  assert.match(output, /^khuu_live_ttft_ms_bucket\{language_pair="en-th",le="10",provider="gemini"\} 1$/m);
+  assert.match(output, /^khuu_live_ttft_ms_bucket\{language_pair="en-th",le="20",provider="gemini"\} 1$/m);
+  assert.match(output, /^khuu_live_ttft_ms_bucket\{language_pair="en-th",le="\+Inf",provider="gemini"\} 1$/m);
+
+  registry.observeLiveTtft({
+    provider: 'gemini',
+    languagePair: 'en-th',
+    ttftMs: 20,
+  });
+  output = registry.render();
+  assert.match(output, /^khuu_live_ttft_ms_bucket\{language_pair="en-th",le="10",provider="gemini"\} 1$/m);
+  assert.match(output, /^khuu_live_ttft_ms_bucket\{language_pair="en-th",le="20",provider="gemini"\} 2$/m);
+  assert.match(output, /^khuu_live_ttft_ms_bucket\{language_pair="en-th",le="30",provider="gemini"\} 2$/m);
+  assert.match(output, /^khuu_live_ttft_ms_bucket\{language_pair="en-th",le="\+Inf",provider="gemini"\} 2$/m);
+
+  registry.observeLiveTtft({
+    provider: 'gemini',
+    languagePair: 'en-th',
+    ttftMs: 20.5,
+  });
+  output = registry.render();
+  assert.match(output, /^khuu_live_ttft_ms_bucket\{language_pair="en-th",le="20",provider="gemini"\} 2$/m);
+  assert.match(output, /^khuu_live_ttft_ms_bucket\{language_pair="en-th",le="30",provider="gemini"\} 3$/m);
+  assert.match(output, /^khuu_live_ttft_ms_bucket\{language_pair="en-th",le="\+Inf",provider="gemini"\} 3$/m);
+  assert.match(output, /^khuu_live_ttft_ms_sum\{language_pair="en-th",provider="gemini"\} 50\.5$/m);
+});
+
+test('overload observation calls with omitted durations are ignored', () => {
+  const registry = createMetricsRegistry();
+  type LooseObserver = {
+    observeLiveTtft: (
+      provider: string,
+      languagePair?: string,
+      ttftMs?: number
+    ) => void;
+    observeTurnTranslationDuration: (
+      provider: string,
+      languagePair?: string,
+      durationMs?: number
+    ) => void;
+  };
+  const observer = registry as unknown as LooseObserver;
+  observer.observeLiveTtft('gemini', 'en-th');
+  observer.observeLiveTtft('gemini');
+  observer.observeTurnTranslationDuration('gemini', 'en-th');
+  observer.observeTurnTranslationDuration('gemini');
+  const output = registry.render();
+  assert.doesNotMatch(output, /^khuu_live_ttft_ms_count\{/m);
+  assert.doesNotMatch(output, /^khuu_live_ttft_ms_bucket\{/m);
+  assert.doesNotMatch(output, /^khuu_turn_translation_duration_ms_count\{/m);
+  assert.doesNotMatch(output, /^khuu_turn_translation_duration_ms_bucket\{/m);
+});
+
+test('resetDefaultMetrics clears the shared default registry back to baseline', () => {
+  assert.equal(metricsRegistry, defaultMetricsRegistry);
+  resetDefaultMetrics();
+  const baseline = createMetricsRegistry().render();
+  assert.equal(defaultMetricsRegistry.render(), baseline);
+
+  defaultMetricsRegistry.setWsActiveSessions(9);
+  defaultMetricsRegistry.setWalkieActiveRooms(4);
+  defaultMetricsRegistry.incSonioxReconnect(3);
+  defaultMetricsRegistry.incGuardrailIntervention(
+    'gemini',
+    'meta_commentary'
+  );
+  defaultMetricsRegistry.observeLiveTtft('gemini', 'en-th', 100);
+  defaultMetricsRegistry.observeTurnTranslationDuration('gemini', 'en-th', 100);
+  assert.notEqual(defaultMetricsRegistry.render(), baseline);
+
+  resetDefaultMetrics();
+  assert.equal(defaultMetricsRegistry.render(), baseline);
+});
+
+function metricsRequest(
+  headers: Record<string, string | string[] | undefined>,
+  options: { remoteAddress?: string; ip?: string } = {}
+): Parameters<typeof evaluateMetricsAccess>[0] {
+  return {
+    headers,
+    socket:
+      options.remoteAddress !== undefined
+        ? { remoteAddress: options.remoteAddress }
+        : undefined,
+    ...(options.ip !== undefined ? { ip: options.ip } : {}),
+  } as unknown as Parameters<typeof evaluateMetricsAccess>[0];
+}
+
+async function withMetricsEnv<T>(
+  overrides: Record<string, string | undefined>,
+  run: () => T
+): Promise<T> {
+  const keys = [
+    'NODE_ENV',
+    'npm_lifecycle_event',
+    'METRICS_TOKEN',
+    'KHUU_METRICS_TOKEN',
+    'TRUST_PROXY',
+    'TRUST_CLOUDFLARE',
+    'K_SERVICE',
+  ];
+  const previous = new Map<string, string | undefined>();
+  for (const key of keys) previous.set(key, process.env[key]);
+  try {
+    for (const [key, value] of Object.entries(overrides)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    return run();
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+test('evaluateMetricsAccess enforces token auth, production private-IP policy, and req.ip fallback', async () => {
+  await withMetricsEnv(
+    {
+      NODE_ENV: 'production',
+      npm_lifecycle_event: undefined,
+      METRICS_TOKEN: '  secret-token  ',
+      KHUU_METRICS_TOKEN: undefined,
+      TRUST_PROXY: undefined,
+      TRUST_CLOUDFLARE: undefined,
+      K_SERVICE: undefined,
+    },
+    () => {
+      assert.deepEqual(evaluateMetricsAccess(metricsRequest({})), {
+        allowed: false,
+        status: 401,
+        error: 'Authentication required.',
+        authRequired: true,
+      });
+      assert.deepEqual(
+        evaluateMetricsAccess(
+          metricsRequest({ authorization: 'Bearer wrong' })
+        ),
+        {
+          allowed: false,
+          status: 401,
+          error: 'Authentication required.',
+          authRequired: true,
+        }
+      );
+      assert.deepEqual(
+        evaluateMetricsAccess(
+          metricsRequest({ authorization: 'Bearer secret-token' })
+        ),
+        { allowed: true }
+      );
+      assert.deepEqual(
+        evaluateMetricsAccess(
+          metricsRequest({ authorization: 'Bearer   secret-token   ' })
+        ),
+        { allowed: true }
+      );
+      // Valid token bypasses public-IP restrictions.
+      assert.deepEqual(
+        evaluateMetricsAccess(
+          metricsRequest(
+            {
+              authorization: 'Bearer secret-token',
+              'x-forwarded-for': '203.0.113.10',
+            },
+            { remoteAddress: '203.0.113.10' }
+          )
+        ),
+        { allowed: true }
+      );
+    }
+  );
+
+  await withMetricsEnv(
+    {
+      NODE_ENV: 'development',
+      npm_lifecycle_event: undefined,
+      METRICS_TOKEN: undefined,
+      KHUU_METRICS_TOKEN: undefined,
+      TRUST_PROXY: undefined,
+      TRUST_CLOUDFLARE: undefined,
+      K_SERVICE: undefined,
+    },
+    () => {
+      assert.deepEqual(
+        evaluateMetricsAccess(
+          metricsRequest(
+            { 'x-forwarded-for': '203.0.113.10' },
+            { remoteAddress: '203.0.113.10' }
+          )
+        ),
+        { allowed: true }
+      );
+    }
+  );
+
+  await withMetricsEnv(
+    {
+      NODE_ENV: 'production',
+      npm_lifecycle_event: undefined,
+      METRICS_TOKEN: undefined,
+      KHUU_METRICS_TOKEN: undefined,
+      TRUST_PROXY: '1',
+      TRUST_CLOUDFLARE: undefined,
+      K_SERVICE: undefined,
+    },
+    () => {
+      assert.deepEqual(
+        evaluateMetricsAccess(
+          metricsRequest({}, { remoteAddress: '10.0.0.5' })
+        ),
+        { allowed: true }
+      );
+      assert.deepEqual(
+        evaluateMetricsAccess(
+          metricsRequest({}, { remoteAddress: '::1' })
+        ),
+        { allowed: true }
+      );
+      assert.deepEqual(
+        evaluateMetricsAccess(
+          metricsRequest(
+            { 'x-forwarded-for': '198.51.100.1, 203.0.113.10' },
+            { remoteAddress: '10.0.0.5' }
+          )
+        ),
+        {
+          allowed: false,
+          status: 403,
+          error: 'Metrics endpoint is restricted to private or loopback clients.',
+        }
+      );
+      // req.ip fallback when no socket remoteAddress exists.
+      assert.deepEqual(
+        evaluateMetricsAccess(
+          metricsRequest({}, { ip: '203.0.113.9' })
+        ),
+        {
+          allowed: false,
+          status: 403,
+          error: 'Metrics endpoint is restricted to private or loopback clients.',
+        }
+      );
+      assert.deepEqual(
+        evaluateMetricsAccess(
+          metricsRequest({}, { ip: '192.168.1.5' })
+        ),
+        { allowed: true }
+      );
+    }
+  );
 });

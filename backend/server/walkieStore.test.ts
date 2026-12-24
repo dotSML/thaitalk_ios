@@ -1079,3 +1079,802 @@ test('WalkieStore migrates a legacy user_version=2 database additively without l
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
 });
+
+test('WalkieStore policy overrides clamp to their own bounds and now() falls back for non-finite clocks', () => {
+  const dayMs = 24 * 60 * 60 * 1000;
+  const upper = new WalkieStore(':memory:', {
+    policy: {
+      roomIdleTtlMs: 400 * dayMs,
+      roomMaxLifetimeMs: 400 * dayMs,
+      maxMessagesPerRoom: 99_999,
+      participantHeartbeatTimeoutMs: 400 * dayMs,
+    },
+  });
+  try {
+    assert.deepEqual(upper.getPolicy(), {
+      roomIdleTtlMs: 365 * dayMs,
+      roomMaxLifetimeMs: 365 * dayMs,
+      maxMessagesPerRoom: 10_000,
+      participantHeartbeatTimeoutMs: 365 * dayMs,
+    });
+  } finally {
+    upper.close();
+  }
+
+  const invalid = new WalkieStore(':memory:', {
+    policy: {
+      roomIdleTtlMs: -100,
+      roomMaxLifetimeMs: Number.NaN,
+      maxMessagesPerRoom: 0,
+      participantHeartbeatTimeoutMs: Number.POSITIVE_INFINITY,
+    },
+  });
+  try {
+    assert.deepEqual(invalid.getPolicy(), {
+      roomIdleTtlMs: 0,
+      roomMaxLifetimeMs: 0,
+      maxMessagesPerRoom: 1,
+      participantHeartbeatTimeoutMs: 150_000,
+    });
+  } finally {
+    invalid.close();
+  }
+
+  const nonNumbers = new WalkieStore(':memory:', {
+    policy: {
+      roomIdleTtlMs: '500' as unknown as number,
+      roomMaxLifetimeMs: null as unknown as number,
+      maxMessagesPerRoom: Number.NEGATIVE_INFINITY,
+      participantHeartbeatTimeoutMs: 2.9,
+    },
+  });
+  try {
+    assert.deepEqual(nonNumbers.getPolicy(), {
+      roomIdleTtlMs: 0,
+      roomMaxLifetimeMs: 0,
+      maxMessagesPerRoom: 2_000,
+      participantHeartbeatTimeoutMs: 2,
+    });
+  } finally {
+    nonNumbers.close();
+  }
+
+  const fractional = new WalkieStore(':memory:', {
+    policy: {},
+    now: () => 1234.9,
+  });
+  try {
+    const created = fractional.createRoom({ displayName: 'Fractional' });
+    assert.equal(created.room.createdAtMs, 1234);
+    assert.equal(created.room.updatedAtMs, 1234);
+  } finally {
+    fractional.close();
+  }
+
+  const fallbackBefore = Date.now();
+  const fallback = new WalkieStore(':memory:', {
+    now: () => Number.NaN,
+  });
+  try {
+    const created = fallback.createRoom({ displayName: 'Fallback' });
+    const fallbackAfter = Date.now();
+    assert.ok(created.room.createdAtMs >= fallbackBefore);
+    assert.ok(created.room.createdAtMs <= fallbackAfter);
+  } finally {
+    fallback.close();
+  }
+});
+
+test('WalkieStore rolls back a failing migration and leaves user_version unchanged', () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'khuu-walkie-migfail-'));
+  const dbPath = path.join(tempDir, 'khuu.db');
+  try {
+    const broken = new DatabaseSync(dbPath);
+    try {
+      broken.exec(`
+        PRAGMA user_version = 0;
+        CREATE TABLE walkie_messages (id TEXT PRIMARY KEY);
+      `);
+    } finally {
+      broken.close();
+    }
+
+    assert.throws(
+      () => new WalkieStore(dbPath),
+      /no such column: room_code/
+    );
+
+    const inspected = new DatabaseSync(dbPath);
+    try {
+      const versionRow = inspected
+        .prepare('PRAGMA user_version')
+        .get() as { user_version?: number } | undefined;
+      assert.equal(versionRow?.user_version, 0);
+      const tables = inspected
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
+        )
+        .all() as Array<{ name?: string }>;
+      assert.deepEqual(
+        tables.map((row) => row.name),
+        ['walkie_messages']
+      );
+      const columns = inspected
+        .prepare('PRAGMA table_info(walkie_messages)')
+        .all() as Array<{ name?: string }>;
+      assert.deepEqual(
+        columns.map((column) => column.name),
+        ['id']
+      );
+    } finally {
+      inspected.close();
+    }
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('updateRoomMeta sanitizes name/tone/partnerLanguage and rejects missing rooms', () => {
+  let clock = 10_000;
+  const store = new WalkieStore(':memory:', {
+    policy: {
+      roomIdleTtlMs: 0,
+      roomMaxLifetimeMs: 0,
+      maxMessagesPerRoom: 100,
+      participantHeartbeatTimeoutMs: 100_000,
+    },
+    now: () => clock,
+  });
+  try {
+    const created = store.createRoom({
+      deviceId: 'dev_meta000001',
+      displayName: 'Alex',
+      roomName: '  Initial Room  ',
+      lang: 'en',
+      tone: 'casual',
+      partnerLanguage: 'et',
+    });
+    assert.equal(created.room.name, 'Initial Room');
+    assert.equal(created.room.tone, 'casual');
+    assert.equal(created.room.partnerLanguage, 'et');
+    const roomCode = created.room.roomCode;
+
+    assert.throws(
+      () => store.updateRoomMeta('ZZZZZZ', { name: 'Nope' }),
+      (err: unknown) =>
+        err instanceof WalkieStoreError &&
+        err.status === 404 &&
+        err.message === 'Room not found.'
+    );
+
+    clock = 20_000;
+    const updated = store.updateRoomMeta(roomCode, {
+      name: '  New Name  ',
+      tone: 'invalid' as never,
+      partnerLanguage: 'fr' as never,
+    });
+    assert.equal(updated.name, 'New Name');
+    assert.equal(updated.tone, 'casual');
+    assert.equal(updated.partnerLanguage, 'et');
+    assert.equal(updated.createdAtMs, 10_000);
+    assert.equal(updated.updatedAtMs, 20_000);
+
+    clock = 30_000;
+    const blankName = store.updateRoomMeta(roomCode, {
+      name: '   ',
+      tone: 'polite',
+      partnerLanguage: 'en',
+    });
+    assert.equal(blankName.name, 'New Name');
+    assert.equal(blankName.tone, 'polite');
+    assert.equal(blankName.partnerLanguage, 'en');
+    assert.equal(blankName.updatedAtMs, 30_000);
+
+    clock = 40_000;
+    const longName = store.updateRoomMeta(roomCode, {
+      name: 'n'.repeat(80),
+    });
+    assert.equal(longName.name.length, 60);
+    assert.equal(longName.name, 'n'.repeat(60));
+    assert.equal(longName.tone, 'polite');
+    assert.equal(longName.partnerLanguage, 'en');
+  } finally {
+    store.close();
+  }
+});
+
+test('upsertMember preserves untouched fields and handles partial voiceAutoPlay/status updates', () => {
+  let clock = 50_000;
+  const store = new WalkieStore(':memory:', {
+    policy: {
+      roomIdleTtlMs: 0,
+      roomMaxLifetimeMs: 0,
+      maxMessagesPerRoom: 100,
+      participantHeartbeatTimeoutMs: 100_000,
+    },
+    now: () => clock,
+  });
+  try {
+    const created = store.createRoom({
+      deviceId: 'dev_upsert0001',
+      displayName: 'Alex',
+      lang: 'en',
+      uiLocale: 'et',
+      gender: 'male',
+    });
+    const roomCode = created.room.roomCode;
+    assert.equal(created.members.creator?.voiceAutoPlay, true);
+    assert.equal(created.members.creator?.displayName, 'Alex');
+    assert.equal(created.members.creator?.uiLocale, 'et');
+
+    clock = 60_000;
+    const autoPlayOff = store.upsertMember({
+      roomCode,
+      slot: 'creator',
+      voiceAutoPlay: false,
+    });
+    assert.deepEqual(
+      {
+        displayName: autoPlayOff.displayName,
+        lang: autoPlayOff.lang,
+        uiLocale: autoPlayOff.uiLocale,
+        gender: autoPlayOff.gender,
+        status: autoPlayOff.status,
+        voiceAutoPlay: autoPlayOff.voiceAutoPlay,
+        lastSeenAtMs: autoPlayOff.lastSeenAtMs,
+        updatedAtMs: autoPlayOff.updatedAtMs,
+      },
+      {
+        displayName: 'Alex',
+        lang: 'en',
+        uiLocale: 'et',
+        gender: 'male',
+        status: 'online',
+        voiceAutoPlay: false,
+        lastSeenAtMs: 60_000,
+        updatedAtMs: 60_000,
+      }
+    );
+
+    clock = 70_000;
+    const invalidPartial = store.upsertMember({
+      roomCode,
+      slot: 'creator',
+      displayName: '   ',
+      lang: 'fr' as never,
+      uiLocale: 'xx' as never,
+      gender: 'robot' as never,
+      status: 'sleeping' as never,
+    });
+    assert.equal(invalidPartial.displayName, 'Alex');
+    assert.equal(invalidPartial.lang, 'en');
+    assert.equal(invalidPartial.uiLocale, 'et');
+    assert.equal(invalidPartial.gender, 'male');
+    assert.equal(invalidPartial.status, 'online');
+    assert.equal(invalidPartial.voiceAutoPlay, false);
+    assert.equal(invalidPartial.updatedAtMs, 70_000);
+
+    clock = 80_000;
+    const statusOnly = store.upsertMember({
+      roomCode,
+      slot: 'creator',
+      status: 'speaking',
+    });
+    assert.equal(statusOnly.status, 'speaking');
+    assert.equal(statusOnly.displayName, 'Alex');
+    assert.equal(statusOnly.lang, 'en');
+    assert.equal(statusOnly.voiceAutoPlay, false);
+
+    const autoPlayOn = store.upsertMember({
+      roomCode,
+      slot: 'creator',
+      voiceAutoPlay: true,
+    });
+    assert.equal(autoPlayOn.voiceAutoPlay, true);
+    assert.equal(autoPlayOn.status, 'speaking');
+
+    assert.throws(
+      () => store.upsertMember({ roomCode: 'ZZZZZZ', slot: 'creator' }),
+      (err: unknown) => err instanceof WalkieStoreError && err.status === 404
+    );
+    assert.throws(
+      () => store.upsertMember({ roomCode, slot: 'partner' }),
+      (err: unknown) => err instanceof WalkieStoreError && err.status === 404
+    );
+  } finally {
+    store.close();
+  }
+});
+
+test('createMessage enforces required text, clamps client clocks and display fields, and generates fallback IDs', () => {
+  let clock = 100_000_000;
+  const store = new WalkieStore(':memory:', {
+    policy: {
+      roomIdleTtlMs: 0,
+      roomMaxLifetimeMs: 0,
+      maxMessagesPerRoom: 100,
+      participantHeartbeatTimeoutMs: 100_000,
+    },
+    now: () => clock,
+  });
+  try {
+    assert.throws(
+      () =>
+        store.createMessage({
+          roomCode: 'ZZZZZZ',
+          senderSlot: 'creator',
+          senderDeviceId: 'dev_msgs000001',
+          senderName: 'Alex',
+          sourceLang: 'en',
+          targetLang: 'th',
+          originalText: 'hello',
+          translatedText: 'สวัสดี',
+        }),
+      (err: unknown) => err instanceof WalkieStoreError && err.status === 404
+    );
+
+    const created = store.createRoom({
+      deviceId: 'dev_msgs000001',
+      displayName: 'Alex',
+      lang: 'en',
+      tone: 'polite',
+    });
+    const roomCode = created.room.roomCode;
+    for (const bad of [
+      { originalText: '   ', translatedText: 'ok' },
+      { originalText: 'ok', translatedText: '' },
+      { originalText: '', translatedText: '' },
+    ]) {
+      assert.throws(
+        () =>
+          store.createMessage({
+            roomCode,
+            senderSlot: 'creator',
+            senderDeviceId: 'dev_msgs000001',
+            senderName: 'Alex',
+            sourceLang: 'en',
+            targetLang: 'th',
+            ...bad,
+          }),
+        (err: unknown) =>
+          err instanceof WalkieStoreError &&
+          err.status === 400 &&
+          err.message ===
+            'Message original and translated text are required.'
+      );
+    }
+    assert.equal(store.getRoomSnapshot(roomCode)?.messages.length, 0);
+
+    clock = 200_000_000;
+    const makeMessage = (
+      overrides: Partial<Parameters<WalkieStore['createMessage']>[0]> = {}
+    ) =>
+      store.createMessage({
+        roomCode,
+        senderSlot: 'creator',
+        senderDeviceId: 'dev_msgs000001',
+        senderName: 'Alex',
+        sourceLang: 'en',
+        targetLang: 'th',
+        originalText: 'hello',
+        translatedText: 'สวัสดี',
+        ...overrides,
+      });
+
+    const future = makeMessage({
+      id: 'msg_future',
+      clientCreatedAtMs: 200_500_000,
+    });
+    assert.equal(future.message.clientCreatedAtMs, 200_000_000);
+    assert.equal(future.message.serverCreatedAtMs, 200_000_000);
+
+    const withinWindow = makeMessage({
+      id: 'msg_within',
+      clientCreatedAtMs: 200_000_000 - 1000.9,
+    });
+    assert.equal(withinWindow.message.clientCreatedAtMs, 199_998_999);
+
+    const tooOld = makeMessage({
+      id: 'msg_too_old',
+      clientCreatedAtMs: 1,
+    });
+    assert.equal(tooOld.message.clientCreatedAtMs, 200_000_000 - 86_400_000);
+
+    for (const badClock of [0, -5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const result = makeMessage({
+        id: `msg_bad_clock_${String(badClock)}`,
+        clientCreatedAtMs: badClock,
+      });
+      assert.equal(result.message.clientCreatedAtMs, 200_000_000);
+    }
+    const omittedClock = makeMessage({
+      id: 'msg_omitted_clock',
+      clientCreatedAtMs: undefined,
+    });
+    assert.equal(omittedClock.message.clientCreatedAtMs, 200_000_000);
+
+    const trimmedId = makeMessage({ id: '  msg_trimmed_ok  ' });
+    assert.equal(trimmedId.message.id, 'msg_trimmed_ok');
+
+    for (const invalidId of [
+      '',
+      '   ',
+      'bad id',
+      'a'.repeat(129),
+      'slash/id',
+      123 as unknown as string,
+    ]) {
+      const generated = makeMessage({ id: invalidId });
+      assert.match(generated.message.id, /^msg_\d{13}_[a-z0-9]{6}$/);
+      assert.notEqual(generated.message.id, invalidId);
+    }
+
+    const display = makeMessage({
+      id: 'msg_display_fields',
+      senderName: '   ',
+      phonetic: 'p'.repeat(1500),
+      sourceLang: 'th',
+      targetLang: undefined as unknown as 'en',
+      tone: 'invalid' as never,
+      inputMode: 'video' as never,
+      originalText: 'o'.repeat(2500),
+      translatedText: 't'.repeat(2500),
+    });
+    assert.equal(display.message.senderName, 'Khuu');
+    assert.equal(display.message.phonetic.length, 1000);
+    assert.equal(display.message.sourceLang, 'th');
+    assert.equal(display.message.targetLang, 'en');
+    assert.equal(display.message.tone, 'polite');
+    assert.equal(display.message.inputMode, 'voice');
+    assert.equal(display.message.originalText.length, 2000);
+    assert.equal(display.message.translatedText.length, 2000);
+    assert.equal(display.room.lastMessagePreview.length, 240);
+
+    const clampedName = makeMessage({
+      id: 'msg_clamped_name',
+      senderName: `  ${'A'.repeat(90)}  `,
+      sourceLang: 'en',
+      targetLang: 'th',
+      inputMode: 'text',
+      tone: 'casual',
+    });
+    assert.equal(clampedName.message.senderName.length, 60);
+    assert.equal(clampedName.message.inputMode, 'text');
+    assert.equal(clampedName.message.tone, 'casual');
+  } finally {
+    store.close();
+  }
+});
+
+test('correctMessage and clearMessages reject missing rooms/messages and reset preview metadata', () => {
+  let clock = 30_000;
+  const store = new WalkieStore(':memory:', {
+    policy: {
+      roomIdleTtlMs: 0,
+      roomMaxLifetimeMs: 0,
+      maxMessagesPerRoom: 100,
+      participantHeartbeatTimeoutMs: 100_000,
+    },
+    now: () => clock,
+  });
+  try {
+    const created = store.createRoom({
+      deviceId: 'dev_correct001',
+      displayName: 'Alex',
+      lang: 'en',
+    });
+    const roomCode = created.room.roomCode;
+    assert.throws(
+      () =>
+        store.correctMessage({
+          roomCode: 'ZZZZZZ',
+          messageId: 'msg_x',
+          senderSlot: 'creator',
+          originalText: 'a',
+          translatedText: 'b',
+        }),
+      (err: unknown) =>
+        err instanceof WalkieStoreError &&
+        err.status === 404 &&
+        err.message === 'Room not found.'
+    );
+    assert.throws(
+      () =>
+        store.correctMessage({
+          roomCode,
+          messageId: 'msg_missing',
+          senderSlot: 'creator',
+          originalText: 'a',
+          translatedText: 'b',
+        }),
+      (err: unknown) =>
+        err instanceof WalkieStoreError &&
+        err.status === 404 &&
+        err.message === 'Message not found.'
+    );
+
+    const msg = store.createMessage({
+      roomCode,
+      senderSlot: 'creator',
+      senderDeviceId: 'dev_correct001',
+      senderName: 'Alex',
+      sourceLang: 'en',
+      targetLang: 'th',
+      originalText: 'hello',
+      translatedText: 'สวัสดี',
+      phonetic: 'sa-wat-dii',
+      id: 'msg_correct_1',
+    });
+    assert.equal(msg.room.lastMessagePreview, 'สวัสดี');
+
+    assert.throws(
+      () =>
+        store.correctMessage({
+          roomCode,
+          messageId: 'msg_correct_1',
+          senderSlot: 'creator',
+          originalText: '   ',
+          translatedText: 'ok',
+        }),
+      (err: unknown) =>
+        err instanceof WalkieStoreError &&
+        err.status === 400 &&
+        err.message ===
+          'Corrected original and translated text are required.'
+    );
+
+    clock = 40_000;
+    const corrected = store.correctMessage({
+      roomCode,
+      messageId: 'msg_correct_1',
+      senderSlot: 'creator',
+      originalText: '  updated hello  ',
+      translatedText: '  อัปเดต  ',
+    });
+    assert.equal(corrected.originalText, 'updated hello');
+    assert.equal(corrected.translatedText, 'อัปเดต');
+    assert.equal(corrected.phonetic, '');
+
+    assert.throws(
+      () => store.clearMessages('ZZZZZZ'),
+      (err: unknown) =>
+        err instanceof WalkieStoreError &&
+        err.status === 404 &&
+        err.message === 'Room not found.'
+    );
+    clock = 50_000;
+    store.clearMessages(roomCode);
+    const snapshot = store.getRoomSnapshot(roomCode);
+    assert.deepEqual(snapshot?.messages, []);
+    assert.equal(snapshot?.room.lastMessagePreview, '');
+    assert.equal(snapshot?.room.lastMessageSenderUid, '');
+    assert.equal(snapshot?.room.updatedAtMs, 50_000);
+  } finally {
+    store.close();
+  }
+});
+
+test('expireStalePresence applies direct nowMs and timeout option overrides with fallback', () => {
+  let clock = 5_000;
+  const store = new WalkieStore(':memory:', {
+    policy: {
+      roomIdleTtlMs: 0,
+      roomMaxLifetimeMs: 0,
+      maxMessagesPerRoom: 100,
+      participantHeartbeatTimeoutMs: 1_000,
+    },
+    now: () => clock,
+  });
+  try {
+    const created = store.createRoom({
+      deviceId: 'dev_expire0001',
+      displayName: 'Alex',
+      lang: 'en',
+    });
+    const roomCode = created.room.roomCode;
+
+    const expired = store.expireStalePresence(5_500, {
+      participantHeartbeatTimeoutMs: 400,
+    });
+    assert.equal(expired.length, 1);
+    assert.equal(expired[0]?.roomCode, roomCode);
+    assert.equal(expired[0]?.member.slot, 'creator');
+    assert.equal(expired[0]?.member.status, 'offline');
+    assert.equal(expired[0]?.member.updatedAtMs, 5_500);
+    assert.equal(
+      store.getRoomSnapshot(roomCode)?.members.creator?.status,
+      'offline'
+    );
+
+    clock = 6_000;
+    store.upsertMember({
+      roomCode,
+      slot: 'creator',
+      status: 'online',
+    });
+    // Non-positive / invalid timeout options fall back to policy 1,000 ms.
+    assert.deepEqual(
+      store.expireStalePresence(6_500, {
+        participantHeartbeatTimeoutMs: -5,
+      }),
+      []
+    );
+    assert.deepEqual(
+      store.expireStalePresence(6_500, {
+        participantHeartbeatTimeoutMs: Number.NaN,
+      }),
+      []
+    );
+    assert.deepEqual(
+      store.expireStalePresence(6_500, {
+        participantHeartbeatTimeoutMs: 0,
+      }),
+      []
+    );
+
+    // Decimal option is floored: 999.9ms => cutoff 6001 at now 7000.
+    const floored = store.expireStalePresence(7_000, {
+      participantHeartbeatTimeoutMs: 999.9,
+    });
+    assert.equal(floored.length, 1);
+    assert.equal(floored[0]?.member.status, 'offline');
+
+    clock = 8_000;
+    store.upsertMember({
+      roomCode,
+      slot: 'creator',
+      status: 'online',
+    });
+    // Non-finite nowMs falls back to this.now() (8,000), self-expiring at +1ms.
+    clock = 8_500;
+    const nanNow = store.expireStalePresence(Number.NaN, {
+      participantHeartbeatTimeoutMs: 1,
+    });
+    assert.equal(nanNow.length, 1);
+    assert.equal(nanNow[0]?.member.updatedAtMs, 8_500);
+  } finally {
+    store.close();
+  }
+});
+
+test('cleanupExpiredRooms honors option overrides and filters expired presence for deleted rooms', () => {
+  let clock = 1_000_000;
+  const store = new WalkieStore(':memory:', {
+    policy: {
+      roomIdleTtlMs: 0,
+      roomMaxLifetimeMs: 0,
+      maxMessagesPerRoom: 100,
+      participantHeartbeatTimeoutMs: 100_000,
+    },
+    now: () => clock,
+  });
+  try {
+    const idleRoom = store.createRoom({
+      deviceId: 'dev_cleanup001',
+      displayName: 'Idle',
+      lang: 'en',
+    });
+    const idleReport = store.cleanupExpiredRooms({
+      nowMs: 1_300_000,
+      roomIdleTtlMs: 1_000,
+      roomMaxLifetimeMs: 0,
+      participantHeartbeatTimeoutMs: 100_000,
+    });
+    assert.deepEqual(idleReport.deletedRoomCodes, [idleRoom.room.roomCode]);
+    assert.deepEqual(idleReport.expiredPresence, []);
+    assert.equal(store.getRoomSnapshot(idleRoom.room.roomCode), null);
+
+    const keptRoom = store.createRoom({
+      deviceId: 'dev_cleanup002',
+      displayName: 'Kept',
+      lang: 'en',
+    });
+    const negativeIdle = store.cleanupExpiredRooms({
+      nowMs: 1_300_000,
+      roomIdleTtlMs: -5,
+      roomMaxLifetimeMs: 0,
+      participantHeartbeatTimeoutMs: 100_000,
+    });
+    assert.deepEqual(negativeIdle.deletedRoomCodes, []);
+    assertDequeuedPresence(negativeIdle.expiredPresence, keptRoom.room.roomCode);
+    assert.equal(
+      store.getRoomSnapshot(keptRoom.room.roomCode)?.members.creator?.status,
+      'offline'
+    );
+    store.deleteRoom(keptRoom.room.roomCode, 'creator');
+
+    clock = 1_000_000;
+    const lifetimeRoom = store.createRoom({
+      deviceId: 'dev_cleanup003',
+      displayName: 'Lifetime',
+      lang: 'en',
+    });
+    const lifetimeReport = store.cleanupExpiredRooms({
+      nowMs: 1_300_000,
+      roomIdleTtlMs: 0,
+      roomMaxLifetimeMs: 1_000,
+      participantHeartbeatTimeoutMs: 100_000,
+    });
+    assert.deepEqual(lifetimeReport.deletedRoomCodes, [
+      lifetimeRoom.room.roomCode,
+    ]);
+    assert.deepEqual(lifetimeReport.expiredPresence, []);
+
+    clock = 1_000_000;
+    const nanNowRoom = store.createRoom({
+      deviceId: 'dev_cleanup004',
+      displayName: 'NanNow',
+      lang: 'en',
+    });
+    clock = 1_400_000;
+    const nanNowReport = store.cleanupExpiredRooms({
+      nowMs: Number.NaN,
+      roomIdleTtlMs: 0,
+      roomMaxLifetimeMs: 0,
+      participantHeartbeatTimeoutMs: 100_000,
+    });
+    assert.deepEqual(nanNowReport.deletedRoomCodes, []);
+    assertDequeuedPresence(nanNowReport.expiredPresence, nanNowRoom.room.roomCode);
+  } finally {
+    store.close();
+  }
+});
+
+function assertDequeuedPresence(
+  entries: Array<{ roomCode: string; member: { status: string } }>,
+  roomCode: string
+): void {
+  const matched = entries.filter((entry) => entry.roomCode === roomCode);
+  assert.equal(matched.length, 1);
+  assert.equal(matched[0]?.member.status, 'offline');
+}
+
+test('deleteAbandonedRooms rejects invalid args and uses strict cutoff comparison', () => {
+  let clock = 50_000;
+  const store = new WalkieStore(':memory:', {
+    policy: {
+      roomIdleTtlMs: 0,
+      roomMaxLifetimeMs: 0,
+      maxMessagesPerRoom: 100,
+      participantHeartbeatTimeoutMs: 100_000,
+    },
+    now: () => clock,
+  });
+  try {
+    const created = store.createRoom({
+      deviceId: 'dev_abandon001',
+      displayName: 'Abandoned',
+      lang: 'en',
+    });
+    const roomCode = created.room.roomCode;
+
+    for (const invalidAge of [
+      Number.NaN,
+      0,
+      -1,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ]) {
+      assert.deepEqual(store.deleteAbandonedRooms(invalidAge, 51_000), []);
+    }
+    for (const invalidNow of [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ]) {
+      assert.deepEqual(store.deleteAbandonedRooms(1_000, invalidNow), []);
+    }
+    assert.deepEqual(
+      store.deleteAbandonedRooms(Number.MAX_VALUE, -Number.MAX_VALUE),
+      []
+    );
+
+    // updated_at_ms == cutoff is not strictly less, so the room survives.
+    assert.deepEqual(store.deleteAbandonedRooms(1_000, 51_000), []);
+    assert.ok(store.getRoomSnapshot(roomCode));
+    assert.deepEqual(store.deleteAbandonedRooms(1_000, 51_001), [roomCode]);
+    assert.equal(store.getRoomSnapshot(roomCode), null);
+  } finally {
+    store.close();
+  }
+});

@@ -322,3 +322,536 @@ test('openOpenRouterTextStream enforces the 256 KB SSE line buffer cap', async (
     }
   );
 });
+
+function streamResponseFromChunks(
+  chunks: readonly string[],
+  status = 200,
+  statusText = ''
+): Response {
+  const encoder = new TextEncoder();
+  let index = 0;
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      const chunk = chunks[index];
+      index += 1;
+      if (chunk === undefined) {
+        controller.close();
+        return;
+      }
+      controller.enqueue(encoder.encode(chunk));
+    },
+  });
+  return new Response(body, {
+    status,
+    statusText,
+    headers: { 'content-type': 'text/event-stream' },
+  });
+}
+
+function makeFetchReturning(response: Response): {
+  fetchImpl: typeof fetch;
+  calls: Array<{ url: string; init: RequestInit | undefined }>;
+} {
+  const calls: Array<{ url: string; init: RequestInit | undefined }> = [];
+  const fetchImpl = (async (
+    input: RequestInfo | URL,
+    init?: RequestInit
+  ): Promise<Response> => {
+    const url =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input.url;
+    calls.push({ url, init });
+    return response;
+  }) as typeof fetch;
+  return { fetchImpl, calls };
+}
+
+async function drainOpenRouterStream(
+  stream: AsyncIterable<string>
+): Promise<string[]> {
+  const chunks: string[] = [];
+  for await (const chunk of stream) chunks.push(chunk);
+  return chunks;
+}
+
+test('openOpenRouterTextStream parses all HTTP error body shapes and empty bodies', async () => {
+  const makeOpen = (
+    response: Response
+  ): Promise<AsyncIterable<string>> => {
+    const { fetchImpl } = makeFetchReturning(response);
+    return openOpenRouterTextStream({
+      model: 'openai/gpt-6-luna',
+      systemInstruction: 'SYS',
+      userPrompt: 'Hi',
+      apiKey: 'sk-or-test',
+      fetchImpl,
+    });
+  };
+
+  await assert.rejects(
+    () => makeOpen(new Response(null, { status: 200 })),
+    {
+      message:
+        'OpenRouter API (200 empty_body): OpenRouter API returned an empty response body.',
+    }
+  );
+  await assert.rejects(
+    () =>
+      makeOpen(
+        new Response(JSON.stringify({ error: 'quota exceeded' }), { status: 429 })
+      ),
+    { message: 'OpenRouter API (429): quota exceeded' }
+  );
+  await assert.rejects(
+    () =>
+      makeOpen(
+        new Response(JSON.stringify({ error: '   ' }), {
+          status: 400,
+          statusText: 'Bad Request',
+        })
+      ),
+    { message: 'OpenRouter API (400): Bad Request' }
+  );
+  await assert.rejects(
+    () =>
+      makeOpen(
+        new Response(
+          JSON.stringify({ error: { code: 429 }, message: 'top fallback' }),
+          { status: 500 }
+        )
+      ),
+    { message: 'OpenRouter API (500 429): top fallback' }
+  );
+  await assert.rejects(
+    () =>
+      makeOpen(
+        new Response(JSON.stringify({ error: { code: '400' } }), { status: 400 })
+      ),
+    { message: 'OpenRouter API (400): {"error":{"code":"400"}}' }
+  );
+  await assert.rejects(
+    () =>
+      makeOpen(
+        new Response(
+          JSON.stringify({
+            error: { type: 'rate_limit', message: 'slow down' },
+          }),
+          { status: 429 }
+        )
+      ),
+    { message: 'OpenRouter API (429 rate_limit): slow down' }
+  );
+  await assert.rejects(
+    () =>
+      makeOpen(
+        new Response(JSON.stringify({ message: 'top level message' }), {
+          status: 403,
+        })
+      ),
+    { message: 'OpenRouter API (403): top level message' }
+  );
+  await assert.rejects(
+    () => makeOpen(new Response('upstream wedge', { status: 502 })),
+    { message: 'OpenRouter API (502): upstream wedge' }
+  );
+  await assert.rejects(
+    () => makeOpen(new Response('{bad json', { status: 500 })),
+    { message: 'OpenRouter API (500): {bad json' }
+  );
+  await assert.rejects(
+    () =>
+      makeOpen(
+        new Response('', { status: 502, statusText: 'Bad Gateway' })
+      ),
+    { message: 'OpenRouter API (502): Bad Gateway' }
+  );
+  await assert.rejects(
+    () => makeOpen(new Response('', { status: 502, statusText: '' })),
+    { message: 'OpenRouter API (502): Request failed' }
+  );
+  await assert.rejects(
+    () => makeOpen(new Response('   ', { status: 503, statusText: 'Unavailable' })),
+    { message: 'OpenRouter API (503): Unavailable' }
+  );
+
+  const longBody = 'z'.repeat(5000);
+  await assert.rejects(
+    () => makeOpen(new Response(longBody, { status: 500 })),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.equal(err.message, `OpenRouter API (500): ${'z'.repeat(4096)}`);
+      return true;
+    }
+  );
+
+  const unreadable = new Response(null, {
+    status: 503,
+    statusText: 'Unavailable',
+  });
+  Object.defineProperty(unreadable, 'text', {
+    value: async (): Promise<string> => {
+      throw new Error('body read failed');
+    },
+  });
+  await assert.rejects(
+    () => makeOpen(unreadable),
+    { message: 'OpenRouter API (503): Unavailable' }
+  );
+});
+
+test('openOpenRouterTextStream clamps temperature and floors/defaults maxTokens', async () => {
+  const captureBody = async (
+    params: Partial<Parameters<typeof openOpenRouterTextStream>[0]>
+  ): Promise<Record<string, unknown>> => {
+    let seenBody: Record<string, unknown> = {};
+    const fetchImpl = (async (
+      _input: RequestInfo | URL,
+      init?: RequestInit
+    ): Promise<Response> => {
+      if (typeof init?.body !== 'string') {
+        throw new Error('Expected string request body');
+      }
+      seenBody = JSON.parse(init.body) as Record<string, unknown>;
+      return streamResponseFromChunks(['data: [DONE]\n\n']);
+    }) as typeof fetch;
+    const stream = await openOpenRouterTextStream({
+      model: 'openai/gpt-6-luna',
+      systemInstruction: 'SYS',
+      userPrompt: 'Hi',
+      apiKey: 'sk-or-test',
+      ...params,
+      fetchImpl,
+    });
+    await drainOpenRouterStream(stream);
+    return seenBody;
+  };
+
+  assert.equal((await captureBody({ temperature: -1 })).temperature, 0);
+  assert.equal((await captureBody({ temperature: 5 })).temperature, 2);
+  assert.equal((await captureBody({ temperature: 0.4 })).temperature, 0.4);
+  const nanTemp = await captureBody({ temperature: Number.NaN });
+  assert.equal('temperature' in nanTemp, false);
+  const infTemp = await captureBody({ temperature: Number.POSITIVE_INFINITY });
+  assert.equal('temperature' in infTemp, false);
+  const stringTemp = await captureBody({
+    temperature: '0.5' as unknown as number,
+  });
+  assert.equal('temperature' in stringTemp, false);
+
+  assert.equal((await captureBody({ maxTokens: 12.9 })).max_tokens, 12);
+  for (const invalid of [0, -5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.equal(
+      (await captureBody({ maxTokens: invalid })).max_tokens,
+      1024
+    );
+  }
+  assert.equal((await captureBody({})).max_tokens, 1024);
+});
+
+test('openOpenRouterTextStream uses env API key when params.apiKey is omitted', async () => {
+  const previousKey = process.env.OPENROUTER_API_KEY;
+  try {
+    process.env.OPENROUTER_API_KEY = '  sk-or-env-key  ';
+    let seenAuth: string | undefined;
+    const fetchImpl = (async (
+      _input: RequestInfo | URL,
+      init?: RequestInit
+    ): Promise<Response> => {
+      const headers = init?.headers as Record<string, string> | undefined;
+      seenAuth = headers?.Authorization;
+      return streamResponseFromChunks(['data: [DONE]\n\n']);
+    }) as typeof fetch;
+    const stream = await openOpenRouterTextStream({
+      model: 'openai/gpt-6-luna',
+      systemInstruction: 'SYS',
+      userPrompt: 'Hi',
+      fetchImpl,
+    });
+    await drainOpenRouterStream(stream);
+    assert.equal(seenAuth, 'Bearer sk-or-env-key');
+
+    delete process.env.OPENROUTER_API_KEY;
+    await assert.rejects(
+      () =>
+        openOpenRouterTextStream({
+          model: 'openai/gpt-6-luna',
+          systemInstruction: 'SYS',
+          userPrompt: 'Hi',
+          fetchImpl: async () => {
+            throw new Error('fetch must not be called');
+          },
+        }),
+      /OPENROUTER_API_KEY is not configured/
+    );
+  } finally {
+    if (previousKey === undefined) delete process.env.OPENROUTER_API_KEY;
+    else process.env.OPENROUTER_API_KEY = previousKey;
+  }
+});
+
+test('openOpenRouterTextStream handles pre-aborted, mid-read aborted, and early-stop cleanup', async () => {
+  const preAborted = new AbortController();
+  preAborted.abort('stop now');
+  const preStream = await openOpenRouterTextStream({
+    model: 'openai/gpt-6-luna',
+    systemInstruction: 'SYS',
+    userPrompt: 'Hi',
+    apiKey: 'sk-or-test',
+    signal: preAborted.signal,
+    fetchImpl: makeFetchReturning(
+      streamResponseFromChunks([
+        'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n',
+      ])
+    ).fetchImpl,
+  });
+  await assert.rejects(
+    () => drainOpenRouterStream(preStream),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.equal(err.message, 'stop now');
+      assert.equal(err.name, 'AbortError');
+      return true;
+    }
+  );
+
+  const preReason = new Error('pre-aborted reason');
+  const preError = new AbortController();
+  preError.abort(preReason);
+  const errorStream = await openOpenRouterTextStream({
+    model: 'openai/gpt-6-luna',
+    systemInstruction: 'SYS',
+    userPrompt: 'Hi',
+    apiKey: 'sk-or-test',
+    signal: preError.signal,
+    fetchImpl: makeFetchReturning(
+      streamResponseFromChunks(['data: [DONE]\n\n'])
+    ).fetchImpl,
+  });
+  await assert.rejects(
+    () => drainOpenRouterStream(errorStream),
+    (err: unknown) => err === preReason
+  );
+
+  const midRead = new AbortController();
+  const midReason = new Error('aborted during read');
+  const encoder = new TextEncoder();
+  let pulled = false;
+  const midBody = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (pulled) {
+        controller.close();
+        return;
+      }
+      pulled = true;
+      midRead.abort(midReason);
+      controller.enqueue(
+        encoder.encode('data: {"choices":[{"delta":{"content":"ignored"}}]}\n\n')
+      );
+    },
+  });
+  const midStream = await openOpenRouterTextStream({
+    model: 'openai/gpt-6-luna',
+    systemInstruction: 'SYS',
+    userPrompt: 'Hi',
+    apiKey: 'sk-or-test',
+    signal: midRead.signal,
+    fetchImpl: makeFetchReturning(
+      new Response(midBody, { status: 200 })
+    ).fetchImpl,
+  });
+  await assert.rejects(
+    () => drainOpenRouterStream(midStream),
+    (err: unknown) => err === midReason
+  );
+
+  let cancelled = false;
+  const stopBody = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const stopStream = await openOpenRouterTextStream({
+    model: 'openai/gpt-6-luna',
+    systemInstruction: 'SYS',
+    userPrompt: 'Hi',
+    apiKey: 'sk-or-test',
+    fetchImpl: makeFetchReturning(
+      new Response(stopBody, { status: 200 })
+    ).fetchImpl,
+  });
+  assert.deepEqual(await drainOpenRouterStream(stopStream), []);
+  assert.equal(cancelled, true);
+});
+
+test('openOpenRouterTextStream ignores malformed non-error SSE events and maps SSE error variants', async () => {
+  const stream = await openOpenRouterTextStream({
+    model: 'openai/gpt-6-luna',
+    systemInstruction: 'SYS',
+    userPrompt: 'Hi',
+    apiKey: 'sk-or-test',
+    fetchImpl: makeFetchReturning(
+      streamResponseFromChunks([
+        'data: not-json\n\n',
+        ': comment\n\n',
+        'event: ping\n\n',
+        'data: {"error":null,"choices":[{"delta":{"content":"ok"}}]}\n\n',
+        'data: {"choices":\ndata: [{"delta":{"content":" split"}}]}\n\n',
+      ])
+    ).fetchImpl,
+  });
+  assert.deepEqual(await drainOpenRouterStream(stream), ['ok', ' split']);
+
+  const malformedError = await openOpenRouterTextStream({
+    model: 'openai/gpt-6-luna',
+    systemInstruction: 'SYS',
+    userPrompt: 'Hi',
+    apiKey: 'sk-or-test',
+    fetchImpl: makeFetchReturning(
+      streamResponseFromChunks(['event: error\ndata: {broken\n\n'])
+    ).fetchImpl,
+  });
+  await assert.rejects(
+    () => drainOpenRouterStream(malformedError),
+    { message: 'OpenRouter API (stream error): {broken' }
+  );
+
+  const sseErrorCases: Array<[string, string]> = [
+    [JSON.stringify({ error: 'boom' }), 'OpenRouter API (stream error): boom'],
+    [
+      JSON.stringify({ error: { code: 502 } }),
+      'OpenRouter API (502): Upstream SSE stream error',
+    ],
+    [
+      JSON.stringify({ error: { code: '502' } }),
+      'OpenRouter API (502): Upstream SSE stream error',
+    ],
+    [
+      JSON.stringify({ error: { code: 'rate_limit', message: 'slow' } }),
+      'OpenRouter API (stream rate_limit): slow',
+    ],
+    [
+      JSON.stringify({ error: { type: 'overloaded', message: 'busy' } }),
+      'OpenRouter API (stream overloaded): busy',
+    ],
+    [
+      JSON.stringify({ error: { code: 503 }, message: 'top fallback' }),
+      'OpenRouter API (503): top fallback',
+    ],
+    [
+      JSON.stringify({ error: {}, message: 'top message' }),
+      'OpenRouter API (stream): top message',
+    ],
+    [
+      JSON.stringify({ error: {} }),
+      'OpenRouter API (stream): Upstream SSE stream error',
+    ],
+    [JSON.stringify({ error: '' }), 'OpenRouter API (stream error): Request failed'],
+  ];
+  for (const [data, expected] of sseErrorCases) {
+    const sseStream = await openOpenRouterTextStream({
+      model: 'openai/gpt-6-luna',
+      systemInstruction: 'SYS',
+      userPrompt: 'Hi',
+      apiKey: 'sk-or-test',
+      fetchImpl: makeFetchReturning(
+        streamResponseFromChunks([`data: ${data}\n\n`])
+      ).fetchImpl,
+    });
+    await assert.rejects(
+      () => drainOpenRouterStream(sseStream),
+      { message: expected }
+    );
+  }
+
+  const eventNameOnlyError = await openOpenRouterTextStream({
+    model: 'openai/gpt-6-luna',
+    systemInstruction: 'SYS',
+    userPrompt: 'Hi',
+    apiKey: 'sk-or-test',
+    fetchImpl: makeFetchReturning(
+      streamResponseFromChunks(['event: error\ndata: {}\n\n'])
+    ).fetchImpl,
+  });
+  await assert.rejects(
+    () => drainOpenRouterStream(eventNameOnlyError),
+    { message: 'OpenRouter API (stream error): Upstream SSE stream error' }
+  );
+
+  const eventNamePayloadMessage = await openOpenRouterTextStream({
+    model: 'openai/gpt-6-luna',
+    systemInstruction: 'SYS',
+    userPrompt: 'Hi',
+    apiKey: 'sk-or-test',
+    fetchImpl: makeFetchReturning(
+      streamResponseFromChunks([
+        'event: error\ndata: {"message":"payload message"}\n\n',
+      ])
+    ).fetchImpl,
+  });
+  await assert.rejects(
+    () => drainOpenRouterStream(eventNamePayloadMessage),
+    { message: 'OpenRouter API (stream error): payload message' }
+  );
+});
+
+test('openOpenRouterTextStream extracts text from array content parts and skips non-text entries', async () => {
+  const payload = JSON.stringify({
+    choices: [
+      {
+        delta: {
+          content: [
+            'A',
+            { type: 'output_text', text: 'B' },
+            { type: 'text', text: 'C' },
+            { text: 'D' },
+            { type: 'input_text', text: 'SKIP' },
+            { type: 'output_text', text: 123 },
+            null,
+            5,
+          ],
+        },
+      },
+      { delta: { content: [{ type: 'output_text', text: 'E' }] } },
+      { delta: { content: { text: 'NOT_ARRAY' } } },
+      { message: { content: 'IGNORED_MESSAGE_CONTENT' } },
+    ],
+  });
+  const stream = await openOpenRouterTextStream({
+    model: 'openai/gpt-6-luna',
+    systemInstruction: 'SYS',
+    userPrompt: 'Hi',
+    apiKey: 'sk-or-test',
+    fetchImpl: makeFetchReturning(
+      streamResponseFromChunks([`data: ${payload}\n\n`])
+    ).fetchImpl,
+  });
+  assert.deepEqual(await drainOpenRouterStream(stream), ['ABCDE']);
+});
+
+test('openOpenRouterTextStream enforces event payload overflow across multiple data lines', async () => {
+  const response = streamResponseFromChunks([
+    `data: ${'x'.repeat(100 * 1024)}\n`,
+    `data: ${'x'.repeat(100 * 1024)}\n`,
+    `data: ${'x'.repeat(100 * 1024)}\n`,
+  ]);
+  const stream = await openOpenRouterTextStream({
+    model: 'openai/gpt-6-luna',
+    systemInstruction: 'SYS',
+    userPrompt: 'Hi',
+    apiKey: 'sk-or-test',
+    fetchImpl: makeFetchReturning(response).fetchImpl,
+  });
+  await assert.rejects(
+    () => drainOpenRouterStream(stream),
+    {
+      message:
+        'OpenRouter API (stream buffer_overflow): SSE event payload exceeded maximum buffer size.',
+    }
+  );
+});
