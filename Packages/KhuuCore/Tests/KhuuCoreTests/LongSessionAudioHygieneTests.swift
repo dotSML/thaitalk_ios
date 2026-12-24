@@ -208,19 +208,44 @@ struct LongSessionAudioHygieneTests {
 
     @Test("echo shield opens for isolated output, muted active sources, and confirmed full-duplex AEC")
     func echoShieldIsolationAndAecBehavior() {
-        let isolated = AdaptiveEchoShield().evaluate(
+        func shieldInput(
+            voiceOutputMuted: Bool = false,
+            modelResponding: Bool = false,
+            modelRespondingAtMs: Double = 0,
+            activeLiveSourcesCount: Int = 0,
+            isExternalPlaybackActive: Bool = false,
+            playbackEndedAtMs: Double = 0,
+            forcedHoldUntilMs: Double = 0,
+            fullDuplex: Bool = false,
+            outputIsolated: Bool = false,
+            aecConfirmedOn: Bool = false
+        ) -> EchoShieldInput {
             EchoShieldInput(
                 nowMs: 1_000,
                 turnMode: "auto",
-                voiceOutputMuted: false,
+                voiceOutputMuted: voiceOutputMuted,
+                modelResponding: modelResponding,
+                modelRespondingAtMs: modelRespondingAtMs,
+                activeLiveSourcesCount: activeLiveSourcesCount,
+                isExternalPlaybackActive: isExternalPlaybackActive,
+                playbackEndedAtMs: playbackEndedAtMs,
+                forcedHoldUntilMs: forcedHoldUntilMs,
+                frameRms: 0.05,
+                noiseFloor: 0.005,
+                fullDuplex: fullDuplex,
+                outputIsolated: outputIsolated,
+                aecConfirmedOn: aecConfirmedOn
+            )
+        }
+
+        let isolated = AdaptiveEchoShield().evaluate(
+            shieldInput(
                 modelResponding: true,
                 modelRespondingAtMs: 900,
                 activeLiveSourcesCount: 3,
                 isExternalPlaybackActive: true,
                 playbackEndedAtMs: 950,
                 forcedHoldUntilMs: 1_500,
-                frameRms: 0.05,
-                noiseFloor: 0.005,
                 outputIsolated: true
             )
         )
@@ -228,35 +253,20 @@ struct LongSessionAudioHygieneTests {
         #expect(isolated.reason == .open)
 
         let muted = AdaptiveEchoShield().evaluate(
-            EchoShieldInput(
-                nowMs: 1_000,
-                turnMode: "auto",
+            shieldInput(
                 voiceOutputMuted: true,
-                modelResponding: false,
-                modelRespondingAtMs: 0,
-                activeLiveSourcesCount: 3,
-                isExternalPlaybackActive: false,
-                playbackEndedAtMs: 0,
-                forcedHoldUntilMs: 0,
-                frameRms: 0.05,
-                noiseFloor: 0.005
+                activeLiveSourcesCount: 3
             )
         )
         #expect(!muted.shielded, "voiceOutputMuted must ignore activeLiveSourcesCount too")
 
         let fullDuplexAec = AdaptiveEchoShield().evaluate(
-            EchoShieldInput(
-                nowMs: 1_000,
-                turnMode: "auto",
-                voiceOutputMuted: false,
+            shieldInput(
                 modelResponding: true,
                 modelRespondingAtMs: 900,
                 activeLiveSourcesCount: 2,
                 isExternalPlaybackActive: true,
-                playbackEndedAtMs: 0,
                 forcedHoldUntilMs: 1_500,
-                frameRms: 0.05,
-                noiseFloor: 0.005,
                 fullDuplex: true,
                 aecConfirmedOn: true
             )
@@ -264,20 +274,9 @@ struct LongSessionAudioHygieneTests {
         #expect(!fullDuplexAec.shielded, "Confirmed full-duplex AEC ignores forced hold and external playback")
 
         let unconfirmed = AdaptiveEchoShield().evaluate(
-            EchoShieldInput(
-                nowMs: 1_000,
-                turnMode: "auto",
-                voiceOutputMuted: false,
-                modelResponding: false,
-                modelRespondingAtMs: 0,
-                activeLiveSourcesCount: 0,
+            shieldInput(
                 isExternalPlaybackActive: true,
-                playbackEndedAtMs: 0,
-                forcedHoldUntilMs: 0,
-                frameRms: 0.05,
-                noiseFloor: 0.005,
-                fullDuplex: true,
-                aecConfirmedOn: false
+                fullDuplex: true
             )
         )
         #expect(unconfirmed.shielded, "Unconfirmed AEC keeps half-duplex style external playback guard")

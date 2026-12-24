@@ -234,53 +234,52 @@ struct StreamChaosTests {
 
     @Test("Stream watchdog handles stalls, forced reconnect once, recovery, and disconnect resets")
     func streamWatchdogFailureLifecycle() {
+        func evaluate(
+            _ target: inout LiveStreamWatchdog,
+            liveMode: String = "auto",
+            liveState: LiveStreamState,
+            activeTurnsCount: Int = 0,
+            nowMs: Double,
+            isVoiceDetected: Bool = false
+        ) -> StreamWatchdogDecision {
+            target.evaluate(
+                liveMode: liveMode,
+                liveState: liveState,
+                activeTurnsCount: activeTurnsCount,
+                isVoiceDetected: isVoiceDetected,
+                nowMs: nowMs
+            )
+        }
+
         var watchdog = LiveStreamWatchdog()
-        let initialDecision = watchdog.evaluate(
-            liveMode: "auto",
-            liveState: .translating,
-            activeTurnsCount: 0,
-            isVoiceDetected: false,
-            nowMs: 0
-        )
+        let initialDecision = evaluate(&watchdog, liveState: .translating, nowMs: 0)
         #expect(!initialDecision.stalled)
-        let firstStall = watchdog.evaluate(
-            liveMode: "auto",
-            liveState: .translating,
-            activeTurnsCount: 0,
-            isVoiceDetected: false,
-            nowMs: 6_001
-        )
+        let firstStall = evaluate(&watchdog, liveState: .translating, nowMs: 6_001)
         #expect(firstStall.stalled)
         #expect(firstStall.stallStateChanged)
         #expect(!firstStall.shouldForceReconnect)
 
-        let stillStalled = watchdog.evaluate(
-            liveMode: "auto",
+        let stillStalled = evaluate(
+            &watchdog,
             liveState: .translating,
-            activeTurnsCount: 0,
-            isVoiceDetected: false,
             nowMs: 6_001 + 14_999
         )
         #expect(stillStalled.stalled)
         #expect(!stillStalled.stallStateChanged)
         #expect(!stillStalled.shouldForceReconnect)
 
-        let forced = watchdog.evaluate(
-            liveMode: "auto",
+        let forced = evaluate(
+            &watchdog,
             liveState: .translating,
-            activeTurnsCount: 0,
-            isVoiceDetected: false,
             nowMs: 6_001 + 15_000
         )
         #expect(forced.stalled)
         #expect(forced.shouldForceReconnect)
 
         // Never force-reconnect twice for the same stall episode.
-        let duplicateForce = watchdog.evaluate(
-            liveMode: "auto",
+        let duplicateForce = evaluate(
+            &watchdog,
             liveState: .translating,
-            activeTurnsCount: 0,
-            isVoiceDetected: false,
             nowMs: 6_001 + 15_001
         )
         #expect(!duplicateForce.shouldForceReconnect)
@@ -293,81 +292,64 @@ struct StreamChaosTests {
 
         // Disconnect/reconnect state clears an active stall and re-arms the response waiter.
         var disconnectWatchdog = LiveStreamWatchdog()
-        _ = disconnectWatchdog.evaluate(
-            liveMode: "auto",
+        _ = evaluate(&disconnectWatchdog, liveState: .translating, nowMs: 0)
+        let stalledBeforeDisconnect = evaluate(
+            &disconnectWatchdog,
             liveState: .translating,
-            activeTurnsCount: 0,
-            isVoiceDetected: false,
-            nowMs: 0
-        )
-        let stalledBeforeDisconnect = disconnectWatchdog.evaluate(
-            liveMode: "auto",
-            liveState: .translating,
-            activeTurnsCount: 0,
-            isVoiceDetected: false,
             nowMs: 7_000
         )
         #expect(stalledBeforeDisconnect.stalled)
-        let disconnected = disconnectWatchdog.evaluate(
-            liveMode: "auto",
+        let disconnected = evaluate(
+            &disconnectWatchdog,
             liveState: .reconnecting,
-            activeTurnsCount: 0,
-            isVoiceDetected: false,
             nowMs: 8_000
         )
         #expect(!disconnected.stalled)
         #expect(disconnected.stallStateChanged)
         #expect(!disconnected.shouldForceReconnect)
-        let afterReconnectDecision = disconnectWatchdog.evaluate(
-            liveMode: "auto",
+        let afterReconnectDecision = evaluate(
+            &disconnectWatchdog,
             liveState: .translating,
-            activeTurnsCount: 0,
-            isVoiceDetected: false,
             nowMs: 8_001
         )
         #expect(!afterReconnectDecision.stalled)
 
         // Active turns count as an expected response even while listening.
         var activeWatchdog = LiveStreamWatchdog()
-        _ = activeWatchdog.evaluate(
-            liveMode: "auto",
+        _ = evaluate(
+            &activeWatchdog,
             liveState: .listening,
             activeTurnsCount: 1,
-            isVoiceDetected: false,
             nowMs: 0
         )
-        let activeDecision = activeWatchdog.evaluate(
-            liveMode: "auto",
+        let activeDecision = evaluate(
+            &activeWatchdog,
             liveState: .listening,
             activeTurnsCount: 1,
-            isVoiceDetected: false,
             nowMs: 6_001
         )
         #expect(activeDecision.stalled)
 
         // Manual mode reports stalls but never force-reconnects automatically.
         var manualWatchdog = LiveStreamWatchdog()
-        _ = manualWatchdog.evaluate(
+        _ = evaluate(
+            &manualWatchdog,
             liveMode: "manual",
             liveState: .translating,
-            activeTurnsCount: 0,
-            isVoiceDetected: false,
             nowMs: 0
         )
-        let manualStalled = manualWatchdog.evaluate(
+        let manualStalled = evaluate(
+            &manualWatchdog,
             liveMode: "manual",
             liveState: .translating,
-            activeTurnsCount: 0,
-            isVoiceDetected: false,
             nowMs: 100_000
         )
         #expect(manualStalled.stalled)
         #expect(!manualStalled.shouldForceReconnect)
-        let manualLater = manualWatchdog.evaluate(
+        let manualLater = evaluate(
+            &manualWatchdog,
             liveMode: "manual",
             liveState: .translating,
-            activeTurnsCount: 0,
-            isVoiceDetected: false,
             nowMs: 200_000
         )
         #expect(!manualLater.shouldForceReconnect)

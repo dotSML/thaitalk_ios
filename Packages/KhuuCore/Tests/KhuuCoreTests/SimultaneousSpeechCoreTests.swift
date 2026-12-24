@@ -4,6 +4,25 @@ import Testing
 
 @Suite("Simultaneous Speech shared core reducers")
 struct SimultaneousSpeechCoreTests {
+    private final class SequencerProbeRecorder {
+        var audio: [(Int, String)] = []
+        var completed: [(Int, Bool?)] = []
+    }
+
+    private func makeSequencerProbe() -> (
+        sequencer: SpokenAudioTurnSequencer,
+        recorder: SequencerProbeRecorder
+    ) {
+        let recorder = SequencerProbeRecorder()
+        let sequencer = SpokenAudioTurnSequencer(
+            callbacks: SpokenAudioTurnSequencerCallbacks(
+                emitAudio: { recorder.audio.append(($0, $1)) },
+                emitComplete: { recorder.completed.append(($0, $1)) }
+            )
+        )
+        return (sequencer: sequencer, recorder: recorder)
+    }
+
     // MARK: - LivePlaybackProgressTracker
 
     @Test("Mid-turn pause keeps open simultaneous turn alive for clause 2 and terminates on markStreamCompleted")
@@ -269,14 +288,7 @@ struct SimultaneousSpeechCoreTests {
 
     @Test("cancelTurn removes only the queued turn and preserves current and other queued turns")
     func sequencerCancelQueuedTurnOnly() {
-        var audio: [(Int, String)] = []
-        var completed: [(Int, Bool?)] = []
-        let sequencer = SpokenAudioTurnSequencer(
-            callbacks: SpokenAudioTurnSequencerCallbacks(
-                emitAudio: { audio.append(($0, $1)) },
-                emitComplete: { completed.append(($0, $1)) }
-            )
-        )
+        let (sequencer, recorder) = makeSequencerProbe()
         sequencer.pushAudio(turnId: 1, chunk: "one-a")
         sequencer.pushAudio(turnId: 2, chunk: "two-a")
         sequencer.pushAudio(turnId: 3, chunk: "three-a")
@@ -294,28 +306,21 @@ struct SimultaneousSpeechCoreTests {
         sequencer.complete(turnId: 3, empty: false)
         #expect(sequencer.speakingTurnId == nil)
         #expect(!sequencer.hasQueuedAudio)
-        #expect(audio.map { "\($0.0):\($0.1)" } == ["1:one-a", "3:three-a"])
-        #expect(completed.map { $0.0 } == [1, 3])
+        #expect(recorder.audio.map { "\($0.0):\($0.1)" } == ["1:one-a", "3:three-a"])
+        #expect(recorder.completed.map { $0.0 } == [1, 3])
     }
 
     @Test("cancelTurn on the current turn clears it and advances to the next queued lane")
     func sequencerCancelCurrentAdvances() {
-        var audio: [(Int, String)] = []
-        var completed: [(Int, Bool?)] = []
-        let sequencer = SpokenAudioTurnSequencer(
-            callbacks: SpokenAudioTurnSequencerCallbacks(
-                emitAudio: { audio.append(($0, $1)) },
-                emitComplete: { completed.append(($0, $1)) }
-            )
-        )
+        let (sequencer, recorder) = makeSequencerProbe()
         sequencer.pushAudio(turnId: 10, chunk: "ten-a")
         sequencer.pushAudio(turnId: 11, chunk: "eleven-a")
         sequencer.pushAudio(turnId: 12, chunk: "twelve-a")
 
         #expect(sequencer.cancelTurn(turnId: 10))
         #expect(sequencer.speakingTurnId == 11)
-        #expect(audio.map { "\($0.0):\($0.1)" } == ["10:ten-a", "11:eleven-a"])
-        #expect(completed.isEmpty)
+        #expect(recorder.audio.map { "\($0.0):\($0.1)" } == ["10:ten-a", "11:eleven-a"])
+        #expect(recorder.completed.isEmpty)
         #expect(!sequencer.cancelTurn(turnId: 10))
 
         // Cancelling the final speaking turn leaves the sequencer idle.
@@ -324,7 +329,7 @@ struct SimultaneousSpeechCoreTests {
         #expect(sequencer.cancelTurn(turnId: 12))
         #expect(sequencer.speakingTurnId == nil)
         #expect(!sequencer.hasQueuedAudio)
-        #expect(audio.map { "\($0.0):\($0.1)" } == ["10:ten-a", "11:eleven-a", "12:twelve-a"])
+        #expect(recorder.audio.map { "\($0.0):\($0.1)" } == ["10:ten-a", "11:eleven-a", "12:twelve-a"])
     }
 
     // MARK: - LivePlaybackProgressTracker edge branches
