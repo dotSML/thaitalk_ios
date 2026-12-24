@@ -1,5 +1,11 @@
 import type { SpeakerGender } from '../types/translator.ts';
 
+const BASE64_CHUNK_SIZE = 0x8000;
+const PCM16_CLIP_THRESHOLD = 0.98;
+const PCM16_NEGATIVE_SCALE = 0x8000;
+const PCM16_POSITIVE_SCALE = 0x7fff;
+const PCM16_FLOAT_DIVISOR = 32768;
+
 /**
  * Encodes a byte slice to standard base64, preferring Node's native `Buffer`
  * on the server and chunked `btoa` in browsers.
@@ -11,10 +17,9 @@ export function encodeBytesToBase64(bytes: Uint8Array): string {
       'base64'
     );
   }
-  const chunkSize = 0x8000;
   let binary = '';
-  for (let i = 0; i < bytes.byteLength; i += chunkSize) {
-    const sub = bytes.subarray(i, i + chunkSize);
+  for (let i = 0; i < bytes.byteLength; i += BASE64_CHUNK_SIZE) {
+    const sub = bytes.subarray(i, i + BASE64_CHUNK_SIZE);
     binary += String.fromCharCode(...sub);
   }
   return btoa(binary);
@@ -68,9 +73,13 @@ export function float32ToInt16Base64WithMetrics(
     const finite = Number.isFinite(raw) ? raw : 0;
     const abs = finite < 0 ? -finite : finite;
     if (abs > peak) peak = abs;
-    if (abs >= 0.98) clippedSamples += 1;
+    if (abs >= PCM16_CLIP_THRESHOLD) clippedSamples += 1;
     const clamped = finite > 1 ? 1 : finite < -1 ? -1 : finite;
-    view.setInt16(i * 2, clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff, true);
+    view.setInt16(
+      i * 2,
+      clamped < 0 ? clamped * PCM16_NEGATIVE_SCALE : clamped * PCM16_POSITIVE_SCALE,
+      true
+    );
   }
   return {
     base64: encodeBytesToBase64(new Uint8Array(buffer)),
@@ -115,7 +124,7 @@ export function pcmBase64ToFloat32(base64: string): Float32Array {
   const floats = new Float32Array(sampleCount);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   for (let i = 0; i < sampleCount; i++) {
-    floats[i] = view.getInt16(i * 2, true) / 32768;
+    floats[i] = view.getInt16(i * 2, true) / PCM16_FLOAT_DIVISOR;
   }
   return floats;
 }
@@ -131,16 +140,16 @@ export function resolveVoiceNameForGender(
   return 'Zephyr';
 }
 
-/**
- * Wraps raw 16-bit little-endian mono PCM byte slices into a single RIFF/WAVE base64 string
- * in one allocation + one base64 encode pass.
- */
-function pcmBytePartsToWavBase64(
-  parts: Uint8Array[],
-  sampleRate = 16000
-): string | undefined {
-  const safeRate =
-    Number.isFinite(sampleRate) && sampleRate > 0 ? Math.round(sampleRate) : 16000;
+function writeAscii(view: DataView, offset: number, str: string): void {
+  for (let i = 0; i < str.length; i++) {
+    view.setUint8(offset + i, str.charCodeAt(i));
+  }
+}
+
+function alignEvenPcmParts(parts: Uint8Array[]): {
+  alignedParts: Uint8Array[];
+  dataLength: number;
+} {
   let dataLength = 0;
   const alignedParts: Uint8Array[] = [];
   for (const bytes of parts) {
@@ -152,30 +161,46 @@ function pcmBytePartsToWavBase64(
       dataLength += evenLength;
     }
   }
+  return { alignedParts, dataLength };
+}
+
+function writeRiffWaveHeader(
+  view: DataView,
+  sampleRate: number,
+  dataLength: number
+): void {
+  writeAscii(view, 0, 'RIFF');
+  view.setUint32(4, 36 + dataLength, true);
+  writeAscii(view, 8, 'WAVE');
+  writeAscii(view, 12, 'fmt ');
+  view.setUint32(16, 16, true); // PCM chunk size
+  view.setUint16(20, 1, true); // Audio format 1 = PCM
+  view.setUint16(22, 1, true); // Mono = 1 channel
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true); // Byte rate (sampleRate * 1ch * 2 bytes)
+  view.setUint16(32, 2, true); // Block align (1ch * 2 bytes)
+  view.setUint16(34, 16, true); // Bits per sample
+  writeAscii(view, 36, 'data');
+  view.setUint32(40, dataLength, true);
+}
+
+/**
+ * Wraps raw 16-bit little-endian mono PCM byte slices into a single RIFF/WAVE base64 string
+ * in one allocation + one base64 encode pass.
+ */
+function pcmBytePartsToWavBase64(
+  parts: Uint8Array[],
+  sampleRate = 16000
+): string | undefined {
+  const safeRate =
+    Number.isFinite(sampleRate) && sampleRate > 0 ? Math.round(sampleRate) : 16000;
+  const { alignedParts, dataLength } = alignEvenPcmParts(parts);
 
   if (dataLength === 0) return undefined;
 
   const wavBuffer = new ArrayBuffer(44 + dataLength);
   const view = new DataView(wavBuffer);
-  const writeAscii = (offset: number, str: string) => {
-    for (let i = 0; i < str.length; i++) {
-      view.setUint8(offset + i, str.charCodeAt(i));
-    }
-  };
-
-  writeAscii(0, 'RIFF');
-  view.setUint32(4, 36 + dataLength, true);
-  writeAscii(8, 'WAVE');
-  writeAscii(12, 'fmt ');
-  view.setUint32(16, 16, true); // PCM chunk size
-  view.setUint16(20, 1, true); // Audio format 1 = PCM
-  view.setUint16(22, 1, true); // Mono = 1 channel
-  view.setUint32(24, safeRate, true);
-  view.setUint32(28, safeRate * 2, true); // Byte rate (sampleRate * 1ch * 2 bytes)
-  view.setUint16(32, 2, true); // Block align (1ch * 2 bytes)
-  view.setUint16(34, 16, true); // Bits per sample
-  writeAscii(36, 'data');
-  view.setUint32(40, dataLength, true);
+  writeRiffWaveHeader(view, safeRate, dataLength);
 
   const wavBytes = new Uint8Array(wavBuffer);
   let offset = 44;
@@ -229,6 +254,32 @@ function readAscii(bytes: Uint8Array, start: number, end: number): string {
   return out;
 }
 
+function parseWavFmtChunk(
+  view: DataView,
+  dataStart: number
+): { sampleRate: number; isMonoPcm16: boolean } {
+  const audioFormat = view.getUint16(dataStart, true);
+  const numChannels = view.getUint16(dataStart + 2, true);
+  const sampleRate = view.getUint32(dataStart + 4, true);
+  const bitsPerSample = view.getUint16(dataStart + 14, true);
+  return {
+    sampleRate,
+    isMonoPcm16:
+      audioFormat === 1 && numChannels === 1 && bitsPerSample === 16,
+  };
+}
+
+function sliceWavDataChunk(
+  bytes: Uint8Array,
+  dataStart: number,
+  chunkSize: number
+): Uint8Array {
+  const dataEnd = Math.min(bytes.byteLength, dataStart + chunkSize);
+  const slice = bytes.subarray(dataStart, dataEnd);
+  const evenLen = slice.byteLength - (slice.byteLength % 2);
+  return evenLen === slice.byteLength ? slice : slice.subarray(0, evenLen);
+}
+
 function extractWavPcmAndSampleRate(bytes: Uint8Array): {
   isWav: boolean;
   isMonoPcm16: boolean;
@@ -252,18 +303,11 @@ function extractWavPcmAndSampleRate(bytes: Uint8Array): {
       const dataStart = offset + 8;
 
       if (chunkId === 'fmt ' && dataStart + 16 <= bytes.byteLength) {
-        const audioFormat = view.getUint16(dataStart, true);
-        const numChannels = view.getUint16(dataStart + 2, true);
-        sampleRate = view.getUint32(dataStart + 4, true);
-        const bitsPerSample = view.getUint16(dataStart + 14, true);
-        isMonoPcm16 =
-          audioFormat === 1 && numChannels === 1 && bitsPerSample === 16;
+        const parsedFmt = parseWavFmtChunk(view, dataStart);
+        sampleRate = parsedFmt.sampleRate;
+        isMonoPcm16 = parsedFmt.isMonoPcm16;
       } else if (chunkId === 'data' && dataSlice === null) {
-        const dataEnd = Math.min(bytes.byteLength, dataStart + chunkSize);
-        const slice = bytes.subarray(dataStart, dataEnd);
-        const evenLen = slice.byteLength - (slice.byteLength % 2);
-        dataSlice =
-          evenLen === slice.byteLength ? slice : slice.subarray(0, evenLen);
+        dataSlice = sliceWavDataChunk(bytes, dataStart, chunkSize);
       }
 
       const paddedSize = chunkSize + (chunkSize % 2);
@@ -305,7 +349,7 @@ export function assembleWavFromAudioParts(
   if (nonEmpty.length === 0) return undefined;
 
   const firstPart = nonEmpty[0];
-  if (nonEmpty.length === 1 && firstPart) {
+  if (nonEmpty.length === 1 && firstPart !== undefined) {
     const bytes = decodeBase64ToBytes(firstPart);
     if (bytes.byteLength === 0) return undefined;
     const extracted = extractWavPcmAndSampleRate(bytes);
@@ -339,9 +383,11 @@ export function assembleWavFromAudioParts(
  * Extracts raw 16-bit mono PCM base64 chunks from a WAV (or raw PCM) base64 payload,
  * enabling fallback TTS clips to stream smoothly over `/ws/live-translate` 24kHz PCM audio frames.
  */
+const DEFAULT_PCM_CHUNK_BYTES = 9600;
+
 export function extractPcmChunksFromWavBase64(
   wavBase64: string,
-  chunkBytes = 9600
+  chunkBytes = DEFAULT_PCM_CHUNK_BYTES
 ): string[] {
   const clean = typeof wavBase64 === 'string' ? wavBase64.trim() : '';
   if (!clean) return [];
@@ -350,7 +396,9 @@ export function extractPcmChunksFromWavBase64(
   if (pcm.byteLength < 2) return [];
 
   const safeChunkBytes =
-    Number.isFinite(chunkBytes) && chunkBytes >= 2 ? Math.floor(chunkBytes) : 9600;
+    Number.isFinite(chunkBytes) && chunkBytes >= 2
+      ? Math.floor(chunkBytes)
+      : DEFAULT_PCM_CHUNK_BYTES;
   const evenChunkBytes = Math.max(2, safeChunkBytes - (safeChunkBytes % 2));
   const chunks: string[] = [];
   for (let offset = 0; offset < pcm.byteLength; offset += evenChunkBytes) {
@@ -367,12 +415,23 @@ export function extractPcmChunksFromWavBase64(
  * Generates a silent 16-bit mono PCM base64 frame of the requested duration
  * for trailing ASR end-of-word padding before sending manual `activityEnd`.
  */
+const MIN_SILENCE_DURATION_MS = 20;
+const MAX_SILENCE_DURATION_MS = 1000;
+const MIN_SILENCE_SAMPLE_COUNT = 160;
+const DEFAULT_SILENCE_SAMPLE_RATE = 16000;
+
 export function createSilencePcm16Base64(
   durationMs: number,
-  sampleRate = 16000
+  sampleRate = DEFAULT_SILENCE_SAMPLE_RATE
 ): string {
-  const safeDuration = Math.max(20, Math.min(1000, Math.round(durationMs)));
-  const sampleCount = Math.max(160, Math.round((safeDuration / 1000) * sampleRate));
+  const safeDuration = Math.max(
+    MIN_SILENCE_DURATION_MS,
+    Math.min(MAX_SILENCE_DURATION_MS, Math.round(durationMs))
+  );
+  const sampleCount = Math.max(
+    MIN_SILENCE_SAMPLE_COUNT,
+    Math.round((safeDuration / 1000) * sampleRate)
+  );
   return float32ToInt16Base64(new Float32Array(sampleCount));
 }
 
@@ -553,29 +612,41 @@ export class StreamingFloat32Resampler {
     }
 
     if (this.ratio > 1) {
-      const limit = combined.length - this.halfWidth;
-      if (this.nextCenter >= limit) {
-        this.buffer =
-          combined === samples ? samples.slice() : combined;
-        return new Float32Array(0);
-      }
+      return this.processDownsampling(samples, combined);
+    }
+    return this.processUpsampling(samples, combined);
+  }
 
-      const estimatedCount = Math.floor((limit - this.nextCenter) / this.ratio) + 1;
-      const out = new Float32Array(Math.max(0, estimatedCount));
-      let count = 0;
-      let center = this.nextCenter;
-      while (center + this.halfWidth < combined.length) {
-        out[count++] = this.sampleDown(combined, center);
-        center += this.ratio;
-      }
-
-      this.nextCenter = center;
-      const dropCount = Math.max(0, Math.floor(this.nextCenter - this.halfWidth));
-      this.buffer = combined.slice(dropCount);
-      this.nextCenter -= dropCount;
-      return count === out.length ? out : out.subarray(0, count);
+  private processDownsampling(
+    samples: Float32Array,
+    combined: Float32Array
+  ): Float32Array {
+    const limit = combined.length - this.halfWidth;
+    if (this.nextCenter >= limit) {
+      this.buffer = combined === samples ? samples.slice() : combined;
+      return new Float32Array(0);
     }
 
+    const estimatedCount = Math.floor((limit - this.nextCenter) / this.ratio) + 1;
+    const out = new Float32Array(Math.max(0, estimatedCount));
+    let count = 0;
+    let center = this.nextCenter;
+    while (center + this.halfWidth < combined.length) {
+      out[count++] = this.sampleDown(combined, center);
+      center += this.ratio;
+    }
+
+    this.nextCenter = center;
+    const dropCount = Math.max(0, Math.floor(this.nextCenter - this.halfWidth));
+    this.buffer = combined.slice(dropCount);
+    this.nextCenter -= dropCount;
+    return count === out.length ? out : out.subarray(0, count);
+  }
+
+  private processUpsampling(
+    samples: Float32Array,
+    combined: Float32Array
+  ): Float32Array {
     // Upsampling: continuous linear interpolation across chunk boundaries
     const limit = combined.length - 1;
     if (this.nextCenter >= limit) {
@@ -731,6 +802,45 @@ export interface SpeechBandEnergyAnalysis {
  * against the telephone core speech band (0.3–3.4 kHz) using lightweight 2nd-order
  * Butterworth biquad stages.
  */
+const SPEECH_BAND_CORE_HIGHPASS_HZ = 300;
+const SPEECH_BAND_CORE_LOWPASS_HZ = 3400;
+const SPEECH_BAND_HIGH_HIGHPASS_HZ = 3600;
+const SPEECH_BAND_HIGH_LOWPASS_HZ = 7500;
+const SPEECH_BAND_HIGH_LP_MIN_SAMPLE_RATE = 18000;
+
+interface SpeechBandFilterSections {
+  coreHp: BiquadSection;
+  coreLp: BiquadSection;
+  highHp1: BiquadSection;
+  highHp2: BiquadSection;
+  highLp: BiquadSection | null;
+}
+
+function configureSpeechBandFilters(
+  filters: SpeechBandFilterSections,
+  sampleRate: number
+): boolean {
+  filters.coreHp.configure(
+    designButterworthBiquad('highpass', SPEECH_BAND_CORE_HIGHPASS_HZ, sampleRate)
+  );
+  filters.coreLp.configure(
+    designButterworthBiquad('lowpass', SPEECH_BAND_CORE_LOWPASS_HZ, sampleRate)
+  );
+  filters.highHp1.configure(
+    designButterworthBiquad('highpass', SPEECH_BAND_HIGH_HIGHPASS_HZ, sampleRate)
+  );
+  filters.highHp2.configure(
+    designButterworthBiquad('highpass', SPEECH_BAND_HIGH_HIGHPASS_HZ, sampleRate)
+  );
+  const useHighLp = sampleRate >= SPEECH_BAND_HIGH_LP_MIN_SAMPLE_RATE;
+  if (useHighLp) {
+    filters.highLp?.configure(
+      designButterworthBiquad('lowpass', SPEECH_BAND_HIGH_LOWPASS_HZ, sampleRate)
+    );
+  }
+  return useHighLp;
+}
+
 export function analyzeSpeechBandEnergy(
   samples: Float32Array,
   sampleRate: number
@@ -743,14 +853,12 @@ export function analyzeSpeechBandEnergy(
   const coreLp = new BiquadSection();
   const highHp1 = new BiquadSection();
   const highHp2 = new BiquadSection();
-  const useHighLp = sampleRate >= 18000;
+  const useHighLp = sampleRate >= SPEECH_BAND_HIGH_LP_MIN_SAMPLE_RATE;
   const highLp = useHighLp ? new BiquadSection() : null;
-
-  coreHp.configure(designButterworthBiquad('highpass', 300, sampleRate));
-  coreLp.configure(designButterworthBiquad('lowpass', 3400, sampleRate));
-  highHp1.configure(designButterworthBiquad('highpass', 3600, sampleRate));
-  highHp2.configure(designButterworthBiquad('highpass', 3600, sampleRate));
-  highLp?.configure(designButterworthBiquad('lowpass', 7500, sampleRate));
+  configureSpeechBandFilters(
+    { coreHp, coreLp, highHp1, highHp2, highLp },
+    sampleRate
+  );
 
   let sumSq = 0;
   let coreEnergy = 0;
@@ -868,14 +976,16 @@ export class NarrowbandRollOffDetector {
     this.highHp2.reset();
     this.highLp.reset();
 
-    this.coreHp.configure(designButterworthBiquad('highpass', 300, sampleRate));
-    this.coreLp.configure(designButterworthBiquad('lowpass', 3400, sampleRate));
-    this.highHp1.configure(designButterworthBiquad('highpass', 3600, sampleRate));
-    this.highHp2.configure(designButterworthBiquad('highpass', 3600, sampleRate));
-    this.useHighLp = sampleRate >= 18000;
-    if (this.useHighLp) {
-      this.highLp.configure(designButterworthBiquad('lowpass', 7500, sampleRate));
-    }
+    this.useHighLp = configureSpeechBandFilters(
+      {
+        coreHp: this.coreHp,
+        coreLp: this.coreLp,
+        highHp1: this.highHp1,
+        highHp2: this.highHp2,
+        highLp: this.highLp,
+      },
+      sampleRate
+    );
   }
 
   pushFrame(
