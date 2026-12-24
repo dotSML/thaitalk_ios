@@ -1198,8 +1198,7 @@ export function createSonioxDirectTurnTranslator(
         polishOutcome = 'skipped_trivial';
       }
 
-      const attemptPolishRegister = async (): Promise<boolean> => {
-        if (!canPolish || isTrivialTargetSkip) return false;
+      if (canPolish && !isTrivialTargetSkip) {
         try {
           const speakerGender = resolveSonioxFastSpeakerGender({
             sourceLang,
@@ -1267,69 +1266,63 @@ export function createSonioxDirectTurnTranslator(
             ) {
               host.noteTurnPolishOutcome?.(state.turnId, 'rescued_invalid');
               handOffToFallbackText();
-              return true;
+              return;
             }
           }
         }
-        return false;
-      };
+      }
 
-      if (await attemptPolishRegister()) return;
-      const completePolishOutcomeAndTts = async (): Promise<void> => {
-        if (state.completed || host.isClosedOrAborted()) return;
-        if (!usedPolished && !directValid) {
-          host.noteTurnPolishOutcome?.(state.turnId, 'failed_polish');
-          finalizeTurnNow(state, true);
-          return;
+      if (state.completed || host.isClosedOrAborted()) return;
+      if (!usedPolished && !directValid) {
+        host.noteTurnPolishOutcome?.(state.turnId, 'failed_polish');
+        finalizeTurnNow(state, true);
+        return;
+      }
+      if (!usedPolished && polishOutcome === 'off') {
+        if (isTrivialTargetSkip) {
+          polishOutcome = 'skipped_trivial';
+        } else if (shouldShedPolish && canAttemptGeminiTextFallback()) {
+          polishOutcome = 'shed_lag';
+        } else if (canPolish && !isTrivialTargetSkip) {
+          polishOutcome = directValid ? 'direct_fallback' : 'failed_polish';
+        } else if (
+          directValid &&
+          canAttemptGeminiTextFallback() &&
+          isGeminiTextCoolingDown()
+        ) {
+          polishOutcome = 'direct_fallback';
         }
-        if (!usedPolished && polishOutcome === 'off') {
-          if (isTrivialTargetSkip) {
-            polishOutcome = 'skipped_trivial';
-          } else if (shouldShedPolish && canAttemptGeminiTextFallback()) {
-            polishOutcome = 'shed_lag';
-          } else if (canPolish && !isTrivialTargetSkip) {
-            polishOutcome = directValid ? 'direct_fallback' : 'failed_polish';
-          } else if (
-            directValid &&
-            canAttemptGeminiTextFallback() &&
-            isGeminiTextCoolingDown()
-          ) {
-            polishOutcome = 'direct_fallback';
-          }
+      }
+      host.noteTurnPolishOutcome?.(state.turnId, polishOutcome);
+      if (usedPolished) {
+        if (!state.emittedAnyOutput) {
+          state.outputReleased = true;
+          state.heldOutputPrefix = '';
+          emitValidatedOutput(state, spokenText);
+        } else if (spokenText !== directText) {
+          host.replaceOutputTranscript?.(spokenText, state.turnId);
         }
-        host.noteTurnPolishOutcome?.(state.turnId, polishOutcome);
-        if (usedPolished) {
-          if (!state.emittedAnyOutput) {
-            state.outputReleased = true;
-            state.heldOutputPrefix = '';
-            emitValidatedOutput(state, spokenText);
-          } else if (spokenText !== directText) {
-            host.replaceOutputTranscript?.(spokenText, state.turnId);
-          }
-        }
-        state.finalTranslatedText = spokenText;
-        state.usedFallback = usedPolished;
-        state.fallbackModel = usedPolished ? POLISH_FALLBACK_MODEL : undefined;
-        host.contextTracker.push({
-          speaker: sourceLang,
-          originalText: state.sourceText,
-          translatedText: spokenText,
-        });
+      }
+      state.finalTranslatedText = spokenText;
+      state.usedFallback = usedPolished;
+      state.fallbackModel = usedPolished ? POLISH_FALLBACK_MODEL : undefined;
+      host.contextTracker.push({
+        speaker: sourceLang,
+        originalText: state.sourceText,
+        translatedText: spokenText,
+      });
 
-        state.fallbackInFlight = false;
-        if (!canStreamVoiceForState(state)) {
-          finalizeTurnNow(state, !state.emittedAnyOutput);
-          return;
-        }
-        if (shouldUseSonioxForTurn(state)) {
-          startSonioxTtsStream(state, spokenText, true);
-          maybeCompleteOrFallbackTts(state);
-        } else {
-          await runGeminiPrimaryTtsWithSonioxFallback(state, spokenText);
-        }
-      };
-
-      await completePolishOutcomeAndTts();
+      state.fallbackInFlight = false;
+      if (!canStreamVoiceForState(state)) {
+        finalizeTurnNow(state, !state.emittedAnyOutput);
+        return;
+      }
+      if (shouldUseSonioxForTurn(state)) {
+        startSonioxTtsStream(state, spokenText, true);
+        maybeCompleteOrFallbackTts(state);
+      } else {
+        await runGeminiPrimaryTtsWithSonioxFallback(state, spokenText);
+      }
     } finally {
       if (!handedOffToFallback) {
         state.fallbackInFlight = false;
@@ -1380,7 +1373,7 @@ export function createSonioxDirectTurnTranslator(
     const directionLock: 'to-th' | 'to-partner' =
       targetLang === 'th' ? 'to-th' : 'to-partner';
 
-    const streamAndValidateFallback = async (): Promise<string | null> => {
+    try {
       const systemInstruction = applyPartnerProfileToInstruction(
         buildSonioxToGeminiLiveSystemInstruction({
           partnerLang: host.params.partnerLang,
@@ -1451,7 +1444,7 @@ export function createSonioxDirectTurnTranslator(
         state.completed ||
         state.textAbortController.signal.aborted
       ) {
-        return null;
+        return;
       }
 
       const cleanFallback = cleanLiveTranscript(res.fullText);
@@ -1484,7 +1477,7 @@ export function createSonioxDirectTurnTranslator(
         })
       ) {
         finalizeTurnNow(state, true);
-        return null;
+        return;
       }
 
       state.finalTranslatedText = cleanFallback;
@@ -1507,12 +1500,7 @@ export function createSonioxDirectTurnTranslator(
         originalText: state.sourceText,
         translatedText: cleanFallback,
       });
-      return cleanFallback;
-    };
 
-    const runFallbackVoiceSynthesis = async (
-      cleanFallback: string
-    ): Promise<void> => {
       if (!canStreamVoiceForState(state)) {
         finalizeTurnNow(state, false);
         return;
@@ -1552,13 +1540,6 @@ export function createSonioxDirectTurnTranslator(
       // Gemini 3.8 primary TTS mode for fallback text
       state.fallbackInFlight = false;
       await runGeminiPrimaryTtsWithSonioxFallback(state, cleanFallback);
-    };
-
-    try {
-      const cleanFallback = await streamAndValidateFallback();
-      if (cleanFallback === null) return;
-      await runFallbackVoiceSynthesis(cleanFallback);
-
     } catch (err) {
       if (!state.textAbortController.signal.aborted) {
         console.warn(

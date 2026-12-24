@@ -1221,7 +1221,8 @@ export function createGeminiLiveSlotTranslator(
       partnerLang: host.params.partnerLang,
     });
 
-    const runTextOnlyTurn = async () => {
+    // Text-Only & Walkie-Talkie path: bypass gemini-live-1 slots completely
+    if (host.getIsTextOnly()) {
       let textRejectedAfterEmit = false;
       try {
         const res = await runStreamingTextTranslation(
@@ -1295,11 +1296,6 @@ export function createGeminiLiveSlotTranslator(
           host.emitTurnComplete(true, turnId);
         }
       }
-    };
-
-    // Text-Only & Walkie-Talkie path: bypass gemini-live-1 slots completely
-    if (host.getIsTextOnly()) {
-      await runTextOnlyTurn();
       return;
     }
     let producedOutput = false;
@@ -1398,14 +1394,11 @@ export function createGeminiLiveSlotTranslator(
 
     if (host.isClosedOrAborted()) return;
 
-    const tryStreamingFallbackTranslation = async (): Promise<boolean> => {
-      if (
-        producedOutput ||
-        rejectedMetaAfterEmit ||
-        !host.getDevConfig().allowModelFallback
-      ) {
-        return true;
-      }
+    if (
+      !producedOutput &&
+      !rejectedMetaAfterEmit &&
+      host.getDevConfig().allowModelFallback
+    ) {
       emitProgressForTurnAndQueue(targetLang, turnId);
       try {
         const fallbackRes = await runStreamingTextTranslation(
@@ -1416,7 +1409,7 @@ export function createGeminiLiveSlotTranslator(
           bufferShortTurn,
           recentContextSnapshot
         );
-        if (host.isClosedOrAborted()) return false;
+        if (host.isClosedOrAborted()) return;
         if (fallbackRes.rejectedMeta) {
           console.warn(
             `[UnifiedLiveBridge][GeminiLive] Rejected meta-commentary fallback output on turn ${turnId}.`
@@ -1449,10 +1442,7 @@ export function createGeminiLiveSlotTranslator(
         );
         host.reportProviderAuthOrConfigError(fallbackErr, 'gemini');
       }
-      return true;
-    };
-
-    if (!(await tryStreamingFallbackTranslation())) return;
+    }
 
     if (host.isClosedOrAborted()) return;
     if (!producedOutput && !rejectedMetaAfterEmit) {
@@ -1477,17 +1467,14 @@ export function createGeminiLiveSlotTranslator(
 
     // Unified voice synthesis fallback: covers silent text-without-audio Gemini Live turns,
     // sub-150ms glitch clicks on >=12-char turns, text-fallback turns, and fallbackTranslation turns.
-    const runFallbackVoiceSynthesis = async () => {
-      if (
-        host.isClosedOrAborted() ||
-        host.getIsTextOnly() ||
-        !producedOutput ||
-        !producedText ||
-        hadAudibleAudio ||
-        host.isTurnAudioCancelled(turnId)
-      ) {
-        return;
-      }
+    if (
+      !host.isClosedOrAborted() &&
+      !host.getIsTextOnly() &&
+      producedOutput &&
+      producedText &&
+      !hadAudibleAudio &&
+      !host.isTurnAudioCancelled(turnId)
+    ) {
       emitProgressForTurnAndQueue(targetLang, turnId);
       const ttsAbort = new AbortController();
       activeFallbackTtsControllers.set(turnId, ttsAbort);
@@ -1582,9 +1569,7 @@ export function createGeminiLiveSlotTranslator(
           activeFallbackTtsControllers.delete(turnId);
         }
       }
-    };
-
-    await runFallbackVoiceSynthesis();
+    }
 
     const finishCompletedTurn = () => {
       if (host.isClosedOrAborted()) return;

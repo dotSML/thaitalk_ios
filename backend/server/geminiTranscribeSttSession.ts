@@ -329,7 +329,7 @@ export class GeminiTranscribeSttSession implements LiveSttSession {
       return;
     }
 
-    if (this.isBusyOrClosed() || !this.session) {
+    if (this.rotating || this.reconnecting || !this.session) {
       // Buffer recent live audio (including its onPcmSent callback) across the brief
       // session swap/reconnect window so the new Gemini Transcribe session does not
       // start with missing speech or lose the downstream PCM ring-buffer feed.

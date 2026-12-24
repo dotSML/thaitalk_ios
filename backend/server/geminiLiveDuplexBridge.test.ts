@@ -799,7 +799,13 @@ test('Duplex bridge idle rotation triggers after 10 minutes only when no turn is
   const blockedOpened: OpenGeminiLiveDuplexSessionParams[] = [];
   const blocked = makeOptions([activeSession], blockedOpened);
   const blockedController = await connectGeminiLiveDuplexBridge(blocked.options);
-  pushUserTranscript(activeSession, 'u2', 'Hello', false);
+  pushUserTranscript(
+    activeSession,
+    'u2',
+    [{ text: 'Hello', transcription_type: 'interim' }],
+    false
+  );
+  await flush();
   t.mock.timers.tick(10 * 60 * 1000 + 2_000);
   await flush();
   assert.equal(blockedOpened.length, 1, 'incomplete turn must defer idle rotation');

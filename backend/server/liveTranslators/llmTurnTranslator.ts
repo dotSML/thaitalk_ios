@@ -952,116 +952,108 @@ export function createLlmTurnTranslator(
       };
 
       const runDetachedTurnTts = async () => {
-        const runSonioxPrimaryTtsFallback = async (): Promise<boolean> => {
-          if (ttsState.started && ttsState.donePromise) {
-            await ttsState.donePromise;
-          }
-          if (host.isClosedOrAborted()) return false;
+        try {
+          if (useSonioxTtsForTurn) {
+            if (ttsState.started && ttsState.donePromise) {
+              await ttsState.donePromise;
+            }
+            if (host.isClosedOrAborted()) return;
 
-          if (
-            !hadAudibleAudio &&
-            !ttsState.receivedAudio &&
-            canStreamVoice() &&
-            finalText.length > 0 &&
-            host.getDevConfig().allowTtsFallback
-          ) {
-            const canAttemptGeminiFallback =
-              hasCustomStreamTts || canUseGeminiFallback();
-            if (useClonedSonioxVoice) {
-              if (useSonioxPrimary) {
+            if (
+              !hadAudibleAudio &&
+              !ttsState.receivedAudio &&
+              canStreamVoice() &&
+              finalText.length > 0 &&
+              host.getDevConfig().allowTtsFallback
+            ) {
+              const canAttemptGeminiFallback =
+                hasCustomStreamTts || canUseGeminiFallback();
+              if (useClonedSonioxVoice) {
+                if (useSonioxPrimary) {
+                  host.emitHealthEvent({
+                    code: 'tts_fallback',
+                    severity: 'info',
+                    message: 'Switched to backup voice for this turn.',
+                    detail: `from=soniox-cloned-voice to=${SONIOX_TTS_MODEL_ID}`,
+                  });
+                  await runSonioxPostMtTts(finalText, presetSonioxVoice);
+                  if (host.isClosedOrAborted()) return;
+                  if (
+                    !hadAudibleAudio &&
+                    canStreamVoice() &&
+                    canAttemptGeminiFallback
+                  ) {
+                    host.emitHealthEvent({
+                      code: 'tts_fallback',
+                      severity: 'info',
+                      message: 'Switched to backup voice engine for this turn.',
+                      detail: `from=${SONIOX_TTS_MODEL_ID} to=${GEMINI_TTS_MODEL_ID}`,
+                    });
+                    await runGeminiStreamingTts(finalText, true);
+                  }
+                } else {
+                  if (canAttemptGeminiFallback) {
+                    host.emitHealthEvent({
+                      code: 'tts_fallback',
+                      severity: 'info',
+                      message: 'Switched to backup voice engine for this turn.',
+                      detail: `from=soniox-cloned-voice to=${GEMINI_TTS_MODEL_ID}`,
+                    });
+                    await runGeminiStreamingTts(finalText, true);
+                  }
+                  if (host.isClosedOrAborted()) return;
+                  if (!hadAudibleAudio && canStreamVoice()) {
+                    await runSonioxPostMtTts(finalText, presetSonioxVoice);
+                  }
+                }
+              } else if (canAttemptGeminiFallback) {
                 host.emitHealthEvent({
                   code: 'tts_fallback',
                   severity: 'info',
-                  message: 'Switched to backup voice for this turn.',
-                  detail: `from=soniox-cloned-voice to=${SONIOX_TTS_MODEL_ID}`,
+                  message: 'Switched to backup voice engine for this turn.',
+                  detail: `from=${SONIOX_TTS_MODEL_ID} to=${GEMINI_TTS_MODEL_ID}`,
                 });
-                await runSonioxPostMtTts(finalText, presetSonioxVoice);
-                if (host.isClosedOrAborted()) return false;
-                if (
-                  !hadAudibleAudio &&
-                  canStreamVoice() &&
-                  canAttemptGeminiFallback
-                ) {
-                  host.emitHealthEvent({
-                    code: 'tts_fallback',
-                    severity: 'info',
-                    message: 'Switched to backup voice engine for this turn.',
-                    detail: `from=${SONIOX_TTS_MODEL_ID} to=${GEMINI_TTS_MODEL_ID}`,
-                  });
-                  await runGeminiStreamingTts(finalText, true);
-                }
-              } else {
-                if (canAttemptGeminiFallback) {
-                  host.emitHealthEvent({
-                    code: 'tts_fallback',
-                    severity: 'info',
-                    message: 'Switched to backup voice engine for this turn.',
-                    detail: `from=soniox-cloned-voice to=${GEMINI_TTS_MODEL_ID}`,
-                  });
-                  await runGeminiStreamingTts(finalText, true);
-                }
-                if (host.isClosedOrAborted()) return false;
-                if (!hadAudibleAudio && canStreamVoice()) {
-                  await runSonioxPostMtTts(finalText, presetSonioxVoice);
-                }
+                await runGeminiStreamingTts(finalText, true);
+              } else if (ttsState.hadError || !ttsState.receivedAudio) {
+                console.warn(
+                  '[UnifiedLiveBridge] Skipping Gemini streaming TTS fallback (GEMINI_API_KEY not configured); delivering text only.'
+                );
               }
-            } else if (canAttemptGeminiFallback) {
+            }
+          } else if (canStreamVoice() && finalText.length > 0) {
+            const canAttemptGeminiTts =
+              hasCustomStreamTts || canUseGeminiFallback();
+            if (canAttemptGeminiTts) {
+              await runGeminiStreamingTts(finalText, false);
+            }
+
+            if (host.isClosedOrAborted()) return;
+
+            if (
+              !hadAudibleAudio &&
+              canStreamVoice() &&
+              host.getDevConfig().allowTtsFallback
+            ) {
               host.emitHealthEvent({
                 code: 'tts_fallback',
                 severity: 'info',
                 message: 'Switched to backup voice engine for this turn.',
-                detail: `from=${SONIOX_TTS_MODEL_ID} to=${GEMINI_TTS_MODEL_ID}`,
+                detail: `from=${GEMINI_TTS_MODEL_ID} to=${SONIOX_TTS_MODEL_ID}`,
               });
-              await runGeminiStreamingTts(finalText, true);
-            } else if (ttsState.hadError || !ttsState.receivedAudio) {
-              console.warn(
-                '[UnifiedLiveBridge] Skipping Gemini streaming TTS fallback (GEMINI_API_KEY not configured); delivering text only.'
+              const fallbackResult = await runSonioxPostMtTts(
+                finalText,
+                ttsVoice
               );
+              if (
+                fallbackResult.hadError &&
+                !fallbackResult.receivedAudio &&
+                canStreamVoice()
+              ) {
+                console.warn(
+                  '[UnifiedLiveBridge] Fallback Soniox TTS failed (delivering text only).'
+                );
+              }
             }
-          }          return true;
-        };
-
-        const runGeminiPrimaryTtsFallback = async (): Promise<boolean> => {
-          const canAttemptGeminiTts =
-            hasCustomStreamTts || canUseGeminiFallback();
-          if (canAttemptGeminiTts) {
-            await runGeminiStreamingTts(finalText, false);
-          }
-
-          if (host.isClosedOrAborted()) return false;
-
-          if (
-            !hadAudibleAudio &&
-            canStreamVoice() &&
-            host.getDevConfig().allowTtsFallback
-          ) {
-            host.emitHealthEvent({
-              code: 'tts_fallback',
-              severity: 'info',
-              message: 'Switched to backup voice engine for this turn.',
-              detail: `from=${GEMINI_TTS_MODEL_ID} to=${SONIOX_TTS_MODEL_ID}`,
-            });
-            const fallbackResult = await runSonioxPostMtTts(
-              finalText,
-              ttsVoice
-            );
-            if (
-              fallbackResult.hadError &&
-              !fallbackResult.receivedAudio &&
-              canStreamVoice()
-            ) {
-              console.warn(
-                '[UnifiedLiveBridge] Fallback Soniox TTS failed (delivering text only).'
-              );
-            }
-          }          return true;
-        };
-
-        try {
-          if (useSonioxTtsForTurn) {
-            if (!(await runSonioxPrimaryTtsFallback())) return;
-          } else if (canStreamVoice() && finalText.length > 0) {
-            if (!(await runGeminiPrimaryTtsFallback())) return;
           }
 
           await prevLaneFirstAudioBarrier;
