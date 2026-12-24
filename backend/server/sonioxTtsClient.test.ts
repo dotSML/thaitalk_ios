@@ -26,6 +26,89 @@ async function waitForCondition(
   throw new Error(`Timed out waiting for ${label}`);
 }
 
+interface MockTtsServer {
+  port: number;
+  sockets: WebSocket[];
+  close: () => Promise<void>;
+}
+
+async function startMockTtsServer(
+  onMessage: (
+    ws: WebSocket,
+    msg: Record<string, unknown>,
+    text: string
+  ) => void
+): Promise<MockTtsServer> {
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  const sockets: WebSocket[] = [];
+
+  server.on('upgrade', (_req, socket, head) => {
+    wss.handleUpgrade(_req, socket, head, (ws) => {
+      sockets.push(ws);
+      ws.on('message', (raw) => {
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        onMessage(ws, msg, text);
+      });
+    });
+  });
+  const port = await new Promise<number>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      resolve((server.address() as AddressInfo).port);
+    });
+  });
+
+  return {
+    port,
+    sockets,
+    close: async () => {
+      for (const ws of sockets) {
+        try {
+          ws.terminate();
+        } catch {
+          // ignore
+        }
+      }
+      wss.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+function makeTestTtsClient(options: {
+  port: number;
+  apiKey: string;
+  logPrefix: string;
+  pcmCoalesceMaxWaitMs?: number;
+}): SonioxTtsWebSocketClient {
+  return new SonioxTtsWebSocketClient({
+    apiKey: options.apiKey,
+    isClosed: () => false,
+    candidateUrls: [`ws://127.0.0.1:${options.port}/tts-websocket`],
+    connectTimeoutMs: 500,
+    hedgeDelayMs: 10,
+    pingIntervalMs: 5_000,
+    streamIdleTimeoutMs: 5_000,
+    ...(options.pcmCoalesceMaxWaitMs !== undefined
+      ? { pcmCoalesceMaxWaitMs: options.pcmCoalesceMaxWaitMs }
+      : {}),
+    logPrefix: options.logPrefix,
+  });
+}
+
+async function teardownTtsTest(
+  client: SonioxTtsWebSocketClient,
+  closeServer: () => Promise<void>
+): Promise<void> {
+  client.close();
+  clearWarmSonioxTtsPoolForTests();
+  await closeServer();
+}
+
 async function createControllableTtsServer(): Promise<{
   port: number;
   sendAudio: (bytes: number, fill?: number) => void;
@@ -98,65 +181,42 @@ async function createControllableTtsServer(): Promise<{
 
 test('SonioxTtsWebSocketClient retries request_timeout once on a fresh stream_id with zero audio and succeeds', async () => {
   clearWarmSonioxTtsPoolForTests();
-  const server = http.createServer();
-  const wss = new WebSocketServer({ noServer: true });
-  const sockets: WebSocket[] = [];
   const configFrames: Array<Record<string, unknown>> = [];
   const streamIds: string[] = [];
   let attempt = 0;
 
-  server.on('upgrade', (_req, socket, head) => {
-    wss.handleUpgrade(_req, socket, head, (ws) => {
-      sockets.push(ws);
-      ws.on('message', (raw) => {
-        const text = wsRawDataToUtf8(raw);
-        if (!text.startsWith('{')) return;
-        const msg = JSON.parse(text) as Record<string, unknown>;
-        if (typeof msg.stream_id !== 'string') return;
-        if (typeof msg.model === 'string') {
-          configFrames.push(msg);
-          streamIds.push(msg.stream_id);
-          return;
-        }
-        if (msg.text_end === true) {
-          attempt += 1;
-          if (attempt === 1) {
-            ws.send(
-              JSON.stringify({
-                stream_id: msg.stream_id,
-                error_code: 408,
-                error_type: 'request_timeout',
-                error_message: 'Request timeout',
-              })
-            );
-            return;
-          }
-          ws.send(
-            JSON.stringify({
-              stream_id: msg.stream_id,
-              audio: Buffer.alloc(4800, 0x31).toString('base64'),
-              audio_end: true,
-            })
-          );
-        }
-      });
-    });
+  const mockServer = await startMockTtsServer((ws, msg) => {
+    if (typeof msg.stream_id !== 'string') return;
+    if (typeof msg.model === 'string') {
+      configFrames.push(msg);
+      streamIds.push(msg.stream_id);
+      return;
+    }
+    if (msg.text_end === true) {
+      attempt += 1;
+      if (attempt === 1) {
+        ws.send(
+          JSON.stringify({
+            stream_id: msg.stream_id,
+            error_code: 408,
+            error_type: 'request_timeout',
+            error_message: 'Request timeout',
+          })
+        );
+        return;
+      }
+      ws.send(
+        JSON.stringify({
+          stream_id: msg.stream_id,
+          audio: Buffer.alloc(4800, 0x31).toString('base64'),
+          audio_end: true,
+        })
+      );
+    }
   });
-  const port = await new Promise<number>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      server.removeListener('error', reject);
-      resolve((server.address() as AddressInfo).port);
-    });
-  });
-  const client = new SonioxTtsWebSocketClient({
+  const client = makeTestTtsClient({
+    port: mockServer.port,
     apiKey: 'sk_test_tts_timeout_retry',
-    isClosed: () => false,
-    candidateUrls: [`ws://127.0.0.1:${port}/tts-websocket`],
-    connectTimeoutMs: 500,
-    hedgeDelayMs: 10,
-    pingIntervalMs: 5_000,
-    streamIdleTimeoutMs: 5_000,
     logPrefix: '[TestTtsTimeoutRetry]',
   });
 
@@ -188,69 +248,36 @@ test('SonioxTtsWebSocketClient retries request_timeout once on a fresh stream_id
       'th'
     );
   } finally {
-    client.close();
-    clearWarmSonioxTtsPoolForTests();
-    for (const ws of sockets) {
-      try {
-        ws.terminate();
-      } catch {
-        // ignore
-      }
-    }
-    wss.close();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await teardownTtsTest(client, mockServer.close);
   }
 });
 
 test('SonioxTtsWebSocketClient settles hadError after a second request_timeout on the retried stream', async () => {
   clearWarmSonioxTtsPoolForTests();
-  const server = http.createServer();
-  const wss = new WebSocketServer({ noServer: true });
-  const sockets: WebSocket[] = [];
   const configFrames: Array<Record<string, unknown>> = [];
   const streamIds: string[] = [];
 
-  server.on('upgrade', (_req, socket, head) => {
-    wss.handleUpgrade(_req, socket, head, (ws) => {
-      sockets.push(ws);
-      ws.on('message', (raw) => {
-        const text = wsRawDataToUtf8(raw);
-        if (!text.startsWith('{')) return;
-        const msg = JSON.parse(text) as Record<string, unknown>;
-        if (typeof msg.stream_id !== 'string') return;
-        if (typeof msg.model === 'string') {
-          configFrames.push(msg);
-          streamIds.push(msg.stream_id);
-          return;
-        }
-        if (msg.text_end === true) {
-          ws.send(
-            JSON.stringify({
-              stream_id: msg.stream_id,
-              error_code: 408,
-              error_type: 'request_timeout',
-              error_message: 'Request timeout',
-            })
-          );
-        }
-      });
-    });
+  const mockServer = await startMockTtsServer((ws, msg) => {
+    if (typeof msg.stream_id !== 'string') return;
+    if (typeof msg.model === 'string') {
+      configFrames.push(msg);
+      streamIds.push(msg.stream_id);
+      return;
+    }
+    if (msg.text_end === true) {
+      ws.send(
+        JSON.stringify({
+          stream_id: msg.stream_id,
+          error_code: 408,
+          error_type: 'request_timeout',
+          error_message: 'Request timeout',
+        })
+      );
+    }
   });
-  const port = await new Promise<number>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      server.removeListener('error', reject);
-      resolve((server.address() as AddressInfo).port);
-    });
-  });
-  const client = new SonioxTtsWebSocketClient({
+  const client = makeTestTtsClient({
+    port: mockServer.port,
     apiKey: 'sk_test_tts_timeout_twice',
-    isClosed: () => false,
-    candidateUrls: [`ws://127.0.0.1:${port}/tts-websocket`],
-    connectTimeoutMs: 500,
-    hedgeDelayMs: 10,
-    pingIntervalMs: 5_000,
-    streamIdleTimeoutMs: 5_000,
     logPrefix: '[TestTtsTimeoutTwice]',
   });
 
@@ -275,31 +302,16 @@ test('SonioxTtsWebSocketClient settles hadError after a second request_timeout o
     assert.equal(configFrames.length, 2);
     assert.notEqual(streamIds[0], streamIds[1]);
   } finally {
-    client.close();
-    clearWarmSonioxTtsPoolForTests();
-    for (const ws of sockets) {
-      try {
-        ws.terminate();
-      } catch {
-        // ignore
-      }
-    }
-    wss.close();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await teardownTtsTest(client, mockServer.close);
   }
 });
 
 test('SonioxTtsWebSocketClient flushes a first PCM packet >= 1920 bytes immediately and keeps 4800-byte coalescing for subsequent packets', async () => {
   clearWarmSonioxTtsPoolForTests();
   const server = await createControllableTtsServer();
-  const client = new SonioxTtsWebSocketClient({
+  const client = makeTestTtsClient({
+    port: server.port,
     apiKey: 'sk_test_tts_first_emit',
-    isClosed: () => false,
-    candidateUrls: [`ws://127.0.0.1:${server.port}/tts-websocket`],
-    connectTimeoutMs: 500,
-    hedgeDelayMs: 10,
-    pingIntervalMs: 5_000,
-    streamIdleTimeoutMs: 5_000,
     pcmCoalesceMaxWaitMs: 1_500,
     logPrefix: '[TestTtsFirstEmit]',
   });
@@ -352,23 +364,16 @@ test('SonioxTtsWebSocketClient flushes a first PCM packet >= 1920 bytes immediat
     );
     assert.equal(audioChunks[1]?.byteLength, 4_800);
   } finally {
-    client.close();
-    clearWarmSonioxTtsPoolForTests();
-    await server.close();
+    await teardownTtsTest(client, server.close);
   }
 });
 
 test('SonioxTtsWebSocketClient flushes a tiny first PCM packet after at most min(pcmCoalesceMaxWaitMs, 20) ms', async () => {
   clearWarmSonioxTtsPoolForTests();
   const server = await createControllableTtsServer();
-  const client = new SonioxTtsWebSocketClient({
+  const client = makeTestTtsClient({
+    port: server.port,
     apiKey: 'sk_test_tts_tiny_first',
-    isClosed: () => false,
-    candidateUrls: [`ws://127.0.0.1:${server.port}/tts-websocket`],
-    connectTimeoutMs: 500,
-    hedgeDelayMs: 10,
-    pingIntervalMs: 5_000,
-    streamIdleTimeoutMs: 5_000,
     pcmCoalesceMaxWaitMs: 1_500,
     logPrefix: '[TestTtsTinyFirst]',
   });
@@ -403,9 +408,7 @@ test('SonioxTtsWebSocketClient flushes a tiny first PCM packet after at most min
       'tiny first packet must flush after at most 20ms rather than pcmCoalesceMaxWaitMs'
     );
   } finally {
-    client.close();
-    clearWarmSonioxTtsPoolForTests();
-    await server.close();
+    await teardownTtsTest(client, server.close);
   }
 });
 

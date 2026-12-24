@@ -198,6 +198,12 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+function trimmedNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed || undefined;
+}
+
 function parseErrorDetail(rawBody: string, statusText: string): string {
   const trimmed = rawBody.trim().slice(0, MAX_ERROR_BODY_CHARS);
   if (!trimmed) {
@@ -205,26 +211,24 @@ function parseErrorDetail(rawBody: string, statusText: string): string {
   }
   try {
     const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-    if (typeof parsed.error_message === 'string' && parsed.error_message.trim()) {
-      return parsed.error_message.trim();
-    }
-    if (typeof parsed.message === 'string' && parsed.message.trim()) {
-      return parsed.message.trim();
-    }
-    if (typeof parsed.detail === 'string' && parsed.detail.trim()) {
-      return parsed.detail.trim();
-    }
+    const errorMessage = trimmedNonEmptyString(parsed.error_message);
+    if (errorMessage) return errorMessage;
+    const message = trimmedNonEmptyString(parsed.message);
+    if (message) return message;
+    const detail = trimmedNonEmptyString(parsed.detail);
+    if (detail) return detail;
     if (
       parsed.error &&
       typeof parsed.error === 'object' &&
       typeof (parsed.error as Record<string, unknown>).message === 'string'
     ) {
-      const nested = String((parsed.error as Record<string, unknown>).message).trim();
+      const nested = trimmedNonEmptyString(
+        (parsed.error as Record<string, unknown>).message
+      );
       if (nested) return nested;
     }
-    if (typeof parsed.error === 'string' && parsed.error.trim()) {
-      return parsed.error.trim();
-    }
+    const error = trimmedNonEmptyString(parsed.error);
+    if (error) return error;
   } catch {
     // Non-JSON error body; fall back to raw snippet
   }
@@ -395,6 +399,19 @@ interface ParsedPcm16Wav {
   sampleRate: number;
 }
 
+function validateEnrollmentSampleRate(
+  sampleRate: number,
+  errorMessage: string
+): { error: string } | null {
+  if (
+    sampleRate < ENROLLMENT_MIN_SAMPLE_RATE ||
+    sampleRate > ENROLLMENT_MAX_SAMPLE_RATE
+  ) {
+    return { error: errorMessage };
+  }
+  return null;
+}
+
 function parsePcm16WavBuffer(
   input: Buffer
 ): ParsedPcm16Wav | { error: string } {
@@ -453,11 +470,12 @@ function parsePcm16WavBuffer(
   if (!Number.isFinite(fmt.sampleRate) || fmt.sampleRate <= 0) {
     return { error: 'WAV file has an invalid sample rate.' };
   }
-  if (
-    fmt.sampleRate < ENROLLMENT_MIN_SAMPLE_RATE ||
-    fmt.sampleRate > ENROLLMENT_MAX_SAMPLE_RATE
-  ) {
-    return { error: 'WAV file has an unsupported sample rate.' };
+  const sampleRateError = validateEnrollmentSampleRate(
+    fmt.sampleRate,
+    'WAV file has an unsupported sample rate.'
+  );
+  if (sampleRateError) {
+    return sampleRateError;
   }
   if (!Number.isFinite(fmt.numChannels) || fmt.numChannels < 1) {
     return { error: 'WAV file has an invalid channel count.' };
@@ -528,11 +546,12 @@ export function normalizeEnrollmentAudioToWav(
     fallbackSampleRate > 0
   ) {
     const roundedRate = Math.round(fallbackSampleRate);
-    if (
-      roundedRate < ENROLLMENT_MIN_SAMPLE_RATE ||
-      roundedRate > ENROLLMENT_MAX_SAMPLE_RATE
-    ) {
-      return { error: 'Audio has an unsupported sample rate.' };
+    const sampleRateError = validateEnrollmentSampleRate(
+      roundedRate,
+      'Audio has an unsupported sample rate.'
+    );
+    if (sampleRateError) {
+      return sampleRateError;
     }
     const evenBytes = audioBuffer.byteLength - (audioBuffer.byteLength % 2);
     if (evenBytes <= 0) {
@@ -584,6 +603,58 @@ export function normalizeEnrollmentAudioToWav(
   };
 }
 
+async function fetchSonioxVoiceJson(params: {
+  url: string;
+  method: 'GET' | 'POST';
+  headers: Record<string, string>;
+  body?: FormData;
+  timeoutMs: number;
+  externalSignal?: AbortSignal;
+  timeoutMessage: string;
+  failurePrefix: string;
+  invalidJsonMessage: string;
+  unexpectedPayloadMessage: string;
+}): Promise<Record<string, unknown>> {
+  const abortHandle = createLinkedAbortHandle(
+    params.timeoutMs,
+    params.timeoutMessage,
+    params.externalSignal
+  );
+
+  try {
+    const response = await fetch(params.url, {
+      method: params.method,
+      headers: params.headers,
+      ...(params.body !== undefined ? { body: params.body } : {}),
+      signal: abortHandle.signal,
+    });
+
+    if (!response.ok) {
+      const rawErrorText = await response.text().catch(() => '');
+      const detail = parseErrorDetail(rawErrorText, response.statusText);
+      throw new Error(
+        `${params.failurePrefix} (HTTP ${response.status}): ${detail}`
+      );
+    }
+
+    const rawText = await response.text();
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      throw new Error(params.invalidJsonMessage);
+    }
+
+    if (!parsed || typeof parsed !== 'object') {
+      throw new Error(params.unexpectedPayloadMessage);
+    }
+
+    return parsed as Record<string, unknown>;
+  } finally {
+    abortHandle.cleanup();
+  }
+}
+
 /**
  * Uploads a WAV sample to `POST ${baseUrl}/v1/voices` to create an ephemeral
  * Soniox cloned voice.
@@ -611,58 +682,34 @@ export async function createSonioxClonedVoice(
     `${safeName}.wav`
   );
 
-  const abortHandle = createLinkedAbortHandle(
+  const record = await fetchSonioxVoiceJson({
+    url,
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: form,
     timeoutMs,
-    `Soniox voice clone upload timed out after ${timeoutMs}ms.`,
-    params.signal
-  );
+    externalSignal: params.signal,
+    timeoutMessage: `Soniox voice clone upload timed out after ${timeoutMs}ms.`,
+    failurePrefix: 'Soniox voice clone upload failed',
+    invalidJsonMessage: 'Soniox voice clone upload returned invalid JSON.',
+    unexpectedPayloadMessage:
+      'Soniox voice clone upload returned an unexpected payload.',
+  });
 
-  try {
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: form,
-      signal: abortHandle.signal,
-    });
-
-    if (!response.ok) {
-      const rawErrorText = await response.text().catch(() => '');
-      const detail = parseErrorDetail(rawErrorText, response.statusText);
-      throw new Error(
-        `Soniox voice clone upload failed (HTTP ${response.status}): ${detail}`
-      );
-    }
-
-    const rawText = await response.text();
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(rawText);
-    } catch {
-      throw new Error('Soniox voice clone upload returned invalid JSON.');
-    }
-
-    if (!parsed || typeof parsed !== 'object') {
-      throw new Error('Soniox voice clone upload returned an unexpected payload.');
-    }
-
-    const record = parsed as Record<string, unknown>;
-    const id = typeof record.id === 'string' ? record.id.trim() : '';
-    if (!id) {
-      throw new Error('Soniox voice clone response is missing a valid voice id.');
-    }
-
-    const name =
-      typeof record.name === 'string' && record.name.trim()
-        ? record.name.trim()
-        : safeName;
-    const models = normalizeVoiceModels(record.models);
-
-    return models !== undefined ? { id, name, models } : { id, name };
-  } finally {
-    abortHandle.cleanup();
+  const id = typeof record.id === 'string' ? record.id.trim() : '';
+  if (!id) {
+    throw new Error('Soniox voice clone response is missing a valid voice id.');
   }
+
+  const name =
+    typeof record.name === 'string' && record.name.trim()
+      ? record.name.trim()
+      : safeName;
+  const models = normalizeVoiceModels(record.models);
+
+  return models !== undefined ? { id, name, models } : { id, name };
 }
 
 /**
@@ -683,53 +730,29 @@ export async function getSonioxVoiceStatus(
   const url = `${resolveBaseUrl(params.baseUrl)}/v1/voices/${encodeURIComponent(voiceId)}`;
   const timeoutMs = params.timeoutMs ?? DEFAULT_STATUS_TIMEOUT_MS;
 
-  const abortHandle = createLinkedAbortHandle(
+  const record = await fetchSonioxVoiceJson({
+    url,
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+    },
     timeoutMs,
-    `Soniox voice status request timed out after ${timeoutMs}ms.`,
-    params.signal
-  );
+    externalSignal: params.signal,
+    timeoutMessage: `Soniox voice status request timed out after ${timeoutMs}ms.`,
+    failurePrefix: 'Soniox voice status check failed',
+    invalidJsonMessage: 'Soniox voice status check returned invalid JSON.',
+    unexpectedPayloadMessage:
+      'Soniox voice status check returned an unexpected payload.',
+  });
 
-  try {
-    const response = await fetch(url, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-      },
-      signal: abortHandle.signal,
-    });
+  const id =
+    typeof record.id === 'string' && record.id.trim()
+      ? record.id.trim()
+      : voiceId;
+  const name = typeof record.name === 'string' ? record.name.trim() : '';
+  const models = normalizeVoiceModels(record.models);
 
-    if (!response.ok) {
-      const rawErrorText = await response.text().catch(() => '');
-      const detail = parseErrorDetail(rawErrorText, response.statusText);
-      throw new Error(
-        `Soniox voice status check failed (HTTP ${response.status}): ${detail}`
-      );
-    }
-
-    const rawText = await response.text();
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(rawText);
-    } catch {
-      throw new Error('Soniox voice status check returned invalid JSON.');
-    }
-
-    if (!parsed || typeof parsed !== 'object') {
-      throw new Error('Soniox voice status check returned an unexpected payload.');
-    }
-
-    const record = parsed as Record<string, unknown>;
-    const id =
-      typeof record.id === 'string' && record.id.trim()
-        ? record.id.trim()
-        : voiceId;
-    const name = typeof record.name === 'string' ? record.name.trim() : '';
-    const models = normalizeVoiceModels(record.models);
-
-    return models !== undefined ? { id, name, models } : { id, name };
-  } finally {
-    abortHandle.cleanup();
-  }
+  return models !== undefined ? { id, name, models } : { id, name };
 }
 
 /**
@@ -944,34 +967,30 @@ export class SonioxEphemeralVoiceManager {
     return deletion;
   }
 
-  private invokeOnReady(
+  private invokeCallback(
     callbacks: SonioxVoiceEnrollCallbacks | undefined,
-    voiceId: string
+    name: 'onReady' | 'onFailed',
+    value: string,
+    label: string
   ): void {
-    if (this.closed || !callbacks?.onReady) return;
+    if (this.closed || !callbacks || !callbacks[name]) return;
     try {
-      callbacks.onReady(voiceId);
+      callbacks[name](value);
     } catch (err) {
       console.warn(
-        `${this.logPrefix} onReady callback threw:`,
+        `${this.logPrefix} ${label} callback threw:`,
         err instanceof Error ? err.message : err
       );
     }
   }
 
-  private invokeOnFailed(
-    callbacks: SonioxVoiceEnrollCallbacks | undefined,
-    reason: string
-  ): void {
-    if (this.closed || !callbacks?.onFailed) return;
-    try {
-      callbacks.onFailed(reason);
-    } catch (err) {
-      console.warn(
-        `${this.logPrefix} onFailed callback threw:`,
-        err instanceof Error ? err.message : err
-      );
-    }
+  private deleteIfClosed(voiceId: string): Promise<boolean> | null {
+    if (!this.closed) return null;
+    return this.deleteVoiceOnce(voiceId);
+  }
+
+  private normalizeSpeakerId(speakerId: string): string {
+    return typeof speakerId === 'string' ? speakerId.trim() : '';
   }
 
   /**
@@ -985,8 +1004,7 @@ export class SonioxEphemeralVoiceManager {
     sampleRate: number,
     callbacks?: SonioxVoiceEnrollCallbacks
   ): boolean {
-    const normalizedSpeakerId =
-      typeof speakerId === 'string' ? speakerId.trim() : '';
+    const normalizedSpeakerId = this.normalizeSpeakerId(speakerId);
     if (
       this.closed ||
       !this.apiKey ||
@@ -1046,8 +1064,9 @@ export class SonioxEphemeralVoiceManager {
       // Track immediately on POST /v1/voices response so session teardown always cleans it up.
       this.trackedVoiceIds.add(createdVoiceId);
 
-      if (this.closed) {
-        await this.deleteVoiceOnce(createdVoiceId);
+      const closedDeletionAfterCreate = this.deleteIfClosed(createdVoiceId);
+      if (closedDeletionAfterCreate) {
+        await closedDeletionAfterCreate;
         return;
       }
 
@@ -1077,8 +1096,9 @@ export class SonioxEphemeralVoiceManager {
         });
       }
 
-      if (this.closed) {
-        await this.deleteVoiceOnce(createdVoiceId);
+      const closedDeletionAfterWait = this.deleteIfClosed(createdVoiceId);
+      if (closedDeletionAfterWait) {
+        await closedDeletionAfterWait;
         return;
       }
 
@@ -1086,13 +1106,13 @@ export class SonioxEphemeralVoiceManager {
         this.speakerStates.set(speakerId, 'failed');
         this.readyVoiceBySpeaker.delete(speakerId);
         await this.deleteVoiceOnce(createdVoiceId);
-        this.invokeOnFailed(callbacks, failureReason);
+        this.invokeCallback(callbacks, 'onFailed', failureReason, 'onFailed');
         return;
       }
 
       this.speakerStates.set(speakerId, 'ready');
       this.readyVoiceBySpeaker.set(speakerId, createdVoiceId);
-      this.invokeOnReady(callbacks, createdVoiceId);
+      this.invokeCallback(callbacks, 'onReady', createdVoiceId, 'onReady');
     } catch (err) {
       if (createdVoiceId) {
         await this.deleteVoiceOnce(createdVoiceId);
@@ -1106,13 +1126,13 @@ export class SonioxEphemeralVoiceManager {
       console.warn(
         `${this.logPrefix} Speaker "${speakerId}" voice enrollment failed: ${reason}`
       );
-      this.invokeOnFailed(callbacks, reason);
+      this.invokeCallback(callbacks, 'onFailed', reason, 'onFailed');
     }
   }
 
   getClonedVoiceId(speakerId: string): string | undefined {
     if (this.closed) return undefined;
-    const normalized = typeof speakerId === 'string' ? speakerId.trim() : '';
+    const normalized = this.normalizeSpeakerId(speakerId);
     if (!normalized) return undefined;
     return this.readyVoiceBySpeaker.get(normalized);
   }

@@ -33,22 +33,39 @@ async function closeServer(server: http.Server): Promise<void> {
   return new Promise((resolve) => server.close(() => resolve()));
 }
 
+function openLiveSocket(
+  port: number,
+  query: string,
+  onMessage: (parsed: Record<string, unknown>, ws: WebSocket) => void,
+  onError: (error: Error) => void
+): WebSocket {
+  const ws = new WebSocket(
+    `ws://127.0.0.1:${port}/ws/live-translate${query ? `?${query}` : ''}`
+  );
+  ws.on('message', (raw) => {
+    const parsed = JSON.parse(wsRawDataToUtf8(raw)) as Record<string, unknown>;
+    onMessage(parsed, ws);
+  });
+  ws.on('error', onError);
+  return ws;
+}
+
 function openForReady(
   port: number,
   query: string
 ): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(
-      `ws://127.0.0.1:${port}/ws/live-translate${query ? `?${query}` : ''}`
+    openLiveSocket(
+      port,
+      query,
+      (parsed, ws) => {
+        if (parsed.type === 'ready') {
+          ws.close(1000);
+          resolve(parsed);
+        }
+      },
+      reject
     );
-    ws.on('message', (raw) => {
-      const parsed = JSON.parse(wsRawDataToUtf8(raw)) as Record<string, unknown>;
-      if (parsed.type === 'ready') {
-        ws.close(1000);
-        resolve(parsed);
-      }
-    });
-    ws.on('error', reject);
   });
 }
 
@@ -66,17 +83,32 @@ function openForClose(
 }> {
   return new Promise((resolve, reject) => {
     const messages: Array<Record<string, unknown>> = [];
-    const ws = new WebSocket(
-      `ws://127.0.0.1:${port}/ws/live-translate${query ? `?${query}` : ''}`
+    const ws = openLiveSocket(
+      port,
+      query,
+      (parsed) => {
+        messages.push(parsed);
+      },
+      reject
     );
-    ws.on('message', (raw) => {
-      messages.push(JSON.parse(wsRawDataToUtf8(raw)) as Record<string, unknown>);
-    });
     ws.on('close', (code, reason) => {
       resolve({ code, reason: reason.toString('utf8'), messages });
     });
-    ws.on('error', reject);
   });
+}
+
+async function expectCloseError(
+  closePromise: Promise<{
+    code: number;
+    reason: string;
+    messages: Array<Record<string, unknown>>;
+  }>,
+  code: number,
+  pattern: RegExp
+): Promise<void> {
+  const result = await closePromise;
+  assert.equal(result.code, code);
+  assert.match(errorText(result.messages[0]?.error), pattern);
 }
 
 function mockController(model: string): SonioxLiveBridgeController {
@@ -197,31 +229,22 @@ test('liveBridge resolves Gemini STT, Live 1 legacy alias, and Duplex without re
     assert.equal(duplex.liveStt, undefined);
     assert.equal(duplex.model, 'gemini-live-duplex-1');
 
-    const duplexManual = await openForClose(
-      port,
-      'liveModel=gemini-live-duplex-1&turnMode=manual'
-    );
-    assert.equal(duplexManual.code, 1008);
-    assert.match(
-      errorText(duplexManual.messages[0]?.error),
+    await expectCloseError(
+      openForClose(port, 'liveModel=gemini-live-duplex-1&turnMode=manual'),
+      1008,
       /Auto mode/i
     );
 
-    const gatheringNoSoniox = await openForClose(
-      port,
-      'liveModel=gemini-4-helium&gathering=1&liveStt=gemini'
-    );
-    assert.equal(gatheringNoSoniox.code, 1008);
-    assert.match(
-      errorText(gatheringNoSoniox.messages[0]?.error),
+    await expectCloseError(
+      openForClose(port, 'liveModel=gemini-4-helium&gathering=1&liveStt=gemini'),
+      1008,
       /Gathering Mode requires Soniox/i
     );
 
     process.env.DISABLE_GEMINI_LIVE_DUPLEX = '1';
-    const duplexDisabled = await openForClose(port, 'liveModel=gemini-live-duplex-1');
-    assert.equal(duplexDisabled.code, 1008);
-    assert.match(
-      errorText(duplexDisabled.messages[0]?.error),
+    await expectCloseError(
+      openForClose(port, 'liveModel=gemini-live-duplex-1'),
+      1008,
       /disabled/i
     );
 

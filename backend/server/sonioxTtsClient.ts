@@ -8,6 +8,7 @@ import {
   buildSonioxTtsStreamConfig,
   buildSonioxTtsTextChunk,
   parseSonioxTtsServerMessage,
+  type SonioxTtsServerMessage,
   type SonioxTtsStreamConfigPayload,
 } from './shared/utils/sonioxFastLiveLogic.ts';
 import type { SonioxWebSocketFactory } from './liveBridgeTypes.ts';
@@ -35,10 +36,10 @@ const SONIOX_TTS_FIRST_COALESCE_MAX_WAIT_MS = 20;
 const SONIOX_TTS_RETRY_MAX_ELAPSED_MS = 3_000;
 export const SONIOX_TTS_WARM_POOL_IDLE_TTL_MS = 25_000;
 const MAX_WARM_SONIOX_TTS_SOCKETS = 1;
+const SONIOX_TTS_DEFAULT_MAX_AGE_MS = 5 * 60 * 1000;
 
 interface WarmSonioxTtsSocketEntry {
   key: string;
-  apiKeyHash: string;
   wsUrl: string;
   ws: WebSocket;
   nextStreamSeq: number;
@@ -105,7 +106,6 @@ function parkWarmSonioxTtsSocket(params: {
   const key = warmSonioxTtsSocketKey(params.apiKeyHash, params.wsUrl);
   const entry: WarmSonioxTtsSocketEntry = {
     key,
-    apiKeyHash: params.apiKeyHash,
     wsUrl: params.wsUrl,
     ws: params.ws,
     nextStreamSeq: params.nextStreamSeq,
@@ -704,73 +704,18 @@ export class SonioxTtsWebSocketClient {
       if (!msg) return;
 
       if (!msg.streamId) {
-        if (msg.errorMessage || typeof msg.errorCode === 'number') {
-          console.warn(
-            `${this.logPrefix} TTS connection error:`,
-            msg.errorType ?? msg.errorCode,
-            msg.errorMessage ?? ''
-          );
-          this.socketDirty = true;
-          if (this.ws === sock) {
-            this.detachSocket();
-          }
-          this.failAllActiveStreams();
-        }
+        this.handleConnectionLevelTtsMessage(msg, sock);
         return;
       }
 
       const stream = this.streamsById.get(msg.streamId);
       if (!stream) return;
 
-      if (msg.errorMessage || typeof msg.errorCode === 'number') {
-        const isRequestTimeout =
-          msg.errorType === 'request_timeout' || msg.errorCode === 408;
-        if (
-          isRequestTimeout &&
-          !stream.receivedAudio &&
-          !stream.retriedOnFreshSocket &&
-          !stream.cancelled &&
-          stream.textEnded &&
-          stream.accumulatedText.trim().length > 0
-        ) {
-          console.warn(
-            `${this.logPrefix} TTS stream ${stream.streamId} request_timeout with zero audio; retrying once on a fresh stream.`
-          );
-          this.socketDirty = true;
-          this.retryStreamOnFreshSocket(stream);
-          return;
-        }
-        console.warn(
-          `${this.logPrefix} TTS stream ${msg.streamId} error:`,
-          msg.errorType ?? msg.errorCode,
-          msg.errorMessage ?? ''
-        );
-        this.socketDirty = true;
-        this.settleStream(stream, true);
+      if (this.handleActiveStreamErrorMessage(msg, stream)) {
         return;
       }
 
-      if (msg.characterStartTimesSeconds) {
-        stream.characterStartTimesSeconds.push(
-          ...msg.characterStartTimesSeconds
-        );
-      }
-      if (msg.characterEndTimesSeconds) {
-        stream.characterEndTimesSeconds.push(...msg.characterEndTimesSeconds);
-      }
-
-      if (msg.audio && !stream.cancelled && !stream.settled) {
-        this.resetIdleTimer(stream);
-        this.pushPcmChunk(stream, msg.audio);
-      }
-
-      if (msg.audioEnd || msg.terminated) {
-        this.flushPcmChunks(stream, true);
-        const hadError = Boolean(
-          msg.terminated && !msg.audioEnd && !stream.cancelled
-        );
-        this.settleStream(stream, hadError);
-      }
+      this.handleActiveStreamAudioAndEnd(msg, stream);
     });
 
     sock.on('error', (err) => {
@@ -824,7 +769,84 @@ export class SonioxTtsWebSocketClient {
     }
   }
 
-  private detachSocket(graceful = false): void {
+  private handleConnectionLevelTtsMessage(
+    msg: SonioxTtsServerMessage,
+    sock: WebSocket
+  ): void {
+    if (msg.errorMessage || typeof msg.errorCode === 'number') {
+      console.warn(
+        `${this.logPrefix} TTS connection error:`,
+        msg.errorType ?? msg.errorCode,
+        msg.errorMessage ?? ''
+      );
+      this.socketDirty = true;
+      if (this.ws === sock) {
+        this.detachSocket();
+      }
+      this.failAllActiveStreams();
+    }
+  }
+
+  private handleActiveStreamErrorMessage(
+    msg: SonioxTtsServerMessage,
+    stream: ActiveTtsStream
+  ): boolean {
+    if (!msg.errorMessage && typeof msg.errorCode !== 'number') {
+      return false;
+    }
+    const isRequestTimeout =
+      msg.errorType === 'request_timeout' || msg.errorCode === 408;
+    if (
+      isRequestTimeout &&
+      !stream.receivedAudio &&
+      !stream.retriedOnFreshSocket &&
+      !stream.cancelled &&
+      stream.textEnded &&
+      stream.accumulatedText.trim().length > 0
+    ) {
+      console.warn(
+        `${this.logPrefix} TTS stream ${stream.streamId} request_timeout with zero audio; retrying once on a fresh stream.`
+      );
+      this.socketDirty = true;
+      this.retryStreamOnFreshSocket(stream);
+      return true;
+    }
+    console.warn(
+      `${this.logPrefix} TTS stream ${msg.streamId} error:`,
+      msg.errorType ?? msg.errorCode,
+      msg.errorMessage ?? ''
+    );
+    this.socketDirty = true;
+    this.settleStream(stream, true);
+    return true;
+  }
+
+  private handleActiveStreamAudioAndEnd(
+    msg: SonioxTtsServerMessage,
+    stream: ActiveTtsStream
+  ): void {
+    if (msg.characterStartTimesSeconds) {
+      stream.characterStartTimesSeconds.push(...msg.characterStartTimesSeconds);
+    }
+    if (msg.characterEndTimesSeconds) {
+      stream.characterEndTimesSeconds.push(...msg.characterEndTimesSeconds);
+    }
+
+    if (msg.audio && !stream.cancelled && !stream.settled) {
+      this.resetIdleTimer(stream);
+      this.pushPcmChunk(stream, msg.audio);
+    }
+
+    if (msg.audioEnd || msg.terminated) {
+      this.flushPcmChunks(stream, true);
+      const hadError = Boolean(
+        msg.terminated && !msg.audioEnd && !stream.cancelled
+      );
+      this.settleStream(stream, hadError);
+    }
+  }
+
+  private clearSocketState(): WebSocket | null {
     if (this.pingTimer) {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
@@ -834,6 +856,11 @@ export class SonioxTtsWebSocketClient {
     this.ws = null;
     this.currentWsUrl = null;
     this.socketOpenedAt = 0;
+    return prev;
+  }
+
+  private detachSocket(graceful = false): void {
+    const prev = this.clearSocketState();
     if (prev) {
       if (graceful && prev.readyState === WebSocket.OPEN) {
         prev.removeAllListeners();
@@ -853,20 +880,9 @@ export class SonioxTtsWebSocketClient {
     }
   }
 
-  private retryStreamOnFreshSocket(stream: ActiveTtsStream): void {
-    stream.retriedOnFreshSocket = true;
-    stream.sentConfigOnWire = false;
-    stream.receivedAudio = false;
-    stream.characterStartTimesSeconds = [];
-    stream.characterEndTimesSeconds = [];
-    stream.startedAt = Date.now();
-    this.clearPcmBuffers(stream);
-    this.streamsById.delete(stream.streamId);
-    const freshStreamId = `${this.streamIdPrefix}-t${stream.turnId}-${++this.streamSeq}`;
-    stream.streamId = freshStreamId;
-    this.streamsById.set(freshStreamId, stream);
-    this.streamIdByTurn.set(stream.turnId, freshStreamId);
-    stream.pendingPayloads = [
+  private buildReplayPayloads(stream: ActiveTtsStream): PendingTtsPayload[] {
+    const freshStreamId = stream.streamId;
+    return [
       {
         isConfig: true,
         raw: JSON.stringify(
@@ -889,7 +905,32 @@ export class SonioxTtsWebSocketClient {
         ),
       },
     ];
+  }
+
+  private reissueStreamForRetry(
+    stream: ActiveTtsStream,
+    refreshStartedAt = false
+  ): void {
+    stream.retriedOnFreshSocket = true;
+    stream.sentConfigOnWire = false;
+    stream.receivedAudio = false;
+    stream.characterStartTimesSeconds = [];
+    stream.characterEndTimesSeconds = [];
+    if (refreshStartedAt) {
+      stream.startedAt = Date.now();
+    }
+    this.clearPcmBuffers(stream);
+    this.streamsById.delete(stream.streamId);
+    const freshStreamId = `${this.streamIdPrefix}-t${stream.turnId}-${++this.streamSeq}`;
+    stream.streamId = freshStreamId;
+    this.streamsById.set(freshStreamId, stream);
+    this.streamIdByTurn.set(stream.turnId, freshStreamId);
+    stream.pendingPayloads = this.buildReplayPayloads(stream);
     this.resetIdleTimer(stream);
+  }
+
+  private retryStreamOnFreshSocket(stream: ActiveTtsStream): void {
+    this.reissueStreamForRetry(stream, true);
     this.refreshMaxTimer(stream);
 
     const otherActiveStreams = Array.from(this.streamsById.values()).some(
@@ -932,40 +973,7 @@ export class SonioxTtsWebSocketClient {
         nowMs - stream.startedAt <= SONIOX_TTS_RETRY_MAX_ELAPSED_MS &&
         stream.accumulatedText.length > 0;
       if (canReplayOnce) {
-        stream.retriedOnFreshSocket = true;
-        stream.sentConfigOnWire = false;
-        stream.characterStartTimesSeconds = [];
-        stream.characterEndTimesSeconds = [];
-        this.clearPcmBuffers(stream);
-        this.streamsById.delete(stream.streamId);
-        const freshStreamId = `${this.streamIdPrefix}-t${stream.turnId}-${++this.streamSeq}`;
-        stream.streamId = freshStreamId;
-        this.streamsById.set(freshStreamId, stream);
-        this.streamIdByTurn.set(stream.turnId, freshStreamId);
-        stream.pendingPayloads = [
-          {
-            isConfig: true,
-            raw: JSON.stringify(
-              sanitizeSonioxTtsConfigPayload(
-                buildSonioxTtsStreamConfig({
-                  streamId: freshStreamId,
-                  targetLang: stream.targetLang,
-                  voice: stream.voice,
-                })
-              )
-            ),
-          },
-          {
-            raw: JSON.stringify(
-              buildSonioxTtsTextChunk({
-                streamId: freshStreamId,
-                text: stream.accumulatedText,
-                textEnd: stream.textEnded,
-              })
-            ),
-          },
-        ];
-        this.resetIdleTimer(stream);
+        this.reissueStreamForRetry(stream);
         retryStreams.push(stream);
       } else {
         this.settleStream(stream, true);
@@ -1072,13 +1080,13 @@ export class SonioxTtsWebSocketClient {
       if (stream.pcmBufferedBytes >= SONIOX_TTS_FIRST_EMIT_PCM_BYTES) {
         this.flushPcmChunks(stream, true);
       } else if (!stream.pcmFlushTimer) {
-        stream.pcmFlushTimer = setTimeout(() => {
-          stream.pcmFlushTimer = null;
-          this.flushPcmChunks(stream, true);
-        }, Math.min(
-          this.pcmCoalesceMaxWaitMs,
-          SONIOX_TTS_FIRST_COALESCE_MAX_WAIT_MS
-        ));
+        this.schedulePcmFlush(
+          stream,
+          Math.min(
+            this.pcmCoalesceMaxWaitMs,
+            SONIOX_TTS_FIRST_COALESCE_MAX_WAIT_MS
+          )
+        );
       }
       return;
     }
@@ -1086,11 +1094,15 @@ export class SonioxTtsWebSocketClient {
     if (stream.pcmBufferedBytes >= SONIOX_TTS_MIN_EMIT_PCM_BYTES) {
       this.flushPcmChunks(stream, false);
     } else if (!stream.pcmFlushTimer) {
-      stream.pcmFlushTimer = setTimeout(() => {
-        stream.pcmFlushTimer = null;
-        this.flushPcmChunks(stream, true);
-      }, this.pcmCoalesceMaxWaitMs);
+      this.schedulePcmFlush(stream, this.pcmCoalesceMaxWaitMs);
     }
+  }
+
+  private schedulePcmFlush(stream: ActiveTtsStream, delayMs: number): void {
+    stream.pcmFlushTimer = setTimeout(() => {
+      stream.pcmFlushTimer = null;
+      this.flushPcmChunks(stream, true);
+    }, delayMs);
   }
 
   private flushPcmChunks(stream: ActiveTtsStream, force: boolean): void {
@@ -1173,7 +1185,7 @@ export class SonioxTtsWebSocketClient {
    * streams or has aged past `maxAgeMs`: detaches it cleanly and re-prewarms a
    * spotless replacement so the next turn never pays cold-start or stale-socket cost.
    */
-  recycleIfIdleAndDirtyOrAged(maxAgeMs = 5 * 60 * 1000): boolean {
+  recycleIfIdleAndDirtyOrAged(maxAgeMs = SONIOX_TTS_DEFAULT_MAX_AGE_MS): boolean {
     if (this.closed || this.isClosed() || this.streamsById.size > 0) {
       return false;
     }
@@ -1327,64 +1339,57 @@ export class SonioxTtsWebSocketClient {
     }
   }
 
-  appendText(turnId: number, delta: string): void {
-    if (!delta) return;
+  private findWritableTextStream(turnId: number): ActiveTtsStream | null {
     const streamId = this.streamIdByTurn.get(turnId);
-    if (!streamId) return;
+    if (!streamId) return null;
     const stream = this.streamsById.get(streamId);
     if (!stream || stream.settled || stream.cancelled || stream.textEnded) {
-      return;
+      return null;
     }
+    return stream;
+  }
+
+  private enqueueTextChunkAndFlush(
+    stream: ActiveTtsStream,
+    text: string,
+    textEnd: boolean
+  ): void {
+    stream.pendingPayloads.push({
+      raw: JSON.stringify(
+        buildSonioxTtsTextChunk({
+          streamId: stream.streamId,
+          text,
+          textEnd,
+        })
+      ),
+    });
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.flushStreamQueue(stream);
+    } else if (!this.connectingPromise) {
+      void this.ensureConnected();
+    }
+  }
+
+  appendText(turnId: number, delta: string): void {
+    if (!delta) return;
+    const stream = this.findWritableTextStream(turnId);
+    if (!stream) return;
     this.resetIdleTimer(stream);
     this.refreshMaxTimer(stream);
     stream.accumulatedText += delta;
-    stream.pendingPayloads.push({
-      raw: JSON.stringify(
-        buildSonioxTtsTextChunk({
-          streamId: stream.streamId,
-          text: delta,
-          textEnd: false,
-        })
-      ),
-    });
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.flushStreamQueue(stream);
-    } else if (!this.connectingPromise) {
-      void this.ensureConnected();
-    }
+    this.enqueueTextChunkAndFlush(stream, delta, false);
   }
 
   finishText(turnId: number): void {
-    const streamId = this.streamIdByTurn.get(turnId);
-    if (!streamId) return;
-    const stream = this.streamsById.get(streamId);
-    if (!stream || stream.settled || stream.cancelled || stream.textEnded) {
-      return;
-    }
+    const stream = this.findWritableTextStream(turnId);
+    if (!stream) return;
     stream.textEnded = true;
     this.resetIdleTimer(stream);
     this.refreshMaxTimer(stream);
-    stream.pendingPayloads.push({
-      raw: JSON.stringify(
-        buildSonioxTtsTextChunk({
-          streamId: stream.streamId,
-          text: '',
-          textEnd: true,
-        })
-      ),
-    });
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.flushStreamQueue(stream);
-    } else if (!this.connectingPromise) {
-      void this.ensureConnected();
-    }
+    this.enqueueTextChunkAndFlush(stream, '', true);
   }
 
-  cancelTurn(turnId: number): void {
-    const streamId = this.streamIdByTurn.get(turnId);
-    if (!streamId) return;
-    const stream = this.streamsById.get(streamId);
-    if (!stream) return;
+  private cancelStream(stream: ActiveTtsStream): void {
     stream.cancelled = true;
     this.socketDirty = true;
     stream.pendingPayloads.length = 0;
@@ -1392,13 +1397,17 @@ export class SonioxTtsWebSocketClient {
     this.settleStream(stream, false);
   }
 
+  cancelTurn(turnId: number): void {
+    const streamId = this.streamIdByTurn.get(turnId);
+    if (!streamId) return;
+    const stream = this.streamsById.get(streamId);
+    if (!stream) return;
+    this.cancelStream(stream);
+  }
+
   cancelAll(): void {
     for (const stream of Array.from(this.streamsById.values())) {
-      stream.cancelled = true;
-      this.socketDirty = true;
-      stream.pendingPayloads.length = 0;
-      this.sendCancelFrame(stream);
-      this.settleStream(stream, false);
+      this.cancelStream(stream);
     }
   }
 
@@ -1420,14 +1429,7 @@ export class SonioxTtsWebSocketClient {
       this.cancelAll();
     }
     if (wsToPark && wsUrlToPark) {
-      if (this.pingTimer) {
-        clearInterval(this.pingTimer);
-        this.pingTimer = null;
-      }
-      this.missedPongs = 0;
-      this.ws = null;
-      this.currentWsUrl = null;
-      this.socketOpenedAt = 0;
+      this.clearSocketState();
       wsToPark.removeAllListeners();
       parkWarmSonioxTtsSocket({
         apiKeyHash: this.apiKeyHash,
