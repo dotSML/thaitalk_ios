@@ -47,6 +47,17 @@ final class AudioSessionCoordinator {
         label: "ee.personal.khuu.audio-session-control",
         qos: .userInitiated
     )
+    nonisolated private static let preferredHardwareSampleRate: Double = 48_000
+    nonisolated private static let preferredHardwareIOBufferDuration: TimeInterval = 0.010
+    nonisolated private static let microphoneModeProbeTimeoutSeconds: Int = 45
+    nonisolated private static let microphoneModeProbeSettleDelayMs: Int = 150
+    nonisolated private static let sharedAirPodsRecheckDelaysMs: [Int] = [200, 400, 700, 1100, 1600]
+    nonisolated private static let bluetoothLatencyFloorMs = 260
+    nonisolated private static let carAudioLatencyFloorMs = 240
+    nonisolated private static let defaultLatencyFloorMs = 120
+    nonisolated private static let maxOutputLatencyMs = 480
+    nonisolated private static let selfApplySuppressionWindowSeconds: TimeInterval = 0.35
+    nonisolated private static let selfMuteSuppressionWindowSeconds: TimeInterval = 0.35
     /// Serial FIFO queue for all blocking `AVAudioSession` configure/activate/deactivate calls
     /// so the main thread never stalls on CoreAudio XPC.
     nonisolated static let sessionIOQueue = DispatchQueue(
@@ -176,14 +187,20 @@ final class AudioSessionCoordinator {
         outputs: [(AVAudioSession.Port, Int?)],
         totalOutputChannels: Int
     ) -> Bool {
-        let stereoEarbudPorts: Set<AVAudioSession.Port> = [
-            .headphones, .bluetoothA2DP, .bluetoothLE, .usbAudio,
-        ]
         let reconciled = DualRouteChannelTopology.reconcileOutputChannelCounts(
             outputs: outputs,
             totalOutputChannels: totalOutputChannels
         )
-        let earbudChannels = reconciled
+        return hasStereoEarbudOutput(reconciledOutputs: reconciled)
+    }
+
+    private nonisolated static func hasStereoEarbudOutput(
+        reconciledOutputs: [(AVAudioSession.Port, Int)]
+    ) -> Bool {
+        let stereoEarbudPorts: Set<AVAudioSession.Port> = [
+            .headphones, .bluetoothA2DP, .bluetoothLE, .usbAudio,
+        ]
+        let earbudChannels = reconciledOutputs
             .filter { stereoEarbudPorts.contains($0.0) }
             .reduce(0) { $0 + max(0, $1.1) }
         return earbudChannels >= 2
@@ -483,15 +500,9 @@ final class AudioSessionCoordinator {
             switch profile {
             case .tabletopSpeakerphone:
                 let tabletopNotice = try configureTabletopSpeakerphone(session: session, intent: intent)
-                return HardwareApplyOutcome(
+                return makeHardwareApplyOutcome(
                     effectiveProfile: .tabletopSpeakerphone,
-                    isDualRouteActive: false,
-                    isSharedAirPodsSessionConfigured: false,
-                    isSharedAirPodsStereoReady: nil,
-                    fallbackNotice: tabletopNotice,
-                    errorMessage: nil,
-                    cancelSharedAirPodsRechecks: false,
-                    scheduleSharedAirPodsRecheck: false
+                    fallbackNotice: tabletopNotice
                 )
 
             case .headsetEarbuds:
@@ -501,33 +512,13 @@ final class AudioSessionCoordinator {
                     options: [.allowBluetoothHFP]
                 )
                 try? session.setPreferredInput(nil)
-                try session.setPreferredSampleRate(48_000)
-                try session.setPreferredIOBufferDuration(0.010)
-                try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
+                try applyPreferred48kIOConfiguration(session: session)
                 try session.setActive(true, options: [])
-                return HardwareApplyOutcome(
-                    effectiveProfile: .headsetEarbuds,
-                    isDualRouteActive: false,
-                    isSharedAirPodsSessionConfigured: false,
-                    isSharedAirPodsStereoReady: nil,
-                    fallbackNotice: nil,
-                    errorMessage: nil,
-                    cancelSharedAirPodsRechecks: false,
-                    scheduleSharedAirPodsRecheck: false
-                )
+                return makeHardwareApplyOutcome(effectiveProfile: .headsetEarbuds)
 
             case .carAudio:
                 try configureCarAudio(session: session)
-                return HardwareApplyOutcome(
-                    effectiveProfile: .carAudio,
-                    isDualRouteActive: false,
-                    isSharedAirPodsSessionConfigured: false,
-                    isSharedAirPodsStereoReady: nil,
-                    fallbackNotice: nil,
-                    errorMessage: nil,
-                    cancelSharedAirPodsRechecks: false,
-                    scheduleSharedAirPodsRecheck: false
-                )
+                return makeHardwareApplyOutcome(effectiveProfile: .carAudio)
 
             case .dualRouteWhisper:
                 if hasEligibleSecondaryDeviceOnSessionIOQueue(session: session) {
@@ -537,50 +528,30 @@ final class AudioSessionCoordinator {
                             mode: .dualRoute,
                             options: [.allowBluetoothHFP, .farFieldInput]
                         )
-                        try session.setPreferredSampleRate(48_000)
-                        try session.setPreferredIOBufferDuration(0.010)
-                        try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
+                        try applyPreferred48kIOConfiguration(session: session)
                         try? configureBuiltInMicPolarPattern(session: session, intent: intent)
                         try session.setActive(true, options: [])
                         if session.currentRoute.inputs.contains(where: { $0.portType == .builtInMic }) {
                             try? configureBuiltInMicPolarPattern(session: session, intent: intent)
                         }
-                        return HardwareApplyOutcome(
+                        return makeHardwareApplyOutcome(
                             effectiveProfile: .dualRouteWhisper,
-                            isDualRouteActive: true,
-                            isSharedAirPodsSessionConfigured: false,
-                            isSharedAirPodsStereoReady: nil,
-                            fallbackNotice: nil,
-                            errorMessage: nil,
-                            cancelSharedAirPodsRechecks: false,
-                            scheduleSharedAirPodsRecheck: false
+                            isDualRouteActive: true
                         )
                     } catch {
                         let tabletopNotice = try configureTabletopSpeakerphone(session: session, intent: intent)
-                        return HardwareApplyOutcome(
+                        return makeHardwareApplyOutcome(
                             effectiveProfile: .tabletopSpeakerphone,
-                            isDualRouteActive: false,
-                            isSharedAirPodsSessionConfigured: false,
-                            isSharedAirPodsStereoReady: nil,
                             fallbackNotice: tabletopNotice.map { "DualRoute unavailable; using Tabletop Speakerphone. \($0)" }
-                                ?? "DualRoute unavailable; using Tabletop Speakerphone.",
-                            errorMessage: nil,
-                            cancelSharedAirPodsRechecks: false,
-                            scheduleSharedAirPodsRecheck: false
+                                ?? "DualRoute unavailable; using Tabletop Speakerphone."
                         )
                     }
                 } else {
                     let tabletopNotice = try configureTabletopSpeakerphone(session: session, intent: intent)
-                    return HardwareApplyOutcome(
+                    return makeHardwareApplyOutcome(
                         effectiveProfile: .tabletopSpeakerphone,
-                        isDualRouteActive: false,
-                        isSharedAirPodsSessionConfigured: false,
-                        isSharedAirPodsStereoReady: nil,
                         fallbackNotice: tabletopNotice.map { "Connect earbuds for DualRoute Whisper; using Speakerphone. \($0)" }
-                            ?? "Connect earbuds for DualRoute Whisper; using Speakerphone.",
-                        errorMessage: nil,
-                        cancelSharedAirPodsRechecks: false,
-                        scheduleSharedAirPodsRecheck: false
+                            ?? "Connect earbuds for DualRoute Whisper; using Speakerphone."
                     )
                 }
 
@@ -588,53 +559,75 @@ final class AudioSessionCoordinator {
                 let routeState = try configureSharedAirPods(session: session, intent: intent)
                 switch routeState {
                 case .stereoReady:
-                    return HardwareApplyOutcome(
+                    return makeHardwareApplyOutcome(
                         effectiveProfile: .sharedAirPods,
-                        isDualRouteActive: false,
                         isSharedAirPodsSessionConfigured: true,
                         isSharedAirPodsStereoReady: true,
-                        fallbackNotice: nil,
-                        errorMessage: nil,
-                        cancelSharedAirPodsRechecks: true,
-                        scheduleSharedAirPodsRecheck: false
+                        cancelSharedAirPodsRechecks: true
                     )
                 case .headphoneConnectedWaitingForStereo:
-                    return HardwareApplyOutcome(
+                    return makeHardwareApplyOutcome(
                         effectiveProfile: .sharedAirPods,
-                        isDualRouteActive: false,
                         isSharedAirPodsSessionConfigured: true,
                         isSharedAirPodsStereoReady: false,
                         fallbackNotice: "Switching AirPods to stereo (A2DP)…",
-                        errorMessage: nil,
-                        cancelSharedAirPodsRechecks: false,
                         scheduleSharedAirPodsRecheck: true
                     )
                 case .noHeadphoneOutput:
-                    return HardwareApplyOutcome(
+                    return makeHardwareApplyOutcome(
                         effectiveProfile: .tabletopSpeakerphone,
-                        isDualRouteActive: false,
                         isSharedAirPodsSessionConfigured: true,
                         isSharedAirPodsStereoReady: false,
                         fallbackNotice: "Connect stereo AirPods or headphones for Shared AirPods; using Speakerphone.",
-                        errorMessage: nil,
-                        cancelSharedAirPodsRechecks: false,
                         scheduleSharedAirPodsRecheck: true
                     )
                 }
             }
         } catch {
             attemptSessionDeactivation(session: session, context: "apply failure")
-            return HardwareApplyOutcome(
+            return makeHardwareApplyErrorOutcome(
                 effectiveProfile: previousEffectiveProfile,
-                isDualRouteActive: false,
-                isSharedAirPodsSessionConfigured: false,
-                isSharedAirPodsStereoReady: nil,
-                fallbackNotice: nil,
-                errorMessage: "Audio session error: \(error.localizedDescription)",
-                cancelSharedAirPodsRechecks: false,
-                scheduleSharedAirPodsRecheck: false
+                error: error
             )
         }
+    }
+
+    private nonisolated static func makeHardwareApplyOutcome(
+        effectiveProfile: KhuuAudioProfile,
+        isDualRouteActive: Bool = false,
+        isSharedAirPodsSessionConfigured: Bool = false,
+        isSharedAirPodsStereoReady: Bool? = nil,
+        fallbackNotice: String? = nil,
+        errorMessage: String? = nil,
+        cancelSharedAirPodsRechecks: Bool = false,
+        scheduleSharedAirPodsRecheck: Bool = false
+    ) -> HardwareApplyOutcome {
+        HardwareApplyOutcome(
+            effectiveProfile: effectiveProfile,
+            isDualRouteActive: isDualRouteActive,
+            isSharedAirPodsSessionConfigured: isSharedAirPodsSessionConfigured,
+            isSharedAirPodsStereoReady: isSharedAirPodsStereoReady,
+            fallbackNotice: fallbackNotice,
+            errorMessage: errorMessage,
+            cancelSharedAirPodsRechecks: cancelSharedAirPodsRechecks,
+            scheduleSharedAirPodsRecheck: scheduleSharedAirPodsRecheck
+        )
+    }
+
+    private nonisolated static func makeHardwareApplyErrorOutcome(
+        effectiveProfile: KhuuAudioProfile,
+        error: Error
+    ) -> HardwareApplyOutcome {
+        makeHardwareApplyOutcome(
+            effectiveProfile: effectiveProfile,
+            errorMessage: "Audio session error: \(error.localizedDescription)"
+        )
+    }
+
+    private nonisolated static func applyPreferred48kIOConfiguration(session: AVAudioSession) throws {
+        try session.setPreferredSampleRate(Self.preferredHardwareSampleRate)
+        try session.setPreferredIOBufferDuration(Self.preferredHardwareIOBufferDuration)
+        try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
     }
 
     private nonisolated static func attemptSessionDeactivation(session: AVAudioSession, context: String) {
@@ -710,11 +703,7 @@ final class AudioSessionCoordinator {
                 try await startProbe()
                 guard micModeProbeGeneration == expectedGen else {
                     stopProbe?()
-                    if micModeProbeActivatedSession {
-                        micModeProbeActivatedSession = false
-                        isPreparingMicrophoneMode = false
-                        releaseActivityIfIdle()
-                    }
+                    cleanupTemporaryMicModeActivation()
                     return
                 }
                 isMicModeProbeActive = true
@@ -722,19 +711,15 @@ final class AudioSessionCoordinator {
                 didResignActiveDuringMicModeProbe = false
                 // Safety cap so the temporary mic probe never stays running indefinitely (e.g. Simulator).
                 micModeProbeCleanupTask = Task { @MainActor [weak self] in
-                    try? await Task.sleep(for: .seconds(45))
+                    try? await Task.sleep(for: .seconds(Self.microphoneModeProbeTimeoutSeconds))
                     guard let self, !Task.isCancelled, self.micModeProbeGeneration == expectedGen else { return }
                     self.refreshRouteSnapshot()
                     self.stopMicrophoneModeProbe()
                 }
                 // Give mediaserverd a brief beat to register the active VPIO input client before presenting.
-                try? await Task.sleep(for: .milliseconds(150))
+                try? await Task.sleep(for: .milliseconds(Self.microphoneModeProbeSettleDelayMs))
                 guard isMicModeProbeActive, micModeProbeGeneration == expectedGen else {
-                    if micModeProbeActivatedSession {
-                        micModeProbeActivatedSession = false
-                        isPreparingMicrophoneMode = false
-                        releaseActivityIfIdle()
-                    }
+                    cleanupTemporaryMicModeActivation()
                     return
                 }
             }
@@ -744,13 +729,19 @@ final class AudioSessionCoordinator {
                 let activatedForProbe = micModeProbeActivatedSession
                 stopMicrophoneModeProbe(releaseIfIdle: false)
                 lastError = "Unable to open iOS Mic Mode picker: \(error.localizedDescription)"
-                if activatedForProbe {
-                    // Release the temporary activation instead of leaking an active AVAudioSession.
-                    isPreparingMicrophoneMode = false
-                    releaseActivityIfIdle()
-                }
+                // Release the temporary activation instead of leaking an active AVAudioSession.
+                cleanupTemporaryMicModeActivation(wasActivated: activatedForProbe)
             }
         }
+    }
+
+    /// Clears the temporary probe activation when it was created solely for the system mic-mode picker.
+    private func cleanupTemporaryMicModeActivation(wasActivated: Bool? = nil) {
+        let activated = wasActivated ?? micModeProbeActivatedSession
+        guard activated else { return }
+        micModeProbeActivatedSession = false
+        isPreparingMicrophoneMode = false
+        releaseActivityIfIdle()
     }
 
     /// Stops any temporary microphone-mode probe tap started from Settings and releases a
@@ -771,13 +762,11 @@ final class AudioSessionCoordinator {
         }
         let activatedSession = micModeProbeActivatedSession
         if releaseIfIdle, activatedSession, activeActivityTokens.isEmpty {
-            if isPreparingMicrophoneMode {
-                // Preparation is still in flight; keep the flag so the generation-mismatch /
-                // catch cleanup path releases the temporary activation for us.
-            } else {
-                micModeProbeActivatedSession = false
-                releaseActivityIfIdle()
-            }
+            // Preparation is still in flight; keep the flag so the generation-mismatch /
+            // catch cleanup path releases the temporary activation for us.
+            guard !isPreparingMicrophoneMode else { return }
+            micModeProbeActivatedSession = false
+            releaseActivityIfIdle()
         } else {
             micModeProbeActivatedSession = false
         }
@@ -832,9 +821,7 @@ final class AudioSessionCoordinator {
         } else {
             try? session.setPreferredInput(nil)
         }
-        try session.setPreferredSampleRate(48_000)
-        try session.setPreferredIOBufferDuration(0.010)
-        try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
+        try applyPreferred48kIOConfiguration(session: session)
         if session.availableInputs?.contains(where: { $0.portType == .builtInMic }) == true {
             try? configureBuiltInMicPolarPattern(session: session, intent: intent)
         }
@@ -866,9 +853,7 @@ final class AudioSessionCoordinator {
         // settle on a mono output format on some routes.
         try? session.setPreferredOutputNumberOfChannels(2)
         try? session.setPreferredInput(nil)
-        try session.setPreferredSampleRate(48_000)
-        try session.setPreferredIOBufferDuration(0.010)
-        try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
+        try applyPreferred48kIOConfiguration(session: session)
         // Pin the built-in mic before activation so output can negotiate A2DP with phone-mic input.
         try? configureBuiltInMicPolarPattern(session: session, intent: intent)
         if let builtInMic = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
@@ -931,7 +916,7 @@ final class AudioSessionCoordinator {
         cancelSharedAirPodsRechecks()
         let generation = sharedAirPodsRecheckGeneration
         sharedAirPodsRecheckTask = Task { @MainActor [weak self] in
-            let delaysMs: [Int] = [200, 400, 700, 1100, 1600]
+            let delaysMs = Self.sharedAirPodsRecheckDelaysMs
             for (index, delayMs) in delaysMs.enumerated() {
                 try? await Task.sleep(for: .milliseconds(delayMs))
                 guard let self, !Task.isCancelled,
@@ -939,36 +924,13 @@ final class AudioSessionCoordinator {
                       self.activeProfile == .sharedAirPods,
                       self.isSessionDesiredActive else { return }
 
-                var routeState = self.liveSharedAirPodsRouteState()
-                if routeState == .headphoneConnectedWaitingForStereo, index == 1 {
-                    // One extra negotiation pass for a slow HFP -> A2DP switch.
-                    if self.sessionActivationOverrideForTesting != nil {
-                        // Preserve the deterministic synchronous test path when activation is overridden.
-                        if let nudged = try? Self.configureSharedAirPods(
-                            session: AVAudioSession.sharedInstance(),
-                            intent: self.activeCaptureIntent
-                        ) {
-                            routeState = nudged
-                        }
-                    } else {
-                        let intent = self.activeCaptureIntent
-                        let expectedGen = self.hardwareOpGeneration.withLock { $0 }
-                        let nudged = await Self.configureSharedAirPodsOnSessionIOQueue(
-                            intent: intent,
-                            generationLock: self.hardwareOpGeneration,
-                            expectedGeneration: expectedGen
-                        )
-                        guard !Task.isCancelled,
-                              self.sharedAirPodsRecheckGeneration == generation,
-                              self.activeProfile == .sharedAirPods,
-                              self.isSessionDesiredActive,
-                              self.hardwareOpGeneration.withLock({ $0 }) == expectedGen else { return }
-                        if let nudged {
-                            routeState = nudged
-                        }
-                    }
-                }
-                switch routeState {
+                let routeState = self.liveSharedAirPodsRouteState()
+                guard let resolvedRouteState = await self.nudgedSharedAirPodsRouteState(
+                    from: routeState,
+                    generation: generation,
+                    index: index
+                ) else { return }
+                switch resolvedRouteState {
                 case .stereoReady:
                     self.isSharedAirPodsStereoReady = true
                     self.isSharedAirPodsSessionConfigured = true
@@ -986,24 +948,7 @@ final class AudioSessionCoordinator {
                         // No AirPods appeared during the grace window: hand back to the full
                         // tabletop speakerphone configuration.
                         self.isSharedAirPodsSessionConfigured = false
-                        if self.sessionActivationOverrideForTesting != nil {
-                            // Preserve the deterministic synchronous test path when activation is overridden.
-                            _ = try? Self.configureTabletopSpeakerphone(
-                                session: AVAudioSession.sharedInstance(),
-                                intent: self.activeCaptureIntent
-                            )
-                        } else {
-                            let intent = self.activeCaptureIntent
-                            let expectedGen = self.hardwareOpGeneration.withLock { $0 }
-                            let generationLock = self.hardwareOpGeneration
-                            Self.sessionIOQueue.async {
-                                guard generationLock.withLock({ $0 }) == expectedGen else { return }
-                                _ = try? Self.configureTabletopSpeakerphone(
-                                    session: AVAudioSession.sharedInstance(),
-                                    intent: intent
-                                )
-                            }
-                        }
+                        self.restoreTabletopSpeakerphoneAfterSharedAirPods()
                         self.sharedAirPodsRecheckTask = nil
                         self.refreshRouteSnapshot()
                         self.onRouteDidChange?()
@@ -1018,6 +963,61 @@ final class AudioSessionCoordinator {
                     }
                 }
             }
+        }
+    }
+
+    private func nudgedSharedAirPodsRouteState(
+        from routeState: AudioRouteController.SharedAirPodsRouteState,
+        generation: UInt64,
+        index: Int
+    ) async -> AudioRouteController.SharedAirPodsRouteState? {
+        guard routeState == .headphoneConnectedWaitingForStereo, index == 1 else {
+            return routeState
+        }
+        // One extra negotiation pass for a slow HFP -> A2DP switch.
+        if sessionActivationOverrideForTesting != nil {
+            // Preserve the deterministic synchronous test path when activation is overridden.
+            if let nudged = try? Self.configureSharedAirPods(
+                session: AVAudioSession.sharedInstance(),
+                intent: activeCaptureIntent
+            ) {
+                return nudged
+            }
+            return routeState
+        }
+        let intent = activeCaptureIntent
+        let expectedGen = hardwareOpGeneration.withLock { $0 }
+        let nudged = await Self.configureSharedAirPodsOnSessionIOQueue(
+            intent: intent,
+            generationLock: hardwareOpGeneration,
+            expectedGeneration: expectedGen
+        )
+        guard !Task.isCancelled,
+              sharedAirPodsRecheckGeneration == generation,
+              activeProfile == .sharedAirPods,
+              isSessionDesiredActive,
+              hardwareOpGeneration.withLock({ $0 }) == expectedGen else { return nil }
+        return nudged ?? routeState
+    }
+
+    private func restoreTabletopSpeakerphoneAfterSharedAirPods() {
+        // Preserve the deterministic synchronous test path when activation is overridden.
+        guard sessionActivationOverrideForTesting == nil else {
+            _ = try? Self.configureTabletopSpeakerphone(
+                session: AVAudioSession.sharedInstance(),
+                intent: activeCaptureIntent
+            )
+            return
+        }
+        let intent = activeCaptureIntent
+        let expectedGen = hardwareOpGeneration.withLock { $0 }
+        let generationLock = hardwareOpGeneration
+        Self.sessionIOQueue.async {
+            guard generationLock.withLock({ $0 }) == expectedGen else { return }
+            _ = try? Self.configureTabletopSpeakerphone(
+                session: AVAudioSession.sharedInstance(),
+                intent: intent
+            )
         }
     }
 
@@ -1038,9 +1038,7 @@ final class AudioSessionCoordinator {
             mode: .voiceChat,
             options: options
         )
-        try session.setPreferredSampleRate(48_000)
-        try session.setPreferredIOBufferDuration(0.010)
-        try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
+        try applyPreferred48kIOConfiguration(session: session)
         if let carInput {
             try? session.setPreferredInput(carInput)
         } else if let builtInMic = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
@@ -1090,7 +1088,6 @@ final class AudioSessionCoordinator {
                     Self.logger.debug(
                         "Polar pattern fallback for source \(source.dataSourceName, privacy: .public): \(error.localizedDescription, privacy: .public)"
                     )
-                    continue
                 }
             }
         }
@@ -1199,15 +1196,13 @@ final class AudioSessionCoordinator {
             let count = desc.channels?.count
             return (desc.portType, (count ?? 0) > 0 ? count : nil)
         }
-        outputChannelCount = max(0, session.outputNumberOfChannels)
-        isSharedAirPodsStereoReady = Self.hasStereoEarbudOutput(
-            outputs: rawOutputPairs,
-            totalOutputChannels: session.outputNumberOfChannels
-        )
+        let totalOutputChannels = session.outputNumberOfChannels
+        outputChannelCount = max(0, totalOutputChannels)
         let reconciledOutputs = DualRouteChannelTopology.reconcileOutputChannelCounts(
             outputs: rawOutputPairs,
-            totalOutputChannels: session.outputNumberOfChannels
+            totalOutputChannels: totalOutputChannels
         )
+        isSharedAirPodsStereoReady = Self.hasStereoEarbudOutput(reconciledOutputs: reconciledOutputs)
         dualRouteTopology = DualRouteChannelTopology.compute(outputs: reconciledOutputs)
 
         let rate = Int(round(session.sampleRate))
@@ -1221,8 +1216,10 @@ final class AudioSessionCoordinator {
         preferredMicrophoneMode = AVCaptureDevice.preferredMicrophoneMode
 
         let reported = Int(round((session.ioBufferDuration + session.outputLatency) * 1000.0))
-        let floorMs = isBluetoothRoute ? 260 : (isCarAudioRoute ? 240 : 120)
-        outputLatencyMs = min(480, max(floorMs, reported))
+        let floorMs = isBluetoothRoute
+            ? Self.bluetoothLatencyFloorMs
+            : (isCarAudioRoute ? Self.carAudioLatencyFloorMs : Self.defaultLatencyFloorMs)
+        outputLatencyMs = min(Self.maxOutputLatencyMs, max(floorMs, reported))
     }
 
     /// Evaluates whether CarPlay / `.carAudio` connected or disconnected and auto-switches profile when enabled.
@@ -1382,7 +1379,7 @@ final class AudioSessionCoordinator {
         // newDeviceAvailable/routeConfigurationChange and otherwise loop apply().
         if reason != nil {
             let elapsed = currentUptime() - lastSelfApplyUptime
-            if elapsed < 0.35 && prevSig == nextSig {
+            if elapsed < Self.selfApplySuppressionWindowSeconds && prevSig == nextSig {
                 return
             }
         }
@@ -1449,7 +1446,7 @@ final class AudioSessionCoordinator {
     private func handleHardwareMuteNotification(_ muted: Bool) {
         if let last = lastSelfMuteSet,
            last.muted == muted,
-           (currentUptime() - last.uptime) < 0.35 {
+           (currentUptime() - last.uptime) < Self.selfMuteSuppressionWindowSeconds {
             lastSelfMuteSet = nil
             return
         }
