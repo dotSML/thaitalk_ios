@@ -221,16 +221,22 @@ private struct RootContentView: View {
             syncErrorToast(
                 id: "live-error",
                 message: msg,
-                currentMessage: { $0.sessionConnection.errorMessage },
-                dismiss: { $0.sessionConnection.dismissError() }
+                onDismiss: { [weak container] in
+                    if container?.sessionConnection.errorMessage == msg {
+                        container?.sessionConnection.dismissError()
+                    }
+                }
             )
         }
         .onChange(of: container.walkieRoom.errorMessage) { _, msg in
             syncErrorToast(
                 id: "walkie-error",
                 message: msg,
-                currentMessage: { $0.walkieRoom.errorMessage },
-                dismiss: { $0.walkieRoom.dismissError() }
+                onDismiss: { [weak container] in
+                    if container?.walkieRoom.errorMessage == msg {
+                        container?.walkieRoom.dismissError()
+                    }
+                }
             )
         }
         .khuuToastHost(container.toastCenter)
@@ -282,8 +288,7 @@ private struct RootContentView: View {
     private func syncErrorToast(
         id: String,
         message: String?,
-        currentMessage: @escaping @MainActor @Sendable (AppContainer) -> String?,
-        dismiss: @escaping @MainActor @Sendable (AppContainer) -> Void
+        onDismiss: @escaping @MainActor @Sendable () -> Void
     ) {
         if let message {
             container.toastCenter.show(.init(
@@ -291,10 +296,7 @@ private struct RootContentView: View {
                 message: message,
                 tone: .error,
                 placement: .top,
-                onDismiss: { [weak container] in
-                    guard let container, currentMessage(container) == message else { return }
-                    dismiss(container)
-                }
+                onDismiss: onDismiss
             ))
         } else {
             container.toastCenter.dismiss(id: id)

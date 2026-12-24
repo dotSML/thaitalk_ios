@@ -322,7 +322,8 @@ public final class LocalPersistence: @unchecked Sendable {
                 guard let id else { return false }
                 return id.hasPrefix("dev_") && id.count == 14
             }
-            if let existing = keychain.readString(for: .deviceId), isValid(existing) {
+            if isValid(keychain.readString(for: .deviceId)),
+               let existing = keychain.readString(for: .deviceId) {
                 defaults.set(existing, forKey: Keys.deviceId)
                 return existing
             }
