@@ -9,6 +9,12 @@ import Observation
 public final class VoiceCloneRecorder {
     public static let minimumDurationSeconds: Double = 4.0
     public static let maximumDurationSeconds: Double = 12.0
+    private static let recordingSampleRate: Double = 16_000.0
+    private static let meterPollIntervalMs = 60
+    private static let levelChangeEpsilon: Float = 0.01
+    private static let meterFloorDb: Float = -50
+    private static let meterCeilingDb: Float = 0
+    private static let meterSpanDb: Float = 50
 
     public private(set) var isRecording: Bool = false
     public private(set) var elapsedSeconds: Double = 0
@@ -53,7 +59,7 @@ public final class VoiceCloneRecorder {
             .appendingPathComponent("khuu-voice-clone-\(UUID().uuidString).wav")
         let settings: [String: Any] = [
             AVFormatIDKey: Int(kAudioFormatLinearPCM),
-            AVSampleRateKey: 16_000.0,
+            AVSampleRateKey: Self.recordingSampleRate,
             AVNumberOfChannelsKey: 1,
             AVLinearPCMBitDepthKey: 16,
             AVLinearPCMIsFloatKey: false,
@@ -117,14 +123,14 @@ public final class VoiceCloneRecorder {
                 activeRecorder.updateMeters()
                 let db = activeRecorder.averagePower(forChannel: 0)
                 let normalized: Float
-                if db <= -50 {
+                if db <= Self.meterFloorDb {
                     normalized = 0
-                } else if db >= 0 {
+                } else if db >= Self.meterCeilingDb {
                     normalized = 1
                 } else {
-                    normalized = Float((db + 50) / 50)
+                    normalized = Float((db - Self.meterFloorDb) / Self.meterSpanDb)
                 }
-                if abs(normalized - self.normalizedLevel) >= 0.01 {
+                if abs(normalized - self.normalizedLevel) >= Self.levelChangeEpsilon {
                     self.normalizedLevel = normalized
                 }
 
@@ -135,33 +141,30 @@ public final class VoiceCloneRecorder {
                 }
 
                 if elapsed >= Self.maximumDurationSeconds {
-                    let handler = self.autoStopHandler
-                    self.autoStopHandler = nil
-                    let data = self.finishRecordingAndReadData()
-                    if let data {
-                        handler?(data)
-                    } else {
-                        self.lastError = "Could not read the recorded voice sample."
-                    }
+                    self.completeAutoStop()
                     return
                 }
 
                 if !activeRecorder.isRecording {
-                    let handler = self.autoStopHandler
-                    self.autoStopHandler = nil
-                    let data = self.finishRecordingAndReadData()
-                    if let data {
-                        handler?(data)
-                    } else {
-                        self.lastError = "Could not read the recorded voice sample."
-                    }
+                    self.completeAutoStop()
                     return
                 }
 
-                try? await Task.sleep(for: .milliseconds(60))
+                try? await Task.sleep(for: .milliseconds(Self.meterPollIntervalMs))
             }
         }
         return true
+    }
+
+    private func completeAutoStop() {
+        let handler = autoStopHandler
+        autoStopHandler = nil
+        let data = finishRecordingAndReadData()
+        if let data {
+            handler?(data)
+        } else {
+            lastError = "Could not read the recorded voice sample."
+        }
     }
 
     /// Stops the active recording, deletes the temporary WAV file, and returns its data.
