@@ -65,6 +65,9 @@ const PITCH_HOP_SECONDS = 0.015;
 const PITCH_MAX_FRAMES = 240;
 const YIN_ABSOLUTE_THRESHOLD = 0.15;
 const YIN_FALLBACK_THRESHOLD = 0.25;
+const MIN_SPEAKER_SAMPLE_RATE = 4000;
+const PITCH_SAMPLE_WINDOW = 16;
+const PITCH_CHANGE_THRESHOLD_HZ = 5;
 
 function stripControlCharsSingleLine(text: string, maxChars: number): string {
   let out = '';
@@ -100,7 +103,7 @@ export function estimateSpeakerPitchHz(
   pcm16: Buffer | Uint8Array,
   sampleRate: number
 ): number | null {
-  if (!Number.isFinite(sampleRate) || sampleRate < 4000) {
+  if (!Number.isFinite(sampleRate) || sampleRate < MIN_SPEAKER_SAMPLE_RATE) {
     return null;
   }
   const totalSamples = Math.floor(pcm16.byteLength / 2);
@@ -321,9 +324,17 @@ export class SpeakerPcmRingBuffer {
     });
 
     const cutoffMs = Math.max(0, this.totalAudioMsValue - this.maxDurationMsValue);
+    this.pruneRingChunks(cutoffMs);
+    this.trimRingHead(cutoffMs);
+  }
+
+  private pruneRingChunks(cutoffMs: number): void {
     while (this.chunks.length > 0 && this.chunks[0]!.endMs <= cutoffMs) {
       this.chunks.shift();
     }
+  }
+
+  private trimRingHead(cutoffMs: number): void {
     if (this.chunks.length > 0 && this.chunks[0]!.startMs < cutoffMs) {
       const head = this.chunks[0]!;
       const trimMs = cutoffMs - head.startMs;
@@ -495,7 +506,9 @@ export class FaceToFaceVoiceCloneTracker {
   ): FaceToFaceSpeechRecordResult {
     const state = this.slots[slot];
     const validSampleRate =
-      Number.isFinite(sampleRate) && sampleRate >= 4000 ? sampleRate : 16000;
+      Number.isFinite(sampleRate) && sampleRate >= MIN_SPEAKER_SAMPLE_RATE
+        ? sampleRate
+        : 16000;
     if (
       state.voiceStatus === 'cloning' ||
       state.voiceStatus === 'cloned' ||
@@ -804,11 +817,7 @@ export class GatheringSpeakerRegistry {
       buffered,
       entry.enrollmentSampleRate
     );
-    const excludeVoices: string[] = [];
-    for (const [id, state] of this.speakers.entries()) {
-      if (id === entry.speakerId) continue;
-      if (state.sonioxVoiceName) excludeVoices.push(state.sonioxVoiceName);
-    }
+    const excludeVoices = this.collectOtherSpeakerSonioxVoices(entry.speakerId);
     const match = matchSonioxPresetVoice({
       gender: entry.gender,
       sourceLang: this.partnerLang,
@@ -821,6 +830,15 @@ export class GatheringSpeakerRegistry {
       return true;
     }
     return false;
+  }
+
+  private collectOtherSpeakerSonioxVoices(excludeSpeakerId: string): string[] {
+    const excludeVoices: string[] = [];
+    for (const [id, state] of this.speakers.entries()) {
+      if (id === excludeSpeakerId) continue;
+      if (state.sonioxVoiceName) excludeVoices.push(state.sonioxVoiceName);
+    }
+    return excludeVoices;
   }
 
   private countActiveClones(excludeSpeakerId?: string): number {
@@ -904,6 +922,96 @@ export class GatheringSpeakerRegistry {
     );
   }
 
+  private accumulateEnrollmentPcm(
+    entry: InternalSpeakerState,
+    pcm: Buffer | Uint8Array,
+    evenBytes: number,
+    validSampleRate: number
+  ): void {
+    const chunkDurationMs = (evenBytes / 2 / validSampleRate) * 1000;
+    entry.speechDurationMs += chunkDurationMs;
+
+    // Accumulate clean enrollment PCM up to GATHERING_CLONE_MAX_AUDIO_MS while eligible
+    if (entry.voiceStatus === 'preset') {
+      if (
+        entry.enrollmentSampleRate !== null &&
+        entry.enrollmentSampleRate !== validSampleRate
+      ) {
+        entry.enrollmentChunks = [];
+        entry.enrollmentBytes = 0;
+        entry.enrollmentDurationMs = 0;
+      }
+      entry.enrollmentSampleRate = validSampleRate;
+      const maxEnrollmentBytes =
+        Math.floor((GATHERING_CLONE_MAX_AUDIO_MS / 1000) * validSampleRate) * 2;
+      const remainingBytes = maxEnrollmentBytes - entry.enrollmentBytes;
+      if (remainingBytes >= 2) {
+        const takeBytes = Math.min(
+          evenBytes,
+          remainingBytes - (remainingBytes % 2)
+        );
+        if (takeBytes > 0) {
+          entry.enrollmentChunks.push(Buffer.from(pcm.subarray(0, takeBytes)));
+          entry.enrollmentBytes += takeBytes;
+          entry.enrollmentDurationMs =
+            (entry.enrollmentBytes / 2 / validSampleRate) * 1000;
+        }
+      }
+    }
+  }
+
+  private refineSpeakerPitchAndGender(
+    entry: InternalSpeakerState,
+    pcm: Buffer | Uint8Array,
+    validSampleRate: number
+  ): boolean {
+    let changed = false;
+    const estimatedPitch = estimateSpeakerPitchHz(pcm, validSampleRate);
+    if (estimatedPitch !== null) {
+      entry.pitchSamplesHz.push(estimatedPitch);
+      if (entry.pitchSamplesHz.length > PITCH_SAMPLE_WINDOW) {
+        entry.pitchSamplesHz.shift();
+      }
+      const prevPitch = entry.estimatedPitchHz;
+      const nextPitch = Math.round(computeMedian(entry.pitchSamplesHz) * 10) / 10;
+      entry.estimatedPitchHz = nextPitch;
+      if (
+        prevPitch === undefined ||
+        Math.abs(nextPitch - prevPitch) >= PITCH_CHANGE_THRESHOLD_HZ
+      ) {
+        changed = true;
+      }
+
+      if (!entry.genderLockedByUser) {
+        const inferred = inferGenderFromPitchHz(nextPitch);
+        if (inferred !== entry.gender) {
+          entry.gender = inferred;
+          const nextGemini = this.pickDistinctVoice(
+            getGeminiPoolForGender(inferred),
+            entry.geminiVoiceName,
+            entry.speakerId,
+            (s) => s.geminiVoiceName,
+            entry.ordinal
+          );
+          const nextSoniox =
+            this.voiceAutoMatch && entry.presetMatched
+              ? entry.sonioxVoiceName
+              : this.pickDistinctVoice(
+                  getSonioxPoolForGender(inferred),
+                  entry.sonioxVoiceName,
+                  entry.speakerId,
+                  (s) => s.sonioxVoiceName,
+                  entry.ordinal
+                );
+          entry.geminiVoiceName = nextGemini;
+          entry.sonioxVoiceName = nextSoniox;
+          changed = true;
+        }
+      }
+    }
+    return changed;
+  }
+
   recordSpeakerSpeech(
     speakerId: string,
     pcm: Buffer | Uint8Array,
@@ -918,82 +1026,18 @@ export class GatheringSpeakerRegistry {
 
     let changed = created;
     const validSampleRate =
-      Number.isFinite(sampleRate) && sampleRate >= 4000 ? sampleRate : 16000;
+      Number.isFinite(sampleRate) && sampleRate >= MIN_SPEAKER_SAMPLE_RATE
+        ? sampleRate
+        : 16000;
     const evenBytes = pcm.byteLength - (pcm.byteLength % 2);
     const speechBearing =
       evenBytes > 0 && isSpeechBearingPcm16(pcm, evenBytes);
 
     if (speechBearing) {
-      const chunkDurationMs = (evenBytes / 2 / validSampleRate) * 1000;
-      entry.speechDurationMs += chunkDurationMs;
-
-      // Accumulate clean enrollment PCM up to GATHERING_CLONE_MAX_AUDIO_MS while eligible
-      if (entry.voiceStatus === 'preset') {
-        if (
-          entry.enrollmentSampleRate !== null &&
-          entry.enrollmentSampleRate !== validSampleRate
-        ) {
-          entry.enrollmentChunks = [];
-          entry.enrollmentBytes = 0;
-          entry.enrollmentDurationMs = 0;
-        }
-        entry.enrollmentSampleRate = validSampleRate;
-        const maxEnrollmentBytes =
-          Math.floor((GATHERING_CLONE_MAX_AUDIO_MS / 1000) * validSampleRate) * 2;
-        const remainingBytes = maxEnrollmentBytes - entry.enrollmentBytes;
-        if (remainingBytes >= 2) {
-          const takeBytes = Math.min(evenBytes, remainingBytes - (remainingBytes % 2));
-          if (takeBytes > 0) {
-            entry.enrollmentChunks.push(Buffer.from(pcm.subarray(0, takeBytes)));
-            entry.enrollmentBytes += takeBytes;
-            entry.enrollmentDurationMs =
-              (entry.enrollmentBytes / 2 / validSampleRate) * 1000;
-          }
-        }
+      this.accumulateEnrollmentPcm(entry, pcm, evenBytes, validSampleRate);
+      if (this.refineSpeakerPitchAndGender(entry, pcm, validSampleRate)) {
+        changed = true;
       }
-
-      const estimatedPitch = estimateSpeakerPitchHz(pcm, validSampleRate);
-      if (estimatedPitch !== null) {
-        entry.pitchSamplesHz.push(estimatedPitch);
-        if (entry.pitchSamplesHz.length > 16) {
-          entry.pitchSamplesHz.shift();
-        }
-        const prevPitch = entry.estimatedPitchHz;
-        const nextPitch =
-          Math.round(computeMedian(entry.pitchSamplesHz) * 10) / 10;
-        entry.estimatedPitchHz = nextPitch;
-        if (prevPitch === undefined || Math.abs(nextPitch - prevPitch) >= 5) {
-          changed = true;
-        }
-
-        if (!entry.genderLockedByUser) {
-          const inferred = inferGenderFromPitchHz(nextPitch);
-          if (inferred !== entry.gender) {
-            entry.gender = inferred;
-            const nextGemini = this.pickDistinctVoice(
-              getGeminiPoolForGender(inferred),
-              entry.geminiVoiceName,
-              entry.speakerId,
-              (s) => s.geminiVoiceName,
-              entry.ordinal
-            );
-            const nextSoniox =
-              this.voiceAutoMatch && entry.presetMatched
-                ? entry.sonioxVoiceName
-                : this.pickDistinctVoice(
-                    getSonioxPoolForGender(inferred),
-                    entry.sonioxVoiceName,
-                    entry.speakerId,
-                    (s) => s.sonioxVoiceName,
-                    entry.ordinal
-                  );
-            entry.geminiVoiceName = nextGemini;
-            entry.sonioxVoiceName = nextSoniox;
-            changed = true;
-          }
-        }
-      }
-
       if (this.maybeApplyAcousticPresetMatch(entry, false)) {
         changed = true;
       }
