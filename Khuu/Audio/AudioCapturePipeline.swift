@@ -126,6 +126,7 @@ final class AudioCapturePipeline: @unchecked Sendable {
     private static let logger = Logger(subsystem: "ee.personal.khuu", category: "AudioCapturePipeline")
     private static let maxDspInFlight = 12
     private static let defaultCaptureSampleRate: Double = 16_000
+    private static let fallbackCaptureSampleRate: Int = 16_000
     private static let micModeProbeTapFrames: AVAudioFrameCount = 1024
     private static let silenceBase64CacheLimit = 8
     private static let minimumConversionFrameCapacity = 64
@@ -585,7 +586,7 @@ final class AudioCapturePipeline: @unchecked Sendable {
             // introduce permanent capture latency; drop the oldest excess frames.
             let sampleRate = state.captureSampleRate > 0
                 ? state.captureSampleRate
-                : Self.defaultCaptureSampleRate
+                : Self.fallbackCaptureSampleRate
             let droppedBefore = state.pendingCaptureSamples.captureFifoDroppedSamples
             state.pendingCaptureSamples.append(captureScratchSamples, maxBuffered: max(1, sampleRate))
             let droppedDelta = state.pendingCaptureSamples.captureFifoDroppedSamples - droppedBefore

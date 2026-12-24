@@ -58,7 +58,7 @@ public struct AmbientSoundTracker: Sendable {
     private static let noisyNoiseFloorThreshold = 0.018
     private static let quietNoiseConfidenceCeiling = 0.36
     private static let quietNoiseFloorCeiling = 0.014
-    private static let hysteresisDurationMs = 2_500
+    private static let hysteresisDurationMs: Double = 2_500
 
     private var smoothedSpeech: Double = 0
     private var smoothedNoise: Double = 0
@@ -180,7 +180,7 @@ private struct SendableAudioFormatBox: @unchecked Sendable {
 /// Real-time on-device SoundAnalysis classifier feeding neural speech/noise cues to LiveAudioEngine.
 public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
     private static let maxInFlightBuffers = 4
-    private static let staleResultIntervalMs = 1_500
+    private static let staleResultIntervalMs: Double = 1_500
     private static let streamAnalysisWindowSeconds = 0.75
     private static let streamAnalysisWindowPreferredTimescale: Int32 = 1_000
     private static let streamAnalysisOverlapFactor = 0.5
