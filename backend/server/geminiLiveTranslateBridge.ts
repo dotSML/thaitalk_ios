@@ -101,6 +101,21 @@ const MAX_TRANSLATE_PENDING_AUDIO_CHUNKS = 250;
 const MAX_TRANSLATE_HELD_AUDIO_CHUNKS = 64;
 const GEMINI_LIVE_TRANSLATE_IDLE_AUDIO_PAUSE_MS = 15_000;
 const GEMINI_LIVE_TRANSLATE_PERIODIC_ROTATE_MAX_DEFER_MS = 45_000;
+const SILENCE_RMS_THRESHOLD = 0.005;
+const GEMINI_LIVE_TRANSLATE_SETUP_COMPLETE_FALLBACK_MS = 25;
+const MAX_TRANSLATE_INPUT_TEXT_CHARS = 8000;
+const TRANSLATE_CAPTION_DEDUPE_WINDOW_MS = 500;
+const MAX_TRANSLATE_RECONNECT_ATTEMPTS = 6;
+
+function closeQuietly(
+  session: GeminiLiveTranslateSessionLike | null | undefined
+): void {
+  try {
+    session?.close();
+  } catch {
+    // ignore
+  }
+}
 
 function hasNonSilentPcm16Base64(base64: string): boolean {
   const pcm = Buffer.from(base64, 'base64');
@@ -114,7 +129,7 @@ function hasNonSilentPcm16Base64(base64: string): boolean {
     sumSq += sample * sample;
     counted += 1;
   }
-  return counted > 0 && Math.sqrt(sumSq / counted) >= 0.005;
+  return counted > 0 && Math.sqrt(sumSq / counted) >= SILENCE_RMS_THRESHOLD;
 }
 
 function primaryLanguageTag(languageCode: string | undefined): string {
@@ -148,11 +163,7 @@ async function defaultOpenLiveTranslateSession(
     const timeout = setTimeout(() => {
       if (settled) return;
       settled = true;
-      try {
-        session?.close();
-      } catch {
-        // ignore
-      }
+      closeQuietly(session);
       reject(
         new Error(
           `Gemini Live Translate (${params.model}) setup timed out after ${GEMINI_LIVE_TRANSLATE_CONNECT_TIMEOUT_SEC}s.`
@@ -164,11 +175,7 @@ async function defaultOpenLiveTranslateSession(
       if (settled) return;
       settled = true;
       clearTimeout(timeout);
-      try {
-        session?.close();
-      } catch {
-        // ignore
-      }
+      closeQuietly(session);
       reject(err instanceof Error ? err : new Error(String(err)));
     };
 
@@ -220,11 +227,7 @@ async function defaultOpenLiveTranslateSession(
         const opened = liveSession as unknown as GeminiLiveTranslateSessionLike;
         session = opened;
         if (settled) {
-          try {
-            opened.close();
-          } catch {
-            // ignore
-          }
+          closeQuietly(opened);
           return;
         }
         // Some emulators/tests resolve without a setupComplete callback; resolve shortly after.
@@ -233,7 +236,7 @@ async function defaultOpenLiveTranslateSession(
           settled = true;
           clearTimeout(timeout);
           resolve(opened);
-        }, 25);
+        }, GEMINI_LIVE_TRANSLATE_SETUP_COMPLETE_FALLBACK_MS);
       })
       .catch((err) => fail(err));
   });
@@ -384,13 +387,7 @@ export async function connectGeminiLiveTranslateBridge(
     slot.guardrailRejected = false;
     slot.foreignLanguageRejected = false;
     slot.suppressedOutputUntilInput = false;
-    if (session) {
-      try {
-        session.close();
-      } catch {
-        // ignore
-      }
-    }
+    if (session) closeQuietly(session);
   };
 
   const cleanupAll = () => {
@@ -563,6 +560,26 @@ export async function connectGeminiLiveTranslateBridge(
     );
   };
 
+  const rejectInvalidFinalTurn = (
+    slot: TranslateSlot,
+    turnId: number
+  ): boolean => {
+    let rejected = slot.guardrailRejected;
+    if (
+      !rejected &&
+      !slot.suppressedOutputUntilInput &&
+      slot.currentOutputText.trim()
+    ) {
+      const finalVerdict = validateSlotTurn(slot, true);
+      if (!finalVerdict.ok) {
+        rejected = true;
+        slot.guardrailRejected = true;
+        rejectSlotTurn(slot, turnId, finalVerdict);
+      }
+    }
+    return rejected;
+  };
+
   const emitGuardrailReject = (
     turnId: number,
     targetLang: LanguageCode,
@@ -660,7 +677,7 @@ export async function connectGeminiLiveTranslateBridge(
           slot.guardrailRejected = false;
           slot.foreignLanguageRejected = false;
         }
-        slot.currentInputText = (slot.currentInputText + text).slice(0, 8000);
+        slot.currentInputText = (slot.currentInputText + text).slice(0, MAX_TRANSLATE_INPUT_TEXT_CHARS);
         const taggedPrimary = primaryLanguageTag(rawLanguageCode);
         const detectedSourceLang = detectPrimaryLanguage(
           text,
@@ -688,7 +705,7 @@ export async function connectGeminiLiveTranslateBridge(
             lastInputCaption !== null &&
             lastInputCaption.slot !== slot &&
             lastInputCaption.text === text &&
-            now - lastInputCaption.at < 500;
+            now - lastInputCaption.at < TRANSLATE_CAPTION_DEDUPE_WINDOW_MS;
           if (!duplicateFromOtherSlot) {
             lastInputCaption = { slot, text, at: now };
             options.onInputTranscript(text, turnId, {
@@ -700,38 +717,38 @@ export async function connectGeminiLiveTranslateBridge(
       }
     }
 
-    if (content.outputTranscription?.text && !slot.guardrailRejected) {
-      if (slot.suppressedOutputUntilInput) {
-        // Cancelled turn: drop stale output until the next client input.
+    if (
+      content.outputTranscription?.text &&
+      !slot.guardrailRejected &&
+      !slot.suppressedOutputUntilInput
+    ) {
+      const text = content.outputTranscription.text;
+      const turnId = ensureTurnId(slot);
+      slot.currentOutputText += text;
+      const verdict = validateSlotTurn(slot, false);
+      if (!verdict.ok) {
+        rejectSlotTurn(slot, turnId, verdict);
       } else {
-        const text = content.outputTranscription.text;
-        const turnId = ensureTurnId(slot);
-        slot.currentOutputText += text;
-        const verdict = validateSlotTurn(slot, false);
-        if (!verdict.ok) {
-          rejectSlotTurn(slot, turnId, verdict);
-        } else {
-          slot.outputValidated = true;
-          if (slot.openingBufferOpen) {
-            slot.bufferedTranscriptChunks.push(text);
-            if (
-              shouldReleaseLiveOutputBuffer({
-                outputText: slot.currentOutputText,
-                sourceText: slot.currentInputText,
-                guardrailSourceText: slot.currentInputText || '',
-                targetLang: slot.targetLang,
-                partnerLang: params.partnerLang,
-                knownTerms: slotKnownTerms(),
-                recentContext: params.recentContext,
-              })
-            ) {
-              flushBufferedTranscripts(slot);
-            }
-          } else {
-            options.onOutputTranscript(text, turnId, langs);
+        slot.outputValidated = true;
+        if (slot.openingBufferOpen) {
+          slot.bufferedTranscriptChunks.push(text);
+          if (
+            shouldReleaseLiveOutputBuffer({
+              outputText: slot.currentOutputText,
+              sourceText: slot.currentInputText,
+              guardrailSourceText: slot.currentInputText || '',
+              targetLang: slot.targetLang,
+              partnerLang: params.partnerLang,
+              knownTerms: slotKnownTerms(),
+              recentContext: params.recentContext,
+            })
+          ) {
+            flushBufferedTranscripts(slot);
           }
-          flushHeldAudio(slot);
+        } else {
+          options.onOutputTranscript(text, turnId, langs);
         }
+        flushHeldAudio(slot);
       }
     }
 
@@ -766,14 +783,7 @@ export async function connectGeminiLiveTranslateBridge(
       const output = slot.currentOutputText;
       let rejected = slot.guardrailRejected;
       if (hadTurn && !rejected && !slot.suppressedOutputUntilInput) {
-        if (output.trim()) {
-          const finalVerdict = validateSlotTurn(slot, true);
-          if (!finalVerdict.ok) {
-            rejected = true;
-            slot.guardrailRejected = true;
-            rejectSlotTurn(slot, turnId, finalVerdict);
-          }
-        }
+        rejected = rejectInvalidFinalTurn(slot, turnId);
         if (!rejected && slot.openingBufferOpen) {
           flushBufferedTranscripts(slot);
         }
@@ -800,19 +810,7 @@ export async function connectGeminiLiveTranslateBridge(
     }
     const turnId = slot.currentTurnId;
     const output = slot.currentOutputText;
-    let rejected = slot.guardrailRejected;
-    if (
-      !rejected &&
-      !slot.suppressedOutputUntilInput &&
-      output.trim()
-    ) {
-      const finalVerdict = validateSlotTurn(slot, true);
-      if (!finalVerdict.ok) {
-        rejected = true;
-        slot.guardrailRejected = true;
-        rejectSlotTurn(slot, turnId, finalVerdict);
-      }
-    }
+    const rejected = rejectInvalidFinalTurn(slot, turnId);
     if (!rejected && slot.openingBufferOpen) flushBufferedTranscripts(slot);
     if (!rejected) flushHeldAudio(slot);
     const hadAudio = slot.emittedAudio;
@@ -849,13 +847,81 @@ export async function connectGeminiLiveTranslateBridge(
     options.onRuntimeClose?.(1011, message);
   };
 
+  const buildSlotInstruction = (slot: TranslateSlot) =>
+    buildGeminiLiveTranslateInstruction({
+      targetLanguageCode: slot.targetLang,
+      sourceLang: slot.targetLang === 'th' ? params.partnerLang : 'th',
+      tone: params.tone,
+      speakerGender:
+        slot.targetLang === 'th'
+          ? params.enSpeakerGender
+          : params.thSpeakerGender,
+      speakerMemory: params.speakerMemory,
+      sessionGlossary: params.sessionGlossary,
+      scenePreset: params.scenePreset,
+      enSpeakerName: params.enSpeakerName,
+      thSpeakerName: params.thSpeakerName,
+      ...(params.partnerProfile
+        ? {
+            register: params.partnerProfile.register,
+            politeParticle: params.partnerProfile.politeParticle,
+            glossary: params.partnerProfile.customGlossary,
+            relationshipPreset: params.partnerProfile.relationshipPreset,
+          }
+        : {}),
+    });
+
+  const buildSlotConfig = (slot: TranslateSlot, instruction: string) =>
+    buildGeminiLiveTranslateConfig({
+      targetLanguageCode: slot.targetLang,
+      partnerLang: params.partnerLang,
+      systemInstruction: instruction,
+      model,
+      voiceName: resolveGeminiLiveTranslateVoiceName(
+        slot.targetLang,
+        slot.targetLang === 'th'
+          ? params.enSpeakerGender
+          : params.thSpeakerGender
+      ),
+    });
+
+  const flushSlotPendingAudio = (
+    slot: TranslateSlot,
+    session: GeminiLiveTranslateSessionLike
+  ) => {
+    const pendingAudio = slot.pendingAudioBase64.splice(0);
+    slot.pendingAudioBytes = 0;
+    if (pendingAudio.length > 0) {
+      for (const data of pendingAudio) {
+        if (closed || isAborted() || slot.session !== session) break;
+        try {
+          session.sendRealtimeInput({
+            audio: { data, mimeType: LIVE_TRANSLATE_INPUT_MIME },
+          });
+        } catch {
+          break;
+        }
+      }
+    }
+  };
+
+  const armSlotRotateTimer = (slot: TranslateSlot) => {
+    if (slot.rotateTimer) clearTimeout(slot.rotateTimer);
+    slot.rotateTimer = setTimeout(() => {
+      if (!closed && !isAborted() && slot.active) {
+        requestPeriodicRotate();
+      }
+    }, sessionRotateMs);
+    slot.rotateTimer.unref?.();
+  };
+
   const rebindSlot = async (
     slot: TranslateSlot,
     reason: 'initial' | 'go_away' | 'rotate' | 'reconnect' | 'idle'
   ): Promise<void> => {
     if (closed || isAborted() || !slot.active) return;
     if (slot.openPending) return;
-    if (reason === 'reconnect' && slot.reconnectAttempt >= 6) {
+    if (reason === 'reconnect' && slot.reconnectAttempt >= MAX_TRANSLATE_RECONNECT_ATTEMPTS) {
       if (slot.active) {
         slot.active = false;
         failReconnectExhausted();
@@ -881,40 +947,8 @@ export async function connectGeminiLiveTranslateBridge(
           return;
         }
       }
-      const instruction = buildGeminiLiveTranslateInstruction({
-        targetLanguageCode: slot.targetLang,
-        sourceLang: slot.targetLang === 'th' ? params.partnerLang : 'th',
-        tone: params.tone,
-        speakerGender:
-          slot.targetLang === 'th'
-            ? params.enSpeakerGender
-            : params.thSpeakerGender,
-        speakerMemory: params.speakerMemory,
-        sessionGlossary: params.sessionGlossary,
-        scenePreset: params.scenePreset,
-        enSpeakerName: params.enSpeakerName,
-        thSpeakerName: params.thSpeakerName,
-        ...(params.partnerProfile
-          ? {
-              register: params.partnerProfile.register,
-              politeParticle: params.partnerProfile.politeParticle,
-              glossary: params.partnerProfile.customGlossary,
-              relationshipPreset: params.partnerProfile.relationshipPreset,
-            }
-          : {}),
-      });
-      const config = buildGeminiLiveTranslateConfig({
-        targetLanguageCode: slot.targetLang,
-        partnerLang: params.partnerLang,
-        systemInstruction: instruction,
-        model,
-        voiceName: resolveGeminiLiveTranslateVoiceName(
-          slot.targetLang,
-          slot.targetLang === 'th'
-            ? params.enSpeakerGender
-            : params.thSpeakerGender
-        ),
-      });
+      const instruction = buildSlotInstruction(slot);
+      const config = buildSlotConfig(slot, instruction);
       const session = await openSession({
         apiKey,
         model,
@@ -935,11 +969,7 @@ export async function connectGeminiLiveTranslateBridge(
             });
             const failed = slot.session;
             slot.session = null;
-            try {
-              failed?.close();
-            } catch {
-              // ignore
-            }
+            closeQuietly(failed);
             void rebindSlot(slot, 'reconnect');
           },
           onclose: () => {
@@ -957,11 +987,7 @@ export async function connectGeminiLiveTranslateBridge(
         !slot.active ||
         slot.generation !== myGeneration
       ) {
-        try {
-          session.close();
-        } catch {
-          // ignore
-        }
+        closeQuietly(session);
         if (slot.generation === myGeneration) slot.openPending = false;
         return;
       }
@@ -969,46 +995,17 @@ export async function connectGeminiLiveTranslateBridge(
       slot.openPending = false;
       slot.reconnectAttempt = 0;
       if (previous && previous !== session) {
-        try {
-          previous.close();
-        } catch {
-          // ignore
-        }
+        closeQuietly(previous);
       }
-      const pendingAudio = slot.pendingAudioBase64.splice(0);
-      slot.pendingAudioBytes = 0;
-      if (pendingAudio.length > 0) {
-        for (const data of pendingAudio) {
-          if (closed || isAborted() || slot.session !== session) break;
-          try {
-            session.sendRealtimeInput({
-              audio: { data, mimeType: LIVE_TRANSLATE_INPUT_MIME },
-            });
-          } catch {
-            break;
-          }
-        }
-      }
+      flushSlotPendingAudio(slot, session);
       scheduleIdleTeardown(slot);
-      if (slot.rotateTimer) clearTimeout(slot.rotateTimer);
-      slot.rotateTimer = setTimeout(() => {
-        if (!closed && !isAborted() && slot.active) {
-          requestPeriodicRotate();
-        }
-      }, sessionRotateMs);
-      slot.rotateTimer.unref?.();
+      armSlotRotateTimer(slot);
     } catch (err) {
       if (slot.generation === myGeneration) slot.openPending = false;
       if (closed || isAborted() || !slot.active || slot.generation !== myGeneration) {
         return;
       }
-      if (previous) {
-        try {
-          previous.close();
-        } catch {
-          // ignore
-        }
-      }
+      if (previous) closeQuietly(previous);
       slot.session = null;
       options.onHealthEvent?.({
         code: 'model_fallback',
@@ -1016,7 +1013,7 @@ export async function connectGeminiLiveTranslateBridge(
         message: 'Live Translate reconnect failed — retrying.',
         detail: err instanceof Error ? err.message : String(err),
       });
-      if (slot.reconnectAttempt < 6) {
+      if (slot.reconnectAttempt < MAX_TRANSLATE_RECONNECT_ATTEMPTS) {
         void rebindSlot(slot, 'reconnect');
       } else {
         slot.active = false;
@@ -1056,6 +1053,18 @@ export async function connectGeminiLiveTranslateBridge(
     pendingPeriodicRotate = false;
     clearPeriodicRotateDeadline();
     void rebindAllSlots('rotate');
+  };
+
+  const sendAudioStreamEndToActiveSlots = () => {
+    if (closed || isAborted()) return;
+    for (const slot of slots) {
+      if (!slot.session) continue;
+      try {
+        slot.session.sendRealtimeInput({ audioStreamEnd: true });
+      } catch {
+        // ignore
+      }
+    }
   };
 
   // Initial connect for all directional slots; fail startup if none connect.
@@ -1128,36 +1137,16 @@ export async function connectGeminiLiveTranslateBridge(
         } catch {
           const failed = slot.session;
           slot.session = null;
-          try {
-            failed?.close();
-          } catch {
-            // ignore
-          }
+          closeQuietly(failed);
           void rebindSlot(slot, 'reconnect');
         }
       }
     },
     onActivityEnd: () => {
-      if (closed || isAborted()) return;
-      for (const slot of slots) {
-        if (!slot.session) continue;
-        try {
-          slot.session.sendRealtimeInput({ audioStreamEnd: true });
-        } catch {
-          // ignore
-        }
-      }
+      sendAudioStreamEndToActiveSlots();
     },
     onAudioStreamEnd: () => {
-      if (closed || isAborted()) return;
-      for (const slot of slots) {
-        if (!slot.session) continue;
-        try {
-          slot.session.sendRealtimeInput({ audioStreamEnd: true });
-        } catch {
-          // ignore
-        }
-      }
+      sendAudioStreamEndToActiveSlots();
     },
     onToneUpdate: (nextTone: ToneRegister) => {
       if (closed || isAborted() || params.tone === nextTone) return;
@@ -1215,14 +1204,7 @@ export async function connectGeminiLiveTranslateBridge(
           if (slot.currentTurnId === null) continue;
           const turnId = slot.currentTurnId;
           const output = slot.currentOutputText;
-          let rejected = slot.guardrailRejected;
-          if (!rejected && !slot.suppressedOutputUntilInput && output.trim()) {
-            const verdict = validateSlotTurn(slot, true);
-            if (!verdict.ok) {
-              rejected = true;
-              rejectSlotTurn(slot, turnId, verdict);
-            }
-          }
+          const rejected = rejectInvalidFinalTurn(slot, turnId);
           if (!rejected && slot.openingBufferOpen) {
             flushBufferedTranscripts(slot);
           }
