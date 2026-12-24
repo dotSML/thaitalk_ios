@@ -26,6 +26,8 @@ test('shouldResumeAudioContextState catches both suspended and iOS interrupted s
 
 test('computePcm16Base64Rms measures silence vs active speech PCM accurately', () => {
   assert.equal(computePcm16Base64Rms(''), 0);
+  // Corrupt base64 returns 0 safely instead of throwing
+  assert.equal(computePcm16Base64Rms('!!!invalid!!!'), 0);
 
   const silence = Buffer.alloc(64);
   assert.equal(computePcm16Base64Rms(silence.toString('base64')), 0);
@@ -57,56 +59,49 @@ test('computeSpeechPlaybackGain boosts quiet TTS voices while leaving silence un
   assert.equal(computeSpeechPlaybackGain(loud), 1.25);
 });
 
+function ignoreInterruptionParams(
+  overrides: Partial<Parameters<typeof shouldIgnoreUpstreamLiveInterruption>[0]> = {}
+): Parameters<typeof shouldIgnoreUpstreamLiveInterruption>[0] {
+  return {
+    turnMode: 'auto',
+    activeSourcesCount: 2,
+    voiceOutputMuted: false,
+    finishingTurn: false,
+    ...overrides,
+  };
+}
+
 test('shouldIgnoreUpstreamLiveInterruption protects active Auto Live voice output from echo-induced cutoffs', () => {
   assert.equal(
-    shouldIgnoreUpstreamLiveInterruption({
-      turnMode: 'auto',
-      activeSourcesCount: 2,
-      voiceOutputMuted: false,
-      finishingTurn: false,
-    }),
+    shouldIgnoreUpstreamLiveInterruption(ignoreInterruptionParams()),
     true
   );
 
   // Never ignores when silent, muted, manual mode, or finishing turn
   assert.equal(
-    shouldIgnoreUpstreamLiveInterruption({
-      turnMode: 'auto',
-      activeSourcesCount: 0,
-      voiceOutputMuted: false,
-      finishingTurn: false,
-    }),
+    shouldIgnoreUpstreamLiveInterruption(
+      ignoreInterruptionParams({ activeSourcesCount: 0 })
+    ),
     false
   );
   assert.equal(
-    shouldIgnoreUpstreamLiveInterruption({
-      turnMode: 'auto',
-      activeSourcesCount: 2,
-      voiceOutputMuted: true,
-      finishingTurn: false,
-    }),
+    shouldIgnoreUpstreamLiveInterruption(
+      ignoreInterruptionParams({ voiceOutputMuted: true })
+    ),
     false
   );
   assert.equal(
-    shouldIgnoreUpstreamLiveInterruption({
-      turnMode: 'manual',
-      activeSourcesCount: 2,
-      voiceOutputMuted: false,
-      finishingTurn: false,
-    }),
+    shouldIgnoreUpstreamLiveInterruption(
+      ignoreInterruptionParams({ turnMode: 'manual' })
+    ),
     false
   );
   assert.equal(
-    shouldIgnoreUpstreamLiveInterruption({
-      turnMode: 'auto',
-      activeSourcesCount: 2,
-      voiceOutputMuted: false,
-      finishingTurn: true,
-    }),
+    shouldIgnoreUpstreamLiveInterruption(
+      ignoreInterruptionParams({ finishingTurn: true })
+    ),
     false
   );
-  // Corrupt base64 returns 0 safely instead of throwing
-  assert.equal(computePcm16Base64Rms('!!!invalid!!!'), 0);
 });
 
 test('resolveLiveOutputBusConfig returns linear AEC-friendly full-duplex bus settings and 200ms onset ramp', () => {

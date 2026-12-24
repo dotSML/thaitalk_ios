@@ -73,6 +73,24 @@ export interface LiveOutputBusOverrides {
   onsetRampSec?: number;
 }
 
+function buildDefaultLiveOutputBusConfig(
+  isFullDuplex: boolean
+): LiveOutputBusConfig {
+  return {
+    gain: isFullDuplex
+      ? FULL_DUPLEX_LIVE_SPEECH_GAIN
+      : DEFAULT_LIVE_SPEECH_GAIN,
+    limiterThresholdDb: isFullDuplex
+      ? FULL_DUPLEX_LIMITER_THRESHOLD_DB
+      : DEFAULT_LIMITER_THRESHOLD_DB,
+    limiterRatio: isFullDuplex
+      ? FULL_DUPLEX_LIMITER_RATIO
+      : DEFAULT_LIMITER_RATIO,
+    onsetRampSec: TTS_ONSET_RAMP_SEC,
+    onsetStartGain: TTS_ONSET_START_GAIN,
+  };
+}
+
 /**
  * Resolves speaker output bus gain, soft-limiter headroom, and opening TTS volume ramp
  * so full-duplex sessions stay linear for hardware AEC convergence without clipping peaks.
@@ -81,21 +99,7 @@ export function resolveLiveOutputBusConfig(
   isFullDuplex: boolean,
   overrides?: LiveOutputBusOverrides
 ): LiveOutputBusConfig {
-  const base: LiveOutputBusConfig = isFullDuplex
-    ? {
-        gain: FULL_DUPLEX_LIVE_SPEECH_GAIN,
-        limiterThresholdDb: FULL_DUPLEX_LIMITER_THRESHOLD_DB,
-        limiterRatio: FULL_DUPLEX_LIMITER_RATIO,
-        onsetRampSec: TTS_ONSET_RAMP_SEC,
-        onsetStartGain: TTS_ONSET_START_GAIN,
-      }
-    : {
-        gain: DEFAULT_LIVE_SPEECH_GAIN,
-        limiterThresholdDb: DEFAULT_LIMITER_THRESHOLD_DB,
-        limiterRatio: DEFAULT_LIMITER_RATIO,
-        onsetRampSec: TTS_ONSET_RAMP_SEC,
-        onsetStartGain: TTS_ONSET_START_GAIN,
-      };
+  const base = buildDefaultLiveOutputBusConfig(isFullDuplex);
 
   const gain =
     typeof overrides?.gain === 'number' &&
@@ -118,6 +122,13 @@ export function resolveLiveOutputBusConfig(
   };
 }
 
+const DEFAULT_SPEECH_PLAYBACK_TARGET_RMS = 0.34;
+const DEFAULT_SPEECH_PLAYBACK_MIN_GAIN = 1.25;
+const DEFAULT_SPEECH_PLAYBACK_MAX_GAIN = 2.85;
+const SPEECH_PLAYBACK_ACTIVE_SAMPLE_THRESHOLD = 0.01;
+const SPEECH_PLAYBACK_MIN_ACTIVE_SAMPLES = 64;
+const SPEECH_PLAYBACK_MIN_ACTIVE_RMS = 0.005;
+
 /**
  * Computes an adaptive gain multiplier for a decoded speech buffer so quieter TTS voices
  * (e.g. -18 dBFS) match louder voices (~-9.4 dBFS) on phone speakers without amplifying silence.
@@ -132,24 +143,27 @@ export function computeSpeechPlaybackGain(
   }
 ): number {
   if (!samples.length) return 1;
-  const targetActiveRms = options?.targetActiveRms ?? 0.34;
-  const minGain = options?.minGain ?? 1.25;
-  const maxGain = options?.maxGain ?? 2.85;
+  const targetActiveRms =
+    options?.targetActiveRms ?? DEFAULT_SPEECH_PLAYBACK_TARGET_RMS;
+  const minGain = options?.minGain ?? DEFAULT_SPEECH_PLAYBACK_MIN_GAIN;
+  const maxGain = options?.maxGain ?? DEFAULT_SPEECH_PLAYBACK_MAX_GAIN;
 
   let activeSumSq = 0;
   let activeCount = 0;
   for (let i = 0; i < samples.length; i++) {
     const s = samples[i] ?? 0;
-    if (Math.abs(s) > 0.01) {
+    if (Math.abs(s) > SPEECH_PLAYBACK_ACTIVE_SAMPLE_THRESHOLD) {
       activeSumSq += s * s;
       activeCount += 1;
     }
   }
 
-  if (activeCount < 64) return 1;
+  if (activeCount < SPEECH_PLAYBACK_MIN_ACTIVE_SAMPLES) return 1;
 
   const activeRms = Math.sqrt(activeSumSq / activeCount);
-  if (!Number.isFinite(activeRms) || activeRms <= 0.005) return 1;
+  if (!Number.isFinite(activeRms) || activeRms <= SPEECH_PLAYBACK_MIN_ACTIVE_RMS) {
+    return 1;
+  }
 
   const rawGain = targetActiveRms / activeRms;
   return Math.max(minGain, Math.min(maxGain, rawGain));
