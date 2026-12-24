@@ -36,75 +36,168 @@ async function waitForCondition(
   throw new Error(`Timed out waiting for ${label}`);
 }
 
-test('SonioxSttSession recycles a fresh stream when total processed audio falls persistently behind sent audio', async () => {
-  const server = http.createServer();
-  const wss = new WebSocketServer({ noServer: true });
-  const startPayloads: Array<Record<string, unknown>> = [];
-  const healthEvents: Array<Record<string, unknown>> = [];
-  const sockets: WebSocket[] = [];
+interface TestSttSocketServer {
+  port: number;
+  sockets: WebSocket[];
+  close: () => Promise<void>;
+}
 
-  server.on('upgrade', (_req, socket, head) => {
-    wss.handleUpgrade(_req, socket, head, (ws) => {
-      sockets.push(ws);
-      const socketIndex = sockets.length;
-      ws.on('message', (raw) => {
-        const text = wsRawDataToUtf8(raw);
-        if (!text.startsWith('{')) return;
-        const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.model) {
-          startPayloads.push(msg);
-          ws.send(JSON.stringify({ type: 'pong' }));
-          if (socketIndex === 1) {
-            setTimeout(() => {
-              ws.send(
-                JSON.stringify({
-                  tokens: [],
-                  reconnect_token: 'stale-token',
-                  last_request: 12,
-                  total_audio_proc_ms: 1,
-                })
-              );
-            }, 10);
-          }
-          return;
-        }
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong' }));
-        }
-      });
-    });
-  });
-
-  const port = await new Promise<number>((resolve, reject) => {
+async function listenTestServer(server: http.Server): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', () => {
       server.removeListener('error', reject);
       resolve((server.address() as AddressInfo).port);
     });
   });
+}
+
+async function startTestWebSocketServer(
+  onConnection: (
+    ws: WebSocket,
+    req: http.IncomingMessage,
+    socketNumber: number
+  ) => void,
+  onUpgrade?: (req: http.IncomingMessage) => void
+): Promise<TestSttSocketServer> {
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  const sockets: WebSocket[] = [];
+  server.on('upgrade', (req, socket, head) => {
+    onUpgrade?.(req);
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      sockets.push(ws);
+      onConnection(ws, req, sockets.length);
+    });
+  });
+  const port = await listenTestServer(server);
+  return {
+    port,
+    sockets,
+    close: async () => {
+      for (const ws of sockets) {
+        try {
+          ws.terminate();
+        } catch {
+          // ignore
+        }
+      }
+      wss.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+async function teardownTestSttServer(
+  closeable: { close: () => void } | null | undefined,
+  server: TestSttSocketServer,
+  beforeServerClose?: () => void
+): Promise<void> {
+  closeable?.close();
+  beforeServerClose?.();
+  await server.close();
+}
+
+function makeSttStartConfig(
+  overrides: Partial<Parameters<typeof buildSonioxLiveStartConfig>[0]> = {}
+) {
+  return buildSonioxLiveStartConfig({
+    direction: 'auto',
+    partnerLang: 'en',
+    turnMode: 'auto',
+    tone: 'couple',
+    enSpeakerName: 'Sten',
+    thSpeakerName: 'Ploy',
+    recentContext: [],
+    speakerMemory: { vocabulary: [], corrections: [] },
+    ...overrides,
+  });
+}
+
+function makeBasicSttHandlers(overrides: Partial<{
+  onMessage: (msg: unknown) => void;
+  onHealthEvent: (event: unknown) => void;
+  onRuntimeError: (message: string) => void;
+  onRuntimeClose: (code: number, reason: string) => void;
+  onKeepaliveTick: () => void;
+  isRouterIdle: () => boolean;
+  isPlaybackOrAgentTextActive: () => boolean;
+  onBeforeAsrStallSwap: () => void;
+  onBeforeSocketCommit: (
+    reason: 'asr_stall' | 'memory_refresh' | 'session_rotation' | 'periodic-session-refresh'
+  ) => void;
+  onSessionRotated: () => void;
+  onSttReconnect: () => void;
+}> = {}) {
+  return {
+    onMessage: () => {},
+    onHealthEvent: () => {},
+    onRuntimeError: () => {},
+    onRuntimeClose: () => {},
+    onKeepaliveTick: () => {},
+    isRouterIdle: () => true,
+    isPlaybackOrAgentTextActive: () => false,
+    onBeforeAsrStallSwap: () => {},
+    onBeforeSocketCommit: () => {},
+    ...overrides,
+  };
+}
+
+function connectTestSttSession(
+  port: number,
+  overrides: Partial<Parameters<typeof SonioxSttSession.connect>[0]> = {}
+): Promise<SonioxSttSession> {
+  return SonioxSttSession.connect({
+    apiKey: 'sk_test_session',
+    inputSampleRate: 16000,
+    ambientNoisy: false,
+    isAborted: () => false,
+    buildStartConfig: makeSttStartConfig,
+    candidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+    connectTimeoutMs: 500,
+    verifyTimeoutMs: 20,
+    hedgeDelayMs: 10,
+    ...overrides,
+  });
+}
+
+test('SonioxSttSession recycles a fresh stream when total processed audio falls persistently behind sent audio', async () => {
+  const startPayloads: Array<Record<string, unknown>> = [];
+  const healthEvents: Array<Record<string, unknown>> = [];
+
+  const server = await startTestWebSocketServer((ws, _req, socketIndex) => {
+    ws.on('message', (raw) => {
+      const text = wsRawDataToUtf8(raw);
+      if (!text.startsWith('{')) return;
+      const msg = JSON.parse(text) as Record<string, unknown>;
+      if (msg.model) {
+        startPayloads.push(msg);
+        ws.send(JSON.stringify({ type: 'pong' }));
+        if (socketIndex === 1) {
+          setTimeout(() => {
+            ws.send(
+              JSON.stringify({
+                tokens: [],
+                reconnect_token: 'stale-token',
+                last_request: 12,
+                total_audio_proc_ms: 1,
+              })
+            );
+          }, 10);
+        }
+        return;
+      }
+      if (msg.type === 'ping') {
+        ws.send(JSON.stringify({ type: 'pong' }));
+      }
+    });
+  });
+  const { port, sockets } = server;
 
   let session: SonioxSttSession | null = null;
   try {
-    session = await SonioxSttSession.connect({
+    session = await connectTestSttSession(port, {
       apiKey: 'sk_test_lag',
-      inputSampleRate: 16000,
-      ambientNoisy: false,
-      isAborted: () => false,
-      buildStartConfig: () =>
-        buildSonioxLiveStartConfig({
-          direction: 'auto',
-          partnerLang: 'en',
-          turnMode: 'auto',
-          tone: 'couple',
-          enSpeakerName: 'Sten',
-          thSpeakerName: 'Ploy',
-          recentContext: [],
-          speakerMemory: { vocabulary: [], corrections: [] },
-        }),
-      candidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
-      connectTimeoutMs: 500,
-      verifyTimeoutMs: 20,
-      hedgeDelayMs: 10,
       pingIntervalMs: 25,
       staleTimeoutMs: 10_000,
       asrStallTimeoutMs: 10_000,
@@ -160,94 +253,54 @@ test('SonioxSttSession recycles a fresh stream when total processed audio falls 
       'expected sttLagMs asr_stall health event'
     );
   } finally {
-    session?.close();
-    for (const ws of sockets) {
-      try {
-        ws.terminate();
-      } catch {
-        // ignore
-      }
-    }
-    wss.close();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await teardownTestSttServer(session, server);
   }
 });
 
 test('SonioxSttSession sends agent_text and resets stale reconnect metadata on a fresh memory refresh stream', async () => {
-  const server = http.createServer();
-  const wss = new WebSocketServer({ noServer: true });
   const startPayloads: Array<Record<string, unknown>> = [];
   const agentTextFrames: Array<Record<string, unknown>> = [];
-  const sockets: WebSocket[] = [];
 
-  server.on('upgrade', (_req, socket, head) => {
-    wss.handleUpgrade(_req, socket, head, (ws) => {
-      sockets.push(ws);
-      let isFirstSocket = sockets.length === 1;
-      ws.on('message', (raw) => {
-        const text = wsRawDataToUtf8(raw);
-        if (!text.startsWith('{')) return;
-        const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.model) {
-          startPayloads.push(msg);
-          if (isFirstSocket) {
-            ws.send(JSON.stringify({ type: 'pong' }));
-            setTimeout(() => {
-              ws.send(
-                JSON.stringify({
-                  tokens: [],
-                  reconnect_token: 'reconnect-token-123',
-                  last_request: { request_id: 42, offset: 7 },
-                })
-              );
-            }, 25);
-          } else {
-            ws.send(JSON.stringify({ type: 'pong' }));
-          }
-          return;
-        }
-        if (msg.type === 'agent_text') {
-          agentTextFrames.push(msg);
-          return;
-        }
-        if (msg.type === 'ping') {
+  const server = await startTestWebSocketServer((ws, _req, socketNumber) => {
+    const isFirstSocket = socketNumber === 1;
+    ws.on('message', (raw) => {
+      const text = wsRawDataToUtf8(raw);
+      if (!text.startsWith('{')) return;
+      const msg = JSON.parse(text) as Record<string, unknown>;
+      if (msg.model) {
+        startPayloads.push(msg);
+        if (isFirstSocket) {
+          ws.send(JSON.stringify({ type: 'pong' }));
+          setTimeout(() => {
+            ws.send(
+              JSON.stringify({
+                tokens: [],
+                reconnect_token: 'reconnect-token-123',
+                last_request: { request_id: 42, offset: 7 },
+              })
+            );
+          }, 25);
+        } else {
           ws.send(JSON.stringify({ type: 'pong' }));
         }
-      });
+        return;
+      }
+      if (msg.type === 'agent_text') {
+        agentTextFrames.push(msg);
+        return;
+      }
+      if (msg.type === 'ping') {
+        ws.send(JSON.stringify({ type: 'pong' }));
+      }
     });
   });
-
-  const port = await new Promise<number>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      server.removeListener('error', reject);
-      resolve((server.address() as AddressInfo).port);
-    });
-  });
+  const { port, sockets } = server;
 
   const messages: Array<Record<string, unknown>> = [];
   let session: SonioxSttSession | null = null;
   try {
-    session = await SonioxSttSession.connect({
+    session = await connectTestSttSession(port, {
       apiKey: 'sk_test_session',
-      inputSampleRate: 16000,
-      ambientNoisy: false,
-      isAborted: () => false,
-      buildStartConfig: () =>
-        buildSonioxLiveStartConfig({
-          direction: 'auto',
-          partnerLang: 'en',
-          turnMode: 'auto',
-          tone: 'couple',
-          enSpeakerName: 'Sten',
-          thSpeakerName: 'Ploy',
-          recentContext: [],
-          speakerMemory: { vocabulary: [], corrections: [] },
-        }),
-      candidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
-      connectTimeoutMs: 500,
-      verifyTimeoutMs: 20,
-      hedgeDelayMs: 10,
       pingIntervalMs: 5_000,
       staleTimeoutMs: 10_000,
       asrStallTimeoutMs: 10_000,
@@ -255,16 +308,12 @@ test('SonioxSttSession sends agent_text and resets stale reconnect metadata on a
       maxBufferedBytes: 512_000,
     });
 
-    session.start({
-      onMessage: (msg) => messages.push(msg as unknown as Record<string, unknown>),
-      onHealthEvent: () => {},
-      onRuntimeError: () => {},
-      onRuntimeClose: () => {},
-      onKeepaliveTick: () => {},
-      isRouterIdle: () => true,
-      onBeforeAsrStallSwap: () => {},
-      onBeforeSocketCommit: () => {},
-    });
+    session.start(
+      makeBasicSttHandlers({
+        onMessage: (msg) =>
+          messages.push(msg as Record<string, unknown>),
+      })
+    );
 
     // Wait until the runtime listener captured reconnect metadata from the first socket.
     await waitForCondition(
@@ -332,85 +381,44 @@ test('SonioxSttSession sends agent_text and resets stale reconnect metadata on a
     assert.equal(refreshed.enable_reconnect, true);
     assert.equal(refreshed.model, 'stt-rt-v6');
   } finally {
-    session?.close();
-    for (const ws of sockets) {
-      try {
-        ws.terminate();
-      } catch {
-        // ignore
-      }
-    }
-    wss.close();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await teardownTestSttServer(session, server);
   }
 });
 
 test('SonioxSttSession periodically rotates fresh stream only during idle quiet boundaries', async () => {
-  const server = http.createServer();
-  const wss = new WebSocketServer({ noServer: true });
   const startPayloads: Array<Record<string, unknown>> = [];
-  const sockets: WebSocket[] = [];
 
-  server.on('upgrade', (_req, socket, head) => {
-    wss.handleUpgrade(_req, socket, head, (ws) => {
-      sockets.push(ws);
-      const socketIndex = sockets.length;
-      ws.on('message', (raw) => {
-        const text = wsRawDataToUtf8(raw);
-        if (!text.startsWith('{')) return;
-        const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.model) {
-          startPayloads.push(msg);
-          if (socketIndex === 1) {
-            setTimeout(() => {
-              ws.send(
-                JSON.stringify({
-                  tokens: [],
-                  reconnect_token: 'periodic-stale-token',
-                  last_request: { request_id: 9 },
-                })
-              );
-            }, 10);
-          }
-          return;
+  const server = await startTestWebSocketServer((ws, _req, socketIndex) => {
+    ws.on('message', (raw) => {
+      const text = wsRawDataToUtf8(raw);
+      if (!text.startsWith('{')) return;
+      const msg = JSON.parse(text) as Record<string, unknown>;
+      if (msg.model) {
+        startPayloads.push(msg);
+        if (socketIndex === 1) {
+          setTimeout(() => {
+            ws.send(
+              JSON.stringify({
+                tokens: [],
+                reconnect_token: 'periodic-stale-token',
+                last_request: { request_id: 9 },
+              })
+            );
+          }, 10);
         }
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong' }));
-        }
-      });
+        return;
+      }
+      if (msg.type === 'ping') {
+        ws.send(JSON.stringify({ type: 'pong' }));
+      }
     });
   });
-
-  const port = await new Promise<number>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      server.removeListener('error', reject);
-      resolve((server.address() as AddressInfo).port);
-    });
-  });
+  const { port, sockets } = server;
   let session: SonioxSttSession | null = null;
   try {
     let routerIdle = false;
-    session = await SonioxSttSession.connect({
+    session = await connectTestSttSession(port, {
       apiKey: 'sk_test_periodic',
-      inputSampleRate: 16000,
-      ambientNoisy: false,
-      isAborted: () => false,
-      buildStartConfig: () =>
-        buildSonioxLiveStartConfig({
-          direction: 'auto',
-          partnerLang: 'en',
-          turnMode: 'auto',
-          tone: 'couple',
-          enSpeakerName: 'Sten',
-          thSpeakerName: 'Ploy',
-          recentContext: [],
-          speakerMemory: { vocabulary: [], corrections: [] },
-        }),
-      candidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
-      connectTimeoutMs: 500,
-      verifyTimeoutMs: 20,
-      hedgeDelayMs: 10,
       pingIntervalMs: 15,
       staleTimeoutMs: 10_000,
       asrStallTimeoutMs: 10_000,
@@ -419,17 +427,11 @@ test('SonioxSttSession periodically rotates fresh stream only during idle quiet 
       maxBufferedBytes: 512_000,
     });
 
-    session.start({
-      onMessage: () => {},
-      onHealthEvent: () => {},
-      onRuntimeError: () => {},
-      onRuntimeClose: () => {},
-      onKeepaliveTick: () => {},
-      isRouterIdle: () => routerIdle,
-      isPlaybackOrAgentTextActive: () => false,
-      onBeforeAsrStallSwap: () => {},
-      onBeforeSocketCommit: () => {},
-    });
+    session.start(
+      makeBasicSttHandlers({
+        isRouterIdle: () => routerIdle,
+      })
+    );
 
     await waitForCondition(
       () => startPayloads.length >= 1,
@@ -454,16 +456,7 @@ test('SonioxSttSession periodically rotates fresh stream only during idle quiet 
     assert.equal(rotated.last_request, undefined);
     assert.equal(rotated.model, 'stt-rt-v6');
   } finally {
-    session?.close();
-    for (const ws of sockets) {
-      try {
-        ws.terminate();
-      } catch {
-        // ignore
-      }
-    }
-    wss.close();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await teardownTestSttServer(session, server);
   }
 });
 
@@ -475,20 +468,15 @@ function rawDataToBuffer(raw: unknown): Buffer {
 }
 
 test('Soniox STT handshake authenticates with Bearer header and strips api_key from JSON start payload', async () => {
-  const server = http.createServer();
-  const wss = new WebSocketServer({ noServer: true });
   const upgradeAuth: string[] = [];
   const startPayloads: Array<Record<string, unknown>> = [];
-  const sockets: WebSocket[] = [];
   const factoryCalls: Array<{
     url: string;
     options: { headers: Record<string, string> };
   }> = [];
 
-  server.on('upgrade', (req, socket, head) => {
-    upgradeAuth.push(String(req.headers.authorization ?? ''));
-    wss.handleUpgrade(req, socket, head, (ws) => {
-      sockets.push(ws);
+  const server = await startTestWebSocketServer(
+    (ws) => {
       ws.on('message', (raw, isBinary) => {
         const text = wsRawDataToUtf8(raw);
         if (isBinary || !text.startsWith('{')) return;
@@ -500,62 +488,33 @@ test('Soniox STT handshake authenticates with Bearer header and strips api_key f
           ws.send(JSON.stringify({ type: 'pong' }));
         }
       });
-    });
-  });
-
-  const port = await new Promise<number>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      server.removeListener('error', reject);
-      resolve((server.address() as AddressInfo).port);
-    });
-  });
+    },
+    (req) => {
+      upgradeAuth.push(String(req.headers.authorization ?? ''));
+    }
+  );
+  const { port } = server;
 
   let session: SonioxSttSession | null = null;
   try {
-    const baseConfig = buildSonioxLiveStartConfig({
-      direction: 'auto',
-      partnerLang: 'en',
-      turnMode: 'auto',
-      tone: 'couple',
-      enSpeakerName: 'Sten',
-      thSpeakerName: 'Ploy',
-      recentContext: [],
-      speakerMemory: { vocabulary: [], corrections: [] },
-    });
-    session = await SonioxSttSession.connect({
+    const baseConfig = makeSttStartConfig();
+    session = await connectTestSttSession(port, {
       apiKey: 'sk_test_stt_auth',
-      inputSampleRate: 16000,
-      ambientNoisy: false,
-      isAborted: () => false,
       buildStartConfig: () =>
         ({
           ...baseConfig,
           api_key: 'sk_must_never_leak',
           apiKey: 'sk_must_never_leak',
         } as unknown as typeof baseConfig),
-      candidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
       webSocketFactory: (url, options) => {
         factoryCalls.push({ url, options });
         return new WebSocket(url, options);
       },
-      connectTimeoutMs: 500,
-      verifyTimeoutMs: 20,
-      hedgeDelayMs: 10,
       pingIntervalMs: 5_000,
       staleTimeoutMs: 10_000,
       teardownTimeoutMs: 20,
     });
-    session.start({
-      onMessage: () => {},
-      onHealthEvent: () => {},
-      onRuntimeError: () => {},
-      onRuntimeClose: () => {},
-      onKeepaliveTick: () => {},
-      isRouterIdle: () => true,
-      onBeforeAsrStallSwap: () => {},
-      onBeforeSocketCommit: () => {},
-    });
+    session.start(makeBasicSttHandlers());
 
     await waitForCondition(
       () => startPayloads.length >= 1,
@@ -574,50 +533,32 @@ test('Soniox STT handshake authenticates with Bearer header and strips api_key f
     assert.equal(startPayload.model, 'stt-rt-v6');
     assert.equal(startPayload.enable_reconnect, true);
   } finally {
-    session?.close();
-    for (const ws of sockets) {
-      try {
-        ws.terminate();
-      } catch {
-        // ignore
-      }
-    }
-    wss.close();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await teardownTestSttServer(session, server);
   }
 });
 
 test('Soniox TTS handshake authenticates with Bearer header and sanitizes config frame', async () => {
-  const server = http.createServer();
-  const wss = new WebSocketServer({ noServer: true });
   const upgradeAuth: string[] = [];
   const configFrames: Array<Record<string, unknown>> = [];
-  const sockets: WebSocket[] = [];
   const factoryCalls: Array<{
     url: string;
     options: { headers: Record<string, string> };
   }> = [];
 
-  server.on('upgrade', (req, socket, head) => {
-    upgradeAuth.push(String(req.headers.authorization ?? ''));
-    wss.handleUpgrade(req, socket, head, (ws) => {
-      sockets.push(ws);
+  const server = await startTestWebSocketServer(
+    (ws) => {
       ws.on('message', (raw) => {
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
         if (msg.model) configFrames.push(msg);
       });
-    });
-  });
-
-  const port = await new Promise<number>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      server.removeListener('error', reject);
-      resolve((server.address() as AddressInfo).port);
-    });
-  });
+    },
+    (req) => {
+      upgradeAuth.push(String(req.headers.authorization ?? ''));
+    }
+  );
+  const { port } = server;
 
   let client: SonioxTtsWebSocketClient | null = null;
   try {
@@ -662,22 +603,11 @@ test('Soniox TTS handshake authenticates with Bearer header and sanitizes config
     assert.equal(configFrame.model, 'tts-rt-v2');
     assert.equal(configFrame.stream_id, 'fast-t1-1');
   } finally {
-    client?.close();
-    for (const ws of sockets) {
-      try {
-        ws.terminate();
-      } catch {
-        // ignore
-      }
-    }
-    wss.close();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await teardownTestSttServer(client, server);
   }
 });
 
 test('SonioxSttSession reconnects mid-utterance via reconnect_url with recovery handshake, replays only missed frames, rotates token, and suppresses duplicate tokens', async () => {
-  const server = http.createServer();
-  const wss = new WebSocketServer({ noServer: true });
   const connections: Array<{
     path: string;
     auth: string;
@@ -688,99 +618,70 @@ test('SonioxSttSession reconnects mid-utterance via reconnect_url with recovery 
   let nextLastRequest = 1;
   let port = 0;
 
-  server.on('upgrade', (req, socket, head) => {
+  const server = await startTestWebSocketServer((ws, req) => {
     const path = new URL(req.url ?? '/', 'ws://127.0.0.1').pathname;
     const auth = String(req.headers.authorization ?? '');
-    wss.handleUpgrade(req, socket, head, (ws) => {
-      const record = {
-        path,
-        auth,
-        ws,
-        messages: [] as Array<{ text: string; isBinary: boolean; data: Buffer }>,
-      };
-      connections.push(record);
-      ws.on('message', (raw, isBinary) => {
-        const data = rawDataToBuffer(raw);
-        const text = isBinary ? '' : data.toString('utf8');
-        record.messages.push({ text, isBinary, data });
-        if (isBinary || !text.startsWith('{')) return;
-        const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.model) {
-          ws.send(
-            JSON.stringify({
-              type: 'reconnect',
-              reconnect_token: 'tok-1',
-              reconnect_url: `ws://127.0.0.1:${port}/reconnect?r=1`,
-            })
-          );
-          return;
-        }
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong' }));
-          return;
-        }
-        if (msg.type === 'reconnect' && path === '/reconnect') {
-          ws.send(
-            JSON.stringify({
-              type: 'reconnected',
-              reconnect_token: nextReconnectToken,
-              last_request: nextLastRequest,
-            })
-          );
-        }
-      });
+    const record = {
+      path,
+      auth,
+      ws,
+      messages: [] as Array<{ text: string; isBinary: boolean; data: Buffer }>,
+    };
+    connections.push(record);
+    ws.on('message', (raw, isBinary) => {
+      const data = rawDataToBuffer(raw);
+      const text = isBinary ? '' : data.toString('utf8');
+      record.messages.push({ text, isBinary, data });
+      if (isBinary || !text.startsWith('{')) return;
+      const msg = JSON.parse(text) as Record<string, unknown>;
+      if (msg.model) {
+        ws.send(
+          JSON.stringify({
+            type: 'reconnect',
+            reconnect_token: 'tok-1',
+            reconnect_url: `ws://127.0.0.1:${port}/reconnect?r=1`,
+          })
+        );
+        return;
+      }
+      if (msg.type === 'ping') {
+        ws.send(JSON.stringify({ type: 'pong' }));
+        return;
+      }
+      if (msg.type === 'reconnect' && path === '/reconnect') {
+        ws.send(
+          JSON.stringify({
+            type: 'reconnected',
+            reconnect_token: nextReconnectToken,
+            last_request: nextLastRequest,
+          })
+        );
+      }
     });
   });
-
-  port = await new Promise<number>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      server.removeListener('error', reject);
-      resolve((server.address() as AddressInfo).port);
-    });
-  });
+  port = server.port;
 
   const messages: Array<Record<string, unknown>> = [];
   let runtimeCloseCode: number | null = null;
   let session: SonioxSttSession | null = null;
   try {
-    session = await SonioxSttSession.connect({
+    session = await connectTestSttSession(port, {
       apiKey: 'sk_test_reconnect',
-      inputSampleRate: 16000,
-      ambientNoisy: false,
-      isAborted: () => false,
-      buildStartConfig: () =>
-        buildSonioxLiveStartConfig({
-          direction: 'en-to-th',
-          partnerLang: 'en',
-          turnMode: 'auto',
-          tone: 'couple',
-          enSpeakerName: 'Sten',
-          thSpeakerName: 'Ploy',
-          recentContext: [],
-          speakerMemory: { vocabulary: [], corrections: [] },
-        }),
-      candidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
-      connectTimeoutMs: 500,
-      verifyTimeoutMs: 20,
-      hedgeDelayMs: 10,
+      buildStartConfig: () => makeSttStartConfig({ direction: 'en-to-th' }),
       pingIntervalMs: 10_000,
       staleTimeoutMs: 10_000,
       asrStallTimeoutMs: 10_000,
       teardownTimeoutMs: 30,
     });
-    session.start({
-      onMessage: (msg) => messages.push(msg as unknown as Record<string, unknown>),
-      onHealthEvent: () => {},
-      onRuntimeError: () => {},
-      onRuntimeClose: (code) => {
-        runtimeCloseCode = code;
-      },
-      onKeepaliveTick: () => {},
-      isRouterIdle: () => true,
-      onBeforeAsrStallSwap: () => {},
-      onBeforeSocketCommit: () => {},
-    });
+    session.start(
+      makeBasicSttHandlers({
+        onMessage: (msg) =>
+          messages.push(msg as Record<string, unknown>),
+        onRuntimeClose: (code) => {
+          runtimeCloseCode = code;
+        },
+      })
+    );
 
     await waitForCondition(
       () =>
@@ -949,22 +850,11 @@ test('SonioxSttSession reconnects mid-utterance via reconnect_url with recovery 
     );
     assert.equal(runtimeCloseCode, null);
   } finally {
-    session?.close();
-    for (const conn of connections) {
-      try {
-        conn.ws.terminate();
-      } catch {
-        // ignore
-      }
-    }
-    wss.close();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await teardownTestSttServer(session, server);
   }
 });
 
 test('SonioxSttSession falls back to a fresh start stream when reconnect handshake is rejected', async () => {
-  const server = http.createServer();
-  const wss = new WebSocketServer({ noServer: true });
   const connections: Array<{
     path: string;
     auth: string;
@@ -974,100 +864,69 @@ test('SonioxSttSession falls back to a fresh start stream when reconnect handsha
   let reconnectAttempts = 0;
   let port = 0;
 
-  server.on('upgrade', (req, socket, head) => {
+  const server = await startTestWebSocketServer((ws, req) => {
     const path = new URL(req.url ?? '/', 'ws://127.0.0.1').pathname;
     const auth = String(req.headers.authorization ?? '');
-    wss.handleUpgrade(req, socket, head, (ws) => {
-      const record = {
-        path,
-        auth,
-        ws,
-        messages: [] as Array<Record<string, unknown>>,
-      };
-      connections.push(record);
-      ws.on('message', (raw, isBinary) => {
-        const text = wsRawDataToUtf8(raw);
-        if (isBinary || !text.startsWith('{')) return;
-        const msg = JSON.parse(text) as Record<string, unknown>;
-        record.messages.push(msg);
-        if (path === '/reconnect' && msg.type === 'reconnect') {
-          reconnectAttempts += 1;
+    const record = {
+      path,
+      auth,
+      ws,
+      messages: [] as Array<Record<string, unknown>>,
+    };
+    connections.push(record);
+    ws.on('message', (raw, isBinary) => {
+      const text = wsRawDataToUtf8(raw);
+      if (isBinary || !text.startsWith('{')) return;
+      const msg = JSON.parse(text) as Record<string, unknown>;
+      record.messages.push(msg);
+      if (path === '/reconnect' && msg.type === 'reconnect') {
+        reconnectAttempts += 1;
+        ws.send(
+          JSON.stringify({
+            error_code: 400,
+            error_type: 'reconnect_failed',
+            error_message: 'The reconnect token is invalid or expired. Start a new stream.',
+          })
+        );
+        ws.close(1000);
+        return;
+      }
+      if (msg.model) {
+        if (connections.filter((c) => c.path === '/transcribe-websocket').length === 1) {
           ws.send(
             JSON.stringify({
-              error_code: 400,
-              error_type: 'reconnect_failed',
-              error_message: 'The reconnect token is invalid or expired. Start a new stream.',
+              type: 'reconnect',
+              reconnect_token: 'tok-expired',
+              reconnect_url: `ws://127.0.0.1:${port}/reconnect?r=expired`,
             })
           );
-          ws.close(1000);
-          return;
-        }
-        if (msg.model) {
-          if (connections.filter((c) => c.path === '/transcribe-websocket').length === 1) {
-            ws.send(
-              JSON.stringify({
-                type: 'reconnect',
-                reconnect_token: 'tok-expired',
-                reconnect_url: `ws://127.0.0.1:${port}/reconnect?r=expired`,
-              })
-            );
-          } else {
-            ws.send(JSON.stringify({ type: 'pong' }));
-          }
-        } else if (msg.type === 'ping') {
+        } else {
           ws.send(JSON.stringify({ type: 'pong' }));
         }
-      });
+      } else if (msg.type === 'ping') {
+        ws.send(JSON.stringify({ type: 'pong' }));
+      }
     });
   });
-
-  port = await new Promise<number>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      server.removeListener('error', reject);
-      resolve((server.address() as AddressInfo).port);
-    });
-  });
+  port = server.port;
 
   let session: SonioxSttSession | null = null;
   let runtimeClosed = false;
   try {
-    session = await SonioxSttSession.connect({
+    session = await connectTestSttSession(port, {
       apiKey: 'sk_test_reconnect_fallback',
-      inputSampleRate: 16000,
-      ambientNoisy: false,
-      isAborted: () => false,
-      buildStartConfig: () =>
-        buildSonioxLiveStartConfig({
-          direction: 'en-to-th',
-          partnerLang: 'en',
-          turnMode: 'auto',
-          tone: 'couple',
-          enSpeakerName: 'Sten',
-          thSpeakerName: 'Ploy',
-          recentContext: [],
-          speakerMemory: { vocabulary: [], corrections: [] },
-        }),
-      candidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
-      connectTimeoutMs: 500,
-      verifyTimeoutMs: 20,
-      hedgeDelayMs: 10,
+      buildStartConfig: () => makeSttStartConfig({ direction: 'en-to-th' }),
       pingIntervalMs: 10_000,
       staleTimeoutMs: 10_000,
       teardownTimeoutMs: 30,
     });
-    session.start({
-      onMessage: () => {},
-      onHealthEvent: () => {},
-      onRuntimeError: () => {},
-      onRuntimeClose: () => {
-        runtimeClosed = true;
-      },
-      onKeepaliveTick: () => {},
-      isRouterIdle: () => true,
-      onBeforeAsrStallSwap: () => {},
-      onBeforeSocketCommit: () => {},
-    });
+    session.start(
+      makeBasicSttHandlers({
+        onRuntimeClose: () => {
+          runtimeClosed = true;
+        },
+      })
+    );
     await waitForCondition(
       () =>
         connections.length >= 1 &&
@@ -1109,122 +968,71 @@ test('SonioxSttSession falls back to a fresh start stream when reconnect handsha
     assert.equal(freshStart.enable_reconnect, true);
     assert.equal(runtimeClosed, false);
   } finally {
-    session?.close();
-    for (const conn of connections) {
-      try {
-        conn.ws.terminate();
-      } catch {
-        // ignore
-      }
-    }
-    wss.close();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await teardownTestSttServer(session, server);
   }
 });
 
 test('SonioxSttSession rejects an unsafe cross-origin reconnect_url and never leaks auth to it', async () => {
-  const evilServer = http.createServer();
-  const evilWss = new WebSocketServer({ noServer: true });
   let evilUpgrades = 0;
-  evilServer.on('upgrade', (_req, socket, head) => {
-    evilUpgrades += 1;
-    evilWss.handleUpgrade(_req, socket, head, (ws) => {
+  const evilServer = await startTestWebSocketServer(
+    (ws) => {
       ws.on('error', () => {});
       ws.terminate();
-    });
-  });
-  const evilPort = await new Promise<number>((resolve, reject) => {
-    evilServer.once('error', reject);
-    evilServer.listen(0, '127.0.0.1', () => {
-      evilServer.removeListener('error', reject);
-      resolve((evilServer.address() as AddressInfo).port);
-    });
-  });
+    },
+    () => {
+      evilUpgrades += 1;
+    }
+  );
+  const evilPort = evilServer.port;
 
-  const server = http.createServer();
-  const wss = new WebSocketServer({ noServer: true });
   const connections: Array<{
     path: string;
     ws: WebSocket;
     messages: Array<Record<string, unknown>>;
   }> = [];
   let port = 0;
-  server.on('upgrade', (req, socket, head) => {
+  const server = await startTestWebSocketServer((ws, req) => {
     const path = new URL(req.url ?? '/', 'ws://127.0.0.1').pathname;
-    wss.handleUpgrade(req, socket, head, (ws) => {
-      const record = {
-        path,
-        ws,
-        messages: [] as Array<Record<string, unknown>>,
-      };
-      connections.push(record);
-      ws.on('message', (raw, isBinary) => {
-        const text = wsRawDataToUtf8(raw);
-        if (isBinary || !text.startsWith('{')) return;
-        const msg = JSON.parse(text) as Record<string, unknown>;
-        record.messages.push(msg);
-        if (msg.model) {
-          if (connections.length === 1) {
-            ws.send(
-              JSON.stringify({
-                type: 'reconnect',
-                reconnect_token: 'tok-1',
-                reconnect_url: `ws://127.0.0.1:${evilPort}/reconnect`,
-              })
-            );
-          } else {
-            ws.send(JSON.stringify({ type: 'pong' }));
-          }
-        } else if (msg.type === 'ping') {
+    const record = {
+      path,
+      ws,
+      messages: [] as Array<Record<string, unknown>>,
+    };
+    connections.push(record);
+    ws.on('message', (raw, isBinary) => {
+      const text = wsRawDataToUtf8(raw);
+      if (isBinary || !text.startsWith('{')) return;
+      const msg = JSON.parse(text) as Record<string, unknown>;
+      record.messages.push(msg);
+      if (msg.model) {
+        if (connections.length === 1) {
+          ws.send(
+            JSON.stringify({
+              type: 'reconnect',
+              reconnect_token: 'tok-1',
+              reconnect_url: `ws://127.0.0.1:${evilPort}/reconnect`,
+            })
+          );
+        } else {
           ws.send(JSON.stringify({ type: 'pong' }));
         }
-      });
+      } else if (msg.type === 'ping') {
+        ws.send(JSON.stringify({ type: 'pong' }));
+      }
     });
   });
-  port = await new Promise<number>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      server.removeListener('error', reject);
-      resolve((server.address() as AddressInfo).port);
-    });
-  });
+  port = server.port;
 
   let session: SonioxSttSession | null = null;
   try {
-    session = await SonioxSttSession.connect({
+    session = await connectTestSttSession(port, {
       apiKey: 'sk_test_unsafe_url',
-      inputSampleRate: 16000,
-      ambientNoisy: false,
-      isAborted: () => false,
-      buildStartConfig: () =>
-        buildSonioxLiveStartConfig({
-          direction: 'en-to-th',
-          partnerLang: 'en',
-          turnMode: 'auto',
-          tone: 'couple',
-          enSpeakerName: 'Sten',
-          thSpeakerName: 'Ploy',
-          recentContext: [],
-          speakerMemory: { vocabulary: [], corrections: [] },
-        }),
-      candidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
-      connectTimeoutMs: 500,
-      verifyTimeoutMs: 20,
-      hedgeDelayMs: 10,
+      buildStartConfig: () => makeSttStartConfig({ direction: 'en-to-th' }),
       pingIntervalMs: 10_000,
       staleTimeoutMs: 10_000,
       teardownTimeoutMs: 30,
     });
-    session.start({
-      onMessage: () => {},
-      onHealthEvent: () => {},
-      onRuntimeError: () => {},
-      onRuntimeClose: () => {},
-      onKeepaliveTick: () => {},
-      isRouterIdle: () => true,
-      onBeforeAsrStallSwap: () => {},
-      onBeforeSocketCommit: () => {},
-    });
+    session.start(makeBasicSttHandlers());
     await waitForCondition(
       () => connections.length >= 1 && connections[0]!.messages.some((m) => m.model),
       1_000,
@@ -1240,116 +1048,72 @@ test('SonioxSttSession rejects an unsafe cross-origin reconnect_url and never le
     );
     assert.equal(evilUpgrades, 0, 'must never open cross-origin reconnect URL');
   } finally {
-    session?.close();
-    for (const conn of connections) {
-      try {
-        conn.ws.terminate();
-      } catch {
-        // ignore
-      }
-    }
-    wss.close();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-    evilWss.close();
-    await new Promise<void>((resolve) => evilServer.close(() => resolve()));
+    await teardownTestSttServer(session, server);
+    await evilServer.close();
   }
 });
 
 test('SonioxSttSession close sends an empty text frame and drains until finished before closing', async () => {
-  const server = http.createServer();
-  const wss = new WebSocketServer({ noServer: true });
-  const sockets: WebSocket[] = [];
   const messages: Array<Record<string, unknown>> = [];
   let emptyFrameIsBinary: boolean | null = null;
   let emptyFrameLength = -1;
   let finishedSentAt = 0;
   let serverClosed = false;
 
-  server.on('upgrade', (req, socket, head) => {
-    wss.handleUpgrade(req, socket, head, (ws) => {
-      sockets.push(ws);
-      ws.on('close', () => {
-        serverClosed = true;
-      });
-      ws.on('message', (raw, isBinary) => {
-        const data = rawDataToBuffer(raw);
-        const text = data.toString('utf8');
-        if (!isBinary && text === '') {
-          emptyFrameIsBinary = isBinary;
-          emptyFrameLength = data.length;
-          setTimeout(() => {
-            if (ws.readyState === WebSocket.OPEN) {
-              finishedSentAt = Date.now();
-              ws.send(
-                JSON.stringify({
-                  seq: 1,
-                  tokens: [
-                    {
-                      text: 'Last',
-                      is_final: true,
-                      language: 'en',
-                      translation_status: 'original',
-                    },
-                  ],
-                  finished: true,
-                })
-              );
-            }
-          }, 40);
-          return;
-        }
-        if (!isBinary && text.startsWith('{')) {
-          const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') ws.send(JSON.stringify({ type: 'pong' }));
-        }
-      });
+  const server = await startTestWebSocketServer((ws) => {
+    ws.on('close', () => {
+      serverClosed = true;
+    });
+    ws.on('message', (raw, isBinary) => {
+      const data = rawDataToBuffer(raw);
+      const text = data.toString('utf8');
+      if (!isBinary && text === '') {
+        emptyFrameIsBinary = isBinary;
+        emptyFrameLength = data.length;
+        setTimeout(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            finishedSentAt = Date.now();
+            ws.send(
+              JSON.stringify({
+                seq: 1,
+                tokens: [
+                  {
+                    text: 'Last',
+                    is_final: true,
+                    language: 'en',
+                    translation_status: 'original',
+                  },
+                ],
+                finished: true,
+              })
+            );
+          }
+        }, 40);
+        return;
+      }
+      if (!isBinary && text.startsWith('{')) {
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (msg.type === 'ping') ws.send(JSON.stringify({ type: 'pong' }));
+      }
     });
   });
-
-  const port = await new Promise<number>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      server.removeListener('error', reject);
-      resolve((server.address() as AddressInfo).port);
-    });
-  });
+  const { port, sockets } = server;
 
   let session: SonioxSttSession | null = null;
   try {
-    session = await SonioxSttSession.connect({
+    session = await connectTestSttSession(port, {
       apiKey: 'sk_test_graceful_close',
-      inputSampleRate: 16000,
-      ambientNoisy: false,
-      isAborted: () => false,
-      buildStartConfig: () =>
-        buildSonioxLiveStartConfig({
-          direction: 'en-to-th',
-          partnerLang: 'en',
-          turnMode: 'auto',
-          tone: 'couple',
-          enSpeakerName: 'Sten',
-          thSpeakerName: 'Ploy',
-          recentContext: [],
-          speakerMemory: { vocabulary: [], corrections: [] },
-        }),
-      candidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
-      connectTimeoutMs: 500,
-      verifyTimeoutMs: 20,
-      hedgeDelayMs: 10,
+      buildStartConfig: () => makeSttStartConfig({ direction: 'en-to-th' }),
       pingIntervalMs: 10_000,
       staleTimeoutMs: 10_000,
       teardownTimeoutMs: 1_000,
     });
-    session.start({
-      onMessage: (msg) => messages.push(msg as unknown as Record<string, unknown>),
-      onHealthEvent: () => {},
-      onRuntimeError: () => {},
-      onRuntimeClose: () => {},
-      onKeepaliveTick: () => {},
-      isRouterIdle: () => true,
-      onBeforeAsrStallSwap: () => {},
-      onBeforeSocketCommit: () => {},
-    });
+    session.start(
+      makeBasicSttHandlers({
+        onMessage: (msg) =>
+          messages.push(msg as Record<string, unknown>),
+      })
+    );
     await waitForCondition(() => sockets.length >= 1, 1_000, 'STT socket open');
 
     session.close();
@@ -1365,90 +1129,42 @@ test('SonioxSttSession close sends an empty text frame and drains until finished
     );
     await waitForCondition(() => serverClosed, 1_000, 'socket closes after finished');
   } finally {
-    session?.close();
-    for (const ws of sockets) {
-      try {
-        ws.terminate();
-      } catch {
-        // ignore
-      }
-    }
-    wss.close();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await teardownTestSttServer(session, server);
   }
 });
 
 test('SonioxSttSession close timeout falls back to terminating when finished never arrives', async () => {
-  const server = http.createServer();
-  const wss = new WebSocketServer({ noServer: true });
-  const sockets: WebSocket[] = [];
   let emptyTextFrame = false;
   let serverClosed = false;
 
-  server.on('upgrade', (req, socket, head) => {
-    wss.handleUpgrade(req, socket, head, (ws) => {
-      sockets.push(ws);
-      ws.on('close', () => {
-        serverClosed = true;
-      });
-      ws.on('message', (raw, isBinary) => {
-        const text = wsRawDataToUtf8(raw);
-        if (!isBinary && text === '') {
-          emptyTextFrame = true;
-          return;
-        }
-        if (!isBinary && text.startsWith('{')) {
-          const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') ws.send(JSON.stringify({ type: 'pong' }));
-        }
-      });
+  const server = await startTestWebSocketServer((ws) => {
+    ws.on('close', () => {
+      serverClosed = true;
+    });
+    ws.on('message', (raw, isBinary) => {
+      const text = wsRawDataToUtf8(raw);
+      if (!isBinary && text === '') {
+        emptyTextFrame = true;
+        return;
+      }
+      if (!isBinary && text.startsWith('{')) {
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (msg.type === 'ping') ws.send(JSON.stringify({ type: 'pong' }));
+      }
     });
   });
-
-  const port = await new Promise<number>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      server.removeListener('error', reject);
-      resolve((server.address() as AddressInfo).port);
-    });
-  });
+  const { port, sockets } = server;
 
   let session: SonioxSttSession | null = null;
   try {
-    session = await SonioxSttSession.connect({
+    session = await connectTestSttSession(port, {
       apiKey: 'sk_test_close_timeout',
-      inputSampleRate: 16000,
-      ambientNoisy: false,
-      isAborted: () => false,
-      buildStartConfig: () =>
-        buildSonioxLiveStartConfig({
-          direction: 'en-to-th',
-          partnerLang: 'en',
-          turnMode: 'auto',
-          tone: 'couple',
-          enSpeakerName: 'Sten',
-          thSpeakerName: 'Ploy',
-          recentContext: [],
-          speakerMemory: { vocabulary: [], corrections: [] },
-        }),
-      candidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
-      connectTimeoutMs: 500,
-      verifyTimeoutMs: 20,
-      hedgeDelayMs: 10,
+      buildStartConfig: () => makeSttStartConfig({ direction: 'en-to-th' }),
       pingIntervalMs: 10_000,
       staleTimeoutMs: 10_000,
       teardownTimeoutMs: 80,
     });
-    session.start({
-      onMessage: () => {},
-      onHealthEvent: () => {},
-      onRuntimeError: () => {},
-      onRuntimeClose: () => {},
-      onKeepaliveTick: () => {},
-      isRouterIdle: () => true,
-      onBeforeAsrStallSwap: () => {},
-      onBeforeSocketCommit: () => {},
-    });
+    session.start(makeBasicSttHandlers());
     await waitForCondition(() => sockets.length >= 1, 1_000, 'STT socket open');
 
     const closedAt = Date.now();
@@ -1458,88 +1174,40 @@ test('SonioxSttSession close timeout falls back to terminating when finished nev
     assert.ok(Date.now() - closedAt < 600, 'close fallback should be bounded');
     assert.equal(sockets[0]!.readyState === WebSocket.OPEN, false);
   } finally {
-    session?.close();
-    for (const ws of sockets) {
-      try {
-        ws.terminate();
-      } catch {
-        // ignore
-      }
-    }
-    wss.close();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await teardownTestSttServer(session, server);
   }
 });
 
 test('SonioxSttSession sendAudioPcm16 streams raw PCM buffers without base64 round-trip and preserves truncation/callback parity', async () => {
-  const server = http.createServer();
-  const wss = new WebSocketServer({ noServer: true });
-  const sockets: WebSocket[] = [];
   const receivedBinary: Buffer[] = [];
 
-  server.on('upgrade', (_req, socket, head) => {
-    wss.handleUpgrade(_req, socket, head, (ws) => {
-      sockets.push(ws);
-      ws.on('message', (raw, isBinary) => {
-        if (isBinary) {
-          receivedBinary.push(rawDataToBuffer(raw));
-          return;
-        }
-        const text = wsRawDataToUtf8(raw);
-        if (text.startsWith('{')) {
-          const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') ws.send(JSON.stringify({ type: 'pong' }));
-        }
-      });
+  const server = await startTestWebSocketServer((ws) => {
+    ws.on('message', (raw, isBinary) => {
+      if (isBinary) {
+        receivedBinary.push(rawDataToBuffer(raw));
+        return;
+      }
+      const text = wsRawDataToUtf8(raw);
+      if (text.startsWith('{')) {
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (msg.type === 'ping') ws.send(JSON.stringify({ type: 'pong' }));
+      }
     });
   });
-
-  const port = await new Promise<number>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      server.removeListener('error', reject);
-      resolve((server.address() as AddressInfo).port);
-    });
-  });
+  const { port, sockets } = server;
 
   let session: SonioxSttSession | null = null;
   try {
-    session = await SonioxSttSession.connect({
+    session = await connectTestSttSession(port, {
       apiKey: 'sk_test_pcm16',
-      inputSampleRate: 16000,
-      ambientNoisy: false,
-      isAborted: () => false,
-      buildStartConfig: () =>
-        buildSonioxLiveStartConfig({
-          direction: 'en-to-th',
-          partnerLang: 'en',
-          turnMode: 'auto',
-          tone: 'couple',
-          enSpeakerName: 'Sten',
-          thSpeakerName: 'Ploy',
-          recentContext: [],
-          speakerMemory: { vocabulary: [], corrections: [] },
-        }),
-      candidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
-      connectTimeoutMs: 500,
-      verifyTimeoutMs: 20,
-      hedgeDelayMs: 10,
+      buildStartConfig: () => makeSttStartConfig({ direction: 'en-to-th' }),
       pingIntervalMs: 10_000,
       staleTimeoutMs: 10_000,
       asrStallTimeoutMs: 10_000,
       teardownTimeoutMs: 50,
       maxBufferedBytes: 512_000,
     });
-    session.start({
-      onMessage: () => {},
-      onHealthEvent: () => {},
-      onRuntimeError: () => {},
-      onRuntimeClose: () => {},
-      onKeepaliveTick: () => {},
-      isRouterIdle: () => true,
-      onBeforeAsrStallSwap: () => {},
-      onBeforeSocketCommit: () => {},
-    });
+    session.start(makeBasicSttHandlers());
     await waitForCondition(() => sockets.length >= 1, 1_000, 'STT socket open');
 
     const sentCallbacks: Array<{ payload: Buffer; now: number }> = [];
@@ -1589,23 +1257,11 @@ test('SonioxSttSession sendAudioPcm16 streams raw PCM buffers without base64 rou
     // (3200 + 4) bytes / (16000 * 2 / 1000) bytes-per-ms = 100.125ms sent.
     assert.equal(Math.abs(lag - 90.125) < 0.001, true, `unexpected stt lag ${lag}`);
   } finally {
-    session?.close();
-    for (const ws of sockets) {
-      try {
-        ws.terminate();
-      } catch {
-        // ignore
-      }
-    }
-    wss.close();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await teardownTestSttServer(session, server);
   }
 });
 
 test('SonioxSttSession sendAudioPcm16 preserves upstream backpressure guard and throttled queue_busy health event', async () => {
-  const server = http.createServer();
-  const wss = new WebSocketServer({ noServer: true });
-  const sockets: WebSocket[] = [];
   let receivedBinaryFrames = 0;
   const healthEvents: Array<Record<string, unknown>> = [];
   const warnings: string[] = [];
@@ -1614,70 +1270,38 @@ test('SonioxSttSession sendAudioPcm16 preserves upstream backpressure guard and 
     warnings.push(args.map(String).join(' '));
   };
 
-  server.on('upgrade', (_req, socket, head) => {
-    wss.handleUpgrade(_req, socket, head, (ws) => {
-      sockets.push(ws);
-      ws.on('message', (raw, isBinary) => {
-        if (isBinary) {
-          receivedBinaryFrames += 1;
-          return;
-        }
-        const text = wsRawDataToUtf8(raw);
-        if (text.startsWith('{')) {
-          const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') ws.send(JSON.stringify({ type: 'pong' }));
-        }
-      });
+  const server = await startTestWebSocketServer((ws) => {
+    ws.on('message', (raw, isBinary) => {
+      if (isBinary) {
+        receivedBinaryFrames += 1;
+        return;
+      }
+      const text = wsRawDataToUtf8(raw);
+      if (text.startsWith('{')) {
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (msg.type === 'ping') ws.send(JSON.stringify({ type: 'pong' }));
+      }
     });
   });
-
-  const port = await new Promise<number>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      server.removeListener('error', reject);
-      resolve((server.address() as AddressInfo).port);
-    });
-  });
+  const { port, sockets } = server;
 
   let session: SonioxSttSession | null = null;
   try {
-    session = await SonioxSttSession.connect({
+    session = await connectTestSttSession(port, {
       apiKey: 'sk_test_pcm16_backpressure',
-      inputSampleRate: 16000,
-      ambientNoisy: false,
-      isAborted: () => false,
-      buildStartConfig: () =>
-        buildSonioxLiveStartConfig({
-          direction: 'en-to-th',
-          partnerLang: 'en',
-          turnMode: 'auto',
-          tone: 'couple',
-          enSpeakerName: 'Sten',
-          thSpeakerName: 'Ploy',
-          recentContext: [],
-          speakerMemory: { vocabulary: [], corrections: [] },
-        }),
-      candidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
-      connectTimeoutMs: 500,
-      verifyTimeoutMs: 20,
-      hedgeDelayMs: 10,
+      buildStartConfig: () => makeSttStartConfig({ direction: 'en-to-th' }),
       pingIntervalMs: 10_000,
       staleTimeoutMs: 10_000,
       asrStallTimeoutMs: 10_000,
       teardownTimeoutMs: 50,
       maxBufferedBytes: 1,
     });
-    session.start({
-      onMessage: () => {},
-      onHealthEvent: (event) =>
-        healthEvents.push(event as unknown as Record<string, unknown>),
-      onRuntimeError: () => {},
-      onRuntimeClose: () => {},
-      onKeepaliveTick: () => {},
-      isRouterIdle: () => true,
-      onBeforeAsrStallSwap: () => {},
-      onBeforeSocketCommit: () => {},
-    });
+    session.start(
+      makeBasicSttHandlers({
+        onHealthEvent: (event) =>
+          healthEvents.push(event as Record<string, unknown>),
+      })
+    );
     await waitForCondition(() => sockets.length >= 1, 1_000, 'STT socket open');
 
     const pcm = Buffer.alloc(65_536, 0x10);
@@ -1717,23 +1341,11 @@ test('SonioxSttSession sendAudioPcm16 preserves upstream backpressure guard and 
     );
   } finally {
     console.warn = origWarn;
-    session?.close();
-    for (const ws of sockets) {
-      try {
-        ws.terminate();
-      } catch {
-        // ignore
-      }
-    }
-    wss.close();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await teardownTestSttServer(session, server);
   }
 });
 
 test('SonioxSttSession buffers and replays PCM and finalize frames across an asr_stall fresh recycle handshake', async () => {
-  const server = http.createServer();
-  const wss = new WebSocketServer({ noServer: true });
-  const sockets: WebSocket[] = [];
   const startPayloads: Array<Record<string, unknown>> = [];
   const receivedBySocket: Array<
     Array<{ isBinary: boolean; data: Buffer; text: string }>
@@ -1743,89 +1355,63 @@ test('SonioxSttSession buffers and replays PCM and finalize frames across an asr
     secondHandshakeGate.release = resolve;
   });
 
-  server.on('upgrade', (_req, socket, head) => {
-    wss.handleUpgrade(_req, socket, head, (ws) => {
-      const idx = sockets.length;
-      sockets.push(ws);
-      receivedBySocket.push([]);
-      ws.on('message', (raw, isBinary) => {
-        const data = rawDataToBuffer(raw);
-        const text = isBinary ? '' : data.toString('utf8');
-        receivedBySocket[idx]!.push({ isBinary, data, text });
-        if (isBinary || !text.startsWith('{')) return;
-        const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.model) {
-          startPayloads.push(msg);
-          if (idx === 0) {
-            ws.send(JSON.stringify({ type: 'pong' }));
-            setTimeout(() => {
-              if (ws.readyState === WebSocket.OPEN) {
-                ws.send(
-                  JSON.stringify({
-                    tokens: [],
-                    total_audio_proc_ms: 1,
-                  })
-                );
-              }
-            }, 10);
-          } else if (idx === 1) {
-            void secondHandshakeReady.then(() => {
-              if (ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ type: 'pong' }));
-              }
-            });
-          } else {
-            ws.send(JSON.stringify({ type: 'pong' }));
-          }
-          return;
+  const server = await startTestWebSocketServer((ws, _req, socketNumber) => {
+    const idx = socketNumber - 1;
+    receivedBySocket.push([]);
+    ws.on('message', (raw, isBinary) => {
+      const data = rawDataToBuffer(raw);
+      const text = isBinary ? '' : data.toString('utf8');
+      receivedBySocket[idx]!.push({ isBinary, data, text });
+      if (isBinary || !text.startsWith('{')) return;
+      const msg = JSON.parse(text) as Record<string, unknown>;
+      if (msg.model) {
+        startPayloads.push(msg);
+        if (idx === 0) {
+          ws.send(JSON.stringify({ type: 'pong' }));
+          setTimeout(() => {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(
+                JSON.stringify({
+                  tokens: [],
+                  total_audio_proc_ms: 1,
+                })
+              );
+            }
+          }, 10);
+        } else if (idx === 1) {
+          void secondHandshakeReady.then(() => {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: 'pong' }));
+            }
+          });
+        } else {
+          ws.send(JSON.stringify({ type: 'pong' }));
         }
-        if (msg.type === 'ping') {
-          if (idx === 0) {
-            ws.send(JSON.stringify({ type: 'pong' }));
-          } else if (idx === 1) {
-            void secondHandshakeReady.then(() => {
-              if (ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ type: 'pong' }));
-              }
-            });
-          } else {
-            ws.send(JSON.stringify({ type: 'pong' }));
-          }
+        return;
+      }
+      if (msg.type === 'ping') {
+        if (idx === 0) {
+          ws.send(JSON.stringify({ type: 'pong' }));
+        } else if (idx === 1) {
+          void secondHandshakeReady.then(() => {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: 'pong' }));
+            }
+          });
+        } else {
+          ws.send(JSON.stringify({ type: 'pong' }));
         }
-      });
+      }
     });
   });
-
-  const port = await new Promise<number>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      server.removeListener('error', reject);
-      resolve((server.address() as AddressInfo).port);
-    });
-  });
+  const { port, sockets } = server;
 
   let session: SonioxSttSession | null = null;
   try {
-    session = await SonioxSttSession.connect({
+    session = await connectTestSttSession(port, {
       apiKey: 'sk_test_asr_stall_replay',
-      inputSampleRate: 16000,
-      ambientNoisy: false,
-      isAborted: () => false,
-      buildStartConfig: () =>
-        buildSonioxLiveStartConfig({
-          direction: 'en-to-th',
-          partnerLang: 'en',
-          turnMode: 'auto',
-          tone: 'couple',
-          enSpeakerName: 'Sten',
-          thSpeakerName: 'Ploy',
-          recentContext: [],
-          speakerMemory: { vocabulary: [], corrections: [] },
-        }),
-      candidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
-      connectTimeoutMs: 500,
+      buildStartConfig: () => makeSttStartConfig({ direction: 'en-to-th' }),
       verifyTimeoutMs: 500,
-      hedgeDelayMs: 10,
       pingIntervalMs: 20,
       staleTimeoutMs: 10_000,
       asrStallTimeoutMs: 10_000,
@@ -1834,16 +1420,7 @@ test('SonioxSttSession buffers and replays PCM and finalize frames across an asr
       maxRecoveryBufferFrames: 3,
       maxBufferedBytes: 512_000,
     });
-    session.start({
-      onMessage: () => {},
-      onHealthEvent: () => {},
-      onRuntimeError: () => {},
-      onRuntimeClose: () => {},
-      onKeepaliveTick: () => {},
-      isRouterIdle: () => true,
-      onBeforeAsrStallSwap: () => {},
-      onBeforeSocketCommit: () => {},
-    });
+    session.start(makeBasicSttHandlers());
 
     await waitForCondition(
       () => sockets.length >= 1 && startPayloads.length >= 1,
@@ -1905,23 +1482,11 @@ test('SonioxSttSession buffers and replays PCM and finalize frames across an asr
     assert.equal(replayedFinalize.length, 1);
     assert.equal(startPayloads[1]?.reconnect_token, undefined);
   } finally {
-    session?.close();
-    for (const ws of sockets) {
-      try {
-        ws.terminate();
-      } catch {
-        // ignore
-      }
-    }
-    wss.close();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await teardownTestSttServer(session, server);
   }
 });
 
 test('SonioxSttSession preserves and replays frames queued during drop recovery into the fresh fallback stream', async () => {
-  const server = http.createServer();
-  const wss = new WebSocketServer({ noServer: true });
-  const sockets: WebSocket[] = [];
   const receivedByPath: Array<{
     path: string;
     messages: Array<{ isBinary: boolean; data: Buffer; text: string }>;
@@ -1939,118 +1504,84 @@ test('SonioxSttSession preserves and replays frames queued during drop recovery 
   });
   let freshSocketCount = 0;
 
-  server.on('upgrade', (req, socket, head) => {
+  const server = await startTestWebSocketServer((ws, req) => {
     const path = new URL(req.url ?? '/', 'ws://127.0.0.1').pathname;
-    wss.handleUpgrade(req, socket, head, (ws) => {
-      sockets.push(ws);
-      const record = {
-        path,
-        messages: [] as Array<{ isBinary: boolean; data: Buffer; text: string }>,
-      };
-      receivedByPath.push(record);
-      ws.on('message', (raw, isBinary) => {
-        const data = rawDataToBuffer(raw);
-        const text = isBinary ? '' : data.toString('utf8');
-        record.messages.push({ isBinary, data, text });
-        if (isBinary || !text.startsWith('{')) return;
-        const msg = JSON.parse(text) as Record<string, unknown>;
-        if (path === '/reconnect' && msg.type === 'reconnect') {
-          reconnectAttempts += 1;
-          reconnectSocket = ws;
-          void reconnectRejectReady.then(() => {
-            if (ws.readyState === WebSocket.OPEN) {
-              ws.send(
-                JSON.stringify({
-                  error_code: 400,
-                  error_type: 'reconnect_failed',
-                  error_message:
-                    'The reconnect token is invalid or expired. Start a new stream.',
-                })
-              );
-              ws.close(1000);
-            }
-          });
-          return;
-        }
-        if (msg.model) {
-          if (path === '/transcribe-websocket' && freshSocketCount === 0) {
-            freshSocketCount += 1;
+    const record = {
+      path,
+      messages: [] as Array<{ isBinary: boolean; data: Buffer; text: string }>,
+    };
+    receivedByPath.push(record);
+    ws.on('message', (raw, isBinary) => {
+      const data = rawDataToBuffer(raw);
+      const text = isBinary ? '' : data.toString('utf8');
+      record.messages.push({ isBinary, data, text });
+      if (isBinary || !text.startsWith('{')) return;
+      const msg = JSON.parse(text) as Record<string, unknown>;
+      if (path === '/reconnect' && msg.type === 'reconnect') {
+        reconnectAttempts += 1;
+        reconnectSocket = ws;
+        void reconnectRejectReady.then(() => {
+          if (ws.readyState === WebSocket.OPEN) {
             ws.send(
               JSON.stringify({
-                type: 'reconnect',
-                reconnect_token: 'tok-expired',
-                reconnect_url: `ws://127.0.0.1:${port}/reconnect?r=expired`,
+                error_code: 400,
+                error_type: 'reconnect_failed',
+                error_message:
+                  'The reconnect token is invalid or expired. Start a new stream.',
               })
             );
-          } else {
-            void freshHandshakeReady.then(() => {
-              if (ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ type: 'pong' }));
-              }
-            });
+            ws.close(1000);
           }
-          return;
+        });
+        return;
+      }
+      if (msg.model) {
+        if (path === '/transcribe-websocket' && freshSocketCount === 0) {
+          freshSocketCount += 1;
+          ws.send(
+            JSON.stringify({
+              type: 'reconnect',
+              reconnect_token: 'tok-expired',
+              reconnect_url: `ws://127.0.0.1:${port}/reconnect?r=expired`,
+            })
+          );
+        } else {
+          void freshHandshakeReady.then(() => {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: 'pong' }));
+            }
+          });
         }
-        if (msg.type === 'ping') {
-          if (path === '/reconnect') return;
-          if (freshSocketCount === 0) {
-            ws.send(JSON.stringify({ type: 'pong' }));
-          } else {
-            void freshHandshakeReady.then(() => {
-              if (ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ type: 'pong' }));
-              }
-            });
-          }
+        return;
+      }
+      if (msg.type === 'ping') {
+        if (path === '/reconnect') return;
+        if (freshSocketCount === 0) {
+          ws.send(JSON.stringify({ type: 'pong' }));
+        } else {
+          void freshHandshakeReady.then(() => {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: 'pong' }));
+            }
+          });
         }
-      });
+      }
     });
   });
-
-  port = await new Promise<number>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      server.removeListener('error', reject);
-      resolve((server.address() as AddressInfo).port);
-    });
-  });
+  port = server.port;
+  const { sockets } = server;
 
   let session: SonioxSttSession | null = null;
   try {
-    session = await SonioxSttSession.connect({
+    session = await connectTestSttSession(port, {
       apiKey: 'sk_test_drop_replay',
-      inputSampleRate: 16000,
-      ambientNoisy: false,
-      isAborted: () => false,
-      buildStartConfig: () =>
-        buildSonioxLiveStartConfig({
-          direction: 'en-to-th',
-          partnerLang: 'en',
-          turnMode: 'auto',
-          tone: 'couple',
-          enSpeakerName: 'Sten',
-          thSpeakerName: 'Ploy',
-          recentContext: [],
-          speakerMemory: { vocabulary: [], corrections: [] },
-        }),
-      candidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
-      connectTimeoutMs: 500,
+      buildStartConfig: () => makeSttStartConfig({ direction: 'en-to-th' }),
       verifyTimeoutMs: 500,
-      hedgeDelayMs: 10,
       pingIntervalMs: 10_000,
       staleTimeoutMs: 10_000,
       teardownTimeoutMs: 30,
     });
-    session.start({
-      onMessage: () => {},
-      onHealthEvent: () => {},
-      onRuntimeError: () => {},
-      onRuntimeClose: () => {},
-      onKeepaliveTick: () => {},
-      isRouterIdle: () => true,
-      onBeforeAsrStallSwap: () => {},
-      onBeforeSocketCommit: () => {},
-    });
+    session.start(makeBasicSttHandlers());
     await waitForCondition(
       () =>
         sockets.length >= 1 &&
@@ -2102,23 +1633,11 @@ test('SonioxSttSession preserves and replays frames queued during drop recovery 
     assert.equal(freshBinary[1]!.equals(duringFreshHandshake), true);
     assert.ok(reconnectSocket !== null);
   } finally {
-    session?.close();
-    for (const ws of sockets) {
-      try {
-        ws.terminate();
-      } catch {
-        // ignore
-      }
-    }
-    wss.close();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await teardownTestSttServer(session, server);
   }
 });
 
 test('SonioxSttSession ignores malformed non-JSON frames for liveness so a stalled socket still times out', async () => {
-  const server = http.createServer();
-  const wss = new WebSocketServer({ noServer: true });
-  const sockets: WebSocket[] = [];
   let malformedInterval: ReturnType<typeof setInterval> | null = null;
   let handshakeResponded = false;
 
@@ -2132,76 +1651,47 @@ test('SonioxSttSession ignores malformed non-JSON frames for liveness so a stall
     malformedInterval.unref?.();
   };
 
-  server.on('upgrade', (_req, socket, head) => {
-    wss.handleUpgrade(_req, socket, head, (ws) => {
-      sockets.push(ws);
-      ws.on('message', (raw, isBinary) => {
-        if (isBinary) return;
-        const text = wsRawDataToUtf8(raw);
-        if (!text.startsWith('{')) return;
-        const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.model && !handshakeResponded) {
-          handshakeResponded = true;
-          ws.send(JSON.stringify({ type: 'pong' }));
-          startMalformedFlood(ws);
-        }
-      });
-      ws.on('close', () => {
-        if (malformedInterval) {
-          clearInterval(malformedInterval);
-          malformedInterval = null;
-        }
-      });
+  const server = await startTestWebSocketServer((ws) => {
+    ws.on('message', (raw, isBinary) => {
+      if (isBinary) return;
+      const text = wsRawDataToUtf8(raw);
+      if (!text.startsWith('{')) return;
+      const msg = JSON.parse(text) as Record<string, unknown>;
+      if (msg.model && !handshakeResponded) {
+        handshakeResponded = true;
+        ws.send(JSON.stringify({ type: 'pong' }));
+        startMalformedFlood(ws);
+      }
+    });
+    ws.on('close', () => {
+      if (malformedInterval) {
+        clearInterval(malformedInterval);
+        malformedInterval = null;
+      }
     });
   });
-
-  const port = await new Promise<number>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      server.removeListener('error', reject);
-      resolve((server.address() as AddressInfo).port);
-    });
-  });
+  const { port, sockets } = server;
 
   let session: SonioxSttSession | null = null;
   const messages: Array<Record<string, unknown>> = [];
   const runtimeCloses: Array<{ code: number; reason: string }> = [];
   try {
-    session = await SonioxSttSession.connect({
+    session = await connectTestSttSession(port, {
       apiKey: 'sk_test_malformed_liveness',
-      inputSampleRate: 16000,
-      ambientNoisy: false,
-      isAborted: () => false,
-      buildStartConfig: () =>
-        buildSonioxLiveStartConfig({
-          direction: 'en-to-th',
-          partnerLang: 'en',
-          turnMode: 'auto',
-          tone: 'couple',
-          enSpeakerName: 'Sten',
-          thSpeakerName: 'Ploy',
-          recentContext: [],
-          speakerMemory: { vocabulary: [], corrections: [] },
-        }),
-      candidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
-      connectTimeoutMs: 500,
-      verifyTimeoutMs: 20,
-      hedgeDelayMs: 10,
+      buildStartConfig: () => makeSttStartConfig({ direction: 'en-to-th' }),
       pingIntervalMs: 20,
       staleTimeoutMs: 100,
       asrStallTimeoutMs: 10_000,
       teardownTimeoutMs: 30,
     });
-    session.start({
-      onMessage: (msg) => messages.push(msg as unknown as Record<string, unknown>),
-      onHealthEvent: () => {},
-      onRuntimeError: () => {},
-      onRuntimeClose: (code, reason) => runtimeCloses.push({ code, reason }),
-      onKeepaliveTick: () => {},
-      isRouterIdle: () => true,
-      onBeforeAsrStallSwap: () => {},
-      onBeforeSocketCommit: () => {},
-    });
+    session.start(
+      makeBasicSttHandlers({
+        onMessage: (msg) =>
+          messages.push(msg as Record<string, unknown>),
+        onRuntimeClose: (code, reason) =>
+          runtimeCloses.push({ code, reason }),
+      })
+    );
 
     await waitForCondition(
       () => sockets.length >= 1 && handshakeResponded,
@@ -2221,59 +1711,27 @@ test('SonioxSttSession ignores malformed non-JSON frames for liveness so a stall
     );
   } finally {
     if (malformedInterval) clearInterval(malformedInterval);
-    session?.close();
-    for (const ws of sockets) {
-      try {
-        ws.terminate();
-      } catch {
-        // ignore
-      }
-    }
-    wss.close();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await teardownTestSttServer(session, server);
   }
 });
 
 
 test('SonioxSttSession honors SONIOX_REGION=global with zero EU attempts and defaults to EU when unset', async () => {
-  const server = http.createServer();
-  const wss = new WebSocketServer({ noServer: true });
-  const sockets: WebSocket[] = [];
-  server.on('upgrade', (_req, socket, head) => {
-    wss.handleUpgrade(_req, socket, head, (ws) => {
-      sockets.push(ws);
-      ws.on('message', (raw) => {
-        const text = wsRawDataToUtf8(raw);
-        if (!text.startsWith('{')) return;
-        const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.model || msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong' }));
-        }
-      });
+  const server = await startTestWebSocketServer((ws) => {
+    ws.on('message', (raw) => {
+      const text = wsRawDataToUtf8(raw);
+      if (!text.startsWith('{')) return;
+      const msg = JSON.parse(text) as Record<string, unknown>;
+      if (msg.model || msg.type === 'ping') {
+        ws.send(JSON.stringify({ type: 'pong' }));
+      }
     });
   });
-  const port = await new Promise<number>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      server.removeListener('error', reject);
-      resolve((server.address() as AddressInfo).port);
-    });
-  });
+  const { port } = server;
 
   const prevRegion = process.env.SONIOX_REGION;
   const prevWsUrl = process.env.SONIOX_WS_URL;
   delete process.env.SONIOX_WS_URL;
-  const buildStartConfig = () =>
-    buildSonioxLiveStartConfig({
-      direction: 'auto',
-      partnerLang: 'en',
-      turnMode: 'auto',
-      tone: 'couple',
-      enSpeakerName: 'Sten',
-      thSpeakerName: 'Ploy',
-      recentContext: [],
-      speakerMemory: { vocabulary: [], corrections: [] },
-    });
 
   let globalSession: SonioxSttSession | null = null;
   let euSession: SonioxSttSession | null = null;
@@ -2281,12 +1739,9 @@ test('SonioxSttSession honors SONIOX_REGION=global with zero EU attempts and def
     process.env.SONIOX_REGION = 'global';
     resetSonioxSttRegionPreferenceForTests();
     const globalAttempts: string[] = [];
-    globalSession = await SonioxSttSession.connect({
+    globalSession = await connectTestSttSession(port, {
       apiKey: 'sk_test_region_global',
-      inputSampleRate: 16000,
-      ambientNoisy: false,
-      isAborted: () => false,
-      buildStartConfig,
+      candidateUrls: undefined,
       webSocketFactory: (url, options) => {
         globalAttempts.push(url);
         return new WebSocket(
@@ -2294,8 +1749,6 @@ test('SonioxSttSession honors SONIOX_REGION=global with zero EU attempts and def
           options
         );
       },
-      connectTimeoutMs: 500,
-      verifyTimeoutMs: 20,
       hedgeDelayMs: 5_000,
       pingIntervalMs: 10_000,
       staleTimeoutMs: 10_000,
@@ -2312,12 +1765,9 @@ test('SonioxSttSession honors SONIOX_REGION=global with zero EU attempts and def
     delete process.env.SONIOX_REGION;
     resetSonioxSttRegionPreferenceForTests();
     const euAttempts: string[] = [];
-    euSession = await SonioxSttSession.connect({
+    euSession = await connectTestSttSession(port, {
       apiKey: 'sk_test_region_eu_default',
-      inputSampleRate: 16000,
-      ambientNoisy: false,
-      isAborted: () => false,
-      buildStartConfig,
+      candidateUrls: undefined,
       webSocketFactory: (url, options) => {
         euAttempts.push(url);
         return new WebSocket(
@@ -2325,8 +1775,6 @@ test('SonioxSttSession honors SONIOX_REGION=global with zero EU attempts and def
           options
         );
       },
-      connectTimeoutMs: 500,
-      verifyTimeoutMs: 20,
       hedgeDelayMs: 5_000,
       pingIntervalMs: 10_000,
       staleTimeoutMs: 10_000,
@@ -2353,34 +1801,13 @@ test('SonioxSttSession honors SONIOX_REGION=global with zero EU attempts and def
       process.env.SONIOX_WS_URL = prevWsUrl;
     }
     resetSonioxSttRegionPreferenceForTests();
-    for (const ws of sockets) {
-      try {
-        ws.terminate();
-      } catch {
-        // ignore
-      }
-    }
-    wss.close();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await server.close();
   }
 });
 
 test('Soniox TTS auto region starts Global when SONIOX_REGION=global and no explicit initialRegion', async () => {
-  const server = http.createServer();
-  const wss = new WebSocketServer({ noServer: true });
-  const sockets: WebSocket[] = [];
-  server.on('upgrade', (_req, socket, head) => {
-    wss.handleUpgrade(_req, socket, head, (ws) => {
-      sockets.push(ws);
-    });
-  });
-  const port = await new Promise<number>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      server.removeListener('error', reject);
-      resolve((server.address() as AddressInfo).port);
-    });
-  });
+  const server = await startTestWebSocketServer(() => {});
+  const { port, sockets } = server;
   const prevRegion = process.env.SONIOX_REGION;
   const requestedUrls: string[] = [];
   let client: SonioxTtsWebSocketClient | null = null;
@@ -2422,77 +1849,31 @@ test('Soniox TTS auto region starts Global when SONIOX_REGION=global and no expl
     } else {
       process.env.SONIOX_REGION = prevRegion;
     }
-    for (const ws of sockets) {
-      try {
-        ws.terminate();
-      } catch {
-        // ignore
-      }
-    }
-    wss.close();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await server.close();
   }
 });
 
 test('SonioxSttSession treats soft far-field PCM (rms ~0.002) as active non-silent speech', async () => {
-  const server = http.createServer();
-  const wss = new WebSocketServer({ noServer: true });
-  const sockets: WebSocket[] = [];
-  server.on('upgrade', (_req, socket, head) => {
-    wss.handleUpgrade(_req, socket, head, (ws) => {
-      sockets.push(ws);
-      ws.on('message', (raw) => {
-        const text = wsRawDataToUtf8(raw);
-        if (!text.startsWith('{')) return;
-        const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.model || msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong' }));
-        }
-      });
+  const server = await startTestWebSocketServer((ws) => {
+    ws.on('message', (raw) => {
+      const text = wsRawDataToUtf8(raw);
+      if (!text.startsWith('{')) return;
+      const msg = JSON.parse(text) as Record<string, unknown>;
+      if (msg.model || msg.type === 'ping') {
+        ws.send(JSON.stringify({ type: 'pong' }));
+      }
     });
   });
-  const port = await new Promise<number>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      server.removeListener('error', reject);
-      resolve((server.address() as AddressInfo).port);
-    });
-  });
+  const { port } = server;
   let session: SonioxSttSession | null = null;
   try {
-    session = await SonioxSttSession.connect({
+    session = await connectTestSttSession(port, {
       apiKey: 'sk_test_soft_speech',
-      inputSampleRate: 16000,
-      ambientNoisy: false,
-      isAborted: () => false,
-      buildStartConfig: () =>
-        buildSonioxLiveStartConfig({
-          direction: 'auto',
-          partnerLang: 'en',
-          turnMode: 'auto',
-          tone: 'couple',
-          enSpeakerName: 'Sten',
-          thSpeakerName: 'Ploy',
-          recentContext: [],
-          speakerMemory: { vocabulary: [], corrections: [] },
-        }),
-      candidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
-      connectTimeoutMs: 500,
-      verifyTimeoutMs: 20,
       pingIntervalMs: 10_000,
       staleTimeoutMs: 10_000,
       asrStallTimeoutMs: 10_000,
     });
-    session.start({
-      onMessage: () => {},
-      onHealthEvent: () => {},
-      onRuntimeError: () => {},
-      onRuntimeClose: () => {},
-      onKeepaliveTick: () => {},
-      isRouterIdle: () => true,
-      onBeforeAsrStallSwap: () => {},
-      onBeforeSocketCommit: () => {},
-    });
+    session.start(makeBasicSttHandlers());
     const softPcm = Buffer.alloc(320);
     for (let i = 0; i < 160; i++) {
       softPcm.writeInt16LE(i % 2 === 0 ? 90 : -90, i * 2);
@@ -2505,16 +1886,7 @@ test('SonioxSttSession treats soft far-field PCM (rms ~0.002) as active non-sile
     assert.ok(internal.lastNonSilentAudioSentAt > 0, 'soft rms~0.0027 audio must count as active speech');
     assert.equal(internal.nonSilentAudioFrameSeq, 1);
   } finally {
-    session?.close();
-    for (const ws of sockets) {
-      try {
-        ws.terminate();
-      } catch {
-        // ignore
-      }
-    }
-    wss.close();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await teardownTestSttServer(session, server);
   }
 });
 
@@ -2634,35 +2006,23 @@ test('Soniox TTS client with explicit SONIOX_REGION=global/eu never hedges to th
 
 test('Soniox TTS client fires onReconnect when recycling to a fresh replacement socket', async () => {
   clearWarmSonioxTtsPoolForTests();
-  const server = http.createServer();
-  const wss = new WebSocketServer({ noServer: true });
-  const sockets: WebSocket[] = [];
-  server.on('upgrade', (_req, socket, head) => {
-    wss.handleUpgrade(_req, socket, head, (ws) => {
-      sockets.push(ws);
-      ws.on('message', (raw) => {
-        const text = wsRawDataToUtf8(raw);
-        if (!text.startsWith('{')) return;
-        const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.model) {
-          ws.send(
-            JSON.stringify({
-              stream_id: msg.stream_id,
-              audio_end: true,
-              terminated: true,
-            })
-          );
-        }
-      });
+  const server = await startTestWebSocketServer((ws) => {
+    ws.on('message', (raw) => {
+      const text = wsRawDataToUtf8(raw);
+      if (!text.startsWith('{')) return;
+      const msg = JSON.parse(text) as Record<string, unknown>;
+      if (msg.model) {
+        ws.send(
+          JSON.stringify({
+            stream_id: msg.stream_id,
+            audio_end: true,
+            terminated: true,
+          })
+        );
+      }
     });
   });
-  const port = await new Promise<number>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      server.removeListener('error', reject);
-      resolve((server.address() as AddressInfo).port);
-    });
-  });
+  const { port, sockets } = server;
   let reconnects = 0;
   const client = new SonioxTtsWebSocketClient({
     apiKey: 'sk_test_tts_reconnect_counter',
@@ -2699,66 +2059,44 @@ test('Soniox TTS client fires onReconnect when recycling to a fresh replacement 
     await waitForCondition(() => sockets.length >= 2, 1_000, 'replacement socket');
     assert.equal(reconnects, 1);
   } finally {
-    client.close();
-    clearWarmSonioxTtsPoolForTests();
-    for (const ws of sockets) {
-      try {
-        ws.terminate();
-      } catch {
-        // ignore
-      }
-    }
-    wss.close();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await teardownTestSttServer(client, server, clearWarmSonioxTtsPoolForTests);
   }
 });
 
 test('Soniox TTS warm pool reuses one parked socket across clients and evicts it on idle TTL', async () => {
   clearWarmSonioxTtsPoolForTests();
   assert.equal(SONIOX_TTS_WARM_POOL_IDLE_TTL_MS, 25_000);
-  const server = http.createServer();
-  const wss = new WebSocketServer({ noServer: true });
-  const sockets: WebSocket[] = [];
   const receivedBySocket: Array<Array<Record<string, unknown>>> = [];
   const closedSockets = new Set<number>();
   let upgradeCount = 0;
 
-  server.on('upgrade', (_req, socket, head) => {
-    wss.handleUpgrade(_req, socket, head, (ws) => {
-      const socketIndex = sockets.length;
-      upgradeCount += 1;
-      sockets.push(ws);
-      const msgs: Array<Record<string, unknown>> = [];
-      receivedBySocket.push(msgs);
-      ws.on('close', () => {
-        closedSockets.add(socketIndex);
-      });
-      ws.on('message', (raw) => {
-        const text = wsRawDataToUtf8(raw);
-        if (!text.startsWith('{')) return;
-        const msg = JSON.parse(text) as Record<string, unknown>;
-        msgs.push(msg);
-        if (msg.model) {
-          const streamId =
-            typeof msg.stream_id === 'string' ? msg.stream_id : '';
-          ws.send(
-            JSON.stringify({
-              stream_id: streamId,
-              audio_end: true,
-              terminated: true,
-            })
-          );
-        }
-      });
+  const server = await startTestWebSocketServer((ws, _req, socketNumber) => {
+    const socketIndex = socketNumber - 1;
+    upgradeCount += 1;
+    const msgs: Array<Record<string, unknown>> = [];
+    receivedBySocket.push(msgs);
+    ws.on('close', () => {
+      closedSockets.add(socketIndex);
+    });
+    ws.on('message', (raw) => {
+      const text = wsRawDataToUtf8(raw);
+      if (!text.startsWith('{')) return;
+      const msg = JSON.parse(text) as Record<string, unknown>;
+      msgs.push(msg);
+      if (msg.model) {
+        const streamId =
+          typeof msg.stream_id === 'string' ? msg.stream_id : '';
+        ws.send(
+          JSON.stringify({
+            stream_id: streamId,
+            audio_end: true,
+            terminated: true,
+          })
+        );
+      }
     });
   });
-  const port = await new Promise<number>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      server.removeListener('error', reject);
-      resolve((server.address() as AddressInfo).port);
-    });
-  });
+  const { port, sockets } = server;
   const localUrl = `ws://127.0.0.1:${port}/tts-websocket`;
 
   const makeClient = (apiKey: string, extra?: { warmPool?: boolean }) => {
@@ -2833,72 +2171,51 @@ test('Soniox TTS warm pool reuses one parked socket across clients and evicts it
       'warm socket TTL eviction'
     );
   } finally {
-    clearWarmSonioxTtsPoolForTests();
-    for (const ws of sockets) {
-      try {
-        ws.terminate();
-      } catch {
-        // ignore
-      }
-    }
-    wss.close();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await teardownTestSttServer(null, server, clearWarmSonioxTtsPoolForTests);
   }
 });
 
 test('Soniox TTS warm pool stays disabled for custom transports unless opted in and never parks dirty or active sockets', async () => {
   clearWarmSonioxTtsPoolForTests();
-  const server = http.createServer();
-  const wss = new WebSocketServer({ noServer: true });
-  const sockets: WebSocket[] = [];
   const receivedBySocket: Array<Array<Record<string, unknown>>> = [];
   let upgradeCount = 0;
 
-  server.on('upgrade', (_req, socket, head) => {
-    wss.handleUpgrade(_req, socket, head, (ws) => {
-      const socketIndex = sockets.length;
-      upgradeCount += 1;
-      sockets.push(ws);
-      const msgs: Array<Record<string, unknown>> = [];
-      receivedBySocket.push(msgs);
-      ws.on('message', (raw) => {
-        const text = wsRawDataToUtf8(raw);
-        if (!text.startsWith('{')) return;
-        const msg = JSON.parse(text) as Record<string, unknown>;
-        msgs.push(msg);
-        if (!msg.model) return;
-        const streamId = typeof msg.stream_id === 'string' ? msg.stream_id : '';
-        if (socketIndex === 2) {
-          ws.send(
-            JSON.stringify({
-              stream_id: streamId,
-              error_code: 500,
-              error_message: 'fatal TTS failure',
-            })
-          );
-          return;
-        }
-        if (socketIndex === 4) {
-          // Keep the cancel-scenario stream active until the client cancels it.
-          return;
-        }
+  const server = await startTestWebSocketServer((ws, _req, socketNumber) => {
+    const socketIndex = socketNumber - 1;
+    upgradeCount += 1;
+    const msgs: Array<Record<string, unknown>> = [];
+    receivedBySocket.push(msgs);
+    ws.on('message', (raw) => {
+      const text = wsRawDataToUtf8(raw);
+      if (!text.startsWith('{')) return;
+      const msg = JSON.parse(text) as Record<string, unknown>;
+      msgs.push(msg);
+      if (!msg.model) return;
+      const streamId = typeof msg.stream_id === 'string' ? msg.stream_id : '';
+      if (socketIndex === 2) {
         ws.send(
           JSON.stringify({
             stream_id: streamId,
-            audio_end: true,
-            terminated: true,
+            error_code: 500,
+            error_message: 'fatal TTS failure',
           })
         );
-      });
+        return;
+      }
+      if (socketIndex === 4) {
+        // Keep the cancel-scenario stream active until the client cancels it.
+        return;
+      }
+      ws.send(
+        JSON.stringify({
+          stream_id: streamId,
+          audio_end: true,
+          terminated: true,
+        })
+      );
     });
   });
-  const port = await new Promise<number>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      server.removeListener('error', reject);
-      resolve((server.address() as AddressInfo).port);
-    });
-  });
+  const { port, sockets } = server;
   const localUrl = `ws://127.0.0.1:${port}/tts-websocket`;
   const makeClient = (apiKey: string, extra?: { warmPool?: boolean }) => {
     const factoryUrls: string[] = [];
@@ -3055,73 +2372,34 @@ test('Soniox TTS warm pool stays disabled for custom transports unless opted in 
     assert.equal(afterCancel.factoryUrls.length, 0);
     assert.equal(upgradeCount, 6);
   } finally {
-    clearWarmSonioxTtsPoolForTests();
-    for (const ws of sockets) {
-      try {
-        ws.terminate();
-      } catch {
-        // ignore
-      }
-    }
-    wss.close();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await teardownTestSttServer(null, server, clearWarmSonioxTtsPoolForTests);
   }
 });
 
 test('SonioxSttSession notifyTurnIdle rotates a due fresh stream immediately without waiting for keepalive', async () => {
   assert.equal(SONIOX_STT_MAX_PROCESSING_LAG_MS, 3_500);
-  const server = http.createServer();
-  const wss = new WebSocketServer({ noServer: true });
   const startPayloads: Array<Record<string, unknown>> = [];
-  const sockets: WebSocket[] = [];
 
-  server.on('upgrade', (_req, socket, head) => {
-    wss.handleUpgrade(_req, socket, head, (ws) => {
-      sockets.push(ws);
-      ws.on('message', (raw) => {
-        const text = wsRawDataToUtf8(raw);
-        if (!text.startsWith('{')) return;
-        const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.model) {
-          startPayloads.push(msg);
-          return;
-        }
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong' }));
-        }
-      });
+  const server = await startTestWebSocketServer((ws) => {
+    ws.on('message', (raw) => {
+      const text = wsRawDataToUtf8(raw);
+      if (!text.startsWith('{')) return;
+      const msg = JSON.parse(text) as Record<string, unknown>;
+      if (msg.model) {
+        startPayloads.push(msg);
+        return;
+      }
+      if (msg.type === 'ping') {
+        ws.send(JSON.stringify({ type: 'pong' }));
+      }
     });
   });
-  const port = await new Promise<number>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      server.removeListener('error', reject);
-      resolve((server.address() as AddressInfo).port);
-    });
-  });
+  const { port, sockets } = server;
 
   let session: SonioxSttSession | null = null;
   try {
-    session = await SonioxSttSession.connect({
+    session = await connectTestSttSession(port, {
       apiKey: 'sk_test_notify_idle',
-      inputSampleRate: 16000,
-      ambientNoisy: false,
-      isAborted: () => false,
-      buildStartConfig: () =>
-        buildSonioxLiveStartConfig({
-          direction: 'auto',
-          partnerLang: 'en',
-          turnMode: 'auto',
-          tone: 'couple',
-          enSpeakerName: 'Sten',
-          thSpeakerName: 'Ploy',
-          recentContext: [],
-          speakerMemory: { vocabulary: [], corrections: [] },
-        }),
-      candidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
-      connectTimeoutMs: 500,
-      verifyTimeoutMs: 20,
-      hedgeDelayMs: 10,
       pingIntervalMs: 60_000,
       staleTimeoutMs: 10_000,
       asrStallTimeoutMs: 10_000,
@@ -3129,17 +2407,7 @@ test('SonioxSttSession notifyTurnIdle rotates a due fresh stream immediately wit
       maxSessionMs: 70,
       maxBufferedBytes: 512_000,
     });
-    session.start({
-      onMessage: () => {},
-      onHealthEvent: () => {},
-      onRuntimeError: () => {},
-      onRuntimeClose: () => {},
-      onKeepaliveTick: () => {},
-      isRouterIdle: () => true,
-      isPlaybackOrAgentTextActive: () => false,
-      onBeforeAsrStallSwap: () => {},
-      onBeforeSocketCommit: () => {},
-    });
+    session.start(makeBasicSttHandlers());
     await waitForCondition(
       () => startPayloads.length >= 1,
       1_000,
@@ -3159,64 +2427,43 @@ test('SonioxSttSession notifyTurnIdle rotates a due fresh stream immediately wit
     assert.equal(rotated.last_request, undefined);
     assert.equal(rotated.model, 'stt-rt-v6');
   } finally {
-    session?.close();
-    for (const ws of sockets) {
-      try {
-        ws.terminate();
-      } catch {
-        // ignore
-      }
-    }
-    wss.close();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await teardownTestSttServer(session, server);
   }
 });
 
 test('SonioxTtsWebSocketClient recycles dirty or aged idle sockets and prewarms clean replacement without disturbing active streams', async () => {
   clearWarmSonioxTtsPoolForTests();
-  const server = http.createServer();
-  const wss = new WebSocketServer({ noServer: true });
-  const sockets: WebSocket[] = [];
   const closedIndices = new Set<number>();
   const configsBySocket: Array<Array<string>> = [];
   const heldByStreamId = new Map<string, string>();
 
-  server.on('upgrade', (_req, socket, head) => {
-    wss.handleUpgrade(_req, socket, head, (ws) => {
-      const socketIndex = sockets.length;
-      sockets.push(ws);
-      configsBySocket.push([]);
-      ws.on('close', () => {
-        closedIndices.add(socketIndex);
-      });
-      ws.on('message', (raw) => {
-        const text = wsRawDataToUtf8(raw);
-        if (!text.startsWith('{')) return;
-        const msg = JSON.parse(text) as Record<string, unknown>;
-        if (!msg.model || typeof msg.stream_id !== 'string') return;
-        const streamId = msg.stream_id;
-        configsBySocket[socketIndex]!.push(streamId);
-        if (streamId.includes('-t1-') || streamId.includes('-t3-')) {
-          heldByStreamId.set(streamId, 'held');
-          return;
-        }
-        ws.send(
-          JSON.stringify({
-            stream_id: streamId,
-            audio_end: true,
-            terminated: true,
-          })
-        );
-      });
+  const server = await startTestWebSocketServer((ws, _req, socketNumber) => {
+    const socketIndex = socketNumber - 1;
+    configsBySocket.push([]);
+    ws.on('close', () => {
+      closedIndices.add(socketIndex);
+    });
+    ws.on('message', (raw) => {
+      const text = wsRawDataToUtf8(raw);
+      if (!text.startsWith('{')) return;
+      const msg = JSON.parse(text) as Record<string, unknown>;
+      if (!msg.model || typeof msg.stream_id !== 'string') return;
+      const streamId = msg.stream_id;
+      configsBySocket[socketIndex]!.push(streamId);
+      if (streamId.includes('-t1-') || streamId.includes('-t3-')) {
+        heldByStreamId.set(streamId, 'held');
+        return;
+      }
+      ws.send(
+        JSON.stringify({
+          stream_id: streamId,
+          audio_end: true,
+          terminated: true,
+        })
+      );
     });
   });
-  const port = await new Promise<number>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      server.removeListener('error', reject);
-      resolve((server.address() as AddressInfo).port);
-    });
-  });
+  const { port, sockets } = server;
   const localUrl = `ws://127.0.0.1:${port}/tts-websocket`;
   const factoryUrls: string[] = [];
   const client = new SonioxTtsWebSocketClient({
@@ -3339,17 +2586,7 @@ test('SonioxTtsWebSocketClient recycles dirty or aged idle sockets and prewarms 
       'dirty socket closed'
     );
   } finally {
-    client.close();
-    clearWarmSonioxTtsPoolForTests();
-    for (const ws of sockets) {
-      try {
-        ws.terminate();
-      } catch {
-        // ignore
-      }
-    }
-    wss.close();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await teardownTestSttServer(client, server, clearWarmSonioxTtsPoolForTests);
   }
 });
 
@@ -3412,36 +2649,23 @@ test('SonioxSttSession connect does not try backup STT region or warn when clien
 });
 
 test('proactive STT rotation defers while a real SonioxLanguageLaneRouter holds a Thai clause, then flushes with zero dropped transcript', async () => {
-  const server = http.createServer();
-  const wss = new WebSocketServer({ noServer: true });
   const startPayloads: Array<Record<string, unknown>> = [];
-  const sockets: WebSocket[] = [];
 
-  server.on('upgrade', (_req, socket, head) => {
-    wss.handleUpgrade(_req, socket, head, (ws) => {
-      sockets.push(ws);
-      ws.on('message', (raw) => {
-        const text = wsRawDataToUtf8(raw);
-        if (!text.startsWith('{')) return;
-        const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.model) {
-          startPayloads.push(msg);
-          return;
-        }
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong' }));
-        }
-      });
+  const server = await startTestWebSocketServer((ws) => {
+    ws.on('message', (raw) => {
+      const text = wsRawDataToUtf8(raw);
+      if (!text.startsWith('{')) return;
+      const msg = JSON.parse(text) as Record<string, unknown>;
+      if (msg.model) {
+        startPayloads.push(msg);
+        return;
+      }
+      if (msg.type === 'ping') {
+        ws.send(JSON.stringify({ type: 'pong' }));
+      }
     });
   });
-
-  const port = await new Promise<number>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      server.removeListener('error', reject);
-      resolve((server.address() as AddressInfo).port);
-    });
-  });
+  const { port, sockets } = server;
 
   const dispatched: Array<{ turnId: number; text: string; lane?: string }> = [];
   const transcripts: Array<{ turnId: number; text: string }> = [];
@@ -3459,26 +2683,8 @@ test('proactive STT rotation defers while a real SonioxLanguageLaneRouter holds 
   });
   let session: SonioxSttSession | null = null;
   try {
-    session = await SonioxSttSession.connect({
+    session = await connectTestSttSession(port, {
       apiKey: 'sk_test_router_rotation',
-      inputSampleRate: 16000,
-      ambientNoisy: false,
-      isAborted: () => false,
-      buildStartConfig: () =>
-        buildSonioxLiveStartConfig({
-          direction: 'auto',
-          partnerLang: 'en',
-          turnMode: 'auto',
-          tone: 'couple',
-          enSpeakerName: 'Sten',
-          thSpeakerName: 'Ploy',
-          recentContext: [],
-          speakerMemory: { vocabulary: [], corrections: [] },
-        }),
-      candidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
-      connectTimeoutMs: 500,
-      verifyTimeoutMs: 20,
-      hedgeDelayMs: 10,
       pingIntervalMs: 15,
       staleTimeoutMs: 10_000,
       asrStallTimeoutMs: 10_000,
@@ -3487,25 +2693,21 @@ test('proactive STT rotation defers while a real SonioxLanguageLaneRouter holds 
       maxBufferedBytes: 512_000,
     });
 
-    session.start({
-      onMessage: () => {},
-      onHealthEvent: () => {},
-      onRuntimeError: () => {},
-      onRuntimeClose: () => {},
-      onKeepaliveTick: () => {},
-      isRouterIdle: () =>
-        !router.hasPendingHold() && !router.hasPendingText(),
-      isPlaybackOrAgentTextActive: () => false,
-      onBeforeAsrStallSwap: () => {
-        router.flushBeforeSocketSwap();
-      },
-      onBeforeSocketCommit: (reason) => {
-        if (reason === 'periodic-session-refresh' || reason === 'asr_stall') {
+    session.start(
+      makeBasicSttHandlers({
+        isRouterIdle: () =>
+          !router.hasPendingHold() && !router.hasPendingText(),
+        onBeforeAsrStallSwap: () => {
           router.flushBeforeSocketSwap();
-        }
-      },
-      onSessionRotated: () => {},
-    });
+        },
+        onBeforeSocketCommit: (reason) => {
+          if (reason === 'periodic-session-refresh' || reason === 'asr_stall') {
+            router.flushBeforeSocketSwap();
+          }
+        },
+        onSessionRotated: () => {},
+      })
+    );
 
     await waitForCondition(
       () => startPayloads.length >= 1,
@@ -3560,62 +2762,10 @@ test('proactive STT rotation defers while a real SonioxLanguageLaneRouter holds 
     assert.equal(rotated.last_request, undefined);
     assert.equal(rotated.model, 'stt-rt-v6');
   } finally {
-    session?.close();
-    router.dispose();
-    for (const ws of sockets) {
-      try {
-        ws.terminate();
-      } catch {
-        // ignore
-      }
-    }
-    wss.close();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await teardownTestSttServer(session, server, () => router.dispose());
   }
 });
 
-
-function makeSttStartConfig() {
-  return buildSonioxLiveStartConfig({
-    direction: 'auto',
-    partnerLang: 'en',
-    turnMode: 'auto',
-    tone: 'couple',
-    enSpeakerName: 'Sten',
-    thSpeakerName: 'Ploy',
-    recentContext: [],
-    speakerMemory: { vocabulary: [], corrections: [] },
-  });
-}
-
-function makeBasicSttHandlers(overrides: Partial<{
-  onMessage: (msg: unknown) => void;
-  onHealthEvent: (event: unknown) => void;
-  onRuntimeError: (message: string) => void;
-  onRuntimeClose: (code: number, reason: string) => void;
-  onKeepaliveTick: () => void;
-  isRouterIdle: () => boolean;
-  isPlaybackOrAgentTextActive: () => boolean;
-  onBeforeAsrStallSwap: () => void;
-  onBeforeSocketCommit: (
-    reason: 'asr_stall' | 'memory_refresh' | 'session_rotation' | 'periodic-session-refresh'
-  ) => void;
-  onSessionRotated: () => void;
-  onSttReconnect: () => void;
-}> = {}) {
-  return {
-    onMessage: () => {},
-    onHealthEvent: () => {},
-    onRuntimeError: () => {},
-    onRuntimeClose: () => {},
-    onKeepaliveTick: () => {},
-    isRouterIdle: () => true,
-    isPlaybackOrAgentTextActive: () => false,
-    onBeforeAsrStallSwap: () => {},
-    onBeforeSocketCommit: () => {},
-    ...overrides,
-  };
-}
 
 test('SonioxSttSession hedged connect succeeds on the delayed backup region and aborts the slow primary', async () => {
   const serverA = http.createServer();

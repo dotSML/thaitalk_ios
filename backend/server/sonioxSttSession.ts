@@ -23,6 +23,9 @@ const MAX_AUDIO_BASE64_LENGTH = 262_144; // ~196 KB PCM frame ceiling per WS mes
 const MAX_AUDIO_PCM16_BYTES = 262_144; // 256 KiB raw PCM ceiling (mirrors KPA1 max payload)
 export const MAX_SONIOX_WS_BUFFERED_BYTES = 96_000;
 const SONIOX_AUDIO_DROP_HEALTH_THROTTLE_MS = 5_000;
+const SONIOX_AMBIENT_NOISY_RMS_THRESHOLD = 0.0025;
+const SONIOX_QUIET_RMS_THRESHOLD = 0.0012;
+const SONIOX_AGENT_TEXT_MAX_CHARS = 2000;
 const STT_REFRESH_IDLE_DELAY_MS = 1_200;
 const STT_REFRESH_POLL_MS = 250;
 const STT_REFRESH_MAX_WAIT_MS = 15_000;
@@ -60,6 +63,71 @@ function isFiniteNonNegativeInt(value: unknown): value is number {
     Number.isFinite(value) &&
     value >= 0 &&
     Math.floor(value) === value
+  );
+}
+
+function readPositiveSequence(value: unknown): number | undefined {
+  return typeof value === 'number' &&
+    Number.isFinite(value) &&
+    value >= 1 &&
+    Math.floor(value) === value
+    ? value
+    : undefined;
+}
+
+function hasSameWebSocketOrigin(allowedRaw: string, parsed: URL): boolean {
+  try {
+    const allowed = new URL(allowedRaw);
+    return (
+      allowed.protocol === parsed.protocol &&
+      allowed.host.toLowerCase() === parsed.host.toLowerCase()
+    );
+  } catch {
+    return false;
+  }
+}
+
+function createSonioxConfigRejectedError(
+  msg: SonioxStreamMessage
+): Error {
+  return new Error(
+    `Soniox Live rejected config (${msg.error_code ?? 'error'}): ${
+      msg.error_message || 'unknown error'
+    }`
+  );
+}
+
+function readEnvSonioxRegion(): SonioxRegion | undefined {
+  const envRegion = process.env.SONIOX_REGION?.trim().toLowerCase();
+  if (envRegion === 'global') return 'global';
+  if (envRegion === 'eu') return 'eu';
+  return undefined;
+}
+
+function buildAgentTextPayloads(
+  text: string,
+  endOfSegment: boolean
+): string[] {
+  const chunks: string[] = [];
+  if (text.length === 0) {
+    chunks.push('');
+  } else {
+    for (
+      let offset = 0;
+      offset < text.length;
+      offset += SONIOX_AGENT_TEXT_MAX_CHARS
+    ) {
+      chunks.push(
+        text.slice(offset, offset + SONIOX_AGENT_TEXT_MAX_CHARS)
+      );
+    }
+  }
+  return chunks.map((chunk, index) =>
+    JSON.stringify({
+      type: 'agent_text',
+      text: chunk,
+      end_of_segment: Boolean(endOfSegment) && index === chunks.length - 1,
+    })
   );
 }
 
@@ -106,16 +174,8 @@ function resolveValidatedReconnectUrl(
   const configured = (configuredCandidateUrls ?? []).filter(Boolean);
   if (configured.length > 0) {
     for (const allowedRaw of configured) {
-      try {
-        const allowed = new URL(allowedRaw);
-        if (
-          allowed.protocol === parsed.protocol &&
-          allowed.host.toLowerCase() === parsed.host.toLowerCase()
-        ) {
-          return trimmed;
-        }
-      } catch {
-        // Ignore malformed configured candidate
+      if (hasSameWebSocketOrigin(allowedRaw, parsed)) {
+        return trimmed;
       }
     }
     return null;
@@ -123,17 +183,11 @@ function resolveValidatedReconnectUrl(
 
   const envCustom = process.env.SONIOX_WS_URL?.trim();
   if (envCustom) {
-    try {
-      const allowed = new URL(envCustom);
-      if (
-        allowed.protocol === parsed.protocol &&
-        allowed.host.toLowerCase() === parsed.host.toLowerCase()
-      ) {
-        return trimmed;
-      }
-    } catch {
-      // Invalid env override falls through to strict regional allowlist
+    if (hasSameWebSocketOrigin(envCustom, parsed)) {
+      return trimmed;
     }
+    // Malformed or mismatched env override is rejected; do not fall through
+    // to the strict regional allowlist.
     return null;
   }
 
@@ -148,9 +202,7 @@ function resolveValidatedReconnectUrl(
 }
 
 function resolveDefaultSonioxRegionFromEnv(): SonioxRegion {
-  return process.env.SONIOX_REGION?.trim().toLowerCase() === 'global'
-    ? 'global'
-    : 'eu';
+  return readEnvSonioxRegion() === 'global' ? 'global' : 'eu';
 }
 
 let preferredSonioxRegion: SonioxRegion = resolveDefaultSonioxRegionFromEnv();
@@ -160,7 +212,7 @@ export function resetSonioxSttRegionPreferenceForTests(): void {
 }
 
 function resolveAutoSonioxRegion(): SonioxRegion {
-  const envRegion = process.env.SONIOX_REGION?.trim().toLowerCase();
+  const envRegion = readEnvSonioxRegion();
   if (envRegion === 'global') return 'global';
   if (envRegion === 'eu') return 'eu';
   return preferredSonioxRegion;
@@ -189,7 +241,7 @@ function resolveSonioxCandidateUrls(
   if (regionPreference === 'global') {
     return [SONIOX_GLOBAL_WS_URL];
   }
-  const envRegion = process.env.SONIOX_REGION?.trim().toLowerCase();
+  const envRegion = readEnvSonioxRegion();
   // An explicit SONIOX_REGION deployment key is region-scoped: never hedge/probe
   // the mismatched region (avoids wasted 401 probes on Global-scoped pods).
   if (envRegion === 'global') {
@@ -362,13 +414,7 @@ async function openAndVerifySttSocket(params: {
         const msg = JSON.parse(wsRawDataToUtf8(raw)) as SonioxStreamMessage;
         if (!resolved) {
           if (msg.error_message || typeof msg.error_code === 'number') {
-            finishReject(
-              new Error(
-                `Soniox Live rejected config (${msg.error_code ?? 'error'}): ${
-                  msg.error_message || 'unknown error'
-                }`
-              )
-            );
+            finishReject(createSonioxConfigRejectedError(msg));
             return;
           }
           if (msg.type === 'pong') {
@@ -383,11 +429,7 @@ async function openAndVerifySttSocket(params: {
           return;
         }
         if (msg.error_message || typeof msg.error_code === 'number') {
-          postHandshakeError = new Error(
-            `Soniox Live rejected config (${msg.error_code ?? 'error'}): ${
-              msg.error_message || 'unknown error'
-            }`
-          );
+          postHandshakeError = createSonioxConfigRejectedError(msg);
           try {
             ws.terminate();
           } catch {
@@ -913,7 +955,7 @@ export interface SonioxSttSessionHandlers {
 /**
  * Shared Soniox `stt-rt-v6` WebSocket transport consolidating:
  * - EU/Global 750ms Happy Eyeballs hedging & `SONIOX_WS_URL` override
- * - 5s JSON ping keepalive & 40s stale-silence socket close
+ * - 4s JSON ping keepalive & 40s stale-silence socket close
  * - 12s deaf-ASR output-gap stall detection & transparent auto-recycle (`asr_stall`)
  * - Silence-gated `memoryUpdate` hot-refresh without wiping live speech
  * - 96 KB upstream audio backpressure guard with throttled `queue_busy` health telemetry
@@ -958,7 +1000,6 @@ export class SonioxSttSession implements LiveSttSession {
   private reconnectToken: string | undefined;
   private reconnectUrl: string | undefined;
   private lastSeq = 0;
-  private lastRequest = 0;
   private outboundSeq = 0;
   private outboundBuffer: BufferedOutboundFrame[] = [];
   private outboundBufferBytes = 0;
@@ -1175,10 +1216,14 @@ export class SonioxSttSession implements LiveSttSession {
     }
   }
 
-  getCurrentSttLagMs(): number {
-    if (this.lastFinalAudioProcMs <= 0 || this.audioSentBytes <= 0) return 0;
+  private getLagMsAgainstProcMs(procMs: number): number {
+    if (procMs <= 0 || this.audioSentBytes <= 0) return 0;
     const sentMs = this.audioSentBytes / this.bytesPerMs;
-    return Math.max(0, sentMs - this.lastFinalAudioProcMs);
+    return Math.max(0, sentMs - procMs);
+  }
+
+  getCurrentSttLagMs(): number {
+    return this.getLagMsAgainstProcMs(this.lastFinalAudioProcMs);
   }
 
   /**
@@ -1187,16 +1232,13 @@ export class SonioxSttSession implements LiveSttSession {
    * advances during continuous speech and exposes real processing backlog.
    */
   getCurrentProcessingLagMs(): number {
-    if (this.lastTotalAudioProcMs <= 0 || this.audioSentBytes <= 0) return 0;
-    const sentMs = this.audioSentBytes / this.bytesPerMs;
-    return Math.max(0, sentMs - this.lastTotalAudioProcMs);
+    return this.getLagMsAgainstProcMs(this.lastTotalAudioProcMs);
   }
 
   private resetRecoveryState(): void {
     this.reconnectToken = undefined;
     this.reconnectUrl = undefined;
     this.lastSeq = 0;
-    this.lastRequest = 0;
     this.outboundSeq = 0;
     this.outboundBuffer = [];
     this.outboundBufferBytes = 0;
@@ -1335,7 +1377,9 @@ export class SonioxSttSession implements LiveSttSession {
       this.audioSentBytes += evenByteLength;
       const now = Date.now();
       onPcmSent?.(payload, now);
-      const rmsThreshold = this.currentAmbientNoisy ? 0.0025 : 0.0012;
+      const rmsThreshold = this.currentAmbientNoisy
+        ? SONIOX_AMBIENT_NOISY_RMS_THRESHOLD
+        : SONIOX_QUIET_RMS_THRESHOLD;
       if (isNonSilentPcm16Buffer(payload, rmsThreshold)) {
         this.lastNonSilentAudioSentAt = now;
         this.nonSilentAudioFrameSeq += 1;
@@ -1404,22 +1448,7 @@ export class SonioxSttSession implements LiveSttSession {
   sendAgentText(text: string, endOfSegment: boolean): boolean {
     if (this.closed || this.isAborted()) return false;
     const raw = typeof text === 'string' ? text : '';
-    const chunks: string[] = [];
-    if (raw.length === 0) {
-      chunks.push('');
-    } else {
-      for (let offset = 0; offset < raw.length; offset += 2000) {
-        chunks.push(raw.slice(offset, offset + 2000));
-      }
-    }
-    const payloads = chunks.map((chunk, index) =>
-      JSON.stringify({
-        type: 'agent_text',
-        text: chunk,
-        end_of_segment:
-          Boolean(endOfSegment) && index === chunks.length - 1,
-      })
-    );
+    const payloads = buildAgentTextPayloads(raw, endOfSegment);
     if (this.activeWs.readyState !== WebSocket.OPEN) {
       if (this.canQueueDuringReconnect()) {
         for (const payload of payloads) {
@@ -1468,7 +1497,7 @@ export class SonioxSttSession implements LiveSttSession {
         return;
       }
       const now = Date.now();
-      const isRouterIdle = this.handlers ? this.handlers.isRouterIdle() : true;
+      const isRouterIdle = this.isRouterIdle();
       const isAudioQuiet =
         this.lastNonSilentAudioSentAt === 0 ||
         now - this.lastNonSilentAudioSentAt >= this.refreshIdleDelayMs;
@@ -1656,19 +1685,12 @@ export class SonioxSttSession implements LiveSttSession {
         this.reconnectUrl = undefined;
       }
     }
-    if (
-      typeof recovery.seq === 'number' &&
-      Number.isFinite(recovery.seq) &&
-      recovery.seq >= 1 &&
-      Math.floor(recovery.seq) === recovery.seq
-    ) {
-      this.lastSeq = Math.max(this.lastSeq, recovery.seq);
+    const seq = readPositiveSequence(recovery.seq);
+    if (seq !== undefined) {
+      this.lastSeq = Math.max(this.lastSeq, seq);
     }
     if (isFiniteNonNegativeInt(recovery.last_seq)) {
       this.lastSeq = Math.max(this.lastSeq, recovery.last_seq);
-    }
-    if (isFiniteNonNegativeInt(recovery.last_request)) {
-      this.lastRequest = recovery.last_request;
     }
   }
 
@@ -1694,13 +1716,7 @@ export class SonioxSttSession implements LiveSttSession {
 
   private handleInboundMessage(msg: SonioxStreamMessage): void {
     const recovery = msg as SonioxRecoveryStreamMessage;
-    const seq =
-      typeof recovery.seq === 'number' &&
-      Number.isFinite(recovery.seq) &&
-      recovery.seq >= 1 &&
-      Math.floor(recovery.seq) === recovery.seq
-        ? recovery.seq
-        : undefined;
+    const seq = readPositiveSequence(recovery.seq);
     if (seq !== undefined && seq <= this.lastSeq) {
       // Soniox replays responses after last_seq on reconnect; ignore any
       // duplicate seq that was already delivered to the turn pipeline.
@@ -1787,6 +1803,20 @@ export class SonioxSttSession implements LiveSttSession {
         );
   }
 
+  private isRouterIdle(): boolean {
+    return this.handlers ? this.handlers.isRouterIdle() : true;
+  }
+
+  private isPlaybackOrAgentTextActive(): boolean {
+    return this.handlers?.isPlaybackOrAgentTextActive?.() === true;
+  }
+
+  private getLastSilentGapMs(now: number): number {
+    return this.lastNonSilentAudioSentAt === 0
+      ? Number.POSITIVE_INFINITY
+      : now - this.lastNonSilentAudioSentAt;
+  }
+
   /**
    * Event-driven quiet-gap hook: called when a turn completes or client playback ends.
    * Immediately rotates when the due periodic fresh stream is already quiet, otherwise
@@ -1804,13 +1834,10 @@ export class SonioxSttSession implements LiveSttSession {
     if (this.maybeRunPeriodicFreshRotation(now)) return;
     if (this.closed || this.isAborted() || this.recycleInFlight) return;
     if (this.periodicRotateTimer) return;
-    const routerIdle = this.handlers ? this.handlers.isRouterIdle() : true;
+    const routerIdle = this.isRouterIdle();
     if (!routerIdle) return;
-    if (this.handlers?.isPlaybackOrAgentTextActive?.() === true) return;
-    const lastSilentGap =
-      this.lastNonSilentAudioSentAt === 0
-        ? Number.POSITIVE_INFINITY
-        : now - this.lastNonSilentAudioSentAt;
+    if (this.isPlaybackOrAgentTextActive()) return;
+    const lastSilentGap = this.getLastSilentGapMs(now);
     const requiredQuietMs = this.getPeriodicRotateRequiredQuietMs(now);
     if (lastSilentGap >= requiredQuietMs) return;
     const delayMs = Math.max(50, requiredQuietMs - lastSilentGap + 25);
@@ -1829,13 +1856,10 @@ export class SonioxSttSession implements LiveSttSession {
       this.pendingPeriodicFreshRotation = true;
     }
     if (!this.pendingPeriodicFreshRotation) return false;
-    const routerIdle = this.handlers ? this.handlers.isRouterIdle() : true;
+    const routerIdle = this.isRouterIdle();
     if (!routerIdle) return false;
-    if (this.handlers?.isPlaybackOrAgentTextActive?.() === true) return false;
-    const lastSilentGap =
-      this.lastNonSilentAudioSentAt === 0
-        ? Number.POSITIVE_INFINITY
-        : now - this.lastNonSilentAudioSentAt;
+    if (this.isPlaybackOrAgentTextActive()) return false;
+    const lastSilentGap = this.getLastSilentGapMs(now);
     const requiredQuietMs = this.getPeriodicRotateRequiredQuietMs(now);
     if (lastSilentGap < requiredQuietMs) return false;
     this.pendingPeriodicFreshRotation = false;
@@ -1856,19 +1880,21 @@ export class SonioxSttSession implements LiveSttSession {
 
     // Deaf-ASR output-gap stall detection: active non-silent audio streaming > 12s with
     // zero token or `total_audio_proc_ms` progress (even if `pong` frames keep arriving).
+    const activeAudioStreamStartedAt = this.activeAudioStreamStartedAt;
     const isActivelyStreamingAudio =
-      this.activeAudioStreamStartedAt !== null &&
+      activeAudioStreamStartedAt !== null &&
       now - this.lastNonSilentAudioSentAt <=
         Math.max(this.pingIntervalMs * 3, 10_000);
     const asrStallTimeoutMs = this.getAsrStallTimeoutMs();
     if (
       isActivelyStreamingAudio &&
-      now - this.activeAudioStreamStartedAt! >= asrStallTimeoutMs &&
+      activeAudioStreamStartedAt !== null &&
+      now - activeAudioStreamStartedAt >= asrStallTimeoutMs &&
       now - this.lastSpeechOrProcAt >= asrStallTimeoutMs
     ) {
       console.warn(
         `${this.logPrefix} Deaf ASR stall detected: active audio streamed for ${
-          now - this.activeAudioStreamStartedAt!
+          now - activeAudioStreamStartedAt
         }ms with zero token/proc progress (silentProcGapMs=${
           now - this.lastSpeechOrProcAt
         }); recycling Soniox WebSocket.`
@@ -2019,6 +2045,22 @@ export class SonioxSttSession implements LiveSttSession {
       handshakeTimeoutMs: this.reconnectHandshakeTimeoutMs,
       webSocketFactory: this.webSocketFactory,
     });
+    this.validatePostHandshakeConnection(
+      conn,
+      'Soniox reconnect socket closed before commit'
+    );
+    return conn;
+  }
+
+  private validatePostHandshakeConnection(
+    conn: {
+      ws: WebSocket;
+      getPostHandshakeError: () => Error | null;
+      getPostHandshakeClose: () => { code: number; reason: string } | null;
+      detachEarlyListeners: () => void;
+    },
+    closedMessagePrefix: string
+  ): void {
     const postErr = conn.getPostHandshakeError();
     const postClose = conn.getPostHandshakeClose();
     if (
@@ -2033,13 +2075,26 @@ export class SonioxSttSession implements LiveSttSession {
       throw (
         postErr ??
         new Error(
-          `Soniox reconnect socket closed before commit (code=${
-            postClose?.code ?? 'unknown'
-          }).`
+          `${closedMessagePrefix} (code=${postClose?.code ?? 'unknown'}).`
         )
       );
     }
-    return conn;
+  }
+
+  private openFreshConnection(
+    freshConfig: SonioxLiveStartPayload
+  ): Promise<VerifiedSttConnection> {
+    return openSonioxSttWithFallback({
+      apiKey: this.apiKey,
+      startConfig: freshConfig,
+      isAborted: () => this.closed || this.isAborted(),
+      candidateUrls: this.candidateUrls,
+      regionPreference: this.regionPreference,
+      connectTimeoutMs: this.connectTimeoutMs,
+      verifyTimeoutMs: this.verifyTimeoutMs,
+      hedgeDelayMs: this.hedgeDelayMs,
+      webSocketFactory: this.webSocketFactory,
+    });
   }
 
   private canReplayRecoveryFramesFrom(lastRequest: number): boolean {
@@ -2085,7 +2140,6 @@ export class SonioxSttSession implements LiveSttSession {
         }
       }
     }
-    this.lastRequest = lastRequest;
     this.pruneRecoveryBufferThrough(lastRequest);
     return true;
   }
@@ -2238,37 +2292,11 @@ export class SonioxSttSession implements LiveSttSession {
       const freshConfig = sanitizeSonioxStartConfig(this.buildStartConfig());
       const freshJson = JSON.stringify(freshConfig);
       this.handlers?.onBeforeAsrStallSwap();
-      const nextConn = await openSonioxSttWithFallback({
-        apiKey: this.apiKey,
-        startConfig: freshConfig,
-        isAborted: () => this.closed || this.isAborted(),
-        candidateUrls: this.candidateUrls,
-        regionPreference: this.regionPreference,
-        connectTimeoutMs: this.connectTimeoutMs,
-        verifyTimeoutMs: this.verifyTimeoutMs,
-        hedgeDelayMs: this.hedgeDelayMs,
-        webSocketFactory: this.webSocketFactory,
-      });
-      const nextErr = nextConn.getPostHandshakeError();
-      const nextClose = nextConn.getPostHandshakeClose();
-      if (
-        this.closed ||
-        this.isAborted() ||
-        nextErr ||
-        nextClose ||
-        nextConn.ws.readyState !== WebSocket.OPEN
-      ) {
-        nextConn.detachEarlyListeners();
-        terminateSocketQuietly(nextConn.ws);
-        throw (
-          nextErr ??
-          new Error(
-            `Soniox fresh fallback socket closed after drop (code=${
-              nextClose?.code ?? 'unknown'
-            }).`
-          )
-        );
-      }
+      const nextConn = await this.openFreshConnection(freshConfig);
+      this.validatePostHandshakeConnection(
+        nextConn,
+        'Soniox fresh fallback socket closed after drop'
+      );
       this.handlers?.onBeforeSocketCommit('asr_stall');
       this.installFreshConnection(nextConn, freshJson);
     } catch (err) {
@@ -2289,17 +2317,10 @@ export class SonioxSttSession implements LiveSttSession {
     }
   }
 
-  private async recycleSocket(
-    reason: 'asr_stall' | 'memory_refresh' | 'periodic-session-refresh',
-    recycleOptions?: {
-      allowBusyAudio?: boolean;
-      requestedAt?: number;
-      freshStream?: boolean;
-    }
-  ): Promise<void> {
-    if (this.closed || this.isAborted() || this.recycleInFlight) return;
-    this.recycleInFlight = true;
-    const freshRequested = Boolean(recycleOptions?.freshStream);
+  private prepareRecycleRecoveryState(freshRequested: boolean): {
+    allowNativeRecovery: boolean;
+    freshCandidateConfig: SonioxLiveStartPayload | null;
+  } {
     let freshCandidateConfig: SonioxLiveStartPayload | null = null;
     let allowNativeRecovery = !freshRequested;
 
@@ -2322,34 +2343,65 @@ export class SonioxSttSession implements LiveSttSession {
       this.resetRecoveryState();
     }
 
+    return { allowNativeRecovery, freshCandidateConfig };
+  }
+
+  private retireOldSocket(oldWs: WebSocket, graceful: boolean): void {
+    oldWs.removeAllListeners();
+    oldWs.on('error', () => {
+      // Ignore late errors on retired STT socket
+    });
+    if (graceful && oldWs.readyState === WebSocket.OPEN) {
+      void this.drainSocketAfterEmptyFrame(oldWs, {
+        reason: 'Soniox Live config refreshed',
+        forwardMessages: false,
+        timeoutMs: this.teardownTimeoutMs,
+      });
+    } else {
+      try {
+        oldWs.terminate();
+      } catch {
+        // Ignore close/terminate race
+      }
+    }
+  }
+
+  private hasSpeechStartedDuringHandshake(
+    nonSilentSeqAtStart: number,
+    lastNonSilentAtStart: number,
+    quietMs: number
+  ): boolean {
+    return (
+      this.nonSilentAudioFrameSeq !== nonSilentSeqAtStart ||
+      this.lastNonSilentAudioSentAt > lastNonSilentAtStart ||
+      (this.lastNonSilentAudioSentAt > 0 &&
+        Date.now() - this.lastNonSilentAudioSentAt < quietMs)
+    );
+  }
+
+  private async recycleSocket(
+    reason: 'asr_stall' | 'memory_refresh' | 'periodic-session-refresh',
+    recycleOptions?: {
+      allowBusyAudio?: boolean;
+      requestedAt?: number;
+      freshStream?: boolean;
+    }
+  ): Promise<void> {
+    if (this.closed || this.isAborted() || this.recycleInFlight) return;
+    this.recycleInFlight = true;
+    const freshRequested = Boolean(recycleOptions?.freshStream);
+    const recoveryState = this.prepareRecycleRecoveryState(freshRequested);
+    const allowNativeRecovery = recoveryState.allowNativeRecovery;
+    let freshCandidateConfig = recoveryState.freshCandidateConfig;
+
     const oldWs = this.activeWs;
     const nonSilentSeqAtStart = this.nonSilentAudioFrameSeq;
     const lastNonSilentAtStart = this.lastNonSilentAudioSentAt;
 
-    const detachAndCloseOld = (graceful: boolean) => {
-      oldWs.removeAllListeners();
-      oldWs.on('error', () => {
-        // Ignore late errors on retired STT socket
-      });
-      if (graceful && oldWs.readyState === WebSocket.OPEN) {
-        void this.drainSocketAfterEmptyFrame(oldWs, {
-          reason: 'Soniox Live config refreshed',
-          forwardMessages: false,
-          timeoutMs: this.teardownTimeoutMs,
-        });
-      } else {
-        try {
-          oldWs.terminate();
-        } catch {
-          // Ignore close/terminate race
-        }
-      }
-    };
-
     try {
       if (reason === 'asr_stall') {
         this.activeAudioStreamStartedAt = null;
-        detachAndCloseOld(false);
+        this.retireOldSocket(oldWs, false);
         // Queue microphone audio during the replacement handshake instead of
         // dropping it; `installFreshConnection` replays buffered frames.
         this.beginFreshReplayCapture();
@@ -2382,49 +2434,20 @@ export class SonioxSttSession implements LiveSttSession {
         freshCandidateConfig ?? sanitizeSonioxStartConfig(this.buildStartConfig());
       const freshConfigJson = JSON.stringify(freshConfig);
       defaultMetricsRegistry.incSonioxReconnect();
-      const nextConn = await openSonioxSttWithFallback({
-        apiKey: this.apiKey,
-        startConfig: freshConfig,
-        isAborted: () => this.closed || this.isAborted(),
-        candidateUrls: this.candidateUrls,
-        regionPreference: this.regionPreference,
-        connectTimeoutMs: this.connectTimeoutMs,
-        verifyTimeoutMs: this.verifyTimeoutMs,
-        hedgeDelayMs: this.hedgeDelayMs,
-        webSocketFactory: this.webSocketFactory,
-      });
-
-      const nextErr = nextConn.getPostHandshakeError();
-      const nextClose = nextConn.getPostHandshakeClose();
-      if (
-        this.closed ||
-        this.isAborted() ||
-        nextErr ||
-        nextClose ||
-        nextConn.ws.readyState !== WebSocket.OPEN
-      ) {
-        nextConn.detachEarlyListeners();
-        terminateSocketQuietly(nextConn.ws);
-        throw (
-          nextErr ??
-          new Error(
-            `Soniox STT replacement socket closed during recycle (code=${
-              nextClose?.code ?? 'unknown'
-            }).`
-          )
-        );
-      }
+      const nextConn = await this.openFreshConnection(freshConfig);
+      this.validatePostHandshakeConnection(
+        nextConn,
+        'Soniox STT replacement socket closed during recycle'
+      );
 
       if (reason === 'memory_refresh') {
-        const isRouterStillIdle = this.handlers
-          ? this.handlers.isRouterIdle()
-          : true;
+        const isRouterStillIdle = this.isRouterIdle();
         const speechStartedDuringHandshake =
-          this.nonSilentAudioFrameSeq !== nonSilentSeqAtStart ||
-          this.lastNonSilentAudioSentAt > lastNonSilentAtStart ||
-          (this.lastNonSilentAudioSentAt > 0 &&
-            Date.now() - this.lastNonSilentAudioSentAt <
-              this.refreshIdleDelayMs);
+          this.hasSpeechStartedDuringHandshake(
+            nonSilentSeqAtStart,
+            lastNonSilentAtStart,
+            this.refreshIdleDelayMs
+          );
         if (
           !isRouterStillIdle ||
           (!recycleOptions?.allowBusyAudio && speechStartedDuringHandshake)
@@ -2448,10 +2471,11 @@ export class SonioxSttSession implements LiveSttSession {
           Date.now()
         );
         const speechStartedDuringHandshake =
-          this.nonSilentAudioFrameSeq !== nonSilentSeqAtStart ||
-          this.lastNonSilentAudioSentAt > lastNonSilentAtStart ||
-          (this.lastNonSilentAudioSentAt > 0 &&
-            Date.now() - this.lastNonSilentAudioSentAt < requiredQuietMs);
+          this.hasSpeechStartedDuringHandshake(
+            nonSilentSeqAtStart,
+            lastNonSilentAtStart,
+            requiredQuietMs
+          );
         if (speechStartedDuringHandshake) {
           nextConn.detachEarlyListeners();
           terminateSocketQuietly(nextConn.ws);
@@ -2463,7 +2487,7 @@ export class SonioxSttSession implements LiveSttSession {
       this.handlers?.onBeforeSocketCommit(reason);
       this.installFreshConnection(nextConn, freshConfigJson);
       if (reason === 'memory_refresh' || reason === 'periodic-session-refresh') {
-        detachAndCloseOld(true);
+        this.retireOldSocket(oldWs, true);
       }
       if (reason === 'periodic-session-refresh') {
         this.handlers?.onSessionRotated?.();
