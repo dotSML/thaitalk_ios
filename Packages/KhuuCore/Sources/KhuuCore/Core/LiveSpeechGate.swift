@@ -243,13 +243,6 @@ public final class LiveSpeechGate: Sendable {
             case .open, .closedAfterSpeech: return true
             }
         }
-
-        var lastFrameActiveSpeech: Bool { isOpen }
-
-        var hangoverRemainingMs: Double {
-            if case .open(let remaining) = self { return remaining }
-            return 0
-        }
     }
 
     private struct State: Sendable {
@@ -266,8 +259,131 @@ public final class LiveSpeechGate: Sendable {
         var wasPlaybackActive: Bool = false
     }
 
-    private let maxPlaybackPreRollSamples16k = Int(round((16_000.0 * playbackPreRollMs) / 1000.0))
+    private static let referenceSampleRate = 16_000.0
+    private static let minimumFrameSamples = 80
+    private static let defaultFrameSamples = 320
+    private static let whisperSafeFloorMinimum = 0.0002
+    private static let defaultFloorMinimum = 0.0015
+    private static let defaultNoiseFloorFallback = 0.004
+    private static let whisperAecPlaybackRmsMin = 0.0030
+    private static let defaultPlaybackRmsMin = 0.022
+    private static let whisperAecPlaybackFloorMult = 1.65
+    private static let defaultPlaybackFloorMult = 3.5
+    private static let whisperSafeIdleRmsMin = 0.0010
+    private static let defaultIdleRmsMin = 0.0055
+    private static let whisperSafeIdleFloorMult = 1.35
+    private static let defaultIdleFloorMult = 1.65
+    private static let rejectedNoisePenaltyMs = 20.0
+    private static let maximumConsecutiveSoftMs = 500.0
+
+    private struct GateParameters {
+        let effectiveHangoverMs: Double
+        let effectivePlaybackHangoverMs: Double
+        let effectiveMinOnsetMs: Double
+        let safeNowMs: Double
+        let frameRms: Double
+        let safeSampleRate: Double
+        let safeSamples: Int
+        let frameStepMs: Double
+        let effectivePlaybackActive: Bool
+        let effectiveActiveThreshold: Double
+        let maxIdlePreRollSamples: Int
+        let maxPlaybackPreRollSamples: Int
+    }
+
+    private let maxPlaybackPreRollSamples16k = Int(round((referenceSampleRate * playbackPreRollMs) / 1000.0))
     private let lock = KhuuStateLock(initialState: State())
+
+    private static func pickNonNegative(_ a: Double?, _ b: Double?) -> Double? {
+        if let a, a.isFinite, a >= 0 { return a }
+        if let b, b.isFinite, b >= 0 { return b }
+        return nil
+    }
+
+    private static func pickPositive(_ a: Double?, _ b: Double?) -> Double? {
+        if let a, a.isFinite, a > 0 { return a }
+        if let b, b.isFinite, b > 0 { return b }
+        return nil
+    }
+
+    private static func resolveParameters(
+        input: SpeechGateRawFrameInput,
+        config: LiveSpeechGateConfig,
+        maxPlaybackPreRollSamples16k: Int
+    ) -> GateParameters {
+        let overrideIdleRmsMin = Self.pickNonNegative(input.config?.idleRmsMin, config.idleRmsMin)
+        let overrideIdleFloorMult = Self.pickPositive(input.config?.idleFloorMult, config.idleFloorMult)
+        let overridePlaybackRmsMin = Self.pickNonNegative(input.config?.playbackRmsMin, config.playbackRmsMin)
+        let effectiveHangoverMs = Self.pickNonNegative(input.config?.hangoverMs, config.hangoverMs) ?? Self.hangoverMs
+        let effectivePlaybackHangoverMs =
+            Self.pickNonNegative(input.config?.playbackHangoverMs, config.playbackHangoverMs) ?? Self.playbackHangoverMs
+        let effectivePreRollMs = Self.pickNonNegative(input.config?.preRollMs, config.preRollMs) ?? Self.preRollMs
+        let effectiveMinOnsetMs = Self.pickNonNegative(input.config?.minOnsetMs, config.minOnsetMs) ?? Self.softOnsetMs
+
+        let safeNowMs = input.nowMs.isFinite ? input.nowMs : KhuuTiming.monotonicNowMs
+        let frameRms = input.frameRms.isFinite ? input.frameRms : 0.0
+        let safeSampleRate = (input.sampleRate.isFinite && input.sampleRate > 0)
+            ? input.sampleRate
+            : Self.referenceSampleRate
+        let safeSamples = max(
+            Self.minimumFrameSamples,
+            input.samplesLength > 0 ? input.samplesLength : Self.defaultFrameSamples
+        )
+        let hasExplicitDuration = input.frameDurationMs.map { $0.isFinite && $0 > 0 } ?? false
+        // Derive the fallback step from the actual frame sample span so non-16k
+        // capture (8k narrowband BT / 24k) accumulates onset and hangover time
+        // with the same real-time duration as explicit frame durations.
+        let computedFrameDurationMs = (Double(safeSamples) / safeSampleRate) * 1000.0
+        let frameStepMs = hasExplicitDuration
+            ? (input.frameDurationMs ?? computedFrameDurationMs)
+            : computedFrameDurationMs
+
+        let minFloor = (input.whisperSafe || overrideIdleRmsMin != nil)
+            ? Self.whisperSafeFloorMinimum
+            : Self.defaultFloorMinimum
+        let safeFloor = input.noiseFloor.isFinite ? max(minFloor, input.noiseFloor) : Self.defaultNoiseFloorFallback
+
+        let playbackRmsMin = overridePlaybackRmsMin
+            ?? (input.whisperSafe && input.aecConfirmedOn ? Self.whisperAecPlaybackRmsMin : Self.defaultPlaybackRmsMin)
+        let playbackFloorMult = (input.whisperSafe && input.aecConfirmedOn)
+            ? Self.whisperAecPlaybackFloorMult
+            : Self.defaultPlaybackFloorMult
+        let idleRmsMin = overrideIdleRmsMin
+            ?? (input.whisperSafe ? Self.whisperSafeIdleRmsMin : Self.defaultIdleRmsMin)
+        let idleFloorMult = overrideIdleFloorMult
+            ?? (input.whisperSafe ? Self.whisperSafeIdleFloorMult : Self.defaultIdleFloorMult)
+
+        // Full-duplex live sessions with confirmed hardware AEC acoustically cancel speaker
+        // playback, so gating uses the gentle idle threshold and never clamps/closes an open gate.
+        let effectivePlaybackActive = input.playbackActive && !input.fullDuplexAec
+        let effectiveActiveThreshold = effectivePlaybackActive
+            ? max(playbackRmsMin, safeFloor * playbackFloorMult)
+            : max(idleRmsMin, safeFloor * idleFloorMult)
+
+        let preRollScale = safeSampleRate / Self.referenceSampleRate
+        let maxIdlePreRollSamples = Int(
+            round(((Self.referenceSampleRate * effectivePreRollMs) / 1000.0) * preRollScale)
+        )
+        let maxPlaybackPreRollSamples = min(
+            maxIdlePreRollSamples,
+            Int(round(Double(maxPlaybackPreRollSamples16k) * preRollScale))
+        )
+
+        return GateParameters(
+            effectiveHangoverMs: effectiveHangoverMs,
+            effectivePlaybackHangoverMs: effectivePlaybackHangoverMs,
+            effectiveMinOnsetMs: effectiveMinOnsetMs,
+            safeNowMs: safeNowMs,
+            frameRms: frameRms,
+            safeSampleRate: safeSampleRate,
+            safeSamples: safeSamples,
+            frameStepMs: frameStepMs,
+            effectivePlaybackActive: effectivePlaybackActive,
+            effectiveActiveThreshold: effectiveActiveThreshold,
+            maxIdlePreRollSamples: maxIdlePreRollSamples,
+            maxPlaybackPreRollSamples: maxPlaybackPreRollSamples
+        )
+    }
 
     public init(initialConfig: LiveSpeechGateConfig? = nil) {
         if let initialConfig {
@@ -296,6 +412,15 @@ public final class LiveSpeechGate: Sendable {
         }
     }
 
+    private static func resetPreRollAndPhase(in state: inout State) {
+        state.preRoll.removeAll()
+        state.preRollSamples = 0
+        state.consecutiveSoftMs = 0
+        let hadSpeech = state.phase.hasSpeechInTurn
+        state.phase = hadSpeech ? .closedAfterSpeech : .idle
+        state.wasPlaybackActive = false
+    }
+
     public func reset() {
         lock.withLock { state in
             state.preRoll.removeAll()
@@ -310,15 +435,10 @@ public final class LiveSpeechGate: Sendable {
 
     public func onShielded() {
         lock.withLock { state in
-            state.preRoll.removeAll()
-            state.preRollSamples = 0
             // Debts from a flushed pre-roll must not skip silence frames after the
             // shield reset boundary (the upstream clock restarts cleanly here).
             state.pendingSilenceSkipSamples = 0
-            state.consecutiveSoftMs = 0
-            let hadSpeech = state.phase.hasSpeechInTurn
-            state.phase = hadSpeech ? .closedAfterSpeech : .idle
-            state.wasPlaybackActive = false
+            Self.resetPreRollAndPhase(in: &state)
         }
     }
 
@@ -327,12 +447,7 @@ public final class LiveSpeechGate: Sendable {
     /// frames. Returns `true` when the caller should skip emitting `[silence]` for this frame.
     public func consumeShieldedFrame(samples: Int) -> Bool {
         lock.withLock { state in
-            state.preRoll.removeAll()
-            state.preRollSamples = 0
-            state.consecutiveSoftMs = 0
-            let hadSpeech = state.phase.hasSpeechInTurn
-            state.phase = hadSpeech ? .closedAfterSpeech : .idle
-            state.wasPlaybackActive = false
+            Self.resetPreRollAndPhase(in: &state)
             if state.pendingSilenceSkipSamples > 0 {
                 state.pendingSilenceSkipSamples = max(
                     0,
@@ -364,7 +479,7 @@ public final class LiveSpeechGate: Sendable {
 
     public func hasRecentSpeechActivity(nowMs: Double = ProcessInfo.processInfo.systemUptime * 1000, windowMs: Double = 5000) -> Bool {
         lock.withLock { state in
-            if state.phase.hasSpeechInTurn || state.phase.isOpen { return true }
+            if state.phase.hasSpeechInTurn { return true }
             guard state.lastGateOpenAtMs > 0 else { return false }
             return (nowMs - state.lastGateOpenAtMs) <= windowMs
         }
@@ -416,12 +531,12 @@ public final class LiveSpeechGate: Sendable {
         return coalesced.map(FramePayload.raw)
     }
 
-    /// Base64 compatibility wrapper. Decodes once, evaluates on the raw PCM16 engine, and
-    /// re-encodes outputs so existing callers/tests observe identical results.
-    public func evaluateFrame(_ input: SpeechGateFrameInput) -> SpeechGateFrameResult {
-        let pcmPayload = FramePayload.legacy(input.pcmBase64)
-        let silencePayload = FramePayload.legacy(input.silenceBase64)
-        let rawInput = SpeechGateRawFrameInput(
+    private static func rawInput(
+        from input: SpeechGateFrameInput,
+        pcmPayload: FramePayload,
+        silencePayload: FramePayload
+    ) -> SpeechGateRawFrameInput {
+        SpeechGateRawFrameInput(
             pcm16: pcmPayload.pcm16,
             silencePCM16: silencePayload.pcm16,
             samplesLength: input.samplesLength,
@@ -440,6 +555,18 @@ public final class LiveSpeechGate: Sendable {
             applyBoundaryFade: input.applyBoundaryFade,
             config: input.config,
             fullDuplexAec: input.fullDuplexAec
+        )
+    }
+
+    /// Base64 compatibility wrapper. Decodes once, evaluates on the raw PCM16 engine, and
+    /// re-encodes outputs so existing callers/tests observe identical results.
+    public func evaluateFrame(_ input: SpeechGateFrameInput) -> SpeechGateFrameResult {
+        let pcmPayload = FramePayload.legacy(input.pcmBase64)
+        let silencePayload = FramePayload.legacy(input.silenceBase64)
+        let rawInput = Self.rawInput(
+            from: input,
+            pcmPayload: pcmPayload,
+            silencePayload: silencePayload
         )
         let outcome = evaluatePayloads(
             rawInput,
@@ -474,69 +601,18 @@ public final class LiveSpeechGate: Sendable {
         pcmPayload: FramePayload,
         silencePayload: FramePayload
     ) -> RawGateOutcome {
-        let pickNonNeg: @Sendable (Double?, Double?) -> Double? = { a, b in
-            if let a, a.isFinite, a >= 0 { return a }
-            if let b, b.isFinite, b >= 0 { return b }
-            return nil
-        }
-        let pickPos: @Sendable (Double?, Double?) -> Double? = { a, b in
-            if let a, a.isFinite, a > 0 { return a }
-            if let b, b.isFinite, b > 0 { return b }
-            return nil
-        }
-
         let action: EvalAction = lock.withLock { state in
-            let overrideIdleRmsMin = pickNonNeg(input.config?.idleRmsMin, state.config.idleRmsMin)
-            let overrideIdleFloorMult = pickPos(input.config?.idleFloorMult, state.config.idleFloorMult)
-            let overridePlaybackRmsMin = pickNonNeg(input.config?.playbackRmsMin, state.config.playbackRmsMin)
-            let effectiveHangoverMs = pickNonNeg(input.config?.hangoverMs, state.config.hangoverMs) ?? Self.hangoverMs
-            let effectivePlaybackHangoverMs =
-                pickNonNeg(input.config?.playbackHangoverMs, state.config.playbackHangoverMs) ?? Self.playbackHangoverMs
-            let effectivePreRollMs = pickNonNeg(input.config?.preRollMs, state.config.preRollMs) ?? Self.preRollMs
-            let effectiveMinOnsetMs = pickNonNeg(input.config?.minOnsetMs, state.config.minOnsetMs) ?? Self.softOnsetMs
-
-            let safeNowMs = input.nowMs.isFinite ? input.nowMs : KhuuTiming.monotonicNowMs
-            let frameRms = input.frameRms.isFinite ? input.frameRms : 0.0
-            let safeSampleRate = (input.sampleRate.isFinite && input.sampleRate > 0) ? input.sampleRate : 16_000.0
-            let safeSamples = max(80, input.samplesLength > 0 ? input.samplesLength : 320)
-            let hasExplicitDuration = input.frameDurationMs.map { $0.isFinite && $0 > 0 } ?? false
-            // Derive the fallback step from the actual frame sample span so non-16k
-            // capture (8k narrowband BT / 24k) accumulates onset and hangover time
-            // with the same real-time duration as explicit frame durations.
-            let computedFrameDurationMs = (Double(safeSamples) / safeSampleRate) * 1000.0
-            let frameStepMs = hasExplicitDuration
-                ? (input.frameDurationMs ?? computedFrameDurationMs)
-                : computedFrameDurationMs
-            let onsetStepMs = frameStepMs
-            let hangoverStepMs = frameStepMs
-
-            let minFloor = (input.whisperSafe || overrideIdleRmsMin != nil) ? 0.0002 : 0.0015
-            let safeFloor = input.noiseFloor.isFinite ? max(minFloor, input.noiseFloor) : 0.004
-
-            let playbackRmsMin = overridePlaybackRmsMin ?? (input.whisperSafe && input.aecConfirmedOn ? 0.0030 : 0.022)
-            let playbackFloorMult = (input.whisperSafe && input.aecConfirmedOn) ? 1.65 : 3.5
-            let idleRmsMin = overrideIdleRmsMin ?? (input.whisperSafe ? 0.0010 : 0.0055)
-            let idleFloorMult = overrideIdleFloorMult ?? (input.whisperSafe ? 1.35 : 1.65)
-
-            // Full-duplex live sessions with confirmed hardware AEC acoustically cancel speaker
-            // playback, so gating uses the gentle idle threshold and never clamps/closes an open gate.
-            let effectivePlaybackActive = input.playbackActive && !input.fullDuplexAec
-            let effectiveActiveThreshold = effectivePlaybackActive
-                ? max(playbackRmsMin, safeFloor * playbackFloorMult)
-                : max(idleRmsMin, safeFloor * idleFloorMult)
-
-            let preRollScale = safeSampleRate / 16_000.0
-            let maxIdlePreRollSamples = Int(round(((16_000.0 * effectivePreRollMs) / 1000.0) * preRollScale))
-            let maxPlaybackPreRollSamples = min(
-                maxIdlePreRollSamples,
-                Int(round(Double(maxPlaybackPreRollSamples16k) * preRollScale))
+            let params = Self.resolveParameters(
+                input: input,
+                config: state.config,
+                maxPlaybackPreRollSamples16k: maxPlaybackPreRollSamples16k
             )
 
             let wasOpenAtStart = state.phase.isOpen
 
-            if effectivePlaybackActive && !state.wasPlaybackActive {
+            if params.effectivePlaybackActive && !state.wasPlaybackActive {
                 state.consecutiveSoftMs = 0
-                while !state.preRoll.isEmpty && state.preRollSamples > maxPlaybackPreRollSamples {
+                while !state.preRoll.isEmpty && state.preRollSamples > params.maxPlaybackPreRollSamples {
                     let removed = state.preRoll.removeFirst()
                     state.preRollSamples = max(0, state.preRollSamples - removed.samples)
                 }
@@ -545,13 +621,13 @@ public final class LiveSpeechGate: Sendable {
                         // Mid-utterance simultaneous playback start: clamp hangover smoothly
                         // instead of closing on a transient inter-syllable dip.
                         state.phase = .open(
-                            hangoverRemainingMs: min(hangoverRemainingMs, effectivePlaybackHangoverMs)
+                            hangoverRemainingMs: min(hangoverRemainingMs, params.effectivePlaybackHangoverMs)
                         )
                     } else {
-                        let isLoudBargeIn = frameRms >= effectiveActiveThreshold
+                        let isLoudBargeIn = params.frameRms >= params.effectiveActiveThreshold
                         if isLoudBargeIn {
                             state.phase = .open(
-                                hangoverRemainingMs: min(hangoverRemainingMs, effectivePlaybackHangoverMs)
+                                hangoverRemainingMs: min(hangoverRemainingMs, params.effectivePlaybackHangoverMs)
                             )
                         } else {
                             state.phase = .closedAfterSpeech
@@ -564,21 +640,24 @@ public final class LiveSpeechGate: Sendable {
             // isRejectedNoise is advisory only: never hard-reset soft onset or veto speech between
             // 1.0x and 1.45x threshold. It only adds a small 20 ms onset cushion so real Thai speech
             // in a café/restaurant can never be permanently blocked.
-            let rejectedNoiseOnsetPenaltyMs: Double = input.isRejectedNoise ? 20.0 : 0.0
-            if frameRms >= effectiveActiveThreshold {
-                state.consecutiveSoftMs = min(500.0, state.consecutiveSoftMs + onsetStepMs)
+            let rejectedNoiseOnsetPenaltyMs: Double = input.isRejectedNoise ? Self.rejectedNoisePenaltyMs : 0.0
+            if params.frameRms >= params.effectiveActiveThreshold {
+                state.consecutiveSoftMs = min(
+                    Self.maximumConsecutiveSoftMs,
+                    state.consecutiveSoftMs + params.frameStepMs
+                )
             } else {
                 state.consecutiveSoftMs = 0
             }
 
             let activeSpeechDetected: Bool
-            if effectivePlaybackActive {
+            if params.effectivePlaybackActive {
                 let playbackOnsetMs = Self.playbackOnsetMs + rejectedNoiseOnsetPenaltyMs
                 activeSpeechDetected = state.phase.isOpen
-                    ? (frameRms >= effectiveActiveThreshold)
+                    ? (params.frameRms >= params.effectiveActiveThreshold)
                     : (state.consecutiveSoftMs >= playbackOnsetMs)
             } else {
-                let effectiveOnsetMs = effectiveMinOnsetMs + rejectedNoiseOnsetPenaltyMs
+                let effectiveOnsetMs = params.effectiveMinOnsetMs + rejectedNoiseOnsetPenaltyMs
                 activeSpeechDetected = input.isProcessorSpeech
                     || state.consecutiveSoftMs >= effectiveOnsetMs
             }
@@ -586,9 +665,11 @@ public final class LiveSpeechGate: Sendable {
             if activeSpeechDetected {
                 let wasClosed = !state.phase.isOpen
                 state.phase = .open(
-                    hangoverRemainingMs: effectivePlaybackActive ? effectivePlaybackHangoverMs : effectiveHangoverMs
+                    hangoverRemainingMs: params.effectivePlaybackActive
+                        ? params.effectivePlaybackHangoverMs
+                        : params.effectiveHangoverMs
                 )
-                state.lastGateOpenAtMs = safeNowMs
+                state.lastGateOpenAtMs = params.safeNowMs
 
                 if wasClosed && !state.preRoll.isEmpty {
                     var flushed = state.preRoll.map(\.payload)
@@ -601,7 +682,7 @@ public final class LiveSpeechGate: Sendable {
                     // rapid speech/shield transitions can never accumulate unbounded drift.
                     state.pendingSilenceSkipSamples = min(
                         state.pendingSilenceSkipSamples,
-                        max(0, maxIdlePreRollSamples)
+                        max(0, params.maxIdlePreRollSamples)
                     )
                     state.preRoll.removeAll()
                     state.preRollSamples = 0
@@ -624,10 +705,10 @@ public final class LiveSpeechGate: Sendable {
             }
 
             if case .open(var hangoverRemainingMs) = state.phase, hangoverRemainingMs > 0 {
-                hangoverRemainingMs = max(0, hangoverRemainingMs - hangoverStepMs)
+                hangoverRemainingMs = max(0, hangoverRemainingMs - params.frameStepMs)
                 if hangoverRemainingMs > 0 {
                     state.phase = .open(hangoverRemainingMs: hangoverRemainingMs)
-                    state.lastGateOpenAtMs = safeNowMs
+                    state.lastGateOpenAtMs = params.safeNowMs
                     return .direct(
                         frames: [pcmPayload],
                         gateOpen: true,
@@ -639,14 +720,16 @@ public final class LiveSpeechGate: Sendable {
             // Only clear active-frame speech after hangover frames have been emitted:
             // a turnComplete arriving during hangover must preserve hasSpeechInTurn
             // instead of treating emitted hangover audio as silence.
-            let preRollLimitSamples = effectivePlaybackActive ? maxPlaybackPreRollSamples : maxIdlePreRollSamples
+            let preRollLimitSamples = params.effectivePlaybackActive
+                ? params.maxPlaybackPreRollSamples
+                : params.maxIdlePreRollSamples
             state.phase = state.phase.hasSpeechInTurn ? .closedAfterSpeech : .idle
             let willApplyBoundaryFade = wasOpenAtStart && input.applyBoundaryFade
 
             if willApplyBoundaryFade {
                 return .boundaryFade(
                     payload: pcmPayload,
-                    sampleRate: safeSampleRate,
+                    sampleRate: params.safeSampleRate,
                     hasSpeechInTurn: state.phase.hasSpeechInTurn
                 )
             }
@@ -655,7 +738,7 @@ public final class LiveSpeechGate: Sendable {
             // Skipping a whole frame can undershoot by at most one frame (<20 ms), which is safe.
             let skipIdleSilence = state.pendingSilenceSkipSamples > 0
             if skipIdleSilence {
-                state.pendingSilenceSkipSamples = max(0, state.pendingSilenceSkipSamples - safeSamples)
+                state.pendingSilenceSkipSamples = max(0, state.pendingSilenceSkipSamples - params.safeSamples)
             }
 
             if preRollLimitSamples <= 0 {
@@ -665,11 +748,11 @@ public final class LiveSpeechGate: Sendable {
                 state.preRoll.append(
                     PreRollEntry(
                         payload: pcmPayload,
-                        samples: safeSamples,
+                        samples: params.safeSamples,
                         sentAsSilence: !skipIdleSilence && !input.upstreamSilenceSuppressed
                     )
                 )
-                state.preRollSamples += safeSamples
+                state.preRollSamples += params.safeSamples
                 while state.preRoll.count > 1 {
                     let oldest = state.preRoll[0]
                     if state.preRollSamples - oldest.samples < preRollLimitSamples {
