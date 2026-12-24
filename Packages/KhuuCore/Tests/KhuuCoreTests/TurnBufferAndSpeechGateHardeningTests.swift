@@ -602,4 +602,375 @@ struct TurnBufferAndSpeechGateHardeningTests {
         )
         #expect(!blocked.gateOpen)
     }
+
+    @Test("evaluateFrame and evaluateRawFrame stay byte-identical across coalesce, fade, and skip paths")
+    func rawAndBase64GateParity() {
+        let config = LiveSpeechGateConfig(hangoverMs: 0, preRollMs: 200, minOnsetMs: 20)
+        let baseGate = LiveSpeechGate(initialConfig: config)
+        let rawGate = LiveSpeechGate(initialConfig: config)
+        let silenceBytes = Data(count: 640)
+
+        func bytes(_ id: Int) -> Data {
+            Data(repeating: UInt8(truncatingIfNeeded: id + 1), count: 640)
+        }
+        func inputs(
+            pcm: Data,
+            rms: Double,
+            processorSpeech: Bool = false,
+            nowMs: Double,
+            coalescePreRoll: Bool,
+            applyBoundaryFade: Bool
+        ) -> (SpeechGateFrameInput, SpeechGateRawFrameInput) {
+            let base64 = pcm.base64EncodedString()
+            let silenceBase64 = silenceBytes.base64EncodedString()
+            let base = SpeechGateFrameInput(
+                pcmBase64: base64,
+                silenceBase64: silenceBase64,
+                samplesLength: 320,
+                frameRms: rms,
+                noiseFloor: 0.001,
+                isProcessorSpeech: processorSpeech,
+                nowMs: nowMs,
+                frameDurationMs: 20,
+                coalescePreRoll: coalescePreRoll,
+                applyBoundaryFade: applyBoundaryFade
+            )
+            let raw = SpeechGateRawFrameInput(
+                pcm16: pcm,
+                silencePCM16: silenceBytes,
+                samplesLength: 320,
+                frameRms: rms,
+                noiseFloor: 0.001,
+                isProcessorSpeech: processorSpeech,
+                nowMs: nowMs,
+                frameDurationMs: 20,
+                coalescePreRoll: coalescePreRoll,
+                applyBoundaryFade: applyBoundaryFade
+            )
+            return (base, raw)
+        }
+        func parity(
+            _ label: String,
+            _ base: SpeechGateFrameResult,
+            _ raw: SpeechGateFrameResult
+        ) {
+            #expect(base.gateOpen == raw.gateOpen, "\(label) gateOpen")
+            #expect(base.hasSpeechInTurn == raw.hasSpeechInTurn, "\(label) hasSpeechInTurn")
+            #expect(base.framesPCM16.isEmpty, "\(label) base framesPCM16")
+            #expect(raw.framesToSend.isEmpty, "\(label) raw framesToSend")
+            #expect(
+                base.framesToSend == raw.framesPCM16.map { $0.base64EncodedString() },
+                "\(label) frames"
+            )
+        }
+
+        // 10 idle pre-roll frames (sent as silence) followed by a speech onset with coalesce.
+        for index in 0..<10 {
+            let (baseIn, rawIn) = inputs(
+                pcm: bytes(index),
+                rms: 0.0004,
+                nowMs: Double(index * 20),
+                coalescePreRoll: true,
+                applyBoundaryFade: false
+            )
+            let base = baseGate.evaluateFrame(baseIn)
+            let raw = rawGate.evaluateRawFrame(rawIn)
+            parity("idle\(index)", base, raw)
+        }
+        let (onsetBaseIn, onsetRawIn) = inputs(
+            pcm: bytes(99),
+            rms: 0.08,
+            processorSpeech: true,
+            nowMs: 200,
+            coalescePreRoll: true,
+            applyBoundaryFade: false
+        )
+        let onsetBase = baseGate.evaluateFrame(onsetBaseIn)
+        let onsetRaw = rawGate.evaluateRawFrame(onsetRawIn)
+        parity("onset", onsetBase, onsetRaw)
+        #expect(onsetBase.gateOpen)
+        #expect(onsetBase.framesToSend.count == 2)
+        #expect(onsetRaw.framesPCM16.map(\.count) == [3520, 3520])
+        #expect(onsetRaw.framesPCM16.reduce(0) { $0 + $1.count } == 11 * 640)
+
+        // Boundary-faded closure produces identical bytes.
+        let (fadeBaseIn, fadeRawIn) = inputs(
+            pcm: bytes(50),
+            rms: 0.0004,
+            nowMs: 220,
+            coalescePreRoll: false,
+            applyBoundaryFade: true
+        )
+        let fadeBase = baseGate.evaluateFrame(fadeBaseIn)
+        let fadeRaw = rawGate.evaluateRawFrame(fadeRawIn)
+        parity("boundaryFade", fadeBase, fadeRaw)
+        #expect(!fadeBase.gateOpen)
+        #expect(fadeBase.hasSpeechInTurn)
+        #expect(fadeBase.framesToSend.count == 1)
+        #expect(fadeRaw.framesPCM16 != [bytes(50)])
+
+        // Debt repayment skip returns no frames on both paths.
+        let (skipBaseIn, skipRawIn) = inputs(
+            pcm: bytes(60),
+            rms: 0.0004,
+            nowMs: 240,
+            coalescePreRoll: false,
+            applyBoundaryFade: false
+        )
+        let skipBase = baseGate.evaluateFrame(skipBaseIn)
+        let skipRaw = rawGate.evaluateRawFrame(skipRawIn)
+        parity("debtSkip", skipBase, skipRaw)
+        #expect(skipBase.framesToSend.isEmpty)
+        #expect(!skipBase.gateOpen)
+    }
+
+    @Test("Legacy Base64 payloads preserve invalid and non-canonical strings until fading")
+    func legacyBase64PassthroughAndFade() {
+        let silence = Data(count: 640).base64EncodedString()
+
+        // Invalid Base64 opens directly with its original representation.
+        let invalidGate = LiveSpeechGate(
+            initialConfig: LiveSpeechGateConfig(hangoverMs: 0, preRollMs: 0, minOnsetMs: 20)
+        )
+        let opened = invalidGate.evaluateFrame(
+            SpeechGateFrameInput(
+                pcmBase64: "!!!!",
+                silenceBase64: silence,
+                samplesLength: 320,
+                frameRms: 0.08,
+                noiseFloor: 0.001,
+                isProcessorSpeech: true,
+                nowMs: 0,
+                frameDurationMs: 20,
+                coalescePreRoll: false,
+                applyBoundaryFade: false
+            )
+        )
+        #expect(opened.gateOpen)
+        #expect(opened.framesToSend == ["!!!!"])
+
+        // Invalid payload bypasses the boundary fade (not decodable) and passes through.
+        let closedInvalid = invalidGate.evaluateFrame(
+            SpeechGateFrameInput(
+                pcmBase64: "!!!!",
+                silenceBase64: silence,
+                samplesLength: 320,
+                frameRms: 0.0004,
+                noiseFloor: 0.001,
+                nowMs: 20,
+                frameDurationMs: 20,
+                coalescePreRoll: false,
+                applyBoundaryFade: true
+            )
+        )
+        #expect(!closedInvalid.gateOpen)
+        #expect(closedInvalid.framesToSend == ["!!!!"])
+
+        // Non-canonical decodable Base64 ("AQJ=" decodes to [1,2] but canonical is "AQI=").
+        let nonCanonicalGate = LiveSpeechGate(
+            initialConfig: LiveSpeechGateConfig(hangoverMs: 0, preRollMs: 0, minOnsetMs: 20)
+        )
+        let nonCanonicalOpen = nonCanonicalGate.evaluateFrame(
+            SpeechGateFrameInput(
+                pcmBase64: "AQJ=",
+                silenceBase64: silence,
+                samplesLength: 320,
+                frameRms: 0.08,
+                noiseFloor: 0.001,
+                isProcessorSpeech: true,
+                nowMs: 0,
+                frameDurationMs: 20,
+                coalescePreRoll: false,
+                applyBoundaryFade: false
+            )
+        )
+        #expect(nonCanonicalOpen.framesToSend == ["AQJ="])
+
+        // Decodable non-canonical payload fades the decoded sample and re-encodes canonically.
+        let nonCanonicalClosed = nonCanonicalGate.evaluateFrame(
+            SpeechGateFrameInput(
+                pcmBase64: "AQJ=",
+                silenceBase64: silence,
+                samplesLength: 320,
+                frameRms: 0.0004,
+                noiseFloor: 0.001,
+                nowMs: 20,
+                frameDurationMs: 20,
+                coalescePreRoll: false,
+                applyBoundaryFade: true
+            )
+        )
+        #expect(!nonCanonicalClosed.gateOpen)
+        #expect(nonCanonicalClosed.framesToSend == [Data([0, 0]).base64EncodedString()])
+
+        // Coalescing a pre-roll containing invalid Base64 returns all payloads unchanged.
+        let coalesceGate = LiveSpeechGate(
+            initialConfig: LiveSpeechGateConfig(hangoverMs: 0, preRollMs: 20, minOnsetMs: 20)
+        )
+        _ = coalesceGate.evaluateFrame(
+            SpeechGateFrameInput(
+                pcmBase64: "!!!!",
+                silenceBase64: silence,
+                samplesLength: 320,
+                frameRms: 0.0004,
+                noiseFloor: 0.001,
+                nowMs: 0,
+                frameDurationMs: 20,
+                coalescePreRoll: true,
+                applyBoundaryFade: false
+            )
+        )
+        let coalescedOnset = coalesceGate.evaluateFrame(
+            SpeechGateFrameInput(
+                pcmBase64: "AQI=",
+                silenceBase64: silence,
+                samplesLength: 320,
+                frameRms: 0.08,
+                noiseFloor: 0.001,
+                isProcessorSpeech: true,
+                nowMs: 20,
+                frameDurationMs: 20,
+                coalescePreRoll: true,
+                applyBoundaryFade: false
+            )
+        )
+        #expect(coalescedOnset.gateOpen)
+        #expect(coalescedOnset.framesToSend == ["!!!!", "AQI="])
+    }
+
+    @Test("consumeShieldedFrame treats samples=0 and negatives as one-sample debt repayment")
+    func consumeShieldedFrameZeroAndNegativeSamples() {
+        func makeDebtGate() -> LiveSpeechGate {
+            let gate = LiveSpeechGate(
+                initialConfig: LiveSpeechGateConfig(hangoverMs: 0, preRollMs: 1, minOnsetMs: 20)
+            )
+            let pcm = Data(repeating: 0x22, count: 160).base64EncodedString()
+            let silence = Data(count: 160).base64EncodedString()
+            _ = gate.evaluateFrame(
+                SpeechGateFrameInput(
+                    pcmBase64: pcm,
+                    silenceBase64: silence,
+                    samplesLength: 80,
+                    frameRms: 0.0004,
+                    noiseFloor: 0.001,
+                    nowMs: 0,
+                    frameDurationMs: 20,
+                    coalescePreRoll: false,
+                    applyBoundaryFade: false
+                )
+            )
+            let onset = gate.evaluateFrame(
+                SpeechGateFrameInput(
+                    pcmBase64: pcm,
+                    silenceBase64: silence,
+                    samplesLength: 80,
+                    frameRms: 0.08,
+                    noiseFloor: 0.001,
+                    isProcessorSpeech: true,
+                    nowMs: 20,
+                    frameDurationMs: 20,
+                    coalescePreRoll: false,
+                    applyBoundaryFade: false
+                )
+            )
+            #expect(onset.gateOpen)
+            return gate
+        }
+
+        // preRollMs 1 => max 16 samples, one 80-sample sent-as-silence frame incurs debt capped at 16.
+        let zeroGate = makeDebtGate()
+        var zeroSkips = 0
+        for _ in 0..<20 {
+            if zeroGate.consumeShieldedFrame(samples: 0) { zeroSkips += 1 }
+        }
+        #expect(zeroSkips == 16)
+
+        let negativeGate = makeDebtGate()
+        #expect(negativeGate.consumeShieldedFrame(samples: -5)) // repays exactly max(1, -5) = 1
+        var remaining = 0
+        for _ in 0..<20 {
+            if negativeGate.consumeShieldedFrame(samples: 0) { remaining += 1 }
+        }
+        #expect(remaining == 15)
+    }
+
+    @Test("Full-duplex AEC raw-frame path ignores playback start and uses gentle idle thresholds")
+    func fullDuplexAecRawFramePath() {
+        let config = LiveSpeechGateConfig(
+            hangoverMs: 1_900,
+            playbackHangoverMs: 0,
+            preRollMs: 400,
+            minOnsetMs: 20
+        )
+        let silence = Data(count: 640)
+        let speech = Data(repeating: 0x22, count: 640)
+        func rawInput(
+            rms: Double,
+            processorSpeech: Bool = false,
+            playbackActive: Bool = false,
+            whisperSafe: Bool = false,
+            nowMs: Double,
+            fullDuplexAec: Bool
+        ) -> SpeechGateRawFrameInput {
+            SpeechGateRawFrameInput(
+                pcm16: speech,
+                silencePCM16: silence,
+                samplesLength: 320,
+                frameRms: rms,
+                noiseFloor: 0.0006,
+                isProcessorSpeech: processorSpeech,
+                playbackActive: playbackActive,
+                nowMs: nowMs,
+                frameDurationMs: 20,
+                whisperSafe: whisperSafe,
+                aecConfirmedOn: true,
+                coalescePreRoll: false,
+                applyBoundaryFade: false,
+                fullDuplexAec: fullDuplexAec
+            )
+        }
+
+        let full = LiveSpeechGate(initialConfig: config)
+        let opened = full.evaluateRawFrame(rawInput(rms: 0.08, processorSpeech: true, nowMs: 0, fullDuplexAec: true))
+        #expect(opened.gateOpen)
+        let duringPlayback = full.evaluateRawFrame(
+            rawInput(rms: 0.0005, playbackActive: true, nowMs: 20, fullDuplexAec: true)
+        )
+        #expect(duringPlayback.gateOpen)
+        #expect(duringPlayback.framesPCM16 == [speech])
+        #expect(duringPlayback.hasSpeechInTurn)
+
+        // Without full-duplex AEC, playback start with playbackHangoverMs=0 closes the gate.
+        let control = LiveSpeechGate(initialConfig: config)
+        _ = control.evaluateRawFrame(rawInput(rms: 0.08, processorSpeech: true, nowMs: 0, fullDuplexAec: false))
+        let controlPlayback = control.evaluateRawFrame(
+            rawInput(rms: 0.0005, playbackActive: true, nowMs: 20, fullDuplexAec: false)
+        )
+        #expect(!controlPlayback.gateOpen)
+
+        // Soft far-field speech during playback opens in full-duplex AEC mode but not in control.
+        let softFull = LiveSpeechGate(initialConfig: config)
+        let softOpened = softFull.evaluateRawFrame(
+            rawInput(
+                rms: 0.0012,
+                playbackActive: true,
+                whisperSafe: true,
+                nowMs: 0,
+                fullDuplexAec: true
+            )
+        )
+        #expect(softOpened.gateOpen)
+
+        let softControl = LiveSpeechGate(initialConfig: config)
+        let softBlocked = softControl.evaluateRawFrame(
+            rawInput(
+                rms: 0.0012,
+                playbackActive: true,
+                whisperSafe: true,
+                nowMs: 0,
+                fullDuplexAec: false
+            )
+        )
+        #expect(!softBlocked.gateOpen)
+    }
 }
