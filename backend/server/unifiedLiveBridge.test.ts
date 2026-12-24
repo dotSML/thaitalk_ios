@@ -156,6 +156,191 @@ function makeNonSilentPcmBase64(pcmBytes = 3200): string {
   return buf.toString('base64');
 }
 
+function sendSonioxSttPong(
+  ws: WebSocket,
+  msg: Record<string, unknown>
+): void {
+  ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+}
+
+function handleSonioxSttPing(
+  ws: WebSocket,
+  msg: Record<string, unknown>,
+  options: {
+    enabled?: boolean;
+    onPing?: (msg: Record<string, unknown>) => void;
+  } = {}
+): boolean {
+  if (msg.type !== 'ping') return false;
+  if (options.enabled === false) return false;
+  options.onPing?.(msg);
+  sendSonioxSttPong(ws, msg);
+  return true;
+}
+
+function captureKhuuTelemetry(options: { forwardOtherLogs?: boolean } = {}): {
+  lines: string[];
+  restore: () => void;
+} {
+  const previousEnv = process.env.KHUU_TELEMETRY_LOGS;
+  process.env.KHUU_TELEMETRY_LOGS = '1';
+  const originalConsoleInfo = console.info;
+  const lines: string[] = [];
+  console.info = (...args: unknown[]) => {
+    if (options.forwardOtherLogs) {
+      const first = args[0];
+      if (typeof first === 'string' && first.startsWith('[KhuuTelemetry] ')) {
+        lines.push(first);
+        return;
+      }
+      originalConsoleInfo(...args);
+      return;
+    }
+    const line = args.map(String).join(' ');
+    if (line.startsWith('[KhuuTelemetry] ')) {
+      lines.push(line);
+    }
+  };
+  return {
+    lines,
+    restore: () => {
+      console.info = originalConsoleInfo;
+      if (previousEnv === undefined) delete process.env.KHUU_TELEMETRY_LOGS;
+      else process.env.KHUU_TELEMETRY_LOGS = previousEnv;
+    },
+  };
+}
+
+function parseTelemetry(line: string): Record<string, unknown> {
+  return JSON.parse(line.slice('[KhuuTelemetry] '.length)) as Record<
+    string,
+    unknown
+  >;
+}
+
+function telemetryEvents(
+  lines: readonly string[],
+  event: string
+): Array<Record<string, unknown>> {
+  return lines
+    .map(parseTelemetry)
+    .filter((entry) => entry.event === event);
+}
+
+function withGeminiKey(value: string | undefined): () => void {
+  const previousKey = process.env.GEMINI_API_KEY;
+  if (value === undefined) {
+    delete process.env.GEMINI_API_KEY;
+  } else {
+    process.env.GEMINI_API_KEY = value;
+  }
+  return () => {
+    if (previousKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = previousKey;
+  };
+}
+
+function withMockFetch(mockFetch: typeof globalThis.fetch): () => void {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = mockFetch;
+  return () => {
+    globalThis.fetch = originalFetch;
+  };
+}
+
+function sendSonioxTokens(
+  ws: WebSocket,
+  tokens: ReadonlyArray<Record<string, unknown>>
+): void {
+  ws.send(JSON.stringify({ tokens }));
+}
+
+function sendSonioxUtterance(
+  ws: WebSocket,
+  text: string,
+  language: 'en' | 'th' = 'en'
+): void {
+  sendSonioxTokens(ws, [
+    { text, is_final: true, language },
+    { text: '<end>', is_final: true },
+  ]);
+}
+
+const NEXT_TURN_TIMEOUT_MS = 3000;
+
+function createWaitNextTurn(
+  timeoutMessage = 'Timed out waiting for turnComplete'
+): {
+  waitNextTurn: () => Promise<void>;
+  resolveNextTurn: () => void;
+} {
+  let resolver: (() => void) | null = null;
+  const waitNextTurn = (): Promise<void> =>
+    new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error(timeoutMessage)),
+        NEXT_TURN_TIMEOUT_MS
+      );
+      resolver = () => {
+        clearTimeout(timer);
+        resolver = null;
+        resolve();
+      };
+    });
+  const resolveNextTurn = (): void => {
+    resolver?.();
+  };
+  return { waitNextTurn, resolveNextTurn };
+}
+
+async function createSonioxWsTestServer(options: {
+  onTtsConnection?: (ws: WebSocket) => void;
+} = {}): Promise<{
+  wsPort: number;
+  wsUrl: string;
+  getSttWs: () => WebSocket | null;
+  close: () => Promise<void>;
+}> {
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  let sttWs: WebSocket | null = null;
+
+  server.on('upgrade', (req, socket, head) => {
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      if (req.url?.includes('tts') && options.onTtsConnection) {
+        options.onTtsConnection(ws);
+        return;
+      }
+      sttWs = ws;
+      ws.on('message', (raw, isBinary) => {
+        if (isBinary) return;
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        handleSonioxSttPing(ws, msg);
+      });
+    });
+  });
+
+  const wsPort = await listenEphemeral(server);
+  return {
+    wsPort,
+    wsUrl: `ws://127.0.0.1:${wsPort}/transcribe-websocket`,
+    getSttWs: () => sttWs,
+    close: async () => {
+      for (const ws of wss.clients) {
+        try {
+          ws.terminate();
+        } catch {
+          // ignore
+        }
+      }
+      wss.close();
+      await closeServer(server);
+    },
+  };
+}
+
 test('Pro Live streams gemini-4-helium (LOW, 4-turn context, directionLock) into primary streaming Gemini 3.8 TTS with zero Soniox TTS WS connections', async () => {
   resetSonioxSttRegionPreferenceForTests();
   const server = http.createServer();
@@ -176,8 +361,8 @@ test('Pro Live streams gemini-4-helium (LOW, 4-turn context, directionLock) into
           const msg = JSON.parse(text) as Record<string, unknown>;
           if (msg.model && !sttStartPayload) {
             sttStartPayload = msg;
-          } else if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+          } else {
+            handleSonioxSttPing(ws, msg);
           }
         });
       }
@@ -189,7 +374,6 @@ test('Pro Live streams gemini-4-helium (LOW, 4-turn context, directionLock) into
   try {
     const streamCalls: StreamLiveTextTranslationParams[] = [];
     const ttsCalls: StreamNativeSpeechParams[] = [];
-    const outputsByTurn = new Map<number, string>();
     const audioByTurn = new Map<number, string[]>();
     const completes: Array<{ turnId: number; empty: boolean | undefined }> = [];
 
@@ -214,9 +398,7 @@ test('Pro Live streams gemini-4-helium (LOW, 4-turn context, directionLock) into
       }),
       isAborted: () => false,
       onInputTranscript: () => {},
-      onOutputTranscript: (text, turnId) => {
-        outputsByTurn.set(turnId, (outputsByTurn.get(turnId) ?? '') + text);
-      },
+      onOutputTranscript: () => {},
       onAudioChunk: (chunk, turnId) => {
         const list = audioByTurn.get(turnId) ?? [];
         list.push(chunk);
@@ -372,9 +554,7 @@ test('Pro Live catches meta-commentary pre-emit & mid-stream without calling TTS
           const text = wsRawDataToUtf8(raw);
           if (!text.startsWith('{')) return;
           const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          }
+          handleSonioxSttPing(ws, msg);
         });
       }
     });
@@ -575,9 +755,7 @@ test('Pro Live suppresses audio on cancel/mute mid-Helium and mid-Gemini-TTS, is
           const text = wsRawDataToUtf8(raw);
           if (!text.startsWith('{')) return;
           const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          }
+          handleSonioxSttPing(ws, msg);
         });
       }
     });
@@ -845,9 +1023,7 @@ test('Pro Live fails over EU 401 -> Global on STT+TTS, preserves transient over 
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        }
+        handleSonioxSttPing(ws, msg);
       });
     });
   });
@@ -941,9 +1117,7 @@ test('Pro Live drops Auto Live speaker echo before Helium, isolates targeted onC
           const text = wsRawDataToUtf8(raw);
           if (!text.startsWith('{')) return;
           const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          }
+          handleSonioxSttPing(ws, msg);
         });
       }
     });
@@ -1121,9 +1295,7 @@ test('Pro Live routes gemini-4-neon with dynamic controller.model, Neon timeouts
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        }
+        handleSonioxSttPing(ws, msg);
       });
     });
   });
@@ -1239,9 +1411,7 @@ test('Pro Live Haiku 5.5 uses lazy Soniox tts-rt-v2 without GEMINI_API_KEY, fall
           const text = wsRawDataToUtf8(raw);
           if (!text.startsWith('{')) return;
           const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          }
+          handleSonioxSttPing(ws, msg);
         });
       }
     });
@@ -1252,8 +1422,7 @@ test('Pro Live Haiku 5.5 uses lazy Soniox tts-rt-v2 without GEMINI_API_KEY, fall
   // Part A: Anthropic-only (no GEMINI_API_KEY) -> fallbackProvider: null, controller.model shows soniox-tts-rt-v2,
   // and Soniox TTS WS prewarms as primary and reuses the open socket on the first spoken turn!
   let controllerA: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
-  const prevGeminiKey = process.env.GEMINI_API_KEY;
-  delete process.env.GEMINI_API_KEY;
+  const restoreGeminiKey = withGeminiKey(undefined);
   try {
     const streamCallsA: StreamLiveTextTranslationParams[] = [];
     const outputsA: string[] = [];
@@ -1323,11 +1492,7 @@ test('Pro Live Haiku 5.5 uses lazy Soniox tts-rt-v2 without GEMINI_API_KEY, fall
     assert.equal(streamCallsA[0]?.fallbackModel, null);
   } finally {
     controllerA?.close();
-    if (prevGeminiKey === undefined) {
-      delete process.env.GEMINI_API_KEY;
-    } else {
-      process.env.GEMINI_API_KEY = prevGeminiKey;
-    }
+    restoreGeminiKey();
   }
 
   // Part B: Haiku with revoked secondary Gemini key -> non-fatal lazy Soniox TTS fallback + Anthropic error attribution
@@ -1396,16 +1561,8 @@ test('Pro Live Haiku 5.5 uses lazy Soniox tts-rt-v2 without GEMINI_API_KEY, fall
     );
     assert.equal(sonioxTtsConnections, prevTtsConns);
 
-    const sendPhrase = (text: string) => {
-      requireWs(sttWs, 'STT B').send(
-        JSON.stringify({
-          tokens: [
-            { text, is_final: true, language: 'en' },
-            { text: '<end>', is_final: true },
-          ],
-        })
-      );
-    };
+    const sendPhrase = (text: string) =>
+      sendSonioxUtterance(requireWs(sttWs, 'STT B'), text);
 
     // Turn 1: primary Gemini TTS fails 401 -> zero runtime errors, lazy Soniox TTS fallback delivers voice!
     sendPhrase('This tastes amazing');
@@ -1465,9 +1622,7 @@ test('Pro Live GPT 6 Luna Fast dispatches OpenRouter priority tier, Gemini fallb
           const text = wsRawDataToUtf8(raw);
           if (!text.startsWith('{')) return;
           const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          }
+          handleSonioxSttPing(ws, msg);
         });
       }
     });
@@ -1523,16 +1678,8 @@ test('Pro Live GPT 6 Luna Fast dispatches OpenRouter priority tier, Gemini fallb
       'soniox-stt-rt-v6+gpt-6-luna-fast-text'
     );
 
-    const sendPhrase = (text: string) => {
-      requireWs(sttWs, 'STT').send(
-        JSON.stringify({
-          tokens: [
-            { text, is_final: true, language: 'en' },
-            { text: '<end>', is_final: true },
-          ],
-        })
-      );
-    };
+    const sendPhrase = (text: string) =>
+      sendSonioxUtterance(requireWs(sttWs, 'STT'), text);
 
     sendPhrase('Hello there');
     await waitForCondition(() => completes.length === 1, 2_000, 'Luna turn 1');
@@ -1632,9 +1779,7 @@ test('Pro Live skips Soniox fallback after partial Gemini TTS audio, releases au
           const text = wsRawDataToUtf8(raw);
           if (!text.startsWith('{')) return;
           const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          }
+          handleSonioxSttPing(ws, msg);
         });
       }
     });
@@ -1715,16 +1860,8 @@ test('Pro Live skips Soniox fallback after partial Gemini TTS audio, releases au
       },
     });
 
-    const sendEn = (text: string) => {
-      requireWs(sttWs, 'STT').send(
-        JSON.stringify({
-          tokens: [
-            { text, is_final: true, language: 'en' },
-            { text: '<end>', is_final: true },
-          ],
-        })
-      );
-    };
+    const sendEn = (text: string) =>
+      sendSonioxUtterance(requireWs(sttWs, 'STT'), text);
 
     // Turn 1: Mid-stream non-abort Gemini TTS error after emitting partial audio
     sendEn('Partial audio failure test');
@@ -1873,9 +2010,7 @@ test('Pro Live with proTts=soniox-tts-rt-v2 prewarms WS, pipelines Thai combinin
           const text = wsRawDataToUtf8(raw);
           if (!text.startsWith('{')) return;
           const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          }
+          handleSonioxSttPing(ws, msg);
         });
       }
     });
@@ -1996,16 +2131,8 @@ test('Pro Live with proTts=soniox-tts-rt-v2 prewarms WS, pipelines Thai combinin
       'Soniox primary TTS prewarm at startup'
     );
 
-    const sendUtterance = (text: string, language: 'en' | 'th') => {
-      requireWs(sttWs, 'STT').send(
-        JSON.stringify({
-          tokens: [
-            { text, is_final: true, language },
-            { text: '<end>', is_final: true },
-          ],
-        })
-      );
-    };
+    const sendUtterance = (text: string, language: 'en' | 'th') =>
+      sendSonioxUtterance(requireWs(sttWs, 'STT'), text, language);
 
     // Turn 1: Pipelined Thai streaming with combining-mark-safe chunking via extractStreamingTtsChunk
     sendUtterance('Let us eat some delicious Thai food together', 'en');
@@ -2115,9 +2242,7 @@ test('Pro Live with proTts=soniox-tts-rt-v2 prewarms WS, pipelines Thai combinin
           const text = wsRawDataToUtf8(raw);
           if (!text.startsWith('{')) return;
           const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          }
+          handleSonioxSttPing(ws, msg);
         });
       }
     });
@@ -2241,9 +2366,7 @@ test('Pro Live with proTts=soniox-tts-rt-v2 prewarms on unmute from textOnly and
           const text = wsRawDataToUtf8(raw);
           if (!text.startsWith('{')) return;
           const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          }
+          handleSonioxSttPing(ws, msg);
         });
       }
     });
@@ -2477,9 +2600,7 @@ test('Pro Live with proTts=soniox-tts-rt-v2 speaks complete prefix + tail when u
           const text = wsRawDataToUtf8(raw);
           if (!text.startsWith('{')) return;
           const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          }
+          handleSonioxSttPing(ws, msg);
         });
       }
     });
@@ -2584,9 +2705,7 @@ test('Pro Live decouples TTS from per-lane MT queue while preserving strict turn
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        }
+        handleSonioxSttPing(ws, msg);
       });
     });
   });
@@ -2731,9 +2850,7 @@ test('Pro Live enforces reverse queue shedding (MAX_PENDING_TURNS_PER_LANE=3), r
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        }
+        handleSonioxSttPing(ws, msg);
       });
     });
   });
@@ -2816,16 +2933,8 @@ test('Pro Live enforces reverse queue shedding (MAX_PENDING_TURNS_PER_LANE=3), r
       },
     });
 
-    const sendEn = (ws: WebSocket, text: string) => {
-      ws.send(
-        JSON.stringify({
-          tokens: [
-            { text, is_final: true, language: 'en' },
-            { text: '<end>', is_final: true },
-          ],
-        })
-      );
-    };
+    const sendEn = (ws: WebSocket, text: string) =>
+      sendSonioxUtterance(ws, text);
 
     const wsA = requireWs(sttWs, 'STT A');
     // Turn 1 starts MT and holds; Turns 2 & 3 fill pending (total=3); Turn 4 supersedes OLDEST unstarted Turn 2!
@@ -2961,10 +3070,8 @@ test('Pro Live detects deaf-ASR output-gap stall despite pongs, emits asr_stall,
         const text = wsRawDataToUtf8(raw);
         if (text.startsWith('{')) {
           const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') {
-            // Connection #1 keeps answering pongs while staying completely deaf (no tokens / no total_audio_proc_ms)!
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          }
+          // Connection #1 keeps answering pongs while staying completely deaf (no tokens / no total_audio_proc_ms)!
+          handleSonioxSttPing(ws, msg);
         }
       });
     });
@@ -3084,9 +3191,8 @@ test('Pro Live enforces confirmed-ASR barge-in, echo-oscillation circuit breaker
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        } else if (msg.type === 'finalize') {
+        handleSonioxSttPing(ws, msg);
+        if (msg.type === 'finalize') {
           ws.send(JSON.stringify({ tokens: [{ text: '<fin>', is_final: true }] }));
         }
       });
@@ -3233,7 +3339,7 @@ test('Pro Live enforces confirmed-ASR barge-in, echo-oscillation circuit breaker
     await waitForCondition(() => completes.length === 2, 2_000, 'Turn 1 and Turn 2 complete');
 
     // 3) Cancel playback and wait past echoTracker's 350ms cancelled tail (420ms),
-    // then feed Turn 1's spoken output back into STT (still well inside 8s oscillation window) ->
+    // then feed Turn 1's spoken output back into STT (still well inside 10s oscillation window) ->
     // echo-oscillation circuit breaker MUST catch it before MT and emit echo_leak!
     controllerAuto.onCancelPlayback();
     await new Promise((r) => setTimeout(r, 420));
@@ -3355,9 +3461,7 @@ test('Pro Live handles provisional throttling, calibrated confidence/spans/WPM, 
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        }
+        handleSonioxSttPing(ws, msg);
       });
     });
   });
@@ -3598,8 +3702,8 @@ test('Pro Live configures sampleRate/scene/glossary/pausePacing/diarization, pre
         const msg = JSON.parse(text) as Record<string, unknown>;
         if (msg.model) {
           startPayloads.push(msg);
-        } else if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+        } else {
+          handleSonioxSttPing(ws, msg);
         }
       });
     });
@@ -3855,8 +3959,8 @@ test('updatePartnerProfile mutates params, schedules STT refresh on JSON-diff, n
         const msg = JSON.parse(text) as Record<string, unknown>;
         if (msg.model) {
           startPayloads.push(msg);
-        } else if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+        } else {
+          handleSonioxSttPing(ws, msg);
         }
       });
     });
@@ -4022,9 +4126,7 @@ test('Pro Live drops upstream audio under Soniox WS backpressure (> 96KB ceiling
         const text = wsRawDataToUtf8(raw);
         if (text.startsWith('{')) {
           const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          }
+          handleSonioxSttPing(ws, msg);
         }
       });
     });
@@ -4287,9 +4389,7 @@ test('Pro Live preserves drifted uncertainSpans end-to-end when cleanLiveTranscr
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const parsed = JSON.parse(text) as Record<string, unknown>;
-        if (parsed.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: parsed.id ?? 0 }));
-        }
+        handleSonioxSttPing(ws, parsed);
       });
     });
   });
@@ -4365,9 +4465,7 @@ test('Pro Live initializes ambientNoisy RMS threshold from params.ambientNoisy t
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const parsed = JSON.parse(text) as Record<string, unknown>;
-        if (parsed.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: parsed.id ?? 0 }));
-        }
+        handleSonioxSttPing(ws, parsed);
       });
     });
   });
@@ -4422,7 +4520,7 @@ test('Pro Live initializes ambientNoisy RMS threshold from params.ambientNoisy t
     );
     assert.equal(sttSockets.length, 1);
 
-    // Control: same 0.008 RMS audio with ambientNoisy=false DOES trip asr_stall
+    // Control: same 0.00244 RMS audio with ambientNoisy=false DOES trip asr_stall
     const quietHealth: LiveHealthEvent[] = [];
     quietController = await connectUnifiedLiveBridge({
       apiKey: 'sk_test',
@@ -4478,9 +4576,7 @@ test('Pro Live emits empty provisional inputTranscript to clear retracted non-fi
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const parsed = JSON.parse(text) as Record<string, unknown>;
-        if (parsed.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: parsed.id ?? 0 }));
-        }
+        handleSonioxSttPing(ws, parsed);
       });
     });
   });
@@ -4614,8 +4710,8 @@ test('Gathering Mode forces enable_speaker_diarization, splits consecutive Eston
           const msg = JSON.parse(text) as Record<string, unknown>;
           if (msg.model && !sttStartPayload) {
             sttStartPayload = msg;
-          } else if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+          } else {
+            handleSonioxSttPing(ws, msg);
           }
         });
       }
@@ -5020,9 +5116,7 @@ test('Gathering Mode auto-clone lifecycle (preset -> cloning -> cloned) speaks c
           const text = wsRawDataToUtf8(raw);
           if (!text.startsWith('{')) return;
           const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          }
+          handleSonioxSttPing(ws, msg);
         });
       }
     });
@@ -5254,9 +5348,7 @@ test('Gathering Mode excludes active-playback audio from voice cloning and appli
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        }
+        handleSonioxSttPing(ws, msg);
       });
     });
   });
@@ -5424,19 +5516,16 @@ test('Gathering Mode resolves EU vs Global Soniox Voice API baseUrl from active 
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        }
+        handleSonioxSttPing(ws, msg);
       });
     });
   });
 
   const wsPort = await listenEphemeral(wsServer);
-  const origFetch = globalThis.fetch;
   const fetchCalls: Array<{ method: string; url: string }> = [];
   let voiceSeq = 0;
 
-  globalThis.fetch = async (
+  const restoreMockFetch = withMockFetch(async (
     input: Parameters<typeof fetch>[0],
     init?: Parameters<typeof fetch>[1]
   ) => {
@@ -5463,7 +5552,7 @@ test('Gathering Mode resolves EU vs Global Soniox Voice API baseUrl from active 
       return new Response(null, { status: 204 });
     }
     return new Response(null, { status: 404 });
-  };
+  });
 
   let euController: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
   let globalController: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
@@ -5633,7 +5722,7 @@ test('Gathering Mode resolves EU vs Global Soniox Voice API baseUrl from active 
       `Expected Global POST https://api.soniox.com/v1/voices, got: ${JSON.stringify(fetchCalls)}`
     );
   } finally {
-    globalThis.fetch = origFetch;
+    restoreMockFetch();
     euController?.close();
     globalController?.close();
     wss.close();
@@ -5665,9 +5754,8 @@ test('Gathering Mode manual tap-to-speak never splits mid-recording on speaker_c
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        } else if (msg.type === 'finalize') {
+        handleSonioxSttPing(ws, msg);
+        if (msg.type === 'finalize') {
           ws.send(JSON.stringify({ tokens: [{ text: '<fin>', is_final: true }] }));
         }
       });
@@ -5799,82 +5887,27 @@ async function createGatheringSttHarness(): Promise<{
   getSttWs: () => WebSocket | null;
   close: () => Promise<void>;
 }> {
-  const wsServer = http.createServer();
-  const wss = new WebSocketServer({ noServer: true });
-  let sttWs: WebSocket | null = null;
-  wsServer.on('upgrade', (req, socket, head) => {
-    wss.handleUpgrade(req, socket, head, (ws) => {
-      if (req.url?.includes('tts')) {
-        ws.on('message', () => {});
-        return;
-      }
-      sttWs = ws;
-      ws.on('message', (raw, isBinary) => {
-        if (isBinary) return;
-        const text = wsRawDataToUtf8(raw);
-        if (!text.startsWith('{')) return;
-        const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        }
-      });
-    });
-  });
-  const wsPort = await listenEphemeral(wsServer);
-  return {
-    wsPort,
-    getSttWs: () => sttWs,
-    close: async () => {
-      for (const ws of wss.clients) {
-        try {
-          ws.terminate();
-        } catch {
-          // ignore
-        }
-      }
-      wss.close();
-      await closeServer(wsServer);
+  const harness = await createSonioxWsTestServer({
+    onTtsConnection: (ws) => {
+      ws.on('message', () => {});
     },
+  });
+  return {
+    wsPort: harness.wsPort,
+    getSttWs: harness.getSttWs,
+    close: harness.close,
   };
 }
 
 test('Gathering Mode textOnly defers voice cloning until voice output is enabled and reports Gathering usage stats', async () => {
   resetSonioxSttRegionPreferenceForTests();
   const harness = await createGatheringSttHarness();
-  const telemetryLines: string[] = [];
-  const origConsoleInfo = console.info;
-  const prevTelemetryEnv = process.env.KHUU_TELEMETRY_LOGS;
-  process.env.KHUU_TELEMETRY_LOGS = '1';
-  console.info = (...args: unknown[]) => {
-    const line = args.map(String).join(' ');
-    if (line.startsWith('[KhuuTelemetry] ')) {
-      telemetryLines.push(line);
-    }
-  };
+  const { lines: telemetryLines, restore: restoreTelemetry } =
+    captureKhuuTelemetry();
 
-  const enrollRequests: Array<{
-    speakerId: string;
-    pcmBytes: number;
-    sampleRate: number;
-    callbacks?: SonioxVoiceEnrollCallbacks;
-  }> = [];
-  const fakeVoiceManager = {
-    enrollSpeakerVoice: (
-      speakerId: string,
-      pcm: Buffer | Uint8Array,
-      sampleRate: number,
-      callbacks?: SonioxVoiceEnrollCallbacks
-    ) => {
-      enrollRequests.push({
-        speakerId,
-        pcmBytes: pcm.byteLength,
-        sampleRate,
-        callbacks,
-      });
-      return true;
-    },
-    cleanupAll: async () => {},
-  } as unknown as SonioxEphemeralVoiceManager;
+  const fakeVoice = createFakeFaceToFaceVoiceManager();
+  const fakeVoiceManager = fakeVoice.manager;
+  const enrollRequests = fakeVoice.enrollments;
 
   let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null =
     null;
@@ -5969,15 +6002,7 @@ test('Gathering Mode textOnly defers voice cloning until voice output is enabled
     assert.equal(beforeUnmuteStats.gatheringCloneFails, 0);
     assert.equal(beforeUnmuteStats.voiceOutputToggles, 0);
 
-    const turnTelemetry = telemetryLines
-      .map(
-        (line) =>
-          JSON.parse(line.slice('[KhuuTelemetry] '.length)) as Record<
-            string,
-            unknown
-          >
-      )
-      .filter((entry) => entry.event === 'turn');
+    const turnTelemetry = telemetryEvents(telemetryLines, 'turn');
     assert.equal(turnTelemetry.length, 1);
     assert.equal(turnTelemetry[0]?.gathering, true);
     assert.equal(turnTelemetry[0]?.hasSpeakerId, true);
@@ -5999,7 +6024,7 @@ test('Gathering Mode textOnly defers voice cloning until voice output is enabled
       1,
       'Expected immediate deferred enrollSpeakerVoice on unmute'
     );
-    assert.equal(enrollRequests[0]?.speakerId, '1');
+    assert.equal(enrollRequests[0]?.slot, '1');
     assert.equal(enrollRequests[0]?.sampleRate, 16000);
     assert.equal(enrollRequests[0]?.pcmBytes, 5000 * 32);
     assert.equal(controller.getUsageStats?.()?.voiceOutputToggles, 1);
@@ -6036,9 +6061,7 @@ test('Gathering Mode textOnly defers voice cloning until voice output is enabled
     assert.equal(controller.getUsageStats?.()?.voiceOutputToggles, 3);
     assert.equal(enrollRequests.length, 1);
   } finally {
-    console.info = origConsoleInfo;
-    if (prevTelemetryEnv === undefined) delete process.env.KHUU_TELEMETRY_LOGS;
-    else process.env.KHUU_TELEMETRY_LOGS = prevTelemetryEnv;
+    restoreTelemetry();
     controller?.close();
     await harness.close();
   }
@@ -6047,14 +6070,10 @@ test('Gathering Mode textOnly defers voice cloning until voice output is enabled
 test('Gathering Mode deferred clone failure increments gatheringCloneFails and returns speaker to preset for one retry', async () => {
   resetSonioxSttRegionPreferenceForTests();
   const harness = await createGatheringSttHarness();
-  const enrollCalls: string[] = [];
-  const fakeVoiceManager = {
-    enrollSpeakerVoice: (speakerId: string) => {
-      enrollCalls.push(speakerId);
-      return false;
-    },
-    cleanupAll: async () => {},
-  } as unknown as SonioxEphemeralVoiceManager;
+  const fakeVoice = createFakeFaceToFaceVoiceManager({
+    enrollResult: false,
+  });
+  const fakeVoiceManager = fakeVoice.manager;
 
   let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null =
     null;
@@ -6118,10 +6137,13 @@ test('Gathering Mode deferred clone failure increments gatheringCloneFails and r
       2_000,
       'speaker registered while voices are off'
     );
-    assert.equal(enrollCalls.length, 0);
+    assert.equal(fakeVoice.enrollments.length, 0);
 
     controller.onVoiceOutputUpdate(false);
-    assert.deepEqual(enrollCalls, ['1']);
+    assert.deepEqual(
+      fakeVoice.enrollments.map((entry) => entry.slot),
+      ['1']
+    );
     const lastSpeakerEvent = speakerEvents[speakerEvents.length - 1];
     assert.equal(
       lastSpeakerEvent?.speakerId,
@@ -6316,69 +6338,39 @@ async function createFaceToFaceLiveHarness(): Promise<{
   ttsStartConfigs: Array<Record<string, unknown>>;
   close: () => Promise<void>;
 }> {
-  const server = http.createServer();
-  const wss = new WebSocketServer({ noServer: true });
-  let sttWs: WebSocket | null = null;
   const ttsStartConfigs: Array<Record<string, unknown>> = [];
-
-  server.on('upgrade', (req, socket, head) => {
-    wss.handleUpgrade(req, socket, head, (ws) => {
-      if (req.url?.includes('tts')) {
-        let activeStreamId = '';
-        ws.on('message', (raw) => {
-          const msg = JSON.parse(wsRawDataToUtf8(raw)) as Record<string, unknown>;
-          if (typeof msg.stream_id === 'string' && typeof msg.model === 'string') {
-            activeStreamId = msg.stream_id;
-            ttsStartConfigs.push(msg);
-          }
-          if (msg.text_end === true && activeStreamId) {
-            ws.send(
-              JSON.stringify({
-                stream_id: activeStreamId,
-                audio: makeFakePcmBase64(4800, 0x33),
-                audio_end: true,
-              })
-            );
-          }
-        });
-      } else {
-        sttWs = ws;
-        ws.on('message', (raw, isBinary) => {
-          if (isBinary) return;
-          const text = wsRawDataToUtf8(raw);
-          if (!text.startsWith('{')) return;
-          const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          }
-        });
-      }
-    });
-  });
-
-  const port = await listenEphemeral(server);
-  return {
-    port,
-    getSttWs: () => sttWs,
-    ttsStartConfigs,
-    close: async () => {
-      for (const ws of wss.clients) {
-        try {
-          ws.terminate();
-        } catch {
-          // ignore
+  const harness = await createSonioxWsTestServer({
+    onTtsConnection: (ws) => {
+      let activeStreamId = '';
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(wsRawDataToUtf8(raw)) as Record<string, unknown>;
+        if (typeof msg.stream_id === 'string' && typeof msg.model === 'string') {
+          activeStreamId = msg.stream_id;
+          ttsStartConfigs.push(msg);
         }
-      }
-      wss.close();
-      await closeServer(server);
+        if (msg.text_end === true && activeStreamId) {
+          ws.send(
+            JSON.stringify({
+              stream_id: activeStreamId,
+              audio: makeFakePcmBase64(4800, 0x33),
+              audio_end: true,
+            })
+          );
+        }
+      });
     },
+  });
+  return {
+    port: harness.wsPort,
+    getSttWs: harness.getSttWs,
+    ttsStartConfigs,
+    close: harness.close,
   };
 }
 
 test('Face-to-Face Auto Live auto-clones both speakers ephemerally, uses accented presets first, switches each side to cloned UUIDs, and cleans up both voices on close()', async () => {
   resetSonioxSttRegionPreferenceForTests();
   const harness = await createFaceToFaceLiveHarness();
-  const origFetch = globalThis.fetch;
   const pendingPosts = new Map<
     string,
     { name: string; wavBytes: number; resolve: (response: Response) => void }
@@ -6387,7 +6379,7 @@ test('Face-to-Face Auto Live auto-clones both speakers ephemerally, uses accente
   const postWavBytesBySlot = new Map<string, number>();
   const deletedVoiceIds: string[] = [];
 
-  globalThis.fetch = async (input, init) => {
+  const restoreMockFetch = withMockFetch(async (input, init) => {
     const url =
       typeof input === 'string'
         ? input
@@ -6418,7 +6410,7 @@ test('Face-to-Face Auto Live auto-clones both speakers ephemerally, uses accente
       return new Response(null, { status: 204 });
     }
     throw new Error(`Unexpected fetch ${method} ${url}`);
-  };
+  });
 
   const releaseClone = async (slot: string, id: string) => {
     await waitForCondition(
@@ -6647,7 +6639,7 @@ test('Face-to-Face Auto Live auto-clones both speakers ephemerally, uses accente
       'voice_clone_f2f_th',
     ]);
   } finally {
-    globalThis.fetch = origFetch;
+    restoreMockFetch();
     controller?.close();
     await harness.close();
   }
@@ -6656,32 +6648,11 @@ test('Face-to-Face Auto Live auto-clones both speakers ephemerally, uses accente
 test('Face-to-Face Auto Live textOnly buffers clean PCM in RAM, defers enrollment until unmute, then starts cloning both slots', async () => {
   resetSonioxSttRegionPreferenceForTests();
   const harness = await createFaceToFaceLiveHarness();
-  const enrollRequests: Array<{
-    speakerId: string;
-    pcmBytes: number;
-    sampleRate: number;
-    callbacks?: SonioxVoiceEnrollCallbacks;
-  }> = [];
-  let cleanupCalls = 0;
-  const fakeVoiceManager = {
-    enrollSpeakerVoice: (
-      speakerId: string,
-      pcm: Buffer | Uint8Array,
-      sampleRate: number,
-      callbacks?: SonioxVoiceEnrollCallbacks
-    ) => {
-      enrollRequests.push({
-        speakerId,
-        pcmBytes: pcm.byteLength,
-        sampleRate,
-        callbacks,
-      });
-      return true;
-    },
-    cleanupAll: async () => {
-      cleanupCalls += 1;
-    },
-  } as unknown as SonioxEphemeralVoiceManager;
+  const fakeVoice = createFakeFaceToFaceVoiceManager({
+    trackCleanup: true,
+  });
+  const fakeVoiceManager = fakeVoice.manager;
+  const enrollRequests = fakeVoice.enrollments;
 
   let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null =
     null;
@@ -6772,7 +6743,7 @@ test('Face-to-Face Auto Live textOnly buffers clean PCM in RAM, defers enrollmen
     // Enabling voice output must immediately flush both buffered pending slots.
     controller.onVoiceOutputUpdate(false);
     assert.deepEqual(
-      enrollRequests.map((r) => r.speakerId),
+      enrollRequests.map((r) => r.slot),
       ['f2f-partner', 'f2f-th']
     );
     for (const request of enrollRequests) {
@@ -6796,7 +6767,7 @@ test('Face-to-Face Auto Live textOnly buffers clean PCM in RAM, defers enrollmen
     controller.close();
     controller = null;
     await waitForCondition(
-      () => cleanupCalls === 1,
+      () => fakeVoice.cleanupCalls === 1,
       2_000,
       'voiceManager cleanupAll called on close()'
     );
@@ -6809,29 +6780,12 @@ test('Face-to-Face Auto Live textOnly buffers clean PCM in RAM, defers enrollmen
 test('Face-to-Face Auto Live immediate enrollment failures count gatheringCloneFails, clear pending enrollment, and do not retry on unmute alone', async () => {
   resetSonioxSttRegionPreferenceForTests();
   const harness = await createFaceToFaceLiveHarness();
-  const enrollRequests: Array<{
-    speakerId: string;
-    pcmBytes: number;
-    sampleRate: number;
-  }> = [];
-  let cleanupCalls = 0;
-  const fakeVoiceManager = {
-    enrollSpeakerVoice: (
-      speakerId: string,
-      pcm: Buffer | Uint8Array,
-      sampleRate: number
-    ) => {
-      enrollRequests.push({
-        speakerId,
-        pcmBytes: pcm.byteLength,
-        sampleRate,
-      });
-      return false;
-    },
-    cleanupAll: async () => {
-      cleanupCalls += 1;
-    },
-  } as unknown as SonioxEphemeralVoiceManager;
+  const fakeVoice = createFakeFaceToFaceVoiceManager({
+    enrollResult: false,
+    trackCleanup: true,
+  });
+  const fakeVoiceManager = fakeVoice.manager;
+  const enrollRequests = fakeVoice.enrollments;
 
   let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null =
     null;
@@ -6911,7 +6865,7 @@ test('Face-to-Face Auto Live immediate enrollment failures count gatheringCloneF
 
     controller.onVoiceOutputUpdate(false);
     assert.deepEqual(
-      enrollRequests.map((r) => r.speakerId),
+      enrollRequests.map((r) => r.slot),
       ['f2f-partner', 'f2f-th']
     );
     for (const request of enrollRequests) {
@@ -6933,7 +6887,11 @@ test('Face-to-Face Auto Live immediate enrollment failures count gatheringCloneF
 
     controller.close();
     controller = null;
-    await waitForCondition(() => cleanupCalls === 1, 2_000, 'cleanup on close');
+    await waitForCondition(
+      () => fakeVoice.cleanupCalls === 1,
+      2_000,
+      'cleanup on close'
+    );
   } finally {
     controller?.close();
     await harness.close();
@@ -7398,10 +7356,11 @@ test('Pro Live recycleSonioxSttSocket flushes laneRouter before clearing pcmRing
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          stallPingCounts[idx] = (stallPingCounts[idx] ?? 0) + 1;
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        }
+        handleSonioxSttPing(ws, msg, {
+          onPing: () => {
+            stallPingCounts[idx] = (stallPingCounts[idx] ?? 0) + 1;
+          },
+        });
       });
     });
   });
@@ -7582,11 +7541,11 @@ test('Pro Live recycleSonioxSttSocket flushes laneRouter before clearing pcmRing
             // Hold socket #2 verification handshake open so speech arrives mid-handshake
             pendingSecondPong = () => {
               if (ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+                sendSonioxSttPong(ws, msg);
               }
             };
           } else {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+            sendSonioxSttPong(ws, msg);
           }
         }
       });
@@ -7778,9 +7737,8 @@ test('Fast Live handles same-frame [orig, trans, <fin>] in manual mode without 0
           const text = wsRawDataToUtf8(raw);
           if (!text.startsWith('{')) return;
           const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          } else if (msg.type === 'finalize') {
+          handleSonioxSttPing(ws, msg);
+          if (msg.type === 'finalize') {
             finalizeCount += 1;
             ws.send(
               JSON.stringify({
@@ -7876,9 +7834,7 @@ test('Fast Live holds loanword-initial Thai prefix without premature isFinal kil
           const text = wsRawDataToUtf8(raw);
           if (!text.startsWith('{')) return;
           const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          }
+          handleSonioxSttPing(ws, msg);
         });
       }
     });
@@ -7995,9 +7951,7 @@ test('SonioxTtsWebSocketClient performs 1-shot reconnect+replay on idle drop, an
           const text = wsRawDataToUtf8(raw);
           if (!text.startsWith('{')) return;
           const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          }
+          handleSonioxSttPing(ws, msg);
         });
       }
     });
@@ -8135,9 +8089,7 @@ test('Fast Live falls back to streamLiveTextTranslation + TTS on empty Soniox tr
           const text = wsRawDataToUtf8(raw);
           if (!text.startsWith('{')) return;
           const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          }
+          handleSonioxSttPing(ws, msg);
         });
       }
     });
@@ -8281,9 +8233,7 @@ test('SonioxTtsWebSocketClient aligns odd-byte PCM16 chunks and does not falsely
           const text = wsRawDataToUtf8(raw);
           if (!text.startsWith('{')) return;
           const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          }
+          handleSonioxSttPing(ws, msg);
         });
       }
     });
@@ -8395,9 +8345,7 @@ test('Fast Live avoids duplicate echoTracker.noteOutputText so full speaker echo
           const text = wsRawDataToUtf8(raw);
           if (!text.startsWith('{')) return;
           const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          }
+          handleSonioxSttPing(ws, msg);
         });
       }
     });
@@ -8539,9 +8487,7 @@ test('Fast Live sends JSON ping (not keepalive), emits onTurnProgress, recycles 
         const msg = JSON.parse(text) as Record<string, unknown>;
         if (typeof msg.type === 'string') {
           controlTypes.push(msg.type);
-          if (msg.type === 'ping' && answerPings) {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          }
+          handleSonioxSttPing(ws, msg, { enabled: answerPings });
         }
       });
     });
@@ -8622,9 +8568,7 @@ test('Fast Live isolates multi-turn same-frame [orig1, <end>, trans1, orig2, tra
           const text = wsRawDataToUtf8(raw);
           if (!text.startsWith('{')) return;
           const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          }
+          handleSonioxSttPing(ws, msg);
         });
       }
     });
@@ -8720,9 +8664,7 @@ test('Fast Live terminates STT socket on upstream JSON error so onRuntimeError a
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        }
+        handleSonioxSttPing(ws, msg);
       });
     });
   });
@@ -8803,9 +8745,7 @@ test('SonioxTtsWebSocketClient enforces max-5 concurrent stream guard, sentConfi
           const text = wsRawDataToUtf8(raw);
           if (!text.startsWith('{')) return;
           const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          }
+          handleSonioxSttPing(ws, msg);
         });
       }
     });
@@ -8890,9 +8830,7 @@ test('Fast Live settles held turns via turnComplete(empty: true) on unexpected S
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        }
+        handleSonioxSttPing(ws, msg);
       });
     });
   });
@@ -8951,9 +8889,7 @@ test('Fast Live settles held turns via turnComplete(empty: true) on unexpected S
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        }
+        handleSonioxSttPing(ws, msg);
       });
     });
   });
@@ -9031,41 +8967,11 @@ async function createMockSonioxSttServer(): Promise<{
   getClientSocket: () => WebSocket | null;
   close: () => Promise<void>;
 }> {
-  const server = http.createServer();
-  const wss = new WebSocketServer({ noServer: true });
-  let clientWs: WebSocket | null = null;
-
-  server.on('upgrade', (_req, socket, head) => {
-    wss.handleUpgrade(_req, socket, head, (ws) => {
-      clientWs = ws;
-      ws.on('message', (raw, isBinary) => {
-      if (isBinary) return;
-      const text = wsRawDataToUtf8(raw);
-      if (text.startsWith('{')) {
-          const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          }
-        }
-      });
-    });
-  });
-
-  const port = await listenEphemeral(server);
+  const harness = await createSonioxWsTestServer();
   return {
-    wsUrl: `ws://127.0.0.1:${port}/transcribe-websocket`,
-    getClientSocket: () => clientWs,
-    close: async () => {
-      for (const client of wss.clients) {
-        try {
-          client.terminate();
-        } catch {
-          // Ignore
-        }
-      }
-      wss.close();
-      await closeServer(server);
-    },
+    wsUrl: harness.wsUrl,
+    getClientSocket: harness.getSttWs,
+    close: harness.close,
   };
 }
 
@@ -9116,9 +9022,7 @@ test('Unified Live (soniox-direct) fails over from EU 401 to Global on BOTH STT 
           const text = wsRawDataToUtf8(raw);
           if (text.startsWith('{')) {
             const msg = JSON.parse(text) as Record<string, unknown>;
-            if (msg.type === 'ping') {
-              ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-            }
+            handleSonioxSttPing(ws, msg);
           }
         });
       }
@@ -9217,17 +9121,7 @@ test('Unified Live (gemini-4-live) opening validation buffer catches wrong-langu
     const emittedOutputs: Array<{ turnId: number; text: string }> = [];
     const emittedAudio: Array<{ turnId: number; chunk: string }> = [];
     const completedTurns: Array<{ turnId: number; empty: boolean | undefined }> = [];
-    let waitTurnResolve: (() => void) | null = null;
-
-    const waitNextTurn = () =>
-      new Promise<void>((resolve, reject) => {
-        const t = setTimeout(() => reject(new Error('Timed out waiting for turnComplete')), 3000);
-        waitTurnResolve = () => {
-          clearTimeout(t);
-          waitTurnResolve = null;
-          resolve();
-        };
-      });
+    const { waitNextTurn, resolveNextTurn } = createWaitNextTurn();
 
     const controller = await connectUnifiedLiveBridge({
       apiKey: 'sk_test',
@@ -9242,7 +9136,7 @@ test('Unified Live (gemini-4-live) opening validation buffer catches wrong-langu
       onAudioChunk: (chunk, turnId) => emittedAudio.push({ turnId, chunk }),
       onTurnComplete: (empty, turnId) => {
         completedTurns.push({ turnId, empty });
-        waitTurnResolve?.();
+        resolveNextTurn();
       },
       onRuntimeError: () => {},
       onRuntimeClose: () => {},
@@ -9368,17 +9262,9 @@ test('Unified Live (gemini-4-live) synthesizes fallback TTS on silent text-witho
     const ttsTexts: string[] = [];
     const emittedOutputs: Array<{ turnId: number; text: string }> = [];
     const emittedAudio: Array<{ turnId: number; chunk: string }> = [];
-    let waitTurnResolve: (() => void) | null = null;
-
-    const waitNextTurn = () =>
-      new Promise<void>((resolve, reject) => {
-        const t = setTimeout(() => reject(new Error('Timed out waiting for turn')), 3000);
-        waitTurnResolve = () => {
-          clearTimeout(t);
-          waitTurnResolve = null;
-          resolve();
-        };
-      });
+    const { waitNextTurn, resolveNextTurn } = createWaitNextTurn(
+      'Timed out waiting for turn'
+    );
 
     const controller = await connectUnifiedLiveBridge({
       apiKey: 'sk_test',
@@ -9392,7 +9278,7 @@ test('Unified Live (gemini-4-live) synthesizes fallback TTS on silent text-witho
       onOutputTranscript: (text, turnId) => emittedOutputs.push({ turnId, text }),
       onAudioChunk: (chunk, turnId) => emittedAudio.push({ turnId, chunk }),
       onTurnComplete: () => {
-        waitTurnResolve?.();
+        resolveNextTurn();
       },
       onRuntimeError: () => {},
       onRuntimeClose: () => {},
@@ -9679,8 +9565,8 @@ test('Unified Live forwards 8 kHz sampleRate, scenePreset, sessionGlossary, and 
           sawConfig = true;
           receivedConfigs.push(parsed);
           ws.send(JSON.stringify({ tokens: [] }));
-        } else if (parsed.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: parsed.id ?? 0 }));
+        } else {
+          handleSonioxSttPing(ws, parsed);
         }
       });
     });
@@ -9805,9 +9691,7 @@ test('Cross-matrix: soniox-direct + gemini-3.8-tts streams Gemini TTS on turn fi
           const text = wsRawDataToUtf8(raw);
           if (!text.startsWith('{')) return;
           const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          }
+          handleSonioxSttPing(ws, msg);
         });
       }
     });
@@ -9989,9 +9873,7 @@ test('Cross-matrix: soniox-direct without GEMINI_API_KEY auto-downgrades TTS, ne
           const text = wsRawDataToUtf8(raw);
           if (!text.startsWith('{')) return;
           const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          }
+          handleSonioxSttPing(ws, msg);
         });
       }
     });
@@ -9999,8 +9881,7 @@ test('Cross-matrix: soniox-direct without GEMINI_API_KEY auto-downgrades TTS, ne
 
   const port = await listenEphemeral(server);
   let controller: SonioxLiveBridgeController | null = null;
-  const prevGeminiKey = process.env.GEMINI_API_KEY;
-  delete process.env.GEMINI_API_KEY;
+  const restoreGeminiKey = withGeminiKey(undefined);
 
   try {
     let geminiTextFallbackCalls = 0;
@@ -10115,9 +9996,7 @@ test('Cross-matrix: soniox-direct without GEMINI_API_KEY auto-downgrades TTS, ne
     controller?.close();
     wss.close();
     await closeServer(server);
-    if (prevGeminiKey !== undefined) {
-      process.env.GEMINI_API_KEY = prevGeminiKey;
-    }
+    restoreGeminiKey();
   }
 });
 
@@ -10138,8 +10017,8 @@ test('Cross-matrix: soniox-direct supports silence-gated memoryUpdate hot-refres
         const msg = JSON.parse(text) as Record<string, unknown>;
         if (msg.model) {
           startPayloads.push(msg);
-        } else if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+        } else {
+          handleSonioxSttPing(ws, msg);
         }
       });
     });
@@ -10401,9 +10280,7 @@ test('DevConfig: emitTurnTelemetry gates turnComplete.telemetry (MT/TTS/E2E/RTF)
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        }
+        handleSonioxSttPing(ws, msg);
       });
     });
   });
@@ -10667,9 +10544,7 @@ test('DevConfig: LLM & TTS overrides (geminiThinkingLevel, geminiTemperature, ma
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        }
+        handleSonioxSttPing(ws, msg);
       });
     });
   });
@@ -10833,8 +10708,8 @@ test('DevConfig: echoGuardEnabled=false & bargeInEnabled=false bypass echo/barge
         const msg = JSON.parse(text) as Record<string, unknown>;
         if (msg.model) {
           sttStartPayloads.push(msg);
-        } else if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+        } else {
+          handleSonioxSttPing(ws, msg);
         }
       });
     });
@@ -10997,8 +10872,8 @@ test('DevConfig: updateDevConfig preserves session-only overrides, deletes non-i
         const msg = JSON.parse(text) as Record<string, unknown>;
         if (msg.model) {
           startPayloads.push(msg);
-        } else if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+        } else {
+          handleSonioxSttPing(ws, msg);
         }
       });
     });
@@ -11211,9 +11086,7 @@ test('DevConfig: gemini-4-live applies ttsVoiceEnToTh override, rotates slots on
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        }
+        handleSonioxSttPing(ws, msg);
       });
     });
   });
@@ -11349,9 +11222,7 @@ test('DevConfig: soniox-direct honors fastPrefixGateEnabled=false & Soniox voice
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        }
+        handleSonioxSttPing(ws, msg);
       });
     });
   });
@@ -11458,9 +11329,7 @@ test('Default Auto Live keeps barge-in disabled and queues overlapping speaker T
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        }
+        handleSonioxSttPing(ws, msg);
       });
     });
   });
@@ -11610,9 +11479,7 @@ test('Unified Live paces agent_text echo-suppression frames from playback_progre
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
         receivedFrames.push(msg);
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        }
+        handleSonioxSttPing(ws, msg);
       });
     });
   });
@@ -11739,9 +11606,7 @@ test('agent_text playback pacing falls back to playedMs/durationMs ratio, text.l
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
         receivedFrames.push(msg);
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        }
+        handleSonioxSttPing(ws, msg);
       });
     });
   });
@@ -11905,10 +11770,7 @@ test('agent_text safety timer delay includes active client playback deadline (ma
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          return;
-        }
+        if (handleSonioxSttPing(ws, msg)) return;
         if (msg.type !== 'agent_text') return;
         receivedFrames.push(msg);
         if (msg.end_of_segment === true) {
@@ -12050,9 +11912,8 @@ test('Soniox Gemini Polish default engine speaks direct Soniox translation when 
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        } else if (msg.type === 'finalize') {
+        handleSonioxSttPing(ws, msg);
+        if (msg.type === 'finalize') {
           finalizeCount += 1;
           const original =
             finalizeCount === 1
@@ -12315,9 +12176,8 @@ test('Soniox Gemini Polish replaces output, syncs server text for agent_text and
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
         receivedFrames.push(msg);
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        } else if (msg.type === 'finalize') {
+        handleSonioxSttPing(ws, msg);
+        if (msg.type === 'finalize') {
           ws.send(
             JSON.stringify({
               tokens: [
@@ -12339,11 +12199,9 @@ test('Soniox Gemini Polish replaces output, syncs server text for agent_text and
   });
 
   const port = await listenEphemeral(server);
-  const origFetch = globalThis.fetch;
-  const prevGeminiKey = process.env.GEMINI_API_KEY;
-  process.env.GEMINI_API_KEY = 'test_polish_key';
+  const restoreGeminiKey = withGeminiKey('test_polish_key');
   let polishFetchCalls = 0;
-  globalThis.fetch = async () => {
+  const restoreMockFetch = withMockFetch(async () => {
     polishFetchCalls += 1;
     return new Response(
       JSON.stringify({
@@ -12366,7 +12224,7 @@ test('Soniox Gemini Polish replaces output, syncs server text for agent_text and
       }),
       { status: 200, headers: { 'Content-Type': 'application/json' } }
     );
-  };
+  });
 
   let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
   try {
@@ -12375,7 +12233,6 @@ test('Soniox Gemini Polish replaces output, syncs server text for agent_text and
       turnId: number;
       replaceText?: string;
     }> = [];
-    const completes: Array<{ turnId: number; empty: boolean | undefined }> = [];
 
     controller = await connectUnifiedLiveBridge({
       apiKey: 'sk_test_polish_sync',
@@ -12390,7 +12247,7 @@ test('Soniox Gemini Polish replaces output, syncs server text for agent_text and
       onOutputTranscript: (text, turnId, _langs, options) =>
         outputEvents.push({ text, turnId, replaceText: options?.replaceText }),
       onAudioChunk: () => true,
-      onTurnComplete: (empty, turnId) => completes.push({ turnId, empty }),
+      onTurnComplete: () => {},
       onRuntimeError: () => {},
       onRuntimeClose: () => {},
       sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
@@ -12434,11 +12291,9 @@ test('Soniox Gemini Polish replaces output, syncs server text for agent_text and
       text: '',
       end_of_segment: true,
     });
-    assert.ok(completes.length >= 0);
   } finally {
-    globalThis.fetch = origFetch;
-    if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
-    else process.env.GEMINI_API_KEY = prevGeminiKey;
+    restoreMockFetch();
+    restoreGeminiKey();
     controller?.close();
     for (const ws of ttsSockets) {
       try {
@@ -12462,9 +12317,8 @@ test('Soniox Gemini Polish aborts slow >1.4s polish and speaks directText withou
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        } else if (msg.type === 'finalize') {
+        handleSonioxSttPing(ws, msg);
+        if (msg.type === 'finalize') {
           ws.send(
             JSON.stringify({
               tokens: [
@@ -12485,14 +12339,12 @@ test('Soniox Gemini Polish aborts slow >1.4s polish and speaks directText withou
     });
   });
   const port = await listenEphemeral(server);
-  const origFetch = globalThis.fetch;
-  const prevGeminiKey = process.env.GEMINI_API_KEY;
-  process.env.GEMINI_API_KEY = 'test_polish_key';
+  const restoreGeminiKey = withGeminiKey('test_polish_key');
   let polishFetchCalls = 0;
-  globalThis.fetch = async () => {
+  const restoreMockFetch = withMockFetch(async () => {
     polishFetchCalls += 1;
     return new Promise<Response>(() => {});
-  };
+  });
 
   let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
   try {
@@ -12534,9 +12386,8 @@ test('Soniox Gemini Polish aborts slow >1.4s polish and speaks directText withou
     assert.equal(polishFetchCalls, 1, 'slow polish must not trigger retry cascade');
     assert.ok(elapsedMs < 2_500, `expected prompt directText fallback, took ${elapsedMs}ms`);
   } finally {
-    globalThis.fetch = origFetch;
-    if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
-    else process.env.GEMINI_API_KEY = prevGeminiKey;
+    restoreMockFetch();
+    restoreGeminiKey();
     controller?.close();
     wss.close();
     await closeServer(server);
@@ -12553,9 +12404,8 @@ test('Soniox Gemini Polish skips polish when STT lag exceeds 1200ms', async () =
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        } else if (msg.type === 'finalize') {
+        handleSonioxSttPing(ws, msg);
+        if (msg.type === 'finalize') {
           ws.send(
             JSON.stringify({
               final_audio_proc_ms: 100,
@@ -12577,11 +12427,9 @@ test('Soniox Gemini Polish skips polish when STT lag exceeds 1200ms', async () =
     });
   });
   const port = await listenEphemeral(server);
-  const origFetch = globalThis.fetch;
-  const prevGeminiKey = process.env.GEMINI_API_KEY;
-  process.env.GEMINI_API_KEY = 'test_polish_key';
+  const restoreGeminiKey = withGeminiKey('test_polish_key');
   let polishFetchCalls = 0;
-  globalThis.fetch = async () => {
+  const restoreMockFetch = withMockFetch(async () => {
     polishFetchCalls += 1;
     return new Response(
       JSON.stringify({
@@ -12604,7 +12452,7 @@ test('Soniox Gemini Polish skips polish when STT lag exceeds 1200ms', async () =
       }),
       { status: 200, headers: { 'Content-Type': 'application/json' } }
     );
-  };
+  });
 
   let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
   try {
@@ -12650,9 +12498,8 @@ test('Soniox Gemini Polish skips polish when STT lag exceeds 1200ms', async () =
     assert.equal(polishFetchCalls, 0, 'polish must be skipped when STT lag > 1200ms');
     assert.ok(Date.now() - startedAt < 1_000);
   } finally {
-    globalThis.fetch = origFetch;
-    if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
-    else process.env.GEMINI_API_KEY = prevGeminiKey;
+    restoreMockFetch();
+    restoreGeminiKey();
     controller?.close();
     wss.close();
     await closeServer(server);
@@ -12709,24 +12556,22 @@ async function runSimultaneousStreamingScenario(
           if (!text.startsWith('{')) return;
           const msg = JSON.parse(text) as Record<string, unknown>;
           sttFrames.push(msg);
-          if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          }
+          handleSonioxSttPing(ws, msg);
         });
       }
     });
   });
 
   const port = await listenEphemeral(server);
-  const origFetch = globalThis.fetch;
-  const prevGeminiKey = process.env.GEMINI_API_KEY;
+  let restoreMockFetch: (() => void) | null = null;
+  let restoreGeminiKey: (() => void) | null = null;
   let polishFetchCalls = 0;
   if (modelId === 'soniox_gemini_polish') {
-    process.env.GEMINI_API_KEY = 'test_simultaneous_polish_key';
-    globalThis.fetch = async () => {
+    restoreGeminiKey = withGeminiKey('test_simultaneous_polish_key');
+    restoreMockFetch = withMockFetch(async () => {
       polishFetchCalls += 1;
       throw new Error('Gemini polish fetch must not run during simultaneous mode');
-    };
+    });
   }
 
   let controller: SonioxLiveBridgeController | null = null;
@@ -12995,15 +12840,14 @@ async function runSimultaneousStreamingScenario(
     assert.equal(runtimeErrors.length, 0);
   } finally {
     controller?.close();
-    globalThis.fetch = origFetch;
-    if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
-    else process.env.GEMINI_API_KEY = prevGeminiKey;
+    restoreMockFetch?.();
+    restoreGeminiKey?.();
     wss.close();
     await closeServer(server);
   }
 }
 
-test('Simultaneous Speech streams clause-paced Soniox TTS before <end>, pre-seeds/paces agent_text, and bypasses polish on soniox_sts_v6 and soniox_gemini_polish', async () => {
+test('Simultaneous Speech streams clause-paced Soniox TTS before <end>, paces agent_text from playback_progress without pre-seeding, and bypasses polish on soniox_sts_v6 and soniox_gemini_polish', async () => {
   await runSimultaneousStreamingScenario('soniox_sts_v6');
   await runSimultaneousStreamingScenario('soniox_gemini_polish');
 });
@@ -13042,9 +12886,7 @@ test('Simultaneous Speech blocks self-barge-in and same-language continuation ba
           const text = wsRawDataToUtf8(raw);
           if (!text.startsWith('{')) return;
           const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          }
+          handleSonioxSttPing(ws, msg);
         });
       }
     });
@@ -13254,9 +13096,7 @@ test('Simultaneous Speech echo_leak steps down to turn-end TTS for 20 s and reco
           const text = wsRawDataToUtf8(raw);
           if (!text.startsWith('{')) return;
           const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          }
+          handleSonioxSttPing(ws, msg);
         });
       }
     });
@@ -13509,8 +13349,8 @@ test('Simultaneous Speech updateMemory hot-enables mid-session without recycling
           const msg = JSON.parse(text) as Record<string, unknown>;
           if (msg.model) {
             sttStartPayloads.push(msg);
-          } else if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+          } else {
+            handleSonioxSttPing(ws, msg);
           }
         });
       }
@@ -13650,23 +13490,19 @@ test('Simultaneous Speech unmute resyncs coordinator and mid-turn deactivation s
           const text = wsRawDataToUtf8(raw);
           if (!text.startsWith('{')) return;
           const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          }
+          handleSonioxSttPing(ws, msg);
         });
       }
     });
   });
 
   const port = await listenEphemeral(server);
-  const origFetch = globalThis.fetch;
-  const prevGeminiKey = process.env.GEMINI_API_KEY;
-  process.env.GEMINI_API_KEY = 'test_sim_midturn_drop_key';
+  const restoreGeminiKey = withGeminiKey('test_sim_midturn_drop_key');
   let polishFetchCalls = 0;
-  globalThis.fetch = async () => {
+  const restoreMockFetch = withMockFetch(async () => {
     polishFetchCalls += 1;
     throw new Error('Gemini polish must not run after mid-turn simultaneous TTS opened');
-  };
+  });
 
   let controller: SonioxLiveBridgeController | null = null;
   try {
@@ -13769,9 +13605,8 @@ test('Simultaneous Speech unmute resyncs coordinator and mid-turn deactivation s
     );
   } finally {
     controller?.close();
-    globalThis.fetch = origFetch;
-    if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
-    else process.env.GEMINI_API_KEY = prevGeminiKey;
+    restoreMockFetch();
+    restoreGeminiKey();
     wss.close();
     await closeServer(server);
   }
@@ -14335,9 +14170,8 @@ test('Manual Done still arms fallback flush and settles turnComplete when finali
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        } else if (msg.type === 'finalize') {
+        handleSonioxSttPing(ws, msg);
+        if (msg.type === 'finalize') {
           finalizeFramesReceived += 1;
         }
       });
@@ -14414,9 +14248,8 @@ test('onAudioStreamEnd triggers finalize(false) when lane router has pending tex
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        } else if (msg.type === 'finalize') {
+        handleSonioxSttPing(ws, msg);
+        if (msg.type === 'finalize') {
           finalizeFrames += 1;
         }
       });
@@ -14534,9 +14367,8 @@ test('onAudioStreamEnd flushes pending auto coalescer hold immediately without s
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        } else if (msg.type === 'finalize') {
+        handleSonioxSttPing(ws, msg);
+        if (msg.type === 'finalize') {
           finalizeFrames += 1;
         }
       });
@@ -14643,9 +14475,7 @@ test('Scoped onCancelPlayback(turnId) preserves other turns agent_text offsets a
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
         receivedFrames.push(msg);
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        }
+        handleSonioxSttPing(ws, msg);
       });
     });
   });
@@ -14864,9 +14694,7 @@ test('Simultaneous Speech closes agent_text immediately on turnComplete when cli
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
         sttFrames.push(msg);
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        }
+        handleSonioxSttPing(ws, msg);
       });
     });
   });
@@ -15007,9 +14835,7 @@ test('Repeated echo-oscillation trips inside an active cooldown do not slide the
           const text = wsRawDataToUtf8(raw);
           if (!text.startsWith('{')) return;
           const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          }
+          handleSonioxSttPing(ws, msg);
         });
       }
     });
@@ -15207,33 +15033,32 @@ test('Soniox Gemini Polish replaceOutputTranscript does not block periodic-sessi
         const msg = JSON.parse(text) as Record<string, unknown>;
         if (msg.model) {
           startPayloads.push(msg);
-        } else if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        } else if (msg.type === 'finalize') {
-          ws.send(
-            JSON.stringify({
-              tokens: [
-                { text: 'Hello', is_final: true, language: 'en', translation_status: 'original' },
-                {
-                  text: 'สวัสดีครับ',
-                  is_final: true,
-                  language: 'th',
-                  source_language: 'en',
-                  translation_status: 'translation',
-                },
-                { text: '<fin>', is_final: true },
-              ],
-            })
-          );
+        } else {
+          handleSonioxSttPing(ws, msg);
+          if (msg.type === 'finalize') {
+            ws.send(
+              JSON.stringify({
+                tokens: [
+                  { text: 'Hello', is_final: true, language: 'en', translation_status: 'original' },
+                  {
+                    text: 'สวัสดีครับ',
+                    is_final: true,
+                    language: 'th',
+                    source_language: 'en',
+                    translation_status: 'translation',
+                  },
+                  { text: '<fin>', is_final: true },
+                ],
+              })
+            );
+          }
         }
       });
     });
   });
   const port = await listenEphemeral(server);
-  const origFetch = globalThis.fetch;
-  const prevGeminiKey = process.env.GEMINI_API_KEY;
-  process.env.GEMINI_API_KEY = 'test_polish_periodic_key';
-  globalThis.fetch = async () =>
+  const restoreGeminiKey = withGeminiKey('test_polish_periodic_key');
+  const restoreMockFetch = withMockFetch(async () =>
     new Response(
       JSON.stringify({
         candidates: [
@@ -15254,7 +15079,8 @@ test('Soniox Gemini Polish replaceOutputTranscript does not block periodic-sessi
         ],
       }),
       { status: 200, headers: { 'Content-Type': 'application/json' } }
-    );
+    )
+  );
 
   let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
   try {
@@ -15308,9 +15134,8 @@ test('Soniox Gemini Polish replaceOutputTranscript does not block periodic-sessi
     assert.equal(rotated.last_request, undefined);
     assert.equal(rotated.model, 'stt-rt-v6');
   } finally {
-    globalThis.fetch = origFetch;
-    if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
-    else process.env.GEMINI_API_KEY = prevGeminiKey;
+    restoreMockFetch();
+    restoreGeminiKey();
     controller?.close();
     wss.close();
     await closeServer(server);
@@ -15338,10 +15163,11 @@ test('onSttStreamReset flushes pending direct translator state on fresh STT rota
           startPayloads.push(msg);
           return;
         }
-        if (msg.type === 'ping') {
-          pingCounts[socketIndex] = (pingCounts[socketIndex] ?? 0) + 1;
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        }
+        handleSonioxSttPing(ws, msg, {
+          onPing: () => {
+            pingCounts[socketIndex] = (pingCounts[socketIndex] ?? 0) + 1;
+          },
+        });
       });
     });
   });
@@ -15449,9 +15275,7 @@ test('Auto Live echo_leak oscillation ignores isolated earbuds and post-playback
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        }
+        handleSonioxSttPing(ws, msg);
       });
     });
   });
@@ -15659,9 +15483,8 @@ test('Soniox Gemini Polish rescues an invalid final direct output via Gemini fal
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        } else if (msg.type === 'finalize') {
+        handleSonioxSttPing(ws, msg);
+        if (msg.type === 'finalize') {
           ws.send(
             JSON.stringify({
               tokens: [
@@ -15751,9 +15574,8 @@ test('Soniox Gemini Polish rescues a guardrail-failed direct draft via polishReg
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        } else if (msg.type === 'finalize') {
+        handleSonioxSttPing(ws, msg);
+        if (msg.type === 'finalize') {
           finalizeCount += 1;
           ws.send(
             JSON.stringify({
@@ -15775,11 +15597,9 @@ test('Soniox Gemini Polish rescues a guardrail-failed direct draft via polishReg
     });
   });
   const port = await listenEphemeral(server);
-  const origFetch = globalThis.fetch;
-  const prevGeminiKey = process.env.GEMINI_API_KEY;
-  process.env.GEMINI_API_KEY = 'test_polish_guardrail_key';
+  const restoreGeminiKey = withGeminiKey('test_polish_guardrail_key');
   let fetchCalls = 0;
-  globalThis.fetch = async () => {
+  const restoreMockFetch = withMockFetch(async () => {
     fetchCalls += 1;
     const translation =
       fetchCalls === 1
@@ -15804,7 +15624,7 @@ test('Soniox Gemini Polish rescues a guardrail-failed direct draft via polishReg
       }),
       { status: 200, headers: { 'Content-Type': 'application/json' } }
     );
-  };
+  });
 
   let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
   try {
@@ -15857,9 +15677,8 @@ test('Soniox Gemini Polish rescues a guardrail-failed direct draft via polishReg
     assert.equal(completes[1]?.empty, true);
     assert.equal(fetchCalls, 2);
   } finally {
-    globalThis.fetch = origFetch;
-    if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
-    else process.env.GEMINI_API_KEY = prevGeminiKey;
+    restoreMockFetch();
+    restoreGeminiKey();
     controller?.close();
     wss.close();
     await closeServer(server);
@@ -15879,9 +15698,8 @@ test('Soniox Gemini Polish fast-skips trivial TH->EN/ET backchannels but still p
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        } else if (msg.type === 'finalize') {
+        handleSonioxSttPing(ws, msg);
+        if (msg.type === 'finalize') {
           const tokens = finalizeQueue.shift() ?? [];
           ws.send(JSON.stringify({ tokens }));
         }
@@ -15889,12 +15707,10 @@ test('Soniox Gemini Polish fast-skips trivial TH->EN/ET backchannels but still p
     });
   });
   const port = await listenEphemeral(server);
-  const origFetch = globalThis.fetch;
-  const prevGeminiKey = process.env.GEMINI_API_KEY;
-  process.env.GEMINI_API_KEY = 'test_polish_backchannel_key';
+  const restoreGeminiKey = withGeminiKey('test_polish_backchannel_key');
   let polishFetchCalls = 0;
   let polishTranslation = 'โอเคครับ';
-  globalThis.fetch = async () => {
+  const restoreMockFetch = withMockFetch(async () => {
     polishFetchCalls += 1;
     return new Response(
       JSON.stringify({
@@ -15915,7 +15731,7 @@ test('Soniox Gemini Polish fast-skips trivial TH->EN/ET backchannels but still p
       }),
       { status: 200, headers: { 'Content-Type': 'application/json' } }
     );
-  };
+  });
 
   const runTurn = async (params: {
     apiKey: string;
@@ -16040,9 +15856,8 @@ test('Soniox Gemini Polish fast-skips trivial TH->EN/ET backchannels but still p
     );
     assert.ok(sttWs !== null);
   } finally {
-    globalThis.fetch = origFetch;
-    if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
-    else process.env.GEMINI_API_KEY = prevGeminiKey;
+    restoreMockFetch();
+    restoreGeminiKey();
     wss.close();
     await closeServer(server);
   }
@@ -16063,9 +15878,8 @@ test('live bridge emits zero-PII session_start, turn (polished/skipped_trivial/r
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        } else if (msg.type === 'finalize') {
+        handleSonioxSttPing(ws, msg);
+        if (msg.type === 'finalize') {
           const tokens = finalizeQueue.shift() ?? [];
           ws.send(JSON.stringify({ tokens }));
         }
@@ -16075,22 +15889,12 @@ test('live bridge emits zero-PII session_start, turn (polished/skipped_trivial/r
   const sttPort = await listenEphemeral(sttServer);
   const port = await listenEphemeral(server);
 
-  const telemetryLines: string[] = [];
-  const origConsoleInfo = console.info;
-  console.info = (...args: unknown[]) => {
-    const line = args.map(String).join(' ');
-    if (line.startsWith('[KhuuTelemetry] ')) {
-      telemetryLines.push(line);
-    }
-  };
-  const origFetch = globalThis.fetch;
-  const prevGeminiKey = process.env.GEMINI_API_KEY;
-  const prevTelemetryEnv = process.env.KHUU_TELEMETRY_LOGS;
-  process.env.GEMINI_API_KEY = 'test_live_telemetry_key';
-  process.env.KHUU_TELEMETRY_LOGS = '1';
+  const { lines: telemetryLines, restore: restoreTelemetry } =
+    captureKhuuTelemetry();
+  const restoreGeminiKey = withGeminiKey('test_live_telemetry_key');
   const polishTranslations = ['สวัสดีครับผม', 'สวัสดีครับ'];
   let polishFetchCalls = 0;
-  globalThis.fetch = async () => {
+  const restoreMockFetch = withMockFetch(async () => {
     const translation =
       polishTranslations[Math.min(polishFetchCalls, polishTranslations.length - 1)]!;
     polishFetchCalls += 1;
@@ -16113,7 +15917,7 @@ test('live bridge emits zero-PII session_start, turn (polished/skipped_trivial/r
       }),
       { status: 200, headers: { 'Content-Type': 'application/json' } }
     );
-  };
+  });
 
   const longInvalidThaiDraft =
     'สวัสดีครับผมหวังว่าคุณจะสบายดีมากนะครับในวันนี้และทุกวันเลยครับ';
@@ -16127,13 +15931,6 @@ test('live bridge emits zero-PII session_start, turn (polished/skipped_trivial/r
         canUseGeminiFallback: () => true,
       }),
   });
-
-  const parseTelemetry = (line: string) =>
-    JSON.parse(line.slice('[KhuuTelemetry] '.length)) as Record<string, unknown>;
-  const telemetryEvents = (event: string) =>
-    telemetryLines
-      .map(parseTelemetry)
-      .filter((entry) => entry.event === event);
 
   try {
     const ws = new WebSocket(
@@ -16153,7 +15950,7 @@ test('live bridge emits zero-PII session_start, turn (polished/skipped_trivial/r
     });
     await waitForCondition(() => ready, 2_000, 'ready frame');
     await waitForCondition(
-      () => telemetryEvents('session_start').length === 1,
+      () => telemetryEvents(telemetryLines, 'session_start').length === 1,
       2_000,
       'session_start telemetry'
     );
@@ -16179,7 +15976,7 @@ test('live bridge emits zero-PII session_start, turn (polished/skipped_trivial/r
         `turn ${expectedTurnNumber} complete`
       );
       await waitForCondition(
-        () => telemetryEvents('turn').length >= expectedTurnNumber,
+        () => telemetryEvents(telemetryLines, 'turn').length >= expectedTurnNumber,
         2_000,
         `turn ${expectedTurnNumber} telemetry`
       );
@@ -16233,12 +16030,12 @@ test('live bridge emits zero-PII session_start, turn (polished/skipped_trivial/r
       ws.close(1000);
     });
     await waitForCondition(
-      () => telemetryEvents('session_end').length === 1,
+      () => telemetryEvents(telemetryLines, 'session_end').length === 1,
       2_000,
       'session_end telemetry'
     );
 
-    const sessionStart = telemetryEvents('session_start')[0]!;
+    const sessionStart = telemetryEvents(telemetryLines, 'session_start')[0]!;
     const sid = String(sessionStart.sid);
     assert.match(sid, /^[0-9a-f]{8}$/);
     assert.equal(sessionStart.mode, 'manual');
@@ -16253,7 +16050,7 @@ test('live bridge emits zero-PII session_start, turn (polished/skipped_trivial/r
     assert.equal(sessionStart.gathering, false);
     assert.equal(sessionStart.textOnly, true);
 
-    const turns = telemetryEvents('turn');
+    const turns = telemetryEvents(telemetryLines, 'turn');
     assert.equal(turns.length, 3);
     assert.deepEqual(
       turns.map((turn) => turn.polish),
@@ -16281,7 +16078,7 @@ test('live bridge emits zero-PII session_start, turn (polished/skipped_trivial/r
     assert.equal(turns[2]!.guardrail, 'length_ratio');
     assert.equal(polishFetchCalls, 2);
 
-    const sessionEnd = telemetryEvents('session_end')[0]!;
+    const sessionEnd = telemetryEvents(telemetryLines, 'session_end')[0]!;
     assert.equal(sessionEnd.sid, sid);
     assert.equal(sessionEnd.mode, 'manual');
     assert.equal(typeof sessionEnd.durSec, 'number');
@@ -16308,12 +16105,9 @@ test('live bridge emits zero-PII session_start, turn (polished/skipped_trivial/r
       assert.equal(line.includes('test_live_telemetry_key'), false);
     }
   } finally {
-    console.info = origConsoleInfo;
-    globalThis.fetch = origFetch;
-    if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
-    else process.env.GEMINI_API_KEY = prevGeminiKey;
-    if (prevTelemetryEnv === undefined) delete process.env.KHUU_TELEMETRY_LOGS;
-    else process.env.KHUU_TELEMETRY_LOGS = prevTelemetryEnv;
+    restoreTelemetry();
+    restoreMockFetch();
+    restoreGeminiKey();
     cleanup();
     for (const ws of sttWss.clients) {
       try {
@@ -16341,25 +16135,15 @@ test('Echo oscillation breaker marks echoDrop on turn telemetry and increments s
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        }
+        handleSonioxSttPing(ws, msg);
       });
     });
   });
   const sttPort = await listenEphemeral(sttServer);
   const port = await listenEphemeral(server);
 
-  const telemetryLines: string[] = [];
-  const origConsoleInfo = console.info;
-  console.info = (...args: unknown[]) => {
-    const line = args.map(String).join(' ');
-    if (line.startsWith('[KhuuTelemetry] ')) {
-      telemetryLines.push(line);
-    }
-  };
-  const prevTelemetryEnv = process.env.KHUU_TELEMETRY_LOGS;
-  process.env.KHUU_TELEMETRY_LOGS = '1';
+  const { lines: telemetryLines, restore: restoreTelemetry } =
+    captureKhuuTelemetry();
   const cleanup = attachLiveTranslateWebSocket(server, {
     getSonioxApiKey: () => 'sk_test_valid',
     getGeminiApiKey: () => 'test_live_telemetry_key',
@@ -16398,13 +16182,6 @@ test('Echo oscillation breaker marks echoDrop on turn telemetry and increments s
       }),
   });
 
-  const parseTelemetry = (line: string) =>
-    JSON.parse(line.slice('[KhuuTelemetry] '.length)) as Record<string, unknown>;
-  const telemetryEvents = (event: string) =>
-    telemetryLines
-      .map(parseTelemetry)
-      .filter((entry) => entry.event === event);
-
   try {
     const ws = new WebSocket(
       `ws://127.0.0.1:${port}/ws/live-translate?liveModel=gemini-4-helium&liveTts=gemini-3.8-tts&direction=auto&turnMode=auto&binaryAudio=1&binaryTts=1`
@@ -16432,7 +16209,7 @@ test('Echo oscillation breaker marks echoDrop on turn telemetry and increments s
       })
     );
     await waitForCondition(
-      () => telemetryEvents('turn').length >= 1,
+      () => telemetryEvents(telemetryLines, 'turn').length >= 1,
       2_500,
       'first turn usage telemetry'
     );
@@ -16455,7 +16232,7 @@ test('Echo oscillation breaker marks echoDrop on turn telemetry and increments s
       })
     );
     await waitForCondition(
-      () => telemetryEvents('turn').length >= 2,
+      () => telemetryEvents(telemetryLines, 'turn').length >= 2,
       2_500,
       'oscillation drop turn usage telemetry'
     );
@@ -16465,12 +16242,12 @@ test('Echo oscillation breaker marks echoDrop on turn telemetry and increments s
       ws.close(1000);
     });
     await waitForCondition(
-      () => telemetryEvents('session_end').length === 1,
+      () => telemetryEvents(telemetryLines, 'session_end').length === 1,
       2_000,
       'session_end telemetry'
     );
 
-    const turns = telemetryEvents('turn');
+    const turns = telemetryEvents(telemetryLines, 'turn');
     assert.equal(turns.length, 2);
     assert.equal(
       turns.filter((turn) => turn.echoDrop === true).length,
@@ -16481,7 +16258,7 @@ test('Echo oscillation breaker marks echoDrop on turn telemetry and increments s
     assert.equal(secondTurn.echoDrop, true);
     assert.equal(secondTurn.empty, true);
     assert.equal(secondTurn.dropReason, 'echo-oscillation');
-    const sessionEnd = telemetryEvents('session_end')[0]!;
+    const sessionEnd = telemetryEvents(telemetryLines, 'session_end')[0]!;
     assert.equal(
       sessionEnd.echoDrops,
       1,
@@ -16489,9 +16266,7 @@ test('Echo oscillation breaker marks echoDrop on turn telemetry and increments s
     );
     assert.equal(sessionEnd.droppedTurns, 1);
   } finally {
-    console.info = origConsoleInfo;
-    if (prevTelemetryEnv === undefined) delete process.env.KHUU_TELEMETRY_LOGS;
-    else process.env.KHUU_TELEMETRY_LOGS = prevTelemetryEnv;
+    restoreTelemetry();
     cleanup();
     for (const ws of sttWss.clients) {
       try {
@@ -16560,23 +16335,15 @@ test('Simultaneous soniox-direct stalls with zero TTS audio auto-seals Clause 1,
           const text = wsRawDataToUtf8(raw);
           if (!text.startsWith('{')) return;
           const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          }
+          handleSonioxSttPing(ws, msg);
         });
       }
     });
   });
   const port = await listenEphemeral(server);
 
-  const telemetryLines: string[] = [];
-  const origConsoleInfo = console.info;
-  console.info = (...args: unknown[]) => {
-    const line = args.map(String).join(' ');
-    if (line.startsWith('[KhuuTelemetry] ')) telemetryLines.push(line);
-  };
-  const prevTelemetry = process.env.KHUU_TELEMETRY_LOGS;
-  process.env.KHUU_TELEMETRY_LOGS = '1';
+  const { lines: telemetryLines, restore: restoreTelemetry } =
+    captureKhuuTelemetry();
 
   let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
   try {
@@ -16692,11 +16459,7 @@ test('Simultaneous soniox-direct stalls with zero TTS audio auto-seals Clause 1,
     assert.equal(configStreamIds.length, 2);
     assert.ok((audioByTurn.get(completes[0]?.turnId ?? 0)?.length ?? 0) >= 2);
 
-    const turnTelemetry = telemetryLines
-      .map((line) =>
-        JSON.parse(line.slice('[KhuuTelemetry] '.length)) as Record<string, unknown>
-      )
-      .filter((event) => event.event === 'turn');
+    const turnTelemetry = telemetryEvents(telemetryLines, 'turn');
     assert.equal(turnTelemetry.length, 1);
     assert.equal(turnTelemetry[0]?.clauseSeals, 1);
     assert.equal(turnTelemetry[0]?.empty, false);
@@ -16715,9 +16478,7 @@ test('Simultaneous soniox-direct stalls with zero TTS audio auto-seals Clause 1,
       'clauseSeals must remain internal telemetry, not wire contract'
     );
   } finally {
-    console.info = origConsoleInfo;
-    if (prevTelemetry === undefined) delete process.env.KHUU_TELEMETRY_LOGS;
-    else process.env.KHUU_TELEMETRY_LOGS = prevTelemetry;
+    restoreTelemetry();
     controller?.close();
     wss.close();
     await closeServer(server);
@@ -16767,23 +16528,15 @@ test('Simultaneous soniox-direct that receives first TTS audio within the watchd
           const text = wsRawDataToUtf8(raw);
           if (!text.startsWith('{')) return;
           const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          }
+          handleSonioxSttPing(ws, msg);
         });
       }
     });
   });
   const port = await listenEphemeral(server);
 
-  const telemetryLines: string[] = [];
-  const origConsoleInfo = console.info;
-  console.info = (...args: unknown[]) => {
-    const line = args.map(String).join(' ');
-    if (line.startsWith('[KhuuTelemetry] ')) telemetryLines.push(line);
-  };
-  const prevTelemetry = process.env.KHUU_TELEMETRY_LOGS;
-  process.env.KHUU_TELEMETRY_LOGS = '1';
+  const { lines: telemetryLines, restore: restoreTelemetry } =
+    captureKhuuTelemetry();
 
   let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
   try {
@@ -16846,17 +16599,11 @@ test('Simultaneous soniox-direct that receives first TTS audio within the watchd
     await waitForCondition(() => completes.length === 1, 2_500, 'turn complete');
     assert.equal(completes[0]?.empty, false);
     assert.equal(configStreamIds.length, 1);
-    const turnTelemetry = telemetryLines
-      .map((line) =>
-        JSON.parse(line.slice('[KhuuTelemetry] '.length)) as Record<string, unknown>
-      )
-      .filter((event) => event.event === 'turn');
+    const turnTelemetry = telemetryEvents(telemetryLines, 'turn');
     assert.equal(turnTelemetry.length, 1);
     assert.equal(turnTelemetry[0]?.clauseSeals, 0);
   } finally {
-    console.info = origConsoleInfo;
-    if (prevTelemetry === undefined) delete process.env.KHUU_TELEMETRY_LOGS;
-    else process.env.KHUU_TELEMETRY_LOGS = prevTelemetry;
+    restoreTelemetry();
     controller?.close();
     wss.close();
     await closeServer(server);
@@ -16909,9 +16656,7 @@ test('Simultaneous soniox-direct flushes short pending Thai text on the 550ms ti
           const text = wsRawDataToUtf8(raw);
           if (!text.startsWith('{')) return;
           const msg = JSON.parse(text) as Record<string, unknown>;
-          if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          }
+          handleSonioxSttPing(ws, msg);
         });
       }
     });
@@ -17063,9 +16808,8 @@ test('Soniox Gemini Polish skips Gemini polish during active Gemini 429 cooldown
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        } else if (msg.type === 'finalize') {
+        handleSonioxSttPing(ws, msg);
+        if (msg.type === 'finalize') {
           ws.send(
             JSON.stringify({
               tokens: [
@@ -17086,14 +16830,12 @@ test('Soniox Gemini Polish skips Gemini polish during active Gemini 429 cooldown
     });
   });
   const port = await listenEphemeral(server);
-  const origFetch = globalThis.fetch;
-  const prevGeminiKey = process.env.GEMINI_API_KEY;
-  process.env.GEMINI_API_KEY = 'test_polish_cooldown_skip_key';
+  const restoreGeminiKey = withGeminiKey('test_polish_cooldown_skip_key');
   let fetchCalls = 0;
-  globalThis.fetch = async () => {
+  const restoreMockFetch = withMockFetch(async () => {
     fetchCalls += 1;
     throw new Error('Gemini polish must not fetch during active cooldown');
-  };
+  });
   let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
   try {
     noteGeminiTextError({
@@ -17147,9 +16889,8 @@ test('Soniox Gemini Polish skips Gemini polish during active Gemini 429 cooldown
       'Cooldown polish skip must complete without polish latency'
     );
   } finally {
-    globalThis.fetch = origFetch;
-    if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
-    else process.env.GEMINI_API_KEY = prevGeminiKey;
+    restoreMockFetch();
+    restoreGeminiKey();
     resetGeminiTextCooldownForTesting();
     controller?.close();
     wss.close();
@@ -17170,23 +16911,19 @@ test('soniox-direct missing-translation fallback still translates via Anthropic 
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        }
+        handleSonioxSttPing(ws, msg);
       });
     });
   });
   const port = await listenEphemeral(server);
-  const origFetch = globalThis.fetch;
-  const prevGeminiKey = process.env.GEMINI_API_KEY;
+  const restoreGeminiKey = withGeminiKey('test_soniox_direct_cooldown_gemini_key');
   const prevAnthropicKey = process.env.ANTHROPIC_API_KEY;
   const prevOpenRouterKey = process.env.OPENROUTER_API_KEY;
-  process.env.GEMINI_API_KEY = 'test_soniox_direct_cooldown_gemini_key';
   process.env.ANTHROPIC_API_KEY = 'sk-ant-test-bridge-cascade';
   delete process.env.OPENROUTER_API_KEY;
   const fetchUrls: string[] = [];
   const payloadText = 'สวัสดีครับ';
-  globalThis.fetch = async (input) => {
+  const restoreMockFetch = withMockFetch(async (input) => {
     const url =
       typeof input === 'string'
         ? input
@@ -17214,7 +16951,7 @@ test('soniox-direct missing-translation fallback still translates via Anthropic 
       );
     }
     throw new Error(`Unexpected fetch while Gemini cooling down: ${url}`);
-  };
+  });
   let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
   try {
     noteGeminiTextError({
@@ -17275,9 +17012,8 @@ test('soniox-direct missing-translation fallback still translates via Anthropic 
     );
     assert.equal(isGeminiTextCoolingDown(), true);
   } finally {
-    globalThis.fetch = origFetch;
-    if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
-    else process.env.GEMINI_API_KEY = prevGeminiKey;
+    restoreMockFetch();
+    restoreGeminiKey();
     if (prevAnthropicKey === undefined) delete process.env.ANTHROPIC_API_KEY;
     else process.env.ANTHROPIC_API_KEY = prevAnthropicKey;
     if (prevOpenRouterKey === undefined) delete process.env.OPENROUTER_API_KEY;
@@ -17637,25 +17373,15 @@ test('live bridge: hygiene-dropped turn emits dropReason on turn telemetry and i
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        }
+        handleSonioxSttPing(ws, msg);
       });
     });
   });
   const sttPort = await listenEphemeral(sttServer);
   const port = await listenEphemeral(server);
 
-  const telemetryLines: string[] = [];
-  const origConsoleInfo = console.info;
-  console.info = (...args: unknown[]) => {
-    const line = args.map(String).join(' ');
-    if (line.startsWith('[KhuuTelemetry] ')) {
-      telemetryLines.push(line);
-    }
-  };
-  const prevTelemetryEnv = process.env.KHUU_TELEMETRY_LOGS;
-  process.env.KHUU_TELEMETRY_LOGS = '1';
+  const { lines: telemetryLines, restore: restoreTelemetry } =
+    captureKhuuTelemetry();
   const cleanup = attachLiveTranslateWebSocket(server, {
     getSonioxApiKey: () => 'sk_test_valid',
     getGeminiApiKey: () => 'test_live_telemetry_key',
@@ -17665,13 +17391,6 @@ test('live bridge: hygiene-dropped turn emits dropReason on turn telemetry and i
         sttCandidateUrls: [`ws://127.0.0.1:${sttPort}/transcribe-websocket`],
       }),
   });
-
-  const parseTelemetry = (line: string) =>
-    JSON.parse(line.slice('[KhuuTelemetry] '.length)) as Record<string, unknown>;
-  const telemetryEvents = (event: string) =>
-    telemetryLines
-      .map(parseTelemetry)
-      .filter((entry) => entry.event === event);
 
   try {
     const ws = new WebSocket(
@@ -17704,11 +17423,11 @@ test('live bridge: hygiene-dropped turn emits dropReason on turn telemetry and i
       })
     );
     await waitForCondition(
-      () => telemetryEvents('turn').length >= 1,
+      () => telemetryEvents(telemetryLines, 'turn').length >= 1,
       2_500,
       'hygiene drop turn telemetry'
     );
-    const turns = telemetryEvents('turn');
+    const turns = telemetryEvents(telemetryLines, 'turn');
     assert.equal(turns.length, 1);
     assert.equal(turns[0]!.dropReason, 'hesitation-filler');
     assert.equal(turns[0]!.empty, true);
@@ -17719,11 +17438,11 @@ test('live bridge: hygiene-dropped turn emits dropReason on turn telemetry and i
       ws.close(1000);
     });
     await waitForCondition(
-      () => telemetryEvents('session_end').length === 1,
+      () => telemetryEvents(telemetryLines, 'session_end').length === 1,
       2_000,
       'session_end telemetry'
     );
-    const sessionEnd = telemetryEvents('session_end')[0]!;
+    const sessionEnd = telemetryEvents(telemetryLines, 'session_end')[0]!;
     assert.equal(sessionEnd.turns, 1);
     assert.equal(sessionEnd.emptyTurns, 1);
     assert.equal(sessionEnd.droppedTurns, 1);
@@ -17732,9 +17451,7 @@ test('live bridge: hygiene-dropped turn emits dropReason on turn telemetry and i
       assert.equal(line.includes('"transcript"'), false);
     }
   } finally {
-    console.info = origConsoleInfo;
-    if (prevTelemetryEnv === undefined) delete process.env.KHUU_TELEMETRY_LOGS;
-    else process.env.KHUU_TELEMETRY_LOGS = prevTelemetryEnv;
+    restoreTelemetry();
     cleanup();
     for (const ws of sttWss.clients) {
       try {
@@ -17752,7 +17469,6 @@ test('live bridge: hygiene-dropped turn emits dropReason on turn telemetry and i
 test('Face-to-Face persistent enVoiceId speaks from turn #1 without ephemeral enrollment, is not deleted on close, while unset th slot still auto-clones ephemerally', async () => {
   resetSonioxSttRegionPreferenceForTests();
   const harness = await createFaceToFaceLiveHarness();
-  const origFetch = globalThis.fetch;
   const pendingPosts = new Map<
     string,
     { name: string; resolve: (response: Response) => void }
@@ -17760,7 +17476,7 @@ test('Face-to-Face persistent enVoiceId speaks from turn #1 without ephemeral en
   const postSlots: string[] = [];
   const deletedVoiceIds: string[] = [];
 
-  globalThis.fetch = async (input, init) => {
+  const restoreMockFetch = withMockFetch(async (input, init) => {
     const url =
       typeof input === 'string'
         ? input
@@ -17788,7 +17504,7 @@ test('Face-to-Face persistent enVoiceId speaks from turn #1 without ephemeral en
       return new Response(null, { status: 204 });
     }
     throw new Error(`Unexpected fetch ${method} ${url}`);
-  };
+  });
 
   const releaseClone = async (slot: string, id: string) => {
     await waitForCondition(
@@ -17964,7 +17680,7 @@ test('Face-to-Face persistent enVoiceId speaks from turn #1 without ephemeral en
     );
     assert.deepEqual(deletedVoiceIds, ['voice_ephemeral_th']);
   } finally {
-    globalThis.fetch = origFetch;
+    restoreMockFetch();
     controller?.close();
     await harness.close();
   }
@@ -17982,9 +17698,7 @@ test('Unified Live Bridge keeps Estonian Auto Live turns tagged fi/en on Latin t
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        }
+        handleSonioxSttPing(ws, msg);
       });
     });
   });
@@ -18094,18 +17808,8 @@ test('Face-to-Face voiceMatch=1 locks acoustic Soniox preset voices per slot, em
     cleanupAll: async () => {},
   } as unknown as SonioxEphemeralVoiceManager;
 
-  const prevTelemetryEnv = process.env.KHUU_TELEMETRY_LOGS;
-  process.env.KHUU_TELEMETRY_LOGS = '1';
-  const origConsoleInfo = console.info;
-  const telemetryLines: string[] = [];
-  console.info = (...args: unknown[]) => {
-    const first = args[0];
-    if (typeof first === 'string' && first.startsWith('[KhuuTelemetry] ')) {
-      telemetryLines.push(first);
-      return;
-    }
-    origConsoleInfo(...args);
-  };
+  const { lines: telemetryLines, restore: restoreTelemetry } =
+    captureKhuuTelemetry({ forwardOtherLogs: true });
 
   let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null =
     null;
@@ -18214,15 +17918,7 @@ test('Face-to-Face voiceMatch=1 locks acoustic Soniox preset voices per slot, em
     );
     assert.equal(enrollCalls.length, 0, 'No clone calls when autoClone is off');
 
-    const presetEvents = telemetryLines
-      .map(
-        (line) =>
-          JSON.parse(line.slice('[KhuuTelemetry] '.length)) as Record<
-            string,
-            unknown
-          >
-      )
-      .filter((entry) => entry.event === 'voice_preset_matched');
+    const presetEvents = telemetryEvents(telemetryLines, 'voice_preset_matched');
     assert.equal(presetEvents.length, 2);
     assert.equal(presetEvents[0]?.slot, 'f2f-partner');
     assert.equal(presetEvents[0]?.voice, 'Bohdan');
@@ -18237,9 +17933,7 @@ test('Face-to-Face voiceMatch=1 locks acoustic Soniox preset voices per slot, em
       assert.equal(serialized.includes('Speaker'), false);
     }
   } finally {
-    console.info = origConsoleInfo;
-    if (prevTelemetryEnv === undefined) delete process.env.KHUU_TELEMETRY_LOGS;
-    else process.env.KHUU_TELEMETRY_LOGS = prevTelemetryEnv;
+    restoreTelemetry();
     controller?.close();
     await harness.close();
   }
@@ -18258,9 +17952,7 @@ test('playback_progress audioEnded with unknown turnId settles and clears open a
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
         sttFrames.push(msg);
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        }
+        handleSonioxSttPing(ws, msg);
       });
     });
   });
@@ -18517,9 +18209,7 @@ test('Tabletop Thai playback drops near-match mutated echo while genuine short h
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        }
+        handleSonioxSttPing(ws, msg);
       });
     });
   });
@@ -18910,9 +18600,7 @@ test('agent_text missing audioEnded: safety timer fires exactly once, closes the
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
         sttFrames.push(msg);
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        }
+        handleSonioxSttPing(ws, msg);
       });
     });
   });
@@ -19055,9 +18743,7 @@ test('agent_text out-of-order playback_progress (turn 2 before turn 1, late fram
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
         sttFrames.push(msg);
-        if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-        }
+        handleSonioxSttPing(ws, msg);
       });
     });
   });
@@ -19221,9 +18907,7 @@ test('agent_text early audioEnded before server turnComplete closes once on non-
           if (!text.startsWith('{')) return;
           const msg = JSON.parse(text) as Record<string, unknown>;
           sttFrames.push(msg);
-          if (msg.type === 'ping') {
-            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
-          }
+          handleSonioxSttPing(ws, msg);
         });
       });
     });
@@ -19391,13 +19075,20 @@ type SonioxVoiceMatrixModel =
   | 'soniox_gemini_polish'
   | 'soniox_sts_v6';
 
-function createFakeFaceToFaceVoiceManager() {
+function createFakeFaceToFaceVoiceManager(
+  options: {
+    enrollResult?: boolean;
+    trackCleanup?: boolean;
+  } = {}
+) {
+  const enrollResult = options.enrollResult ?? true;
   const enrollments: Array<{
     slot: string;
     pcmBytes: number;
     sampleRate: number;
     callbacks: SonioxVoiceEnrollCallbacks;
   }> = [];
+  let cleanupCalls = 0;
   const manager = {
     enrollSpeakerVoice: (
       speakerId: string,
@@ -19411,11 +19102,21 @@ function createFakeFaceToFaceVoiceManager() {
         sampleRate,
         callbacks: callbacks ?? {},
       });
-      return true;
+      return enrollResult;
     },
-    cleanupAll: async () => {},
+    cleanupAll: async () => {
+      if (options.trackCleanup) {
+        cleanupCalls += 1;
+      }
+    },
   } as unknown as SonioxEphemeralVoiceManager;
-  return { manager, enrollments };
+  return {
+    manager,
+    enrollments,
+    get cleanupCalls() {
+      return cleanupCalls;
+    },
+  };
 }
 
 async function runSonioxFaceToFaceVoiceMatrixScenario(params: {
