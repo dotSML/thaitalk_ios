@@ -5,6 +5,7 @@ import {
   computeActivityBoundedTimeoutMs,
   computeLivePlaybackWatchdogMs,
   computePlaybackDrainTailMs,
+  fetchWithTimeout,
   isAllowedWebSocketOrigin,
   RequestTimeoutError,
   resolveManualFinishFailsafeMs,
@@ -500,5 +501,421 @@ test('isAllowedWebSocketOrigin handles default ports, production http downgrade,
     }),
     true
   );
+});
+
+test('fetchWithTimeout times out, honors pre-aborted and external abort signals, and preserves fetch errors', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    const methods: Array<string | undefined> = [];
+    globalThis.fetch = async (_input: RequestInfo | URL, init?: RequestInit) => {
+      methods.push(init?.method);
+      return new Response('ok', { status: 200 });
+    };
+    const ok = await fetchWithTimeout('http://local.test', { method: 'POST' }, 50);
+    assert.equal(await ok.text(), 'ok');
+    assert.deepEqual(methods, ['POST']);
+
+    globalThis.fetch = (_input: RequestInfo | URL, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal;
+        signal?.addEventListener(
+          'abort',
+          () => reject(signal.reason ?? new Error('aborted')),
+          { once: true }
+        );
+      });
+    await assert.rejects(
+      () => fetchWithTimeout('http://local.test', undefined, 20),
+      (err: unknown) =>
+        err instanceof RequestTimeoutError &&
+        err.timeoutMs === 20 &&
+        err.message === 'Request timed out.'
+    );
+
+    const preAborted = new AbortController();
+    const preReason = new Error('pre cancelled');
+    preAborted.abort(preReason);
+    let seenSignal: AbortSignal | undefined;
+    globalThis.fetch = async (
+      _input: RequestInfo | URL,
+      init?: RequestInit
+    ) => {
+      seenSignal = init?.signal ?? undefined;
+      throw seenSignal?.reason ?? new Error('no signal');
+    };
+    await assert.rejects(
+      () =>
+        fetchWithTimeout('http://local.test', { signal: preAborted.signal }, 100),
+      (err: unknown) => err === preReason
+    );
+    assert.equal(seenSignal?.aborted, true);
+
+    const caller = new AbortController();
+    const cancelReason = new Error('caller gone');
+    globalThis.fetch = (_input: RequestInfo | URL, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal;
+        signal?.addEventListener(
+          'abort',
+          () => reject(signal.reason ?? new Error('aborted')),
+          { once: true }
+        );
+      });
+    const pending = fetchWithTimeout(
+      'http://local.test',
+      { signal: caller.signal },
+      500
+    );
+    setTimeout(() => caller.abort(cancelReason), 10);
+    await assert.rejects(
+      () => pending,
+      (err: unknown) => err === cancelReason
+    );
+
+    const boom = new Error('network boom');
+    globalThis.fetch = async () => {
+      throw boom;
+    };
+    await assert.rejects(
+      () => fetchWithTimeout('http://local.test', undefined, 50),
+      (err: unknown) => err === boom
+    );
+
+    globalThis.fetch = (_input: RequestInfo | URL, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal;
+        signal?.addEventListener(
+          'abort',
+          () => reject(signal.reason ?? new Error('aborted')),
+          { once: true }
+        );
+      });
+    await assert.rejects(
+      () => fetchWithTimeout('http://local.test', undefined, 0),
+      (err: unknown) =>
+        err instanceof RequestTimeoutError && err.timeoutMs === 1
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('withAbortableTimeout handles pre-aborted signals, non-Error reasons, and invalid timeouts', async () => {
+  const pre = new AbortController();
+  const preReason = new Error('already aborted');
+  pre.abort(preReason);
+  let operationSignal: AbortSignal | undefined;
+  await assert.rejects(
+    () =>
+      withAbortableTimeout(
+        (signal) => {
+          operationSignal = signal;
+          return new Promise<string>(() => {});
+        },
+        100,
+        'msg',
+        pre.signal
+      ),
+    (err: unknown) => err === preReason
+  );
+  assert.equal(operationSignal?.aborted, true);
+
+  const preString = new AbortController();
+  preString.abort('stop now');
+  await assert.rejects(
+    () =>
+      withAbortableTimeout(
+        () => new Promise<string>(() => {}),
+        100,
+        'msg',
+        preString.signal
+      ),
+    (err: unknown) =>
+      err instanceof Error &&
+      err.name === 'AbortError' &&
+      err.message === 'stop now'
+  );
+
+  const preEmpty = new AbortController();
+  preEmpty.abort('');
+  await assert.rejects(
+    () =>
+      withAbortableTimeout(
+        () => new Promise<string>(() => {}),
+        100,
+        'msg',
+        preEmpty.signal
+      ),
+    (err: unknown) =>
+      err instanceof Error &&
+      err.name === 'AbortError' &&
+      err.message === 'The operation was aborted.'
+  );
+
+  const ac = new AbortController();
+  assert.equal(await withAbortableTimeout(async () => 42, 500, 'timeout', ac.signal), 42);
+  assert.equal(
+    await withAbortableTimeout(async () => 'ok', Number.NaN, 'never'),
+    'ok'
+  );
+  await assert.rejects(
+    () =>
+      withAbortableTimeout(
+        () => new Promise<string>(() => {}),
+        0,
+        'zero timeout'
+      ),
+    (err: unknown) =>
+      err instanceof RequestTimeoutError &&
+      err.timeoutMs === 1 &&
+      err.message === 'zero timeout'
+  );
+  const opErr = new Error('operation failed');
+  await assert.rejects(
+    () =>
+      withAbortableTimeout(async () => {
+        throw opErr;
+      }, 100, 'timeout'),
+    (err: unknown) => err === opErr
+  );
+});
+
+test('isAllowedWebSocketOrigin ignores malformed allowlist entries and normalizes hosts/ports', () => {
+  assert.equal(
+    isAllowedWebSocketOrigin({
+      originHeader: 'https://good.example.com',
+      hostHeader: 'khuu.example.com',
+      allowedOriginsEnv:
+        'not a url, ftp://files.example.com, https://good.example.com/path/, ,',
+      isProduction: true,
+    }),
+    true
+  );
+  assert.equal(
+    isAllowedWebSocketOrigin({
+      originHeader: 'https://bad.example.com',
+      hostHeader: 'khuu.example.com',
+      allowedOriginsEnv: 'not a url, ftp://files.example.com',
+      isProduction: true,
+    }),
+    false
+  );
+  assert.equal(
+    isAllowedWebSocketOrigin({
+      originHeader: 'https://app.example.com',
+      hostHeader: 'khuu.example.com',
+      allowedOriginsEnv: 'HTTPS://APP.example.com/ignored',
+      isProduction: true,
+    }),
+    true
+  );
+  assert.equal(
+    isAllowedWebSocketOrigin({
+      originHeader: 'ftp://files.example.com',
+      hostHeader: 'khuu.example.com',
+      allowedOriginsEnv: 'ftp://files.example.com',
+      isProduction: false,
+    }),
+    false
+  );
+  assert.equal(
+    isAllowedWebSocketOrigin({
+      originHeader: 'http://khuu.example.com',
+      hostHeader: 'khuu.example.com:80',
+      isProduction: false,
+    }),
+    true
+  );
+  assert.equal(
+    isAllowedWebSocketOrigin({
+      originHeader: 'https://Khuu.Example.com',
+      hostHeader: '  KHuu.example.com  ',
+      isProduction: true,
+    }),
+    true
+  );
+  assert.equal(
+    isAllowedWebSocketOrigin({
+      originHeader: 'http://[::1]:3000',
+      hostHeader: '[::1]:3000',
+      isProduction: true,
+    }),
+    true
+  );
+  assert.equal(
+    isAllowedWebSocketOrigin({
+      originHeader: 'http://[::1]:3000',
+      hostHeader: 'khuu.example.com',
+      isProduction: true,
+    }),
+    false
+  );
+  assert.equal(
+    isAllowedWebSocketOrigin({
+      originHeader: 'http://[::1]:3000',
+      hostHeader: 'khuu.example.com',
+      isProduction: false,
+    }),
+    true
+  );
+});
+
+test('resolveTrustedClientIp handles array/empty XFF, Cloudflare header shapes, and IPv6/private ranges', () => {
+  assert.equal(
+    resolveTrustedClientIp({
+      headers: {
+        'x-forwarded-for': ['1.1.1.1, 203.0.113.7', '2.2.2.2, 198.51.100.9'],
+      },
+      remoteAddress: '10.0.0.1',
+    }),
+    '198.51.100.9'
+  );
+  assert.equal(
+    resolveTrustedClientIp({
+      headers: { 'x-forwarded-for': ' ,  , ' },
+      remoteAddress: ' 10.0.0.2 ',
+    }),
+    '10.0.0.2'
+  );
+  assert.equal(
+    resolveTrustedClientIp({
+      headers: { 'x-forwarded-for': '   ' },
+      remoteAddress: '  ',
+    }),
+    'unknown'
+  );
+  assert.equal(
+    resolveTrustedClientIp({ headers: {}, remoteAddress: undefined }),
+    'unknown'
+  );
+  assert.equal(
+    resolveTrustedClientIp({
+      headers: {
+        'cf-connecting-ip': '  ',
+        'x-forwarded-for': '203.0.113.1',
+      },
+      remoteAddress: '10.0.0.1',
+      trustCloudflare: true,
+    }),
+    '203.0.113.1'
+  );
+  assert.equal(
+    resolveTrustedClientIp({
+      headers: { 'cf-connecting-ip': ['1.2.3.4'] },
+      remoteAddress: '10.0.0.1',
+      trustCloudflare: true,
+    }),
+    '10.0.0.1'
+  );
+  assert.equal(
+    resolveTrustedClientIp({
+      headers: { 'cf-connecting-ip': ' 198.51.100.7 ' },
+      remoteAddress: '8.8.8.8',
+      trustCloudflare: true,
+    }),
+    '198.51.100.7'
+  );
+
+  for (const privateAddr of [
+    '127.0.0.1',
+    '::1',
+    '::ffff:127.0.0.1',
+    '::ffff:10.1.2.3',
+    '10.1.2.3',
+    '192.168.1.2',
+    '169.254.1.2',
+    'FC00::1',
+    'fd12::1',
+    'FE80::1',
+    '172.16.0.1',
+    '172.31.255.255',
+  ]) {
+    assert.equal(
+      resolveTrustedClientIp({
+        headers: { 'x-forwarded-for': '203.0.113.55' },
+        remoteAddress: privateAddr,
+      }),
+      '203.0.113.55',
+      `expected private proxy address ${privateAddr}`
+    );
+  }
+  for (const publicAddr of [
+    '8.8.8.8',
+    '172.15.255.255',
+    '172.32.0.1',
+    '127.0.0.2',
+    '2001:db8::1',
+  ]) {
+    assert.equal(
+      resolveTrustedClientIp({
+        headers: { 'x-forwarded-for': '203.0.113.55' },
+        remoteAddress: publicAddr,
+      }),
+      publicAddr,
+      `expected public peer ${publicAddr} to ignore XFF`
+    );
+  }
+  assert.equal(
+    resolveTrustedClientIp({
+      headers: { 'x-forwarded-for': '203.0.113.55' },
+      remoteAddress: '8.8.8.8',
+      trustProxy: true,
+    }),
+    '203.0.113.55'
+  );
+});
+
+test('SlidingWindowRateLimiter clamps options, truncates keys, defaults maxKeys, and handles timestamp boundaries', () => {
+  const limiter = new SlidingWindowRateLimiter({
+    maxRequests: 1,
+    windowMs: 1000,
+  });
+  const keyA = `${'k'.repeat(128)}A`;
+  const keyB = `${'k'.repeat(128)}B`;
+  assert.equal(limiter.check(keyA, 1000).allowed, true);
+  const blocked = limiter.check(keyB, 1100);
+  assert.equal(blocked.allowed, false);
+  assert.equal(blocked.retryAfterMs, 1000);
+  assert.equal(limiter.check(keyA, 1999).allowed, false);
+  assert.equal(limiter.check(keyA, 2000).allowed, true);
+
+  const emptyLimiter = new SlidingWindowRateLimiter({
+    maxRequests: 1,
+    windowMs: 1000,
+  });
+  assert.equal(emptyLimiter.check('', 500).allowed, true);
+  assert.equal(emptyLimiter.check('unknown', 600).allowed, false);
+
+  const clamped = new SlidingWindowRateLimiter({
+    maxRequests: 1,
+    windowMs: 60_000,
+    maxKeys: 5,
+  });
+  for (let i = 0; i < 10; i++) clamped.check(`c-${i}`, 1000);
+  assert.equal(clamped.check('c-0', 1100).allowed, false);
+
+  const defaultLimiter = new SlidingWindowRateLimiter({
+    maxRequests: 1,
+    windowMs: 60_000,
+  });
+  for (let i = 0; i <= 1024; i++) {
+    defaultLimiter.check(`key-${i}`, 1000 + i);
+  }
+  assert.equal(defaultLimiter.check('key-0', 3000).allowed, true);
+
+  const defaults = new SlidingWindowRateLimiter({
+    maxRequests: Number.NaN,
+    windowMs: Number.NaN,
+    maxKeys: Number.NaN,
+  });
+  for (let i = 0; i < 60; i++) {
+    assert.equal(defaults.check('default-key', 5000).allowed, true);
+  }
+  assert.equal(defaults.check('default-key', 5000).allowed, false);
+
+  const one = new SlidingWindowRateLimiter({ maxRequests: 0, windowMs: 500 });
+  assert.equal(one.check('one', 1000).allowed, true);
+  assert.equal(one.check('one', 1500).allowed, false);
+  assert.equal(one.check('one', 2000).allowed, true);
 });
 

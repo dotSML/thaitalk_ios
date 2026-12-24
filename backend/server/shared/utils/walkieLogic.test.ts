@@ -241,4 +241,337 @@ test('parseWalkieDeepLink rejects over-long codes, resolveMyWalkieSlot blocks 3r
   );
 });
 
+test('walkie RNG helpers honor custom bytes, rejection paths, and timestamp clamping', () => {
+  assert.equal(
+    generateRoomCode((length) => {
+      const bytes = new Uint8Array(length);
+      const pattern = [0, 30, 0, 30, 0, 30];
+      for (let i = 0; i < length; i++) bytes[i] = pattern[i] ?? 0;
+      return bytes;
+    }),
+    'A9A9A9'
+  );
+  assert.equal(generateRoomCode(() => new Uint8Array(2)), 'AAAAAA');
+  assert.equal(
+    generateDeviceId((length) => new Uint8Array(length)),
+    'dev_aaaaaaaaaa'
+  );
+  assert.equal(isValidDeviceId('dev_abcdefghij'), true);
+  assert.equal(isValidDeviceId('dev_ABCDEFGHIJ'), false);
+  assert.equal(isValidDeviceId('dev_abcdefghi'), false);
+  assert.equal(isValidDeviceId('dev_abcdefghijk'), false);
+  assert.equal(isValidDeviceId(''), false);
+
+  const cryptoObj = globalThis.crypto as unknown as {
+    getRandomValues: typeof globalThis.crypto.getRandomValues;
+  };
+  const original = cryptoObj.getRandomValues;
+  let calls = 0;
+  try {
+    cryptoObj.getRandomValues = ((buf: Uint8Array) => {
+      buf.fill(calls === 0 ? 255 : 0);
+      calls += 1;
+      return buf;
+    }) as typeof globalThis.crypto.getRandomValues;
+    assert.equal(generateRoomCode(), 'AAAAAA');
+    assert.equal(calls, 2);
+  } finally {
+    cryptoObj.getRandomValues = original;
+  }
+
+  const invOf = (nowMs: number) =>
+    createReverseChronoMessageId(nowMs).split('_')[1];
+  assert.equal(invOf(-50), '9999999999999');
+  assert.equal(invOf(0), '9999999999999');
+  assert.equal(invOf(1_000.9), '9999999998999');
+  assert.equal(invOf(9_999_999_999_999), '0000000000000');
+  assert.equal(invOf(10_000_000_000_000), '0000000000000');
+  assert.equal(invOf(Number.POSITIVE_INFINITY), '0000000000000');
+  assert.equal(invOf(Number.NEGATIVE_INFINITY), '9999999999999');
+  assert.equal(invOf(Number.NaN), '0000000000NaN');
+  assert.match(createReverseChronoMessageId(Number.NaN), /^msg_0000000000NaN_[a-z0-9]{6}$/);
+});
+
+test('walkie deep links, language resolution, release timing, presence, and string clamp boundaries', () => {
+  assert.deepEqual(parseWalkieDeepLink('?mode=walkie'), {
+    openWalkie: true,
+    roomCode: null,
+  });
+  assert.deepEqual(parseWalkieDeepLink('?mode= WALKIE &room='), {
+    openWalkie: true,
+    roomCode: null,
+  });
+  assert.deepEqual(parseWalkieDeepLink('?mode=other'), {
+    openWalkie: false,
+    roomCode: null,
+  });
+  assert.deepEqual(parseWalkieDeepLink('?room=kh-7m4p!'), {
+    openWalkie: true,
+    roomCode: 'KH7M4P',
+  });
+  assert.deepEqual(parseWalkieDeepLink('?room=ab9k2'), {
+    openWalkie: false,
+    roomCode: null,
+  });
+  assert.deepEqual(parseWalkieDeepLink(''), {
+    openWalkie: false,
+    roomCode: null,
+  });
+  assert.deepEqual(parseWalkieDeepLink('?room=%20%20'), {
+    openWalkie: false,
+    roomCode: null,
+  });
+
+  assert.deepEqual(resolveWalkieLanguages('en', 'et'), {
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  assert.deepEqual(resolveWalkieLanguages('et', 'en'), {
+    sourceLang: 'et',
+    targetLang: 'th',
+  });
+  assert.deepEqual(resolveWalkieLanguages('th' as const, 'et'), {
+    sourceLang: 'th',
+    targetLang: 'et',
+  });
+  assert.deepEqual(resolveWalkieLanguages('fr' as unknown as 'en', 'et'), {
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  assert.deepEqual(
+    resolveWalkieTextDirection({
+      text: 'Hello there',
+      myLang: 'et',
+      partnerNonThaiLang: 'en',
+    }),
+    { sourceLang: 'et', targetLang: 'th' }
+  );
+  assert.deepEqual(
+    resolveWalkieTextDirection({
+      text: 'Hello there',
+      myLang: 'th',
+      partnerNonThaiLang: 'et',
+    }),
+    { sourceLang: 'et', targetLang: 'th' }
+  );
+  assert.deepEqual(
+    resolveWalkieTextDirection({
+      text: 'Hello there',
+      myLang: 'th',
+      partnerNonThaiLang: 'en',
+    }),
+    { sourceLang: 'en', targetLang: 'th' }
+  );
+  assert.deepEqual(
+    resolveWalkieTextDirection({
+      text: '   ',
+      myLang: 'en',
+      partnerNonThaiLang: 'et',
+    }),
+    { sourceLang: 'en', targetLang: 'th' }
+  );
+  assert.deepEqual(
+    resolveWalkieTextDirection({
+      text: '',
+      myLang: 'th',
+      partnerNonThaiLang: 'et',
+    }),
+    { sourceLang: 'th', targetLang: 'et' }
+  );
+  assert.deepEqual(
+    resolveWalkieTextDirection({
+      text: 'ไปไหน',
+      myLang: 'en',
+      partnerNonThaiLang: 'et',
+    }),
+    { sourceLang: 'th', targetLang: 'et' }
+  );
+
+  assert.equal(shouldSendWalkieOnRelease(500, false), true);
+  assert.equal(shouldSendWalkieOnRelease(499.9, false), false);
+  assert.equal(shouldSendWalkieOnRelease(Number.NaN, false), false);
+  assert.equal(shouldSendWalkieOnRelease(Number.POSITIVE_INFINITY, false), false);
+  assert.equal(shouldSendWalkieOnRelease(1000, true), false);
+
+  assert.equal(isPartnerOnlineRecently(0, 150_000), false);
+  assert.equal(isPartnerOnlineRecently(Number.NaN, 150_000), false);
+  assert.equal(isPartnerOnlineRecently(100_000, 250_000, 150_000), true);
+  assert.equal(isPartnerOnlineRecently(100_000, 250_001, 150_000), false);
+  assert.equal(isPartnerOnlineRecently(101_000, 100_000, 150_000), true);
+
+  assert.equal(clampString('', 5), '');
+  assert.equal(clampString('   ', 5), '');
+  assert.equal(clampString(' a  b ', 10), 'a  b');
+  assert.equal(clampString('abcd ef', 5), 'abcd');
+  assert.equal(clampString('abcde   f', 5), 'abcde');
+  assert.equal(clampString('abc', 0), '');
+});
+
+test('shouldUseAutoLiveDirectionForWalkie locks equality-only behavior including th/th', () => {
+  assert.equal(shouldUseAutoLiveDirectionForWalkie('th', 'th'), true);
+  assert.equal(shouldUseAutoLiveDirectionForWalkie('et', 'et'), true);
+  assert.equal(shouldUseAutoLiveDirectionForWalkie('en', 'et'), false);
+  assert.equal(shouldUseAutoLiveDirectionForWalkie('th', 'en'), false);
+  assert.equal(shouldUseAutoLiveDirectionForWalkie('en', undefined), false);
+  assert.equal(shouldUseAutoLiveDirectionForWalkie('en', null), false);
+});
+
+test('resolveMyWalkieSlot resolves saved-slot hints, device combinations, and account branches', () => {
+  assert.equal(
+    resolveMyWalkieSlot({
+      myUid: '',
+      myDeviceId: 'dev_a',
+      creatorUid: 'uid_1',
+      partnerUid: 'uid_2',
+    }),
+    null
+  );
+  assert.equal(
+    resolveMyWalkieSlot({
+      myUid: 'uid_other',
+      myDeviceId: 'dev_a',
+      creatorUid: 'uid_1',
+      partnerUid: 'uid_2',
+      savedSlotHint: 'creator',
+    }),
+    null
+  );
+  assert.equal(
+    resolveMyWalkieSlot({
+      myUid: 'uid_2',
+      myDeviceId: 'dev_other',
+      creatorUid: 'uid_1',
+      partnerUid: 'uid_2',
+      savedSlotHint: 'creator',
+    }),
+    'partner'
+  );
+  assert.equal(
+    resolveMyWalkieSlot({
+      myUid: 'uid_other',
+      myDeviceId: 'dev_a',
+      creatorUid: 'uid_1',
+      partnerUid: '',
+    }),
+    null
+  );
+
+  const sameAccountBase = {
+    myUid: 'uid_same',
+    creatorUid: 'uid_same',
+    partnerUid: 'uid_same',
+  };
+  assert.equal(
+    resolveMyWalkieSlot({
+      ...sameAccountBase,
+      myDeviceId: 'dev_b',
+      creatorDeviceId: 'dev_a',
+      partnerDeviceId: 'dev_b',
+      savedSlotHint: 'creator',
+    }),
+    'partner'
+  );
+  assert.equal(
+    resolveMyWalkieSlot({
+      ...sameAccountBase,
+      myDeviceId: 'dev_a',
+      creatorDeviceId: 'dev_a',
+      partnerDeviceId: 'dev_b',
+      savedSlotHint: 'partner',
+    }),
+    'creator'
+  );
+  assert.equal(
+    resolveMyWalkieSlot({
+      ...sameAccountBase,
+      myDeviceId: 'dev_x',
+      creatorDeviceId: 'dev_a',
+      partnerDeviceId: 'dev_b',
+      savedSlotHint: 'partner',
+    }),
+    'partner'
+  );
+  assert.equal(
+    resolveMyWalkieSlot({
+      ...sameAccountBase,
+      myDeviceId: 'dev_x',
+      creatorDeviceId: 'dev_a',
+      partnerDeviceId: 'dev_b',
+      savedSlotHint: 'creator',
+    }),
+    null
+  );
+  assert.equal(
+    resolveMyWalkieSlot({
+      ...sameAccountBase,
+      myDeviceId: 'dev_x',
+      creatorDeviceId: '',
+      partnerDeviceId: 'dev_b',
+      savedSlotHint: 'creator',
+    }),
+    'creator'
+  );
+  assert.equal(
+    resolveMyWalkieSlot({
+      ...sameAccountBase,
+      myDeviceId: 'dev_x',
+    }),
+    'creator'
+  );
+  assert.equal(
+    resolveMyWalkieSlot({
+      myUid: 'uid_same',
+      creatorUid: 'uid_same',
+      partnerUid: '',
+      myDeviceId: 'dev_x',
+      savedSlotHint: 'partner',
+    }),
+    'creator'
+  );
+});
+
+test('mergeWalkieMessages clamps invalid timestamps, sorts ties by id, and formats action errors', () => {
+  const merged = mergeWalkieMessages(
+    [
+      { id: 'b', clientCreatedAtMs: 100 },
+      { id: 'a', clientCreatedAtMs: 100 },
+      { id: 'neg', clientCreatedAtMs: -5 },
+      { id: 'nan', clientCreatedAtMs: Number.NaN },
+      { id: 'inf', clientCreatedAtMs: Number.POSITIVE_INFINITY },
+    ],
+    [
+      { id: 'a', clientCreatedAtMs: 50, text: 'optimistic' },
+      { id: 'zero', clientCreatedAtMs: 0 },
+    ]
+  );
+  assert.deepEqual(
+    merged.map((item) => item.id),
+    ['neg', 'inf', 'nan', 'zero', 'a', 'b']
+  );
+  assert.equal('text' in (merged.find((m) => m.id === 'a') ?? {}), false);
+
+  assert.equal(
+    formatWalkieActionError(
+      new Error('{"error":"  quota exceeded  "}'),
+      'fallback'
+    ),
+    'quota exceeded'
+  );
+  for (const err of [
+    new Error('{"error":""}'),
+    new Error('{"error":5}'),
+    new Error('{"error":"permission denied"}'),
+    new Error('{broken'),
+    new Error(''),
+    new Error('Missing or insufficient permissions.'),
+    new Error('permission denied'),
+    'boom',
+    null,
+  ]) {
+    assert.equal(formatWalkieActionError(err, 'fallback'), 'fallback', String(err));
+  }
+  assert.equal(formatWalkieActionError(new Error('  plain error  '), 'fallback'), 'plain error');
+  assert.equal(formatWalkieActionError(new Error('   '), 'fallback'), '');
+});
+
 

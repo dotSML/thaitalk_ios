@@ -3,6 +3,7 @@ import test from 'node:test';
 import type {
   LiveModelId,
   LivePresetId,
+  LiveSttBackend,
   LiveTtsBackend,
 } from '../types/translator.ts';
 import {
@@ -668,5 +669,113 @@ test('resolveLoadShedLiveConfig steps Neon -> Helium minimal, Helium low -> mini
       provider: 'gemini',
       isShed: false,
     }
+  );
+});
+
+test('resolveLoadShedLiveConfig handles soniox_gemini_polish and all non-LLM specs', () => {
+  assert.deepEqual(resolveLoadShedLiveConfig(getLiveModelSpec('soniox_gemini_polish')), {
+    modelId: 'soniox_gemini_polish',
+    provider: 'soniox',
+    thinkingLevel: 'minimal',
+    isShed: true,
+  });
+
+  for (const id of [
+    'soniox_sts_v6',
+    'soniox-direct',
+    'gemini_live_translate',
+    'apple_offline',
+    'gemini-live-1',
+    'gemini-live-1-full',
+    'gemini-live-duplex-1',
+  ] as const) {
+    const spec = getLiveModelSpec(id);
+    const result = resolveLoadShedLiveConfig(spec);
+    assert.equal(result.modelId, spec.apiModelId, id);
+    assert.equal(result.provider, spec.provider, id);
+    assert.equal(result.isShed, false, id);
+    assert.equal(result.thinkingLevel, spec.geminiThinkingLevel ? 'minimal' : undefined, id);
+    assert.equal(
+      result.anthropicThinkingMode,
+      spec.anthropicThinkingMode ? 'disabled' : undefined,
+      id
+    );
+  }
+});
+
+test('buildLiveSessionModelName handles runtime-invalid IDs, legacy aliases, and bad stt/tts backends', () => {
+  const invalidId = 'not-a-real-model' as LiveModelId;
+  assert.equal(
+    buildLiveSessionModelName(
+      invalidId,
+      false,
+      'gemini-3.8-tts',
+      'gemini-transcribe-live-1'
+    ),
+    'soniox-stt-rt-v6+soniox_gemini_polish+gemini-3.8-tts'
+  );
+  assert.equal(
+    buildLiveSessionModelName(invalidId, true),
+    'soniox-stt-rt-v6+soniox_gemini_polish-text'
+  );
+  assert.equal(
+    buildLiveSessionModelName(
+      'gemini-4-live',
+      false,
+      'soniox-tts-rt-v2',
+      'gemini-transcribe-live-1'
+    ),
+    'gemini-transcribe-live-1+gemini-live-1'
+  );
+  assert.equal(
+    buildLiveSessionModelName(
+      'gemini-4-live',
+      true,
+      'gemini-3.8-tts',
+      'gemini-transcribe-live-1'
+    ),
+    'gemini-transcribe-live-1+gemini-4-helium-text'
+  );
+  assert.equal(
+    buildLiveSessionModelName(
+      'gemini-live-1',
+      true,
+      'gemini-3.8-tts',
+      'gemini-transcribe-live-1'
+    ),
+    'gemini-transcribe-live-1+gemini-4-helium-text'
+  );
+  assert.equal(
+    buildLiveSessionModelName(
+      'soniox_gemini_polish',
+      false,
+      'unknown-tts' as LiveTtsBackend
+    ),
+    'soniox-stt-rt-v6+soniox_gemini_polish+soniox-tts-rt-v2'
+  );
+  assert.equal(
+    buildLiveSessionModelName(
+      'gemini-4-helium',
+      false,
+      'soniox-tts-rt-v2',
+      'unknown-stt' as LiveSttBackend
+    ),
+    'soniox-stt-rt-v6+gemini-4-helium+soniox-tts-rt-v2'
+  );
+  assert.equal(
+    buildLiveSessionModelName(
+      'apple_offline',
+      false,
+      'unknown-tts' as LiveTtsBackend
+    ),
+    'apple_offline'
+  );
+  assert.equal(
+    buildLiveSessionModelName(
+      'apple_offline',
+      true,
+      'unknown-tts' as LiveTtsBackend
+    ),
+    'apple_offline-text'
   );
 });

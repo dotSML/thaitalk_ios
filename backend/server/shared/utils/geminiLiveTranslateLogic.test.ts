@@ -13,6 +13,7 @@ import {
   geminiLiveTranslateBackoffMs,
   resolveGeminiLiveTranslateModel,
   resolveGeminiLiveTranslateVoiceName,
+  targetLanguageForTranslateSession,
 } from './geminiLiveTranslateLogic.ts';
 
 test('Gemini Live Translate defaults to 3.5 preview, opt-in 4-live-translate, and enforces safe lifecycle limits', () => {
@@ -263,4 +264,196 @@ test('resolveGeminiLiveTranslateVoiceName uses speaker gender while preserving l
   assert.equal(resolveGeminiLiveTranslateVoiceName('th', 'neutral'), 'Zephyr');
   assert.equal(resolveGeminiLiveTranslateVoiceName('en', 'male'), 'Puck');
   assert.equal(resolveGeminiLiveTranslateVoiceName('en', 'female'), 'Kore');
+});
+
+test('geminiLiveTranslateBackoffMs handles attempt boundaries and non-finite inputs', () => {
+  const expected: Array<[number, number]> = [
+    [-Infinity, 200],
+    [-10, 200],
+    [-1, 200],
+    [0, 200],
+    [0.5, 200],
+    [1, 200],
+    [2, 400],
+    [2.9, 400],
+    [3, 800],
+    [4, 1600],
+    [5, 3200],
+    [6, 4000],
+    [99, 4000],
+    [Infinity, 4000],
+    [Number.NaN, 4000],
+  ];
+  for (const [attempt, ms] of expected) {
+    assert.equal(geminiLiveTranslateBackoffMs(attempt), ms, `attempt=${attempt}`);
+  }
+  assert.equal(targetLanguageForTranslateSession('th'), 'th');
+  assert.equal(targetLanguageForTranslateSession('et'), 'et');
+  assert.equal(targetLanguageForTranslateSession('en'), 'en');
+});
+
+test('Gemini Live Translate config omits empty instruction, drops non-finite temperature, trims voice, and infers partner', () => {
+  const thNoInstruction = buildGeminiLiveTranslateConfig({
+    targetLanguageCode: 'th',
+    partnerLang: 'et',
+    voiceName: '  Kore  ',
+    devTemperature: Number.NaN,
+  });
+  assert.equal('systemInstruction' in thNoInstruction, false);
+  const thGen = thNoInstruction.generationConfig as {
+    temperature?: number;
+    translationConfig: { targetLanguageCode: string; echoTargetLanguage: boolean };
+  };
+  assert.equal('temperature' in thGen, false);
+  assert.equal(thGen.translationConfig.targetLanguageCode, 'th');
+  assert.equal(thGen.translationConfig.echoTargetLanguage, false);
+  assert.deepEqual(thNoInstruction.inputAudioTranscription, {
+    languageCodes: ['et-EE', 'th-TH'],
+  });
+  assert.deepEqual(thNoInstruction.outputAudioTranscription, {});
+  assert.deepEqual(thNoInstruction.responseModalities, ['AUDIO']);
+  assert.deepEqual(thNoInstruction.speechConfig, {
+    voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Kore' } },
+  });
+
+  const etInferred = buildGeminiLiveTranslateConfig({
+    targetLanguageCode: 'et',
+    voiceName: '   ',
+    systemInstruction: 'Translate.',
+    devTemperature: Number.POSITIVE_INFINITY,
+  });
+  assert.equal(etInferred.systemInstruction, 'Translate.');
+  assert.deepEqual(etInferred.inputAudioTranscription, {
+    languageCodes: ['et-EE', 'th-TH'],
+  });
+  assert.deepEqual(etInferred.speechConfig, {
+    voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Puck' } },
+  });
+  const etGen = etInferred.generationConfig as {
+    temperature?: number;
+    translationConfig: { targetLanguageCode: string };
+  };
+  assert.equal('temperature' in etGen, false);
+  assert.equal(etGen.translationConfig.targetLanguageCode, 'et');
+
+  const enWithTemp = buildGeminiLiveTranslateConfig({
+    targetLanguageCode: 'en',
+    partnerLang: 'en',
+    devTemperature: 0.5,
+  });
+  const enGen = enWithTemp.generationConfig as {
+    temperature?: number;
+    translationConfig: { targetLanguageCode: string };
+  };
+  assert.equal(enGen.temperature, 0.5);
+  assert.equal(enGen.translationConfig.targetLanguageCode, 'en');
+  assert.deepEqual(enWithTemp.inputAudioTranscription, {
+    languageCodes: ['en-US', 'th-TH'],
+  });
+  const optInInfinite = buildGeminiLiveTranslateConfig({
+    targetLanguageCode: 'th',
+    partnerLang: 'en',
+    model: OPT_IN_GEMINI_LIVE_TRANSLATE_MODEL,
+    devTemperature: Number.POSITIVE_INFINITY,
+  });
+  assert.equal(
+    'temperature' in (optInInfinite.generationConfig as Record<string, unknown>),
+    false
+  );
+});
+
+test('Gemini Live Translate instruction covers na/none particles, names, scene, glossary/memory caps, and relationship policy', () => {
+  const enInstruction = buildGeminiLiveTranslateInstruction({
+    targetLanguageCode: 'en',
+    tone: 'couple',
+  });
+  assert.match(enInstruction, /Translate only into English\./);
+  assert.match(enInstruction, /Register: couple\./);
+  assert.doesNotMatch(enInstruction, /Polite particle:/);
+  assert.doesNotMatch(enInstruction, /Speakers:/);
+
+  const naInstruction = buildGeminiLiveTranslateInstruction({
+    targetLanguageCode: 'th',
+    tone: 'polite',
+    register: 'casual',
+    politeParticle: 'na',
+    speakerGender: 'male',
+  });
+  assert.match(naInstruction, /Register: casual\. Polite particle: นะ\./);
+
+  const explicitNone = buildGeminiLiveTranslateInstruction({
+    targetLanguageCode: 'th',
+    tone: 'polite',
+    register: 'formal',
+    politeParticle: 'none',
+    speakerGender: 'male',
+  });
+  assert.match(explicitNone, /Register: formal\. Polite particle: none\./);
+
+  const onlyEnName = buildGeminiLiveTranslateInstruction({
+    targetLanguageCode: 'en',
+    tone: 'casual',
+    enSpeakerName: 'Mart',
+    scenePreset: 'travel',
+  });
+  assert.match(onlyEnName, /Speakers: Thai speaker and Mart\./);
+  assert.match(onlyEnName, /Scene: travel\./);
+
+  const onlyThName = buildGeminiLiveTranslateInstruction({
+    targetLanguageCode: 'en',
+    tone: 'casual',
+    thSpeakerName: 'Ploy',
+  });
+  assert.match(onlyThName, /Speakers: Ploy and partner\./);
+
+  const relationship = buildGeminiLiveTranslateInstruction({
+    targetLanguageCode: 'th',
+    sourceLang: 'et',
+    tone: 'polite',
+    speakerGender: 'female',
+    relationshipPreset: 'partner',
+  });
+  assert.match(relationship, /Relationship preset \(partner, female speaker\)/);
+  assert.match(relationship, /Estonian address form: use sina\/sinu\/sind/);
+
+  const glossary = Object.fromEntries(
+    Array.from({ length: 30 }, (_, i) => [
+      `Key_${i}_${'k'.repeat(60)}`,
+      `Val_${i}_${'z'.repeat(60)}`,
+    ])
+  );
+  const sessionGlossary = Array.from(
+    { length: 40 },
+    (_, i) => `Term_${i}_${'x'.repeat(60)}`
+  ).join(', ');
+  const capped = buildGeminiLiveTranslateInstruction({
+    targetLanguageCode: 'th',
+    tone: 'polite',
+    glossary,
+    sessionGlossary,
+    speakerMemory: {
+      vocabulary: ['Ploy', 'Kadriorg'],
+      corrections: [{ id: 'c1', heard: 'soome', meant: 'Eesti', lang: 'et' }],
+    },
+  });
+  const glossaryLine = capped
+    .split('\n')
+    .find((line) => line.startsWith('Glossary: '));
+  assert.ok(glossaryLine);
+  assert.equal((glossaryLine.match(/; /g) ?? []).length, 23);
+  assert.ok(
+    glossaryLine.includes(
+      `"Key_0_${'k'.repeat(42)}" -> "Val_0_${'z'.repeat(42)}"`
+    )
+  );
+  assert.ok(!glossaryLine.includes('Key_24_'));
+  const sessionLine = capped
+    .split('\n')
+    .find((line) => line.startsWith('Session glossary terms: '));
+  assert.ok(sessionLine);
+  assert.ok(sessionLine.includes(`Term_0_${'x'.repeat(41)}`));
+  assert.ok(!sessionLine.includes('Term_32_'));
+  assert.match(capped, /LEARNED COUPLE MEMORY/);
+  assert.match(capped, /Ploy, Kadriorg/);
+  assert.match(capped, /"soome" → "Eesti"/);
 });

@@ -6,13 +6,17 @@ import {
   detectFinnishLeakageInEstonian,
   detectThaiGenderParticleMismatch,
   isRequiredScriptOk,
+  referenceSimilarity,
   scoreDeterministic,
 } from './scorers.ts';
 import { detectEstonianMetaPhrase } from '../../server/shared/utils/translationGuardrail.ts';
 import {
   containsNormalizedTerm,
+  levenshteinDistance,
   normalizeExact,
   normalizeMatchText,
+  normalizeWhitespace,
+  splitCharacters,
   tokenizeWords,
 } from './normalize.ts';
 import { makeResolvedCase } from './testSupport.ts';
@@ -511,5 +515,211 @@ test('scoreDeterministic rejects Thai gender-particle mismatch and Finnish leaka
   });
   assert.equal(cleanEt.finnishLeakage.ok, true);
   assert.equal(cleanEt.passed, true);
+});
+
+test('referenceSimilarity handles empty inputs, exact matches, and best-of-many scoring', () => {
+  assert.deepEqual(referenceSimilarity('   ', ['hello']), {
+    exactMatch: false,
+    chrF: 0,
+  });
+  assert.deepEqual(referenceSimilarity('hello', []), {
+    exactMatch: false,
+    chrF: 0,
+  });
+  const punctuationExact = referenceSimilarity('Hello!', ['hello', 'other']);
+  assert.equal(punctuationExact.exactMatch, true);
+  assert.ok(punctuationExact.chrF > 0 && punctuationExact.chrF < 1);
+  assert.deepEqual(referenceSimilarity('hello', ['hello']), {
+    exactMatch: true,
+    chrF: 1,
+  });
+  const exactSecond = referenceSimilarity('อร่อยมากนะ', [
+    'รถไฟออกตอนเช้า',
+    'อร่อยมากนะ',
+  ]);
+  assert.equal(exactSecond.exactMatch, true);
+  assert.equal(exactSecond.chrF, 1);
+  const partial = referenceSimilarity('อร่อยมากนะ', [
+    'รถไฟออกตอนเช้า',
+    'อร่อยมากเลยนะ',
+  ]);
+  assert.equal(partial.exactMatch, false);
+  const expected = Math.max(
+    computeChrF('อร่อยมากนะ', 'รถไฟออกตอนเช้า'),
+    computeChrF('อร่อยมากนะ', 'อร่อยมากเลยนะ')
+  );
+  assert.ok(Math.abs(partial.chrF - expected) < 1e-12);
+  assert.ok(partial.chrF > 0 && partial.chrF < 1);
+});
+
+test('computeChrF supports custom order/beta and clamps fractional order', () => {
+  for (const order of [0, -4, 1, 2.9, 6]) {
+    assert.equal(computeChrF('abcdef', 'abcdef', { order }), 1);
+    assert.equal(computeChrF('abcdef', 'abcdef', { order, beta: 3 }), 1);
+  }
+  const shortDefault = computeChrF('ab', 'abcdef', { order: 6 });
+  const shortOrder1 = computeChrF('ab', 'abcdef', { order: 1 });
+  assert.ok(shortDefault > 0 && shortDefault < 1);
+  assert.ok(shortOrder1 > 0 && shortOrder1 <= 1);
+  const betaLow = computeChrF('abc', 'abcdef', { beta: 0.5 });
+  const betaHigh = computeChrF('abc', 'abcdef', { beta: 4 });
+  assert.ok(betaLow > betaHigh, `${betaLow} should exceed ${betaHigh}`);
+  const betaZero = computeChrF('abc', 'abcdef', { beta: 0 });
+  assert.ok(Number.isFinite(betaZero) && betaZero > 0 && betaZero <= 1);
+  assert.equal(
+    computeChrF('abc', 'abcdef', { beta: 2 }),
+    computeChrF('abc', 'abcdef')
+  );
+});
+
+test('computeAsrScore handles empty references/hypotheses with null vs zero semantics', () => {
+  assert.deepEqual(
+    computeAsrScore({ referenceText: '', hypothesisText: '', lang: 'en' }),
+    {
+      referenceText: '',
+      hypothesisText: '',
+      normalizedExactMatch: false,
+      wer: 0,
+      cer: 0,
+    }
+  );
+  const punctuationOnly = computeAsrScore({
+    referenceText: ' ...!? ',
+    hypothesisText: '   ',
+    lang: 'th',
+  });
+  assert.equal(punctuationOnly.normalizedExactMatch, false);
+  assert.equal(punctuationOnly.wer, 0);
+  assert.equal(punctuationOnly.cer, 0);
+
+  const unexpected = computeAsrScore({
+    referenceText: '   ',
+    hypothesisText: 'Hello',
+    lang: 'en',
+  });
+  assert.equal(unexpected.normalizedExactMatch, false);
+  assert.equal(unexpected.wer, null);
+  assert.equal(unexpected.cer, null);
+
+  const missing = computeAsrScore({
+    referenceText: 'Hello there',
+    hypothesisText: '',
+    lang: 'en',
+  });
+  assert.equal(missing.normalizedExactMatch, false);
+  assert.equal(missing.wer, 1);
+  assert.equal(missing.cer, 1);
+});
+
+test('scoreDeterministic trims/dedupes glossary values and picks best multiple reference', () => {
+  const evalCase = makeResolvedCase({
+    id: 'glossary-dedupe',
+    sourceText: 'Send this to mom and dad',
+    references: ['ส่งถึงแม่และพ่อ', 'อร่อยมากนะ'],
+    targetLang: 'th',
+    partnerProfile: {
+      politeParticle: 'none',
+      register: 'casual',
+      customGlossary: {
+        a: ' แม่ ',
+        b: 'แม่',
+        c: '   ',
+        d: ' พ่อ ',
+        e: 'พ่อ',
+        empty: '',
+      },
+    },
+  });
+  const full = scoreDeterministic({
+    evalCase,
+    outputText: 'ส่งถึงแม่และพ่อ',
+    status: 'translated',
+  });
+  assert.equal(full.glossaryTerms.total, 2);
+  assert.equal(full.glossaryTerms.matchedCount, 2);
+  assert.deepEqual(full.glossaryTerms.missing, []);
+  assert.equal(full.exactReferenceMatch, true);
+  assert.equal(full.chrF, 1);
+
+  const missingDad = scoreDeterministic({
+    evalCase,
+    outputText: 'ส่งถึงแม่',
+    status: 'translated',
+  });
+  assert.equal(missingDad.glossaryTerms.total, 2);
+  assert.equal(missingDad.glossaryTerms.matchedCount, 1);
+  assert.deepEqual(missingDad.glossaryTerms.missing, ['พ่อ']);
+
+  const nearSecond = scoreDeterministic({
+    evalCase,
+    outputText: 'อร่อยมากเลยนะ',
+    status: 'translated',
+  });
+  assert.equal(nearSecond.exactReferenceMatch, false);
+  const expectedChrF = Math.max(
+    computeChrF('อร่อยมากเลยนะ', 'ส่งถึงแม่และพ่อ'),
+    computeChrF('อร่อยมากเลยนะ', 'อร่อยมากนะ')
+  );
+  assert.ok(Math.abs(nearSecond.chrF - expectedChrF) < 1e-12);
+  assert.ok(nearSecond.chrF > 0 && nearSecond.chrF < 1);
+
+  const noop = makeResolvedCase({
+    id: 'noop-empty-refs',
+    expectedStatus: 'noop_same_language',
+    references: [],
+  });
+  const noopScore = scoreDeterministic({
+    evalCase: noop,
+    outputText: '',
+    status: 'noop_same_language',
+  });
+  assert.equal(noopScore.exactReferenceMatch, true);
+  assert.equal(noopScore.chrF, 1);
+});
+
+test('normalize helpers handle overlapping boundaries, Estonian diacritics, empty tokenization, and Levenshtein edges', () => {
+  assert.equal(normalizeWhitespace(' \u200B ๕๐๐\t\n '), '500');
+  assert.equal(normalizeWhitespace('  A\u00A0B  '), 'A B');
+  assert.equal(normalizeExact('  Hello,   WORLD! '), 'hello world');
+
+  assert.equal(containsNormalizedTerm('500500', '500'), false);
+  assert.equal(containsNormalizedTerm('a500b', '500'), false);
+  assert.equal(
+    containsNormalizedTerm(normalizeMatchText('a 500 b'), normalizeMatchText('500')),
+    true
+  );
+  assert.equal(containsNormalizedTerm('', 'a'), false);
+  assert.equal(containsNormalizedTerm('abc', ''), false);
+  assert.equal(containsNormalizedTerm('กกก', 'กก'), true);
+  assert.equal(
+    containsNormalizedTerm(normalizeMatchText('Pärnu'), normalizeMatchText('ärn')),
+    false
+  );
+
+  assert.deepEqual(tokenizeWords('', 'en'), []);
+  assert.deepEqual(tokenizeWords('   ...!? ', 'th'), []);
+  assert.deepEqual(tokenizeWords('Tere hommikust!', 'et'), ['tere', 'hommikust']);
+  const intl = Intl as unknown as { Segmenter: typeof Intl.Segmenter };
+  const originalSegmenter = intl.Segmenter;
+  try {
+    intl.Segmenter = class {
+      constructor() {
+        throw new Error('segmenter unavailable');
+      }
+    } as unknown as typeof Intl.Segmenter;
+    assert.deepEqual(tokenizeWords('Hello  World!', 'en'), ['hello', 'world']);
+  } finally {
+    intl.Segmenter = originalSegmenter;
+  }
+
+  assert.equal(levenshteinDistance([], []), 0);
+  assert.equal(levenshteinDistance([], ['a', 'b']), 2);
+  assert.equal(levenshteinDistance(['a', 'b'], []), 2);
+  assert.equal(
+    levenshteinDistance(Array.from('😀a'), Array.from('😀b')),
+    1
+  );
+  assert.deepEqual(splitCharacters('  A b!  '), ['a', 'b']);
+  assert.deepEqual(splitCharacters('😀A'), ['a']);
 });
 

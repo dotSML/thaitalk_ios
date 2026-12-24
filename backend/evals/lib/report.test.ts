@@ -10,7 +10,7 @@ import {
   summarizeResults,
 } from './report.ts';
 import { makeCaseResult, makeResolvedCase } from './testSupport.ts';
-import type { RunMetadata, RunReport } from './types.ts';
+import type { CaseResult, RunMetadata, RunReport } from './types.ts';
 
 function makeReport(results: RunReport['results'], skipped: RunReport['skipped'] = []): RunReport {
   const metadata: RunMetadata = {
@@ -343,4 +343,400 @@ test('renderMarkdownReport includes aggregates, slices, errors, failed checks, c
   assert.match(md, /case-critical: Wrong meaning/);
   assert.match(md, /## Skipped \(1\)/);
   assert.match(md, /audio-case/);
+});
+
+function judgeResult(
+  accuracy: number,
+  criticalError: boolean,
+  rationale = 'ok'
+): NonNullable<CaseResult['judge']> {
+  return {
+    model: 'judge-model',
+    accuracy,
+    naturalness: 5,
+    toneFit: 5,
+    meaningPreserved: true,
+    criticalError,
+    issues: [],
+    rationale,
+    passed: !criticalError && accuracy >= 4,
+  };
+}
+
+function withScore(
+  result: CaseResult,
+  patch: Partial<CaseResult['score']>
+): CaseResult {
+  return { ...result, score: { ...result.score, ...patch } };
+}
+
+test('compareWithBaseline handles missing baseline variants and null metric deltas', () => {
+  const currentCase = makeResolvedCase({ id: 'cur-only', references: ['สวัสดี'] });
+  const current = makeReport([
+    makeCaseResult({ evalCase: currentCase, outputText: 'สวัสดี' }),
+  ]);
+  const baseline = makeReport([
+    makeCaseResult({
+      variantId: 'other:model',
+      evalCase: makeResolvedCase({ id: 'base-only', references: ['เก่า'] }),
+      outputText: 'เก่า',
+    }),
+  ]);
+  const comparison = compareWithBaseline(current, baseline, 'baseline.json', 'current.json');
+  assert.equal(comparison.baselinePath, 'baseline.json');
+  assert.equal(comparison.currentReport, 'current.json');
+  assert.equal(comparison.variants.length, 1);
+  const variant = comparison.variants[0]!;
+  assert.equal(variant.variantId, 'native:gemini-3.5-flash-lite');
+  assert.equal(variant.baselineCaseCount, 0);
+  assert.equal(variant.currentCaseCount, 1);
+  assert.deepEqual(variant.addedCases, ['cur-only']);
+  assert.deepEqual(variant.removedCases, []);
+  for (const key of [
+    'passedRate',
+    'errorCount',
+    'guardrailRejectRate',
+    'requiredTermsRecall',
+    'glossaryRecall',
+    'chrFMean',
+    'exactMatchRate',
+    'judgeMeanAccuracy',
+    'judgeCriticalErrorRate',
+    'judgePassedRate',
+    'durationP50Ms',
+    'durationP95Ms',
+    'asrWerMean',
+    'asrCerMean',
+    'emptyTurnRate',
+  ]) {
+    assert.equal(variant.metricDeltas[key], null, `metricDeltas.${key}`);
+  }
+  const md = renderComparisonMarkdown(comparison);
+  assert.match(md, /No matching baseline variant found\./);
+  assert.match(md, /\| native:gemini-3\.5-flash-lite \| 1 \| — \| — \|/);
+
+  const sameVariantBase = makeReport([
+    makeCaseResult({ evalCase: currentCase, outputText: 'สวัสดี' }),
+  ]);
+  const nullMetrics = compareWithBaseline(current, sameVariantBase, 'b', 'c');
+  assert.equal(nullMetrics.variants[0]?.metricDeltas.passedRate, 0);
+  assert.equal(nullMetrics.variants[0]?.metricDeltas.judgeMeanAccuracy, null);
+  assert.equal(nullMetrics.variants[0]?.metricDeltas.judgeCriticalErrorRate, null);
+  assert.equal(nullMetrics.variants[0]?.metricDeltas.judgePassedRate, null);
+  assert.equal(nullMetrics.variants[0]?.metricDeltas.asrWerMean, null);
+  assert.equal(nullMetrics.variants[0]?.metricDeltas.asrCerMean, null);
+  assert.equal(nullMetrics.variants[0]?.metricDeltas.emptyTurnRate, null);
+});
+
+test('compareWithBaseline enforces chrF and judge threshold boundaries and error/term deltas', () => {
+  // Explicit per-case base/current pairs are easier to express directly.
+  const mk = (
+    id: string,
+    basePatch: Partial<CaseResult>,
+    curPatch: Partial<CaseResult>
+  ): { base: CaseResult; cur: CaseResult } => {
+    const evalCase = makeResolvedCase({ id, references: ['สวัสดี'] });
+    const baseRaw = makeCaseResult({ evalCase, outputText: 'สวัสดี' });
+    const curRaw = makeCaseResult({ evalCase, outputText: 'สวัสดี' });
+    return { base: { ...baseRaw, ...basePatch }, cur: { ...curRaw, ...curPatch } };
+  };
+
+  const chrfImprove = mk(
+    'chrf-improve',
+    withScore(makeCaseResult({ evalCase: makeResolvedCase({ id: 'chrf-improve' }), outputText: 'สวัสดี' }), { chrF: 0.5 }),
+    withScore(makeCaseResult({ evalCase: makeResolvedCase({ id: 'chrf-improve' }), outputText: 'สวัสดี' }), { chrF: 0.53 })
+  );
+  const chrfRegress = mk(
+    'chrf-regress',
+    withScore(makeCaseResult({ evalCase: makeResolvedCase({ id: 'chrf-regress' }), outputText: 'สวัสดี' }), { chrF: 0.53 }),
+    withScore(makeCaseResult({ evalCase: makeResolvedCase({ id: 'chrf-regress' }), outputText: 'สวัสดี' }), { chrF: 0.5 })
+  );
+  const chrfBelow = mk(
+    'chrf-below',
+    withScore(makeCaseResult({ evalCase: makeResolvedCase({ id: 'chrf-below' }), outputText: 'สวัสดี' }), { chrF: 0.5 }),
+    withScore(makeCaseResult({ evalCase: makeResolvedCase({ id: 'chrf-below' }), outputText: 'สวัสดี' }), { chrF: 0.529 })
+  );
+  const judgeUp = mk(
+    'judge-up',
+    { judge: judgeResult(3, false) },
+    { judge: judgeResult(4, false) }
+  );
+  const judgeDown = mk(
+    'judge-down',
+    { judge: judgeResult(3, false) },
+    { judge: judgeResult(2, false) }
+  );
+  const judgeSmall = mk(
+    'judge-small',
+    { judge: judgeResult(3, false) },
+    { judge: judgeResult(3.5, false) }
+  );
+  const critResolved = mk(
+    'crit-resolved',
+    { judge: judgeResult(4, true) },
+    { judge: judgeResult(4, false) }
+  );
+  const critAdded = mk(
+    'crit-added',
+    { judge: judgeResult(4, false) },
+    { judge: judgeResult(4, true) }
+  );
+  const termRestored = mk(
+    'term-restored',
+    {
+      score: {
+        ...makeCaseResult({ evalCase: makeResolvedCase(), outputText: 'สวัสดี' }).score,
+        requiredTerms: { total: 1, matchedCount: 0, missing: ['A'] },
+        passed: true,
+      },
+    },
+    {
+      score: {
+        ...makeCaseResult({ evalCase: makeResolvedCase(), outputText: 'สวัสดี' }).score,
+        requiredTerms: { total: 1, matchedCount: 1, missing: [] },
+        passed: true,
+      },
+    }
+  );
+  const termMissing = mk(
+    'term-missing',
+    {
+      score: {
+        ...makeCaseResult({ evalCase: makeResolvedCase(), outputText: 'สวัสดี' }).score,
+        requiredTerms: { total: 1, matchedCount: 1, missing: [] },
+        passed: true,
+      },
+    },
+    {
+      score: {
+        ...makeCaseResult({ evalCase: makeResolvedCase(), outputText: 'สวัสดี' }).score,
+        requiredTerms: { total: 1, matchedCount: 0, missing: ['B'] },
+        passed: true,
+      },
+    }
+  );
+  const errResolvedRaw = mk('err-resolved', {}, {});
+  const errResolved = {
+    base: {
+      ...errResolvedRaw.base,
+      attempt: { ...errResolvedRaw.base.attempt, error: { category: 'provider_error' as const, message: 'boom' } },
+    },
+    cur: errResolvedRaw.cur,
+  };
+  const errAddedRaw = mk('err-added', {}, {});
+  const errAdded = {
+    base: errAddedRaw.base,
+    cur: {
+      ...errAddedRaw.cur,
+      attempt: { ...errAddedRaw.cur.attempt, error: { category: 'timeout' as const, message: 'late' } },
+    },
+  };
+
+  const all = [
+    chrfImprove,
+    chrfRegress,
+    chrfBelow,
+    judgeUp,
+    judgeDown,
+    judgeSmall,
+    critResolved,
+    critAdded,
+    termRestored,
+    termMissing,
+    errResolved,
+    errAdded,
+  ];
+  const baseline = makeReport(all.map((pair) => pair.base));
+  const current = makeReport(all.map((pair) => pair.cur));
+  const comparison = compareWithBaseline(current, baseline, 'b.json', 'c.json');
+  const variant = comparison.variants[0]!;
+  const improved = new Map(variant.improved.map((delta) => [delta.caseId, delta.reasons]));
+  const regressed = new Map(variant.regressed.map((delta) => [delta.caseId, delta.reasons]));
+
+  assert.ok(improved.get('chrf-improve')?.some((reason) => reason.startsWith('chrF 0.500 -> 0.530')));
+  assert.ok(regressed.get('chrf-regress')?.some((reason) => reason.startsWith('chrF 0.530 -> 0.500')));
+  assert.equal(improved.has('chrf-below'), false);
+  assert.equal(regressed.has('chrf-below'), false);
+  assert.ok(improved.get('judge-up')?.some((reason) => reason.includes('judge accuracy 3.0 -> 4.0')));
+  assert.ok(regressed.get('judge-down')?.some((reason) => reason.includes('judge accuracy 3.0 -> 2.0')));
+  assert.equal(improved.has('judge-small'), false);
+  assert.equal(regressed.has('judge-small'), false);
+  assert.ok(improved.get('crit-resolved')?.includes('judge critical error resolved'));
+  assert.ok(regressed.get('crit-added')?.includes('judge reported new critical error'));
+  assert.ok(improved.get('term-restored')?.includes('required term "A" restored'));
+  assert.ok(regressed.get('term-missing')?.includes('missing required term "B"'));
+  assert.ok(improved.get('err-resolved')?.includes('attempt error resolved'));
+  assert.ok(improved.get('err-resolved')?.includes('deterministic fail -> pass'));
+  assert.ok(regressed.get('err-added')?.includes('attempt error: timeout'));
+  assert.ok(
+    regressed.get('err-added')?.some((reason) =>
+      reason.includes('deterministic pass -> fail (error: timeout)')
+    )
+  );
+  assert.equal(typeof variant.metricDeltas.passedRate, 'number');
+  assert.equal(typeof variant.metricDeltas.errorCount, 'number');
+  const md = renderComparisonMarkdown(comparison);
+  assert.match(md, /- ❌ chrf-regress:/);
+  assert.match(md, /- ✅ chrf-improve:/);
+});
+
+test('renderMarkdownReport omits empty sections and renders null/disabled metadata and notes', () => {
+  const empty = makeReport([]);
+  const emptyMd = renderMarkdownReport({
+    ...empty,
+    metadata: {
+      ...empty.metadata,
+      gitSha: null,
+      gitDirty: null,
+      variants: [],
+      judge: { enabled: false, model: null, provider: null, promptVersion: 'v1' },
+      live: { turnMode: 'auto', withTts: true, timeoutMs: 1234, trailingSilenceMs: 567 },
+      keyPresence: { gemini: false, soniox: false, anthropic: false, openrouter: false },
+    },
+  });
+  assert.match(emptyMd, /- Git: unknown\n/);
+  assert.match(emptyMd, /- Judge: disabled/);
+  assert.match(emptyMd, /- Live replay: turnMode=auto, withTts=true, timeoutMs=1234, trailingSilenceMs=567/);
+  assert.match(emptyMd, /- Keys present: gemini=no, soniox=no, anthropic=no, openrouter=no/);
+  assert.doesNotMatch(emptyMd, /## Errors/);
+  assert.doesNotMatch(emptyMd, /## Failed deterministic checks/);
+  assert.doesNotMatch(emptyMd, /## Judge critical errors/);
+  assert.doesNotMatch(emptyMd, /## Skipped/);
+  assert.doesNotMatch(emptyMd, /#### /);
+
+  const caseA = makeResolvedCase({ id: 'notes-a', references: ['สวัสดี'] });
+  const caseB = makeResolvedCase({ id: 'notes-b', references: ['สวัสดี'] });
+  const r1 = {
+    ...makeCaseResult({
+      evalCase: caseA,
+      outputText: 'สวัสดี',
+      durationMs: 120,
+      withJudge: true,
+      judge: { accuracy: 5, criticalError: false, passed: true },
+      asr: {
+        referenceText: 'Hello',
+        hypothesisText: 'Hello',
+        normalizedExactMatch: true,
+        wer: 0,
+        cer: 0,
+      },
+      live: {
+        turnMode: 'auto',
+        telemetry: { e2eMs: 700, firstAudioLatencyMs: 500 },
+        turnCompleteEmpty: false,
+        wallClock: { endOfSpeechToCompleteMs: 710 },
+      },
+    }),
+    judgeError: 'judge boom',
+  };
+  r1.attempt = { ...r1.attempt, ttftMs: 250 };
+  const r2 = makeCaseResult({
+    evalCase: caseB,
+    outputText: '',
+    error: { category: 'provider_error', message: 'fail' },
+  });
+  const report = makeReport([r1, r2]);
+  const md = renderMarkdownReport(report);
+  assert.match(md, /- Git: abc123 \(clean\)/);
+  assert.match(
+    md,
+    /judged=1, judgeErrors=1 · errors: provider_error=1 · ttft p50=250ms · ASR WER=0\.000 CER=0\.000 · empty turns=0\.0%; e2e p50=700ms p95=700ms; firstAudio p50=500ms/
+  );
+});
+
+test('renderMarkdownReport truncates >50 errors, failed checks, and critical errors with locked notes', () => {
+  const results: CaseResult[] = [];
+  for (let i = 0; i < 55; i++) {
+    results.push(
+      makeCaseResult({
+        evalCase: makeResolvedCase({ id: `err-${i}`, references: ['สวัสดี'] }),
+        outputText: '',
+        error: {
+          category: i === 0 ? 'timeout' : 'provider_error',
+          message:
+            i === 0
+              ? `boom\nsecond line ${'x'.repeat(220)}`
+              : `error message ${i}`,
+        },
+      })
+    );
+  }
+  const sampleScore = makeCaseResult({
+    evalCase: makeResolvedCase({ id: 'failed-template', references: ['สวัสดี'] }),
+    outputText: 'สวัสดี',
+  }).score;
+  const failedScore: CaseResult['score'] = {
+    ...sampleScore,
+    guardrail: { ok: false, reason: 'meta_commentary', detail: 'meta' },
+    statusMatched: false,
+    requiredTerms: { total: 1, matchedCount: 0, missing: ['A'] },
+    forbiddenTerms: { hits: ['B'] },
+    scriptOk: false,
+    genderParticle: { ok: false, expected: 'male', found: ['ค่ะ'] },
+    metaPhrase: { ok: false, hits: ['tõlge:'] },
+    finnishLeakage: { ok: false, hits: ['minä'] },
+    passed: false,
+  };
+  for (let i = 0; i < 52; i++) {
+    results.push({
+      ...makeCaseResult({
+        evalCase: makeResolvedCase({ id: `fail-${i}`, references: ['สวัสดี'] }),
+        outputText: 'สวัสดี',
+      }),
+      score: failedScore,
+    });
+  }
+  for (let i = 0; i < 51; i++) {
+    results.push(
+      makeCaseResult({
+        evalCase: makeResolvedCase({ id: `crit-${i}`, references: ['สวัสดี'] }),
+        outputText: 'สวัสดี',
+        withJudge: true,
+        judge: {
+          accuracy: 2,
+          criticalError: true,
+          passed: false,
+          issues: ['bad', 'worse'],
+          rationale: `Long rationale\n${'r'.repeat(200)}`,
+        },
+      })
+    );
+  }
+  const report = makeReport(results, [
+    {
+      caseId: 'skip-1',
+      variantId: 'native:gemini-3.5-flash-lite',
+      reason: 'no audio',
+    },
+  ]);
+  const md = renderMarkdownReport(report);
+
+  const errorsSection = md.split('## Errors (55)')[1]!.split('\n## ')[0]!;
+  assert.equal(errorsSection.split('\n').filter((line) => line.startsWith('- [')).length, 50);
+  assert.match(errorsSection, /- …and 5 more in the JSON report\./);
+  assert.match(
+    errorsSection,
+    /- \[native:gemini-3\.5-flash-lite\] err-0: \*\*timeout\*\* — boom second line x+…/
+  );
+
+  const failedSection = md
+    .split('## Failed deterministic checks (52)')[1]!
+    .split('\n## ')[0]!;
+  assert.equal(failedSection.split('\n').filter((line) => line.startsWith('- [')).length, 50);
+  assert.match(failedSection, /- …and 2 more in the JSON report\./);
+  assert.match(
+    failedSection,
+    /guardrail=meta_commentary; status mismatch; missing=A; forbidden=B; wrong script; gender particle mismatch; meta phrase; finnish leakage/
+  );
+
+  const criticalSection = md
+    .split('## Judge critical errors (51)')[1]!
+    .split('\n## ')[0]!;
+  assert.equal(criticalSection.split('\n').filter((line) => line.startsWith('- [')).length, 50);
+  assert.doesNotMatch(criticalSection, /more in the JSON report/);
+  assert.match(
+    criticalSection,
+    /- \[native:gemini-3\.5-flash-lite\] crit-0: Long rationale r+…/
+  );
+  assert.match(criticalSection, /\(bad; worse\)/);
 });

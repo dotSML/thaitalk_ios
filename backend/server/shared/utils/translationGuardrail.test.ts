@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  describeGuardrailRejection,
   detectEnglishMetaPhrase,
+  detectEstonianMetaPhrase,
   evaluateTranslationGuardrail,
 } from './translationGuardrail.ts';
 
@@ -335,4 +337,390 @@ test('TranslationGuardrail passes real TH->EN language/meaning questions, quoted
     sourceLang: 'th',
   });
   assert.equal(cleanEstonian.ok, true, JSON.stringify(cleanEstonian));
+});
+
+test('TranslationGuardrail strips overlapping quoted source tokens case-insensitively and keeps longer Thai tokens', () => {
+  const latinSource =
+    'Please open App Starbucks and Starbucks again now for me';
+  const latinOutput =
+    'กรุณาเปิดแอป Starbucks Starbucks App Application ในวันนี้ตอนเช้านะครับ';
+  const latinVerdict = evaluateTranslationGuardrail({
+    sourceText: latinSource,
+    outputText: latinOutput,
+    targetLang: 'th',
+  });
+  assert.equal(latinVerdict.ok, true, JSON.stringify(latinVerdict));
+
+  const upperSource = 'Please open app now because we need it today soon.';
+  const upperOutput =
+    'กรุณาเปิด APP ในวันนี้ตอนเช้าและไปที่ร้านกาแฟกับเพื่อนนะครับ APPLICATION';
+  const upperVerdict = evaluateTranslationGuardrail({
+    sourceText: upperSource,
+    outputText: upperOutput,
+    targetLang: 'th',
+  });
+  assert.equal(upperVerdict.ok, true, JSON.stringify(upperVerdict));
+
+  const thaiSource =
+    'คำว่า สบายดีมาก หมายถึงอะไร และทำไมคนไทยถึงพูดแบบนี้กันบ่อยมากในชีวิตประจำวัน';
+  const thaiOutput =
+    'What does สบายดีมาก mean when people say it สบายดีมาก every day in Thailand?';
+  const thaiVerdict = evaluateTranslationGuardrail({
+    sourceText: thaiSource,
+    outputText: thaiOutput,
+    targetLang: 'en',
+  });
+  assert.equal(thaiVerdict.ok, true, JSON.stringify(thaiVerdict));
+
+  const nonQuotedLatin = evaluateTranslationGuardrail({
+    sourceText: 'Hello',
+    outputText:
+      'สวัสดีครับ HelloHelloHello และ HelloHelloHello กับ HelloHelloHello นะครับทุกคน',
+    targetLang: 'th',
+  });
+  assert.equal(nonQuotedLatin.ok, false, JSON.stringify(nonQuotedLatin));
+});
+
+test('detectEstonianMetaPhrase covers all patterns, literal-question exemptions, and bypass bounds', () => {
+  const patterns: Array<[string, string]> = [
+    ['Tõlge: Tere!', 'tõlge:'],
+    ['Märkus: see on tervitus.', 'märkus:'],
+    ['Selgitus: see on tervitus.', 'selgitus:'],
+    ['Tähendus: see on tervitus.', 'tähendus:'],
+    ['Eesti keeles tähendab see tervitust.', 'eesti keeles tähendab see'],
+    ['See väljend tähendab tervitust.', 'see väljend tähendab'],
+    ['See sõna tähendab tervitust.', 'see sõna tähendab'],
+    ['Tai keeles tähendab see tervitust.', 'tai keeles tähendab'],
+    ['See võib tõlkida kui tere.', 'võib tõlkida kui'],
+    ['Sõna-sõnalt tähendab see tervitust.', 'sõna-sõnalt tähendab'],
+    ['"tere" tähendab tervitust', 'quoted gloss'],
+  ];
+  for (const [outputText, expected] of patterns) {
+    assert.equal(
+      detectEstonianMetaPhrase({
+        sourceText: 'Hello there, how are you today?',
+        outputText,
+        targetLang: 'et',
+      }),
+      expected,
+      outputText
+    );
+  }
+
+  assert.equal(
+    detectEstonianMetaPhrase({
+      sourceText: 'What does this word mean?',
+      outputText: 'Mida see sõna tähendab?',
+      targetLang: 'et',
+      sourceLang: 'en',
+    }),
+    null
+  );
+  assert.equal(
+    detectEstonianMetaPhrase({
+      sourceText: 'Hello',
+      outputText: 'Mida see sõna tähendab',
+      targetLang: 'et',
+    }),
+    'see sõna tähendab'
+  );
+  assert.equal(
+    detectEstonianMetaPhrase({
+      sourceText: 'word?',
+      outputText: `Mida see sõna tähendab? ${'a'.repeat(70)}?`,
+      targetLang: 'et',
+    }),
+    'see sõna tähendab'
+  );
+  assert.equal(
+    detectEstonianMetaPhrase({
+      sourceText: 'What does this word mean?',
+      outputText: 'Tõlge: Mida see sõna tähendab?',
+      targetLang: 'et',
+    }),
+    'tõlge:'
+  );
+  assert.equal(
+    detectEstonianMetaPhrase({
+      sourceText: 'See sõna tähendab midagi.',
+      outputText: 'See sõna tähendab tervitust.',
+      targetLang: 'et',
+    }),
+    null
+  );
+  // Estonian meta patterns are not target-gated; only the literal-question
+  // exemption requires targetLang === 'et'.
+  assert.equal(
+    detectEstonianMetaPhrase({
+      sourceText: 'Hello',
+      outputText: 'See sõna tähendab tervitust.',
+      targetLang: 'en',
+    }),
+    'see sõna tähendab'
+  );
+  assert.equal(
+    detectEstonianMetaPhrase({
+      sourceText: 'Hello',
+      outputText: 'See sõna tähendab tervitust.',
+      targetLang: ' ET ',
+    }),
+    'see sõna tähendab'
+  );
+  assert.equal(
+    detectEstonianMetaPhrase({
+      sourceText: 'Hello',
+      outputText: 'Mida see tähendab?',
+      targetLang: 'et',
+    }),
+    null
+  );
+});
+
+test('detectEnglishMetaPhrase honors abbreviated targets, source exclusions, and literal question exemptions', () => {
+  assert.equal(
+    detectEnglishMetaPhrase({
+      sourceText: 'Hello',
+      outputText: 'There is a nuance here',
+      targetLang: 'english',
+    }),
+    'nuance'
+  );
+  assert.equal(
+    detectEnglishMetaPhrase({
+      sourceText: 'Hello',
+      outputText: 'There is a nuance here',
+      targetLang: 'EN-us',
+    }),
+    'nuance'
+  );
+  assert.equal(
+    detectEnglishMetaPhrase({
+      sourceText: 'Hello',
+      outputText: 'There is a nuance here',
+      targetLang: 'et',
+    }),
+    null
+  );
+  assert.equal(
+    detectEnglishMetaPhrase({
+      sourceText: 'Explain the nuance here',
+      outputText: 'There is a nuance here',
+      targetLang: 'en',
+    }),
+    null
+  );
+  assert.equal(
+    detectEnglishMetaPhrase({
+      sourceText: 'What does this Thai word mean?',
+      outputText: 'What does this word mean?',
+      targetLang: 'en',
+      sourceLang: 'th',
+    }),
+    null
+  );
+  assert.equal(
+    detectEnglishMetaPhrase({
+      sourceText: 'What does this Thai word mean?',
+      outputText: 'This phrase means something.',
+      targetLang: 'en',
+    }),
+    'this phrase means'
+  );
+  assert.equal(
+    detectEnglishMetaPhrase({
+      sourceText: 'What does this Thai word mean?',
+      outputText: 'This phrase means something?',
+      targetLang: 'en',
+    }),
+    null
+  );
+  assert.equal(
+    detectEnglishMetaPhrase({
+      sourceText: 'Hello ' + 'x'.repeat(200),
+      outputText: 'This phrase means something?',
+      targetLang: 'en',
+    }),
+    'this phrase means'
+  );
+  assert.equal(
+    detectEnglishMetaPhrase({
+      sourceText: 'What does this Thai word mean?',
+      outputText: 'Nuance and this phrase means something?',
+      targetLang: 'en',
+    }),
+    'nuance'
+  );
+});
+
+test('TranslationGuardrail enforces parenthetical/dash ratio boundaries and source-gated skips', () => {
+  const source =
+    'Please remember to bring your passport and your hotel reservation to the airport tomorrow morning';
+  const base =
+    'สวัสดีครับวันนี้เราจะไปกินข้าวด้วยกันที่ร้านอาหารใกล้บ้าน';
+
+  const overParenthetical = evaluateTranslationGuardrail({
+    sourceText: source,
+    outputText: `${base.slice(0, 31)} (ใช้กับผู้ชาย)`,
+    targetLang: 'th',
+  });
+  assert.equal(overParenthetical.ok, false);
+  assert.equal(overParenthetical.reason, 'parenthetical_gloss');
+  assert.match(overParenthetical.detail ?? '', /trailing parenthetical 14\/46/);
+
+  const exactParenthetical = evaluateTranslationGuardrail({
+    sourceText: source,
+    outputText: `${base.slice(0, 32)} (ใช้กับผู้ชาย)`,
+    targetLang: 'th',
+  });
+  assert.equal(exactParenthetical.ok, true, JSON.stringify(exactParenthetical));
+
+  const overDash = evaluateTranslationGuardrail({
+    sourceText: source,
+    outputText: `${base.slice(0, 31)} — ใช้กับผู้ชาย`,
+    targetLang: 'th',
+  });
+  assert.equal(overDash.ok, false);
+  assert.equal(overDash.reason, 'parenthetical_gloss');
+  assert.match(overDash.detail ?? '', /dash gloss 14\/46/);
+
+  const exactDash = evaluateTranslationGuardrail({
+    sourceText: source,
+    outputText: `${base.slice(0, 32)} — ใช้กับผู้ชาย`,
+    targetLang: 'th',
+  });
+  assert.equal(exactDash.ok, true, JSON.stringify(exactDash));
+
+  const enDashOver = evaluateTranslationGuardrail({
+    sourceText: source,
+    outputText: `${base.slice(0, 31)} – ใช้กับผู้ชาย`,
+    targetLang: 'th',
+  });
+  assert.equal(enDashOver.ok, false);
+  assert.equal(enDashOver.reason, 'parenthetical_gloss');
+
+  const sourceHasParen = evaluateTranslationGuardrail({
+    sourceText: `${source} (important)`,
+    outputText: `${base.slice(0, 10)}(ใช้กับผู้ชาย)`,
+    targetLang: 'th',
+  });
+  assert.equal(sourceHasParen.ok, true, JSON.stringify(sourceHasParen));
+
+  const sourceHasDash = evaluateTranslationGuardrail({
+    sourceText: `${source} - important`,
+    outputText: `${base.slice(0, 10)} — ใช้กับผู้ชาย`,
+    targetLang: 'th',
+  });
+  assert.equal(sourceHasDash.ok, true, JSON.stringify(sourceHasDash));
+});
+
+test('TranslationGuardrail n-gram loop guard enforces span and normalization boundaries', () => {
+  const longSource =
+    'Please tell me what happened at the meeting this afternoon because I was late.';
+  const cases: Array<[string, boolean]> = [
+    ['one two three four one two three four one two three four', false],
+    ['a b c a b c a b c a b c', true],
+    ['a b c a b c a b c', true],
+    ['One, two three four! one two three four one two three four', false],
+    ['a b c d a b c d', true],
+    ['a b c d e a b c d e a b c d e', false],
+    ['one two three four one two three four', true],
+  ];
+  for (const [outputText, expectedOk] of cases) {
+    const verdict = evaluateTranslationGuardrail({
+      sourceText: longSource,
+      outputText,
+      targetLang: 'en',
+    });
+    assert.equal(verdict.ok, expectedOk, `${outputText}: ${JSON.stringify(verdict)}`);
+    if (!expectedOk) assert.equal(verdict.reason, 'repetition_loop');
+  }
+  const twoRepeats = evaluateTranslationGuardrail({
+    sourceText: 'Thanks a lot for coming today',
+    outputText: 'hellohello',
+    targetLang: 'en',
+  });
+  assert.equal(twoRepeats.ok, true, JSON.stringify(twoRepeats));
+  const threeUnspaced = evaluateTranslationGuardrail({
+    sourceText: 'Thanks a lot for coming today',
+    outputText: 'hellohellohello',
+    targetLang: 'en',
+  });
+  assert.equal(threeUnspaced.ok, false);
+  assert.equal(threeUnspaced.reason, 'repetition_loop');
+});
+
+test('TranslationGuardrail handles empty/abbreviated codes, TH->ET expansion boundaries, and descriptions', () => {
+  const emptyTarget = evaluateTranslationGuardrail({
+    sourceText: 'Hi',
+    outputText: 'สวัสดีครับ',
+    targetLang: '',
+  });
+  assert.equal(emptyTarget.ok, true, JSON.stringify(emptyTarget));
+
+  const thaiTargetTrimmed = evaluateTranslationGuardrail({
+    sourceText:
+      'Please tell me everything that happened during the meeting this afternoon because I missed it.',
+    outputText: 'Hello there my friend how are you doing today',
+    targetLang: ' tH ',
+  });
+  assert.equal(thaiTargetTrimmed.ok, false);
+  assert.equal(thaiTargetTrimmed.reason, 'script_purity');
+  assert.match(thaiTargetTrimmed.detail ?? '', /latin share .*0\.35/);
+
+  const englishAbbrev = evaluateTranslationGuardrail({
+    sourceText:
+      'วันนี้ฉันตื่นเช้ามากเพราะต้องไปส่งเพื่อนที่สนามบินแต่เช้าและจะกลับบ้านตอนเย็น',
+    outputText: 'สวัสดีครับ',
+    targetLang: 'english',
+  });
+  assert.equal(englishAbbrev.ok, false);
+  assert.equal(englishAbbrev.reason, 'script_purity');
+  assert.match(englishAbbrev.detail ?? '', /thai share .*0\.20/);
+
+  const tenScalarThai = 'ก'.repeat(10);
+  const fortyTwoLatin = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOP';
+  assert.equal(fortyTwoLatin.length, 42);
+  const thToEtAtCeiling = evaluateTranslationGuardrail({
+    sourceText: tenScalarThai,
+    outputText: fortyTwoLatin,
+    targetLang: 'et',
+    sourceLang: ' th ',
+  });
+  assert.equal(thToEtAtCeiling.ok, true, JSON.stringify(thToEtAtCeiling));
+  const thToEtWithLongSourceCode = evaluateTranslationGuardrail({
+    sourceText: tenScalarThai,
+    outputText: fortyTwoLatin,
+    targetLang: 'et',
+    sourceLang: 'thai',
+  });
+  assert.equal(thToEtWithLongSourceCode.ok, true);
+  const thToEtMissingSourceCode = evaluateTranslationGuardrail({
+    sourceText: tenScalarThai,
+    outputText: fortyTwoLatin,
+    targetLang: 'et',
+  });
+  assert.equal(thToEtMissingSourceCode.ok, false);
+  assert.equal(thToEtMissingSourceCode.reason, 'length_ratio');
+  const thToEnAtCeiling = evaluateTranslationGuardrail({
+    sourceText: tenScalarThai,
+    outputText: fortyTwoLatin,
+    targetLang: 'en',
+    sourceLang: 'th',
+  });
+  assert.equal(thToEnAtCeiling.ok, false);
+  assert.equal(thToEnAtCeiling.reason, 'length_ratio');
+
+  assert.equal(
+    describeGuardrailRejection({
+      ok: false,
+      reason: 'meta_commentary',
+      detail: 'meta phrase: nuance',
+    }),
+    'meta_commentary (meta phrase: nuance)'
+  );
+  assert.equal(
+    describeGuardrailRejection({ ok: false, reason: 'empty_output' }),
+    'empty_output'
+  );
+  assert.equal(describeGuardrailRejection({ ok: false }), 'unknown');
 });
