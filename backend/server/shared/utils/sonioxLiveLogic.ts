@@ -366,6 +366,9 @@ export const SONIOX_MAX_ENDPOINT_DELAY_MS = 1500;
 export const SONIOX_MAX_ENDPOINT_DELAY_RELAXED_MS = 2100;
 export const SONIOX_CONTEXT_MAX_TERMS = 48;
 export const SONIOX_CONTEXT_MAX_CHARS = 7800;
+const SONIOX_CONTEXT_TERM_MAX_CHARS = 48;
+const SONIOX_CONTEXT_MAX_CUSTOM_GLOSSARY_TERMS = 24;
+const SONIOX_LIVE_IDLE_TIMEOUT_MS = 20_000;
 
 const SCENE_DOMAIN_DESCRIPTIONS: Record<LiveScenePreset, string> = {
   everyday: 'everyday spoken conversation',
@@ -379,15 +382,9 @@ const SCENE_DOMAIN_DESCRIPTIONS: Record<LiveScenePreset, string> = {
     'workplace, meetings, schedules, projects, deliverables, and business discussion',
 };
 
-export function buildSonioxLiveStartConfig(
+function collectSonioxContextTerms(
   params: SonioxLiveConfigParams
-): SonioxLiveStartPayload {
-  const directional = resolveDirectionalSourceTarget(params.direction);
-
-  const languageHints = directional
-    ? [directional.sourceLang]
-    : ['th', params.partnerLang];
-
+): string[] {
   const termSeen = new Set<string>();
   const terms: string[] = [];
   const pushTerm = (raw: string | undefined) => {
@@ -398,7 +395,7 @@ export function buildSonioxLiveStartConfig(
       .replace(/[\r\n\t]+/g, ' ')
       .replace(/\s+/g, ' ')
       .trim()
-      .slice(0, 48)
+      .slice(0, SONIOX_CONTEXT_TERM_MAX_CHARS)
       .trim();
     if (clean.length < 2) return;
     const key = clean.toLowerCase();
@@ -431,6 +428,12 @@ export function buildSonioxLiveStartConfig(
     }
   }
 
+  return terms;
+}
+
+function buildSonioxGeneralContext(
+  params: SonioxLiveConfigParams
+): Array<{ key: string; value: string }> {
   const scenePreset: LiveScenePreset = params.scenePreset ?? 'everyday';
   const general: Array<{ key: string; value: string }> = [
     {
@@ -502,29 +505,34 @@ export function buildSonioxLiveStartConfig(
   if (relationshipPreset) {
     general.push({ key: 'relationship_preset', value: relationshipPreset });
   }
+  return general;
+}
 
-  // Never inject verbatim mixed-language prior utterances into Soniox `context.text`:
-  // doing so biases ASR decoding and language ID toward previous turns and causes
-  // regurgitation on short or quiet utterances. Keep only clean general + glossary terms
-  // bounded safely below Soniox's 8,000-token / ~10,000-char context ceiling.
-  const context: NonNullable<SonioxLiveStartPayload['context']> = {
-    general,
-  };
-
+function buildCustomGlossaryTerms(
+  profile?: PartnerProfile
+): Array<{ source: string; target: string }> {
   const translationTerms: Array<{ source: string; target: string }> = [];
-  if (params.partnerProfile?.customGlossary) {
-    for (const [source, target] of Object.entries(
-      params.partnerProfile.customGlossary
-    )) {
+  if (profile?.customGlossary) {
+    for (const [source, target] of Object.entries(profile.customGlossary)) {
       const cleanSource = source.replace(/\s+/g, ' ').trim().slice(0, 80);
       const cleanTarget = target.replace(/\s+/g, ' ').trim().slice(0, 80);
       if (cleanSource && cleanTarget) {
         translationTerms.push({ source: cleanSource, target: cleanTarget });
       }
-      if (translationTerms.length >= 24) break;
+      if (translationTerms.length >= SONIOX_CONTEXT_MAX_CUSTOM_GLOSSARY_TERMS) {
+        break;
+      }
     }
   }
+  return translationTerms;
+}
 
+function attachBoundedGlossaryTerms(
+  context: NonNullable<SonioxLiveStartPayload['context']>,
+  general: Array<{ key: string; value: string }>,
+  terms: string[],
+  translationTerms: Array<{ source: string; target: string }>
+): void {
   if (terms.length > 0) {
     const boundedTerms = [...terms];
     while (
@@ -544,6 +552,29 @@ export function buildSonioxLiveStartConfig(
   if (translationTerms.length > 0) {
     context.translation_terms = translationTerms;
   }
+}
+
+export function buildSonioxLiveStartConfig(
+  params: SonioxLiveConfigParams
+): SonioxLiveStartPayload {
+  const directional = resolveDirectionalSourceTarget(params.direction);
+
+  const languageHints = directional
+    ? [directional.sourceLang]
+    : ['th', params.partnerLang];
+
+  const terms = collectSonioxContextTerms(params);
+  const general = buildSonioxGeneralContext(params);
+  const translationTerms = buildCustomGlossaryTerms(params.partnerProfile);
+
+  // Never inject verbatim mixed-language prior utterances into Soniox `context.text`:
+  // doing so biases ASR decoding and language ID toward previous turns and causes
+  // regurgitation on short or quiet utterances. Keep only clean general + glossary terms
+  // bounded safely below Soniox's 8,000-token / ~10,000-char context ceiling.
+  const context: NonNullable<SonioxLiveStartPayload['context']> = {
+    general,
+  };
+  attachBoundedGlossaryTerms(context, general, terms, translationTerms);
 
   const isAuto = params.turnMode === 'auto';
   // Lock `language_hints_strict: true` by default for ALL streams, including bidirectional
@@ -571,17 +602,7 @@ export function buildSonioxLiveStartConfig(
     Number.isFinite(params.endpointSensitivity)
       ? Math.max(-1, Math.min(1, params.endpointSensitivity))
       : 0.0;
-  // Keep a clean 20s idle margin above iOS's 8s silence pause; clamp shorter
-  // caller-requested values up to 20s (Soniox idle_timeout_ms max 20s).
-  const requestedIdleTimeoutMs =
-    typeof params.idleTimeoutMs === 'number' &&
-    Number.isFinite(params.idleTimeoutMs)
-      ? Math.round(params.idleTimeoutMs)
-      : 20000;
-  const idleTimeoutMs = Math.max(
-    20000,
-    Math.min(20000, requestedIdleTimeoutMs)
-  );
+  // Keep a clean fixed 20s idle margin above iOS's 8s silence pause (Soniox idle_timeout_ms max 20s).
 
   return {
     model: SONIOX_LIVE_MODEL,
@@ -603,7 +624,7 @@ export function buildSonioxLiveStartConfig(
       : {}),
     enable_agent_text_input: params.enableAgentTextInput !== false,
     enable_reconnect: params.enableReconnect !== false,
-    idle_timeout_ms: idleTimeoutMs,
+    idle_timeout_ms: SONIOX_LIVE_IDLE_TIMEOUT_MS,
     context,
   };
 }
@@ -1010,6 +1031,8 @@ export function isInvalidLiveTranslationOutput(params: {
   return false;
 }
 
+const STALE_CONTEXT_REVERSE_OVERLAP_MIN = 0.55;
+
 /**
  * Detects when a live translation model parrots a previous turn's translated output
  * for a genuinely different new spoken input (protecting genuine human repetitions
@@ -1033,7 +1056,10 @@ export function isStaleContextParrotOutput(params: {
     const outOverlap = computeCompactTrigramContainment(outCompact, prevOutCompact);
     if (outOverlap < 0.85) continue;
     const reverseOverlap = computeCompactTrigramContainment(prevOutCompact, outCompact);
-    if (reverseOverlap < 0.55 && outCompact.length < prevOutCompact.length * 0.7) {
+    if (
+      reverseOverlap < STALE_CONTEXT_REVERSE_OVERLAP_MIN &&
+      outCompact.length < prevOutCompact.length * 0.7
+    ) {
       continue;
     }
     const prevSrcCompact = normalizeCompactForCompare(prev.originalText ?? '');
@@ -1122,6 +1148,23 @@ export const PROVISIONAL_MAX_CHARS = 120;
 
 const ALPHANUM_TOKEN_RE = /[\p{L}\p{N}]/u;
 
+function applyEstonianLangTagExemption(
+  langCode: string,
+  text: string,
+  partnerLang: PartnerLanguage
+): string {
+  if (
+    partnerLang === 'et' &&
+    langCode === 'fi' &&
+    LANE_LATIN_LETTER_RE.test(text) &&
+    !ANY_THAI_SCRIPT_RE.test(text)
+  ) {
+    // Soniox low-resource LID routinely tags Estonian words as Finnish.
+    return 'et';
+  }
+  return langCode;
+}
+
 function resolveAssemblerTokenLang(
   langCode: string,
   text: string,
@@ -1131,19 +1174,21 @@ function resolveAssemblerTokenLang(
   if (ANY_THAI_SCRIPT_RE.test(text)) return 'th';
   if (
     partnerLang === 'et' &&
-    (langCode === 'fi' || langCode === 'en') &&
+    langCode === 'en' &&
     LANE_LATIN_LETTER_RE.test(text) &&
     !ANY_THAI_SCRIPT_RE.test(text)
   ) {
-    // Soniox low-resource LID routinely tags Estonian words as Finnish and
     // Estonians routinely mix English loanwords/brands.
     return 'et';
   }
-  if (langCode === 'et') return 'et';
-  if (langCode === 'en') return 'en';
+  const exemptedLang = applyEstonianLangTagExemption(
+    langCode,
+    text,
+    partnerLang
+  );
   // Explicit third-language tags (vi, id, ms, tl, lo, km, my, ...) stay
   // distinct instead of being coerced into the partner language.
-  if (langCode) return langCode;
+  if (exemptedLang) return exemptedLang;
   return detectPrimaryLanguage(text, partnerLang);
 }
 
@@ -1306,6 +1351,49 @@ function summarizeTurnTokens(
   };
 }
 
+type CompletedTurnBase = Pick<
+  CompletedSonioxTurn,
+  'text' | 'detectedLangHint' | 'fallbackTranslation' | 'unemittedInputDelta'
+>;
+
+function attachTurnSummaryFields(
+  base: CompletedTurnBase,
+  summary: ReturnType<typeof summarizeTurnTokens>
+): Omit<CompletedSonioxTurn, 'reason'> {
+  return {
+    ...base,
+    ...(summary.avgConfidence !== undefined
+      ? { avgConfidence: summary.avgConfidence }
+      : {}),
+    ...(summary.rawAvgConfidence !== undefined
+      ? { rawAvgConfidence: summary.rawAvgConfidence }
+      : {}),
+    ...(summary.minConfidence !== undefined
+      ? { minConfidence: summary.minConfidence }
+      : {}),
+    ...(summary.durationMs !== undefined
+      ? { durationMs: summary.durationMs }
+      : {}),
+    ...(summary.turnStartMs !== undefined
+      ? { turnStartMs: summary.turnStartMs }
+      : {}),
+    ...(summary.turnEndMs !== undefined
+      ? { turnEndMs: summary.turnEndMs }
+      : {}),
+    ...(summary.uncertainSpans
+      ? { uncertainSpans: summary.uncertainSpans }
+      : {}),
+    ...(summary.speakingRateWpm !== undefined
+      ? { speakingRateWpm: summary.speakingRateWpm }
+      : {}),
+    ...(summary.thirdLangRatio !== undefined
+      ? { thirdLangRatio: summary.thirdLangRatio }
+      : {}),
+    ...(summary.speaker ? { speaker: summary.speaker } : {}),
+    ...(summary.tokens.length > 0 ? { tokens: summary.tokens } : {}),
+  };
+}
+
 function buildBoundedProvisionalText(
   tokens: CompletedSonioxTurnToken[]
 ): string | undefined {
@@ -1461,34 +1549,43 @@ export class SonioxLiveTurnAssembler {
     const summary = summarizeTurnTokens(turnTokens, dominantLang, this.partnerLang);
 
     return {
-      text,
-      unemittedInputDelta,
-      detectedLangHint,
-      fallbackTranslation,
-      ...(summary.avgConfidence !== undefined
-        ? { avgConfidence: summary.avgConfidence }
-        : {}),
-      ...(summary.rawAvgConfidence !== undefined
-        ? { rawAvgConfidence: summary.rawAvgConfidence }
-        : {}),
-      ...(summary.minConfidence !== undefined
-        ? { minConfidence: summary.minConfidence }
-        : {}),
-      ...(summary.durationMs !== undefined ? { durationMs: summary.durationMs } : {}),
-      ...(summary.turnStartMs !== undefined ? { turnStartMs: summary.turnStartMs } : {}),
-      ...(summary.turnEndMs !== undefined ? { turnEndMs: summary.turnEndMs } : {}),
-      ...(summary.uncertainSpans
-        ? { uncertainSpans: summary.uncertainSpans }
-        : {}),
-      ...(summary.speakingRateWpm !== undefined
-        ? { speakingRateWpm: summary.speakingRateWpm }
-        : {}),
-      ...(summary.thirdLangRatio !== undefined
-        ? { thirdLangRatio: summary.thirdLangRatio }
-        : {}),
-      ...(summary.speaker ? { speaker: summary.speaker } : {}),
-      ...(summary.tokens.length > 0 ? { tokens: summary.tokens } : {}),
+      ...attachTurnSummaryFields(
+        { text, unemittedInputDelta, detectedLangHint, fallbackTranslation },
+        summary
+      ),
       reason,
+    };
+  }
+
+  private handleEmptyTokenFrame(
+    msg: SonioxStreamMessage,
+    hasTokensArray: boolean
+  ): SonioxAssembleResult {
+    let retractedProvisional = false;
+    if (hasTokensArray && !this.pendingFlush) {
+      this.provisionalOriginal = '';
+      this.provisionalTranslation = '';
+      this.provisionalTokens = [];
+      this.provisionalLangWeights = {};
+      if (this.lastEmittedProvisional.length > 0) {
+        this.lastEmittedProvisional = '';
+        retractedProvisional = true;
+      }
+    }
+    return {
+      inputDelta: '',
+      ...(retractedProvisional ? { provisionalText: '' } : {}),
+      completedTurn: null,
+      receivedFinalizeAck: false,
+      hasActiveSpeechTokens: false,
+      ...(typeof msg.final_audio_proc_ms === 'number' &&
+      Number.isFinite(msg.final_audio_proc_ms)
+        ? { finalAudioProcMs: msg.final_audio_proc_ms }
+        : {}),
+      ...(typeof msg.total_audio_proc_ms === 'number' &&
+      Number.isFinite(msg.total_audio_proc_ms)
+        ? { totalAudioProcMs: msg.total_audio_proc_ms }
+        : {}),
     };
   }
 
@@ -1520,25 +1617,7 @@ export class SonioxLiveTurnAssembler {
     const hasTokensArray = Array.isArray(msg.tokens);
     const tokens = Array.isArray(msg.tokens) ? msg.tokens : [];
     if (tokens.length === 0) {
-      let retractedProvisional = false;
-      if (hasTokensArray && !this.pendingFlush) {
-        this.provisionalOriginal = '';
-        this.provisionalTranslation = '';
-        this.provisionalTokens = [];
-        this.provisionalLangWeights = {};
-        if (this.lastEmittedProvisional.length > 0) {
-          this.lastEmittedProvisional = '';
-          retractedProvisional = true;
-        }
-      }
-      return {
-        inputDelta: '',
-        ...(retractedProvisional ? { provisionalText: '' } : {}),
-        completedTurn: null,
-        receivedFinalizeAck: false,
-        hasActiveSpeechTokens: false,
-        ...procMeta,
-      };
+      return this.handleEmptyTokenFrame(msg, hasTokensArray);
     }
 
     const hadEmittedProvisional = this.lastEmittedProvisional.length > 0;
@@ -1680,13 +1759,11 @@ export class SonioxLiveTurnAssembler {
         .trim()
         .toLowerCase()
         .slice(0, 2);
-      const langCode =
-        this.partnerLang === 'et' &&
-        rawLangCode === 'fi' &&
-        LANE_LATIN_LETTER_RE.test(text) &&
-        !ANY_THAI_SCRIPT_RE.test(text)
-          ? 'et'
-          : rawLangCode;
+      const langCode = applyEstonianLangTagExemption(
+        rawLangCode,
+        text,
+        this.partnerLang
+      );
       if (langCode) {
         const msgWeight = text.trim().length || 1;
         msgLangWeights[langCode] = (msgLangWeights[langCode] ?? 0) + msgWeight;
@@ -1859,32 +1936,10 @@ export class SonioxLiveTurnAssembler {
     );
 
     return {
-      text,
-      detectedLangHint,
-      fallbackTranslation,
-      ...(summary.avgConfidence !== undefined
-        ? { avgConfidence: summary.avgConfidence }
-        : {}),
-      ...(summary.rawAvgConfidence !== undefined
-        ? { rawAvgConfidence: summary.rawAvgConfidence }
-        : {}),
-      ...(summary.minConfidence !== undefined
-        ? { minConfidence: summary.minConfidence }
-        : {}),
-      ...(summary.durationMs !== undefined ? { durationMs: summary.durationMs } : {}),
-      ...(summary.turnStartMs !== undefined ? { turnStartMs: summary.turnStartMs } : {}),
-      ...(summary.turnEndMs !== undefined ? { turnEndMs: summary.turnEndMs } : {}),
-      ...(summary.uncertainSpans
-        ? { uncertainSpans: summary.uncertainSpans }
-        : {}),
-      ...(summary.speakingRateWpm !== undefined
-        ? { speakingRateWpm: summary.speakingRateWpm }
-        : {}),
-      ...(summary.thirdLangRatio !== undefined
-        ? { thirdLangRatio: summary.thirdLangRatio }
-        : {}),
-      ...(summary.speaker ? { speaker: summary.speaker } : {}),
-      ...(summary.tokens.length > 0 ? { tokens: summary.tokens } : {}),
+      ...attachTurnSummaryFields(
+        { text, detectedLangHint, fallbackTranslation },
+        summary
+      ),
       reason: 'timeout',
     };
   }
@@ -1949,6 +2004,83 @@ function isEtExemptThirdLangTokens(
   return true;
 }
 
+const AUTO_NOISE_THIRD_LANG_RATIO_MIN = 0.7;
+const AUTO_NOISE_THIRD_LANG_MAX_CONFIDENCE = 0.65;
+const AUTO_NOISE_THAI_BACKCHANNEL_MAX_CONFIDENCE = 0.5;
+const AUTO_NOISE_LATIN_BACKCHANNEL_MAX_CONFIDENCE = 0.65;
+const AUTO_NOISE_CUSTOM_FLOOR_BYPASS = 0.32;
+const AUTO_NOISE_QUICK_REPLY_FLOOR_TH = 0.34;
+const AUTO_NOISE_QUICK_REPLY_FLOOR_DEFAULT = 0.38;
+const AUTO_NOISE_ULTRA_SHORT_FLOOR_TH = 0.38;
+const AUTO_NOISE_ULTRA_SHORT_FLOOR_DEFAULT = 0.45;
+const AUTO_NOISE_SHORT_FLOOR_DEFAULT = 0.38;
+const AUTO_NOISE_GENERAL_FLOOR_DEFAULT = 0.32;
+
+function resolveAutoNoiseOptions(
+  options?: AutoNoiseFragmentOptions | PartnerLanguage,
+  partnerLangArg?: PartnerLanguage
+): {
+  effectiveOptions: AutoNoiseFragmentOptions | undefined;
+  partnerLang: PartnerLanguage;
+} {
+  const effectiveOptions: AutoNoiseFragmentOptions | undefined =
+    typeof options === 'string' ? undefined : options;
+  const partnerLang: PartnerLanguage =
+    typeof options === 'string'
+      ? options
+      : partnerLangArg ?? options?.partnerLang ?? 'en';
+  return { effectiveOptions, partnerLang };
+}
+
+function resolveAutoNoiseConfidenceFloors(
+  effectiveOptions: AutoNoiseFragmentOptions | undefined,
+  inferredLang: LanguageCode
+): {
+  quickReplyFloor: number;
+  ultraShortFloor: number;
+  shortFloor: number;
+  generalFloor: number;
+} | null {
+  const customFloor =
+    typeof effectiveOptions?.minConfidenceFloor === 'number' &&
+    Number.isFinite(effectiveOptions.minConfidenceFloor)
+      ? effectiveOptions.minConfidenceFloor
+      : undefined;
+  if (customFloor !== undefined && customFloor <= 0) {
+    return null;
+  }
+  // 2–4 Thai chars are full meaningful words ("ไป", "หิว", "ร้อน", "เอา", "ดี"),
+  // so Thai short fragments get gentler floors than Latin ultra-short misfires.
+  const defaultQuickReplyFloor =
+    inferredLang === 'th'
+      ? AUTO_NOISE_QUICK_REPLY_FLOOR_TH
+      : AUTO_NOISE_QUICK_REPLY_FLOOR_DEFAULT;
+  const defaultUltraShortFloor =
+    inferredLang === 'th'
+      ? AUTO_NOISE_ULTRA_SHORT_FLOOR_TH
+      : AUTO_NOISE_ULTRA_SHORT_FLOOR_DEFAULT;
+  const quickReplyFloor =
+    customFloor === undefined
+      ? defaultQuickReplyFloor
+      : customFloor < AUTO_NOISE_CUSTOM_FLOOR_BYPASS
+      ? customFloor
+      : Math.max(defaultQuickReplyFloor, customFloor);
+  const ultraShortFloor =
+    customFloor === undefined
+      ? defaultUltraShortFloor
+      : customFloor < AUTO_NOISE_CUSTOM_FLOOR_BYPASS
+      ? customFloor
+      : Math.max(defaultUltraShortFloor, customFloor);
+  const shortFloor =
+    customFloor === undefined
+      ? AUTO_NOISE_SHORT_FLOOR_DEFAULT
+      : customFloor < AUTO_NOISE_CUSTOM_FLOOR_BYPASS
+      ? customFloor
+      : Math.max(AUTO_NOISE_SHORT_FLOOR_DEFAULT, customFloor);
+  const generalFloor = customFloor ?? AUTO_NOISE_GENERAL_FLOOR_DEFAULT;
+  return { quickReplyFloor, ultraShortFloor, shortFloor, generalFloor };
+}
+
 /**
  * Filters stray low-confidence single-syllable ASR noise, bare hesitation fillers,
  * impossible short-duration rate bursts, or low-confidence third-language noise in
@@ -1976,12 +2108,10 @@ export function isLowConfidenceAutoNoiseFragment(
     return true;
   }
 
-  const effectiveOptions: AutoNoiseFragmentOptions | undefined =
-    typeof options === 'string' ? undefined : options;
-  const partnerLang: PartnerLanguage =
-    typeof options === 'string'
-      ? options
-      : partnerLangArg ?? options?.partnerLang ?? 'en';
+  const { effectiveOptions, partnerLang } = resolveAutoNoiseOptions(
+    options,
+    partnerLangArg
+  );
   const inferredLang: LanguageCode = ANY_THAI_SCRIPT_RE.test(trimmed)
     ? 'th'
     : partnerLang === 'et'
@@ -2004,8 +2134,8 @@ export function isLowConfidenceAutoNoiseFragment(
       !etThirdLangRatioExempt &&
       typeof turn.thirdLangRatio === 'number' &&
       Number.isFinite(turn.thirdLangRatio) &&
-      turn.thirdLangRatio >= 0.7 &&
-      calibratedConf < 0.65
+      turn.thirdLangRatio >= AUTO_NOISE_THIRD_LANG_RATIO_MIN &&
+      calibratedConf < AUTO_NOISE_THIRD_LANG_MAX_CONFIDENCE
     ) {
       return true;
     }
@@ -2029,51 +2159,30 @@ export function isLowConfidenceAutoNoiseFragment(
     ) {
       // Clear spoken Thai affirmations ("อืม", "เออ" = yeah/right) are common genuine replies:
       // use a gentler confidence floor than Latin backchannels.
-      return calibratedConf < (inferredLang === 'th' ? 0.5 : 0.65);
+      return (
+        calibratedConf <
+        (inferredLang === 'th'
+          ? AUTO_NOISE_THAI_BACKCHANNEL_MAX_CONFIDENCE
+          : AUTO_NOISE_LATIN_BACKCHANNEL_MAX_CONFIDENCE)
+      );
     }
-    const customFloor =
-      typeof effectiveOptions?.minConfidenceFloor === 'number' &&
-      Number.isFinite(effectiveOptions.minConfidenceFloor)
-        ? effectiveOptions.minConfidenceFloor
-        : undefined;
-    if (customFloor !== undefined && customFloor <= 0) {
-      return false;
-    }
-    // 2–4 Thai chars are full meaningful words ("ไป", "หิว", "ร้อน", "เอา", "ดี"),
-    // so Thai short fragments get gentler floors than Latin ultra-short misfires.
-    const defaultQuickReplyFloor = inferredLang === 'th' ? 0.34 : 0.38;
-    const defaultUltraShortFloor = inferredLang === 'th' ? 0.38 : 0.45;
-    const quickReplyFloor =
-      customFloor === undefined
-        ? defaultQuickReplyFloor
-        : customFloor < 0.32
-        ? customFloor
-        : Math.max(defaultQuickReplyFloor, customFloor);
-    const ultraShortFloor =
-      customFloor === undefined
-        ? defaultUltraShortFloor
-        : customFloor < 0.32
-        ? customFloor
-        : Math.max(defaultUltraShortFloor, customFloor);
-    const shortFloor =
-      customFloor === undefined
-        ? 0.38
-        : customFloor < 0.32
-        ? customFloor
-        : Math.max(0.38, customFloor);
-    const generalFloor = customFloor ?? 0.32;
+    const floors = resolveAutoNoiseConfidenceFloors(
+      effectiveOptions,
+      inferredLang
+    );
+    if (!floors) return false;
 
     const compact = trimmed.replace(/[^\p{L}\p{M}\p{N}]/gu, '');
     if (STANDALONE_QUICK_REPLY_RE.test(trimmed)) {
-      return calibratedConf < quickReplyFloor;
+      return calibratedConf < floors.quickReplyFloor;
     }
     if (compact.length <= 4 && !/\s/.test(trimmed)) {
-      return calibratedConf < ultraShortFloor;
+      return calibratedConf < floors.ultraShortFloor;
     }
     if (compact.length <= 10) {
-      return calibratedConf < shortFloor;
+      return calibratedConf < floors.shortFloor;
     }
-    if (calibratedConf < generalFloor) {
+    if (calibratedConf < floors.generalFloor) {
       return true;
     }
   }
@@ -2152,6 +2261,42 @@ export interface AutoTurnCoalesceTuning {
   bilingualGraceMs?: number;
 }
 
+function isDanglingConnectorText(candidate: string): boolean {
+  return (
+    EN_TRAILING_CONNECTOR_RE.test(candidate) ||
+    EN_TRAILING_LOWERCASE_A_RE.test(candidate) ||
+    ET_TRAILING_CONNECTOR_RE.test(candidate) ||
+    TH_TRAILING_CONNECTOR_RE.test(candidate)
+  );
+}
+
+function isTrailingNumberOrDateText(
+  candidate: string,
+  hasSingleTrailingPeriod: boolean
+): boolean {
+  return (
+    TRAILING_CONTEXTUAL_NUMBER_RE.test(candidate) ||
+    TH_TRAILING_NUMBER_RE.test(candidate) ||
+    (!hasSingleTrailingPeriod &&
+      (EN_TRAILING_NUMBER_DATE_RE.test(candidate) ||
+        ET_TRAILING_NUMBER_RE.test(candidate)))
+  );
+}
+
+function isBilingualIncompleteFragment(
+  cleaned: string,
+  hasThai: boolean
+): boolean {
+  const isCompleteEnWh = EN_COMPLETE_WH_QUESTION_RE.test(cleaned);
+  return (
+    (!hasThai &&
+      !isCompleteEnWh &&
+      (EN_BILINGUAL_INCOMPLETE_FRAGMENT_RE.test(cleaned) ||
+        ET_BILINGUAL_INCOMPLETE_FRAGMENT_RE.test(cleaned))) ||
+    (hasThai && TH_BILINGUAL_INCOMPLETE_FRAGMENT_RE.test(cleaned))
+  );
+}
+
 /**
  * Decides how long (in ms) Auto Live should briefly wait before dispatching a
  * Soniox `<end>` segment to translation, preventing mid-thought pauses and
@@ -2214,13 +2359,7 @@ export function resolveAutoTurnCoalesceDelayMs(params: {
     : cleaned;
 
   // 1. Dangling connectors (checked BEFORE Thai terminal particles so `ก็เลย` is not shadowed by `เลย`)
-  if (
-    candidate &&
-    (EN_TRAILING_CONNECTOR_RE.test(candidate) ||
-      EN_TRAILING_LOWERCASE_A_RE.test(candidate) ||
-      ET_TRAILING_CONNECTOR_RE.test(candidate) ||
-      TH_TRAILING_CONNECTOR_RE.test(candidate))
-  ) {
+  if (candidate && isDanglingConnectorText(candidate)) {
     return connectorMs;
   }
 
@@ -2244,11 +2383,7 @@ export function resolveAutoTurnCoalesceDelayMs(params: {
   //    Period-ended sentences ("we can leave at seven.") stay 0ms unless ending in raw un-united digits/Thai numbers.
   if (
     candidate &&
-    (TRAILING_CONTEXTUAL_NUMBER_RE.test(candidate) ||
-      TH_TRAILING_NUMBER_RE.test(candidate) ||
-      (!hasSingleTrailingPeriod &&
-        (EN_TRAILING_NUMBER_DATE_RE.test(candidate) ||
-          ET_TRAILING_NUMBER_RE.test(candidate))))
+    isTrailingNumberOrDateText(candidate, hasSingleTrailingPeriod)
   ) {
     return numberMs;
   }
@@ -2263,15 +2398,7 @@ export function resolveAutoTurnCoalesceDelayMs(params: {
   const words = cleaned.split(/\s+/).filter(Boolean);
   const isShortUnpunctuated = hasThai ? cleaned.length <= 28 : words.length <= 6;
   if (isShortUnpunctuated) {
-    const isCompleteEnWh = EN_COMPLETE_WH_QUESTION_RE.test(cleaned);
-    const isIncompleteFragment =
-      (!hasThai &&
-        !isCompleteEnWh &&
-        (EN_BILINGUAL_INCOMPLETE_FRAGMENT_RE.test(cleaned) ||
-          ET_BILINGUAL_INCOMPLETE_FRAGMENT_RE.test(cleaned))) ||
-      (hasThai && TH_BILINGUAL_INCOMPLETE_FRAGMENT_RE.test(cleaned));
-
-    if (isIncompleteFragment) {
+    if (isBilingualIncompleteFragment(cleaned, hasThai)) {
       return bilingualGraceMs;
     }
 
@@ -2323,6 +2450,33 @@ export function canMergeAutoLiveTurns(params: {
     detectedLangHint: params.second.detectedLangHint,
   });
   return firstLang.sourceLang === secondLang.sourceLang;
+}
+
+function mergeCompletedTokenLists(
+  first: CompletedSonioxTurn,
+  second: CompletedSonioxTurn,
+  strippedFirstPeriod: boolean,
+  separator: string
+): CompletedSonioxTurnToken[] | undefined {
+  if (!first.tokens?.length && !second.tokens?.length) {
+    return undefined;
+  }
+  const leftTokens = (first.tokens ?? []).map((t) => ({ ...t }));
+  if (strippedFirstPeriod && leftTokens.length > 0) {
+    const last = leftTokens[leftTokens.length - 1]!;
+    if (last.text.endsWith('.') && !last.text.endsWith('..')) {
+      last.text = last.text.slice(0, -1).trimEnd();
+    }
+  }
+  const rightTokens = (second.tokens ?? []).map((t) => ({ ...t }));
+  const combinedRawTokens: CompletedSonioxTurnToken[] = [
+    ...leftTokens,
+    ...(separator && leftTokens.length > 0 && rightTokens.length > 0
+      ? [{ text: separator }]
+      : []),
+    ...rightTokens,
+  ];
+  return normalizeTokensForTurnText(combinedRawTokens);
 }
 
 /**
@@ -2377,25 +2531,12 @@ export function mergeCompletedSonioxTurns(
       : first.minConfidence ?? second.minConfidence;
 
   // Merge token lists and recompute aligned uncertainSpans / duration / speakingRate when available
-  let mergedTokens: CompletedSonioxTurnToken[] | undefined;
-  if (first.tokens?.length || second.tokens?.length) {
-    const leftTokens = (first.tokens ?? []).map((t) => ({ ...t }));
-    if (strippedFirstPeriod && leftTokens.length > 0) {
-      const last = leftTokens[leftTokens.length - 1]!;
-      if (last.text.endsWith('.') && !last.text.endsWith('..')) {
-        last.text = last.text.slice(0, -1).trimEnd();
-      }
-    }
-    const rightTokens = (second.tokens ?? []).map((t) => ({ ...t }));
-    const combinedRawTokens: CompletedSonioxTurnToken[] = [
-      ...leftTokens,
-      ...(separator && leftTokens.length > 0 && rightTokens.length > 0
-        ? [{ text: separator }]
-        : []),
-      ...rightTokens,
-    ];
-    mergedTokens = normalizeTokensForTurnText(combinedRawTokens);
-  }
+  const mergedTokens = mergeCompletedTokenLists(
+    first,
+    second,
+    strippedFirstPeriod,
+    separator
+  );
 
   let durationMs: number | undefined;
   if (
@@ -2818,7 +2959,9 @@ export class SonioxAutoTurnCoalescer {
     };
   }
 
-  handleAssembleResult(assembled: SonioxAssembleResult): void {
+  private updatePendingLanguageMatch(
+    assembled: SonioxAssembleResult
+  ): 'same' | 'opposite' | 'undecided' {
     let langMatch: 'same' | 'opposite' | 'undecided' = 'undecided';
 
     if (this.pending && assembled.hasActiveSpeechTokens) {
@@ -2845,38 +2988,83 @@ export class SonioxAutoTurnCoalescer {
         }
       }
     }
+    return langMatch;
+  }
 
-    if (assembled.inputDelta) {
-      this.lastTurnEmittedEmpty = false;
-      this.activeProvisionalTurnId = 0;
+  private emitAssembledInputDelta(
+    assembled: SonioxAssembleResult,
+    langMatch: 'same' | 'opposite' | 'undecided'
+  ): void {
+    const inputDelta = assembled.inputDelta;
+    if (!inputDelta) return;
+    this.lastTurnEmittedEmpty = false;
+    this.activeProvisionalTurnId = 0;
+    if (this.pending) {
+      if (this.pending.emittedContinuationText || langMatch === 'same') {
+        if (this.pending.bufferedDeltas.length > 0) {
+          this.emitBufferedDeltas(
+            this.pending.bufferedDeltas,
+            this.pending.turnId,
+            this.pending.emittedContinuationText ? undefined : this.pending.turn.text
+          );
+          this.pending.bufferedDeltas = [];
+          this.pending.emittedContinuationText = true;
+        }
+        const deltaOut = this.pending.emittedContinuationText
+          ? inputDelta
+          : prependContinuationSpaceIfNeeded(
+              inputDelta,
+              this.pending.turn.text
+            );
+        this.callbacks.onInputTranscript(deltaOut, this.pending.turnId);
+        this.pending.emittedContinuationText = true;
+      } else {
+        // Undecided token (e.g. bare punctuation/digits without lang hint) -> buffer briefly
+        this.pending.bufferedDeltas.push(inputDelta);
+      }
+    } else {
+      const activeAsrTurnId = this.ensureCurrentAsrTurnId();
+      this.callbacks.onInputTranscript(inputDelta, activeAsrTurnId);
+    }
+  }
+
+  private emitAssembledProvisional(
+    assembled: SonioxAssembleResult,
+    langMatch: 'same' | 'opposite' | 'undecided'
+  ): void {
+    if (!this.callbacks.onProvisionalTranscript) return;
+    if (assembled.provisionalText) {
       if (this.pending) {
         if (this.pending.emittedContinuationText || langMatch === 'same') {
-          if (this.pending.bufferedDeltas.length > 0) {
-            this.emitBufferedDeltas(
-              this.pending.bufferedDeltas,
-              this.pending.turnId,
-              this.pending.emittedContinuationText ? undefined : this.pending.turn.text
-            );
-            this.pending.bufferedDeltas = [];
-            this.pending.emittedContinuationText = true;
-          }
-          const deltaOut = this.pending.emittedContinuationText
-            ? assembled.inputDelta
-            : prependContinuationSpaceIfNeeded(
-                assembled.inputDelta,
-                this.pending.turn.text
-              );
-          this.callbacks.onInputTranscript(deltaOut, this.pending.turnId);
-          this.pending.emittedContinuationText = true;
-        } else {
-          // Undecided token (e.g. bare punctuation/digits without lang hint) -> buffer briefly
-          this.pending.bufferedDeltas.push(assembled.inputDelta);
+          this.activeProvisionalTurnId = this.pending.turnId;
+          this.callbacks.onProvisionalTranscript(
+            assembled.provisionalText,
+            this.pending.turnId
+          );
         }
       } else {
         const activeAsrTurnId = this.ensureCurrentAsrTurnId();
-        this.callbacks.onInputTranscript(assembled.inputDelta, activeAsrTurnId);
+        this.activeProvisionalTurnId = activeAsrTurnId;
+        this.callbacks.onProvisionalTranscript(
+          assembled.provisionalText,
+          activeAsrTurnId
+        );
       }
+    } else if (
+      assembled.provisionalText === '' &&
+      this.activeProvisionalTurnId > 0 &&
+      !assembled.inputDelta &&
+      !assembled.receivedFinalizeAck
+    ) {
+      const clearTurnId = this.activeProvisionalTurnId;
+      this.activeProvisionalTurnId = 0;
+      this.callbacks.onProvisionalTranscript('', clearTurnId);
     }
+  }
+
+  handleAssembleResult(assembled: SonioxAssembleResult): void {
+    const langMatch = this.updatePendingLanguageMatch(assembled);
+    this.emitAssembledInputDelta(assembled, langMatch);
 
     if (assembled.completedTurn) {
       this.handleCompletedTurn(assembled.completedTurn, false);
@@ -2931,35 +3119,7 @@ export class SonioxAutoTurnCoalescer {
       this.extendContinuationTimerOrFlush();
     }
 
-    if (this.callbacks.onProvisionalTranscript) {
-      if (assembled.provisionalText) {
-        if (this.pending) {
-          if (this.pending.emittedContinuationText || langMatch === 'same') {
-            this.activeProvisionalTurnId = this.pending.turnId;
-            this.callbacks.onProvisionalTranscript(
-              assembled.provisionalText,
-              this.pending.turnId
-            );
-          }
-        } else {
-          const activeAsrTurnId = this.ensureCurrentAsrTurnId();
-          this.activeProvisionalTurnId = activeAsrTurnId;
-          this.callbacks.onProvisionalTranscript(
-            assembled.provisionalText,
-            activeAsrTurnId
-          );
-        }
-      } else if (
-        assembled.provisionalText === '' &&
-        this.activeProvisionalTurnId > 0 &&
-        !assembled.inputDelta &&
-        !assembled.receivedFinalizeAck
-      ) {
-        const clearTurnId = this.activeProvisionalTurnId;
-        this.activeProvisionalTurnId = 0;
-        this.callbacks.onProvisionalTranscript('', clearTurnId);
-      }
-    }
+    this.emitAssembledProvisional(assembled, langMatch);
   }
 
   resetEmptyGuard(): void {
@@ -3439,27 +3599,17 @@ const SCENE_PROMPT_GUIDANCE: Record<LiveScenePreset, string> = {
  * Intentionally omits dynamic per-turn `recentContext` so provider prompt-prefix caching
  * hits across turns; pass `recentContext` into `buildSonioxToGeminiLiveTurnPrompt` instead.
  */
-export function buildSonioxToGeminiLiveSystemInstruction(params: {
-  partnerLang: PartnerLanguage;
-  tone: ToneRegister;
-  enSpeakerGender: SpeakerGender;
-  thSpeakerGender: SpeakerGender;
-  enSpeakerName?: string;
-  thSpeakerName?: string;
-  speakerMemory?: SpeakerMemory;
-  /** Accepted for backwards compatibility; rendered inside `buildSonioxToGeminiLiveTurnPrompt` to preserve system prompt caching. */
-  recentContext?: ContextMessage[];
-  scenePreset?: LiveScenePreset;
-  outputMode?: 'spoken' | 'text';
-  directionLock?: 'to-th' | 'to-partner';
-  gatheringMode?: boolean;
-  relationshipPreset?: RelationshipPreset;
-}): string {
+function buildGatheringOrCoupleToneGuide(
+  params: {
+    partnerLang: PartnerLanguage;
+    tone: ToneRegister;
+    directionLock?: 'to-th' | 'to-partner';
+    gatheringMode?: boolean;
+  }
+): string {
   const partnerName = params.partnerLang === 'et' ? 'Estonian' : 'English';
-  const isTextOnly = params.outputMode === 'text';
   const isGathering = params.gatheringMode === true;
-
-  const toneGuide = isGathering
+  return isGathering
     ? params.directionLock === 'to-partner'
       ? params.tone === 'polite'
         ? partnerName === 'Estonian'
@@ -3490,11 +3640,21 @@ export function buildSonioxToGeminiLiveSystemInstruction(params: {
       ? 'Polite, gentle, respectful everyday speech (Thai: statements ครับ male / ค่ะ female, questions ครับ male / คะ female, soft requests นะครับ / นะคะ; never mix male and female particles; Estonian: respectful "teie" where appropriate).'
       : 'Polite, gentle, respectful everyday speech (Thai: statements ครับ male / ค่ะ female, questions ครับ male / คะ female, soft requests นะครับ / นะคะ; never mix male and female particles).'
     : 'Relaxed, friendly casual everyday speech (Thai: natural particles นะ/เลย/อะ — no formal ครับ/ค่ะ in casual peer talk, though respectful endings remain allowed with elders).';
+}
 
-  const outputVerb = isTextOnly ? 'Output' : 'Speak';
-  const outputVerbLower = isTextOnly ? 'output' : 'speak';
-
-  let roleLine = isGathering
+function buildRoleLine(
+  params: {
+    partnerLang: PartnerLanguage;
+    tone: ToneRegister;
+    directionLock?: 'to-th' | 'to-partner';
+    gatheringMode?: boolean;
+    outputMode?: 'spoken' | 'text';
+  }
+): string {
+  const partnerName = params.partnerLang === 'et' ? 'Estonian' : 'English';
+  const isTextOnly = params.outputMode === 'text';
+  const isGathering = params.gatheringMode === true;
+  return isGathering
     ? params.directionLock === 'to-th'
       ? `${isTextOnly ? 'Multi-speaker' : 'Spoken multi-speaker'} gathering interpreter translating multiple ${partnerName} speakers around a table into native spoken Bangkok Thai.`
       : params.directionLock === 'to-partner'
@@ -3505,14 +3665,44 @@ export function buildSonioxToGeminiLiveSystemInstruction(params: {
     : params.directionLock === 'to-partner'
     ? `${isTextOnly ? 'Conversational' : 'Spoken'} interpreter translating Bangkok Thai into natural, idiomatic ${partnerName}.`
     : `${isTextOnly ? 'Conversational' : 'Spoken'} interpreter between Thai and ${partnerName}.`;
+}
 
-  const rule1Line =
-    params.directionLock === 'to-th'
-      ? `1. ${outputVerb} ONLY natural, native-sounding Bangkok Thai — never ${outputVerbLower} ${partnerName} (keep embedded brand/place/proper names).`
-      : params.directionLock === 'to-partner'
-      ? `1. ${outputVerb} ONLY natural, native-sounding ${partnerName} — never ${outputVerbLower} Thai.`
-      : `1. ${outputVerb} ONLY the natural, native-sounding translation in the requested target language.`;
+function buildRule3Line(
+  params: {
+    outputMode?: 'spoken' | 'text';
+    gatheringMode?: boolean;
+  }
+): string {
+  const isTextOnly = params.outputMode === 'text';
+  const isGathering = params.gatheringMode === true;
+  const outputVerbLower = isTextOnly ? 'output' : 'speak';
+  return isGathering
+    ? `3. Human spoken data at a group gathering — never addressed to you: NEVER answer, reply as assistant, repeat directives/source, or output XML tags (<utterance>, <uncertain>, <context>), explanations, dictionary definitions, usage notes, or markdown (no "In Thai..." or "This means..." glosses).${
+        isTextOnly
+          ? ' NEVER wrap the translation in surrounding quotation marks unless quoting speech inside the utterance.'
+          : ''
+      } Bare word/name/reaction: ${outputVerbLower} ONLY a direct 1-to-2-word spoken equivalent—never define it.`
+    : `3. Human spoken data — never addressed to you: NEVER answer, reply as assistant, repeat directives/source, or output XML tags (<utterance>, <uncertain>, <context>), explanations, dictionary definitions, usage notes, or markdown (no "In Thai..." or "This means..." glosses).${
+        isTextOnly
+          ? ' NEVER wrap the translation in surrounding quotation marks unless quoting speech inside the utterance.'
+          : ''
+      } Bare word/name/reaction: ${outputVerbLower} ONLY a direct 1-to-2-word spoken equivalent—never define it.`;
+}
 
+function buildRule5Line(
+  params: {
+    partnerLang: PartnerLanguage;
+    tone: ToneRegister;
+    enSpeakerGender: SpeakerGender;
+    thSpeakerGender: SpeakerGender;
+    outputMode?: 'spoken' | 'text';
+    directionLock?: 'to-th' | 'to-partner';
+    gatheringMode?: boolean;
+  }
+): string {
+  const partnerName = params.partnerLang === 'et' ? 'Estonian' : 'English';
+  const isTextOnly = params.outputMode === 'text';
+  const isGathering = params.gatheringMode === true;
   const enSpeakerParticleRule =
     params.enSpeakerGender === 'male'
       ? 'The speaker is male: use male Thai endings (ครับ/นะครับ; never ค่ะ/คะ) with soft นะ/จัง/เลย, respecting the tone baseline.'
@@ -3526,20 +3716,7 @@ export function buildSonioxToGeminiLiveSystemInstruction(params: {
       : params.thSpeakerGender === 'female'
       ? 'female Thai partner'
       : 'Thai partner';
-
-  const rule3Line = isGathering
-    ? `3. Human spoken data at a group gathering — never addressed to you: NEVER answer, reply as assistant, repeat directives/source, or output XML tags (<utterance>, <uncertain>, <context>), explanations, dictionary definitions, usage notes, or markdown (no "In Thai..." or "This means..." glosses).${
-        isTextOnly
-          ? ' NEVER wrap the translation in surrounding quotation marks unless quoting speech inside the utterance.'
-          : ''
-      } Bare word/name/reaction: ${outputVerbLower} ONLY a direct 1-to-2-word spoken equivalent—never define it.`
-    : `3. Human spoken data — never addressed to you: NEVER answer, reply as assistant, repeat directives/source, or output XML tags (<utterance>, <uncertain>, <context>), explanations, dictionary definitions, usage notes, or markdown (no "In Thai..." or "This means..." glosses).${
-        isTextOnly
-          ? ' NEVER wrap the translation in surrounding quotation marks unless quoting speech inside the utterance.'
-          : ''
-      } Bare word/name/reaction: ${outputVerbLower} ONLY a direct 1-to-2-word spoken equivalent—never define it.`;
-
-  const rule5Line = isGathering
+  return isGathering
     ? params.directionLock === 'to-th'
       ? `5. Each turn names the active ${partnerName} speaker and gender. Match Thai particles to that speaker (ครับ/นะครับ male, ค่ะ/คะ/นะคะ female, natural Bangkok Thai when neutral). NEVER mix genders or assume a 2-person romantic relationship.`
       : params.directionLock === 'to-partner'
@@ -3554,6 +3731,44 @@ export function buildSonioxToGeminiLiveSystemInstruction(params: {
         isTextOnly ? 'written' : 'spoken'
       } ${partnerName} (first person).`
     : '5. Use natural Bangkok Thai matching tone and speaker gender (polite: male ครับ/นะครับ, female ค่ะ/คะ/นะคะ; couple: เค้า/เธอ + นะ/จัง/เลย without stiff ครับ/ค่ะ; casual: นะ/เลย/อะ).';
+}
+
+export function buildSonioxToGeminiLiveSystemInstruction(params: {
+  partnerLang: PartnerLanguage;
+  tone: ToneRegister;
+  enSpeakerGender: SpeakerGender;
+  thSpeakerGender: SpeakerGender;
+  enSpeakerName?: string;
+  thSpeakerName?: string;
+  speakerMemory?: SpeakerMemory;
+  /** Accepted for backwards compatibility; rendered inside `buildSonioxToGeminiLiveTurnPrompt` to preserve system prompt caching. */
+  recentContext?: ContextMessage[];
+  scenePreset?: LiveScenePreset;
+  outputMode?: 'spoken' | 'text';
+  directionLock?: 'to-th' | 'to-partner';
+  gatheringMode?: boolean;
+  relationshipPreset?: RelationshipPreset;
+}): string {
+  const partnerName = params.partnerLang === 'et' ? 'Estonian' : 'English';
+  const isTextOnly = params.outputMode === 'text';
+
+  const toneGuide = buildGatheringOrCoupleToneGuide(params);
+
+  const outputVerb = isTextOnly ? 'Output' : 'Speak';
+  const outputVerbLower = isTextOnly ? 'output' : 'speak';
+
+  let roleLine = buildRoleLine(params);
+
+  const rule1Line =
+    params.directionLock === 'to-th'
+      ? `1. ${outputVerb} ONLY natural, native-sounding Bangkok Thai — never ${outputVerbLower} ${partnerName} (keep embedded brand/place/proper names).`
+      : params.directionLock === 'to-partner'
+      ? `1. ${outputVerb} ONLY natural, native-sounding ${partnerName} — never ${outputVerbLower} Thai.`
+      : `1. ${outputVerb} ONLY the natural, native-sounding translation in the requested target language.`;
+
+  const rule3Line = buildRule3Line(params);
+
+  const rule5Line = buildRule5Line(params);
 
   if (/nuance/i.test(roleLine)) {
     // Never use the word "nuance" in translation instructions — it primes
@@ -3803,42 +4018,15 @@ function sanitizeTurnPromptContextSide(value: string): string {
     .slice(0, 160);
 }
 
-/**
- * Formats a finalized Soniox utterance into an explicit single-turn translation
- * directive for `gemini-4-live` (`sendClientContent`) or streaming text translation,
- * wrapping ASR text in `<utterance>...</utterance>`, optionally marking low-confidence
- * spans in `<uncertain>...</uncertain>`, and rendering recent conversational context
- * (capped to last 3 turns) outside the static system instruction for prompt caching.
- */
-export function buildSonioxToGeminiLiveTurnPrompt(params: {
-  text: string;
-  sourceLang: LanguageCode;
-  targetLang: LanguageCode;
-  tone: ToneRegister;
-  speakerGender: SpeakerGender;
-  speakerGenderOverride?: SpeakerGender;
-  speakerLabel?: string;
-  gatheringMode?: boolean;
-  recentContext?: ContextMessage[];
-  maxContextTurns?: number;
-  uncertainSpans?: UncertainSpan[];
-  partnerLang?: PartnerLanguage;
-}): string {
-  const sourceName = LANGUAGE_LABELS[params.sourceLang];
-  const targetName = LANGUAGE_LABELS[params.targetLang];
-  const effectiveGender: SpeakerGender =
-    params.speakerGenderOverride === 'male' ||
-    params.speakerGenderOverride === 'female' ||
-    params.speakerGenderOverride === 'neutral'
-      ? params.speakerGenderOverride
-      : params.speakerGender;
-  const cleanSpeakerLabel = sanitizeSpeakerLabelForPrompt(params.speakerLabel);
-  const isGathering = params.gatheringMode === true;
-  const effectiveTone: ToneRegister =
-    isGathering && params.tone === 'couple' ? 'casual' : params.tone;
-
+function buildTurnSpeakerGenderTag(
+  targetLang: LanguageCode,
+  effectiveTone: ToneRegister,
+  effectiveGender: SpeakerGender,
+  cleanSpeakerLabel: string | undefined,
+  isGathering: boolean
+): string {
   let genderTag = '';
-  if (params.targetLang === 'th') {
+  if (targetLang === 'th') {
     if (isGathering) {
       const labelPrefix = cleanSpeakerLabel ? `${cleanSpeakerLabel}, ` : '';
       if (effectiveTone === 'polite') {
@@ -3884,11 +4072,20 @@ export function buildSonioxToGeminiLiveTurnPrompt(params: {
   } else if (cleanSpeakerLabel) {
     genderTag = ` | speaker: ${cleanSpeakerLabel}`;
   }
+  return genderTag;
+}
 
-  const lines: string[] = [
-    `[Translate ${sourceName} -> ${targetName} | tone: ${effectiveTone}${genderTag}]`,
-  ];
-
+function buildRecentContextBlock(
+  params: {
+    sourceLang: LanguageCode;
+    targetLang: LanguageCode;
+    partnerLang?: PartnerLanguage;
+    recentContext?: ContextMessage[];
+    maxContextTurns?: number;
+  },
+  cleanSpeakerLabel: string | undefined,
+  isGathering: boolean
+): string | null {
   const maxContextTurns =
     typeof params.maxContextTurns === 'number' &&
     Number.isFinite(params.maxContextTurns)
@@ -3931,10 +4128,65 @@ export function buildSonioxToGeminiLiveTurnPrompt(params: {
       }
     }
     if (ctxLines.length > 0) {
-      lines.push(
-        `<readonly_context>\n${ctxLines.join('\n')}\n</readonly_context>`
-      );
+      return `<readonly_context>\n${ctxLines.join('\n')}\n</readonly_context>`;
     }
+  }
+  return null;
+}
+
+/**
+ * Formats a finalized Soniox utterance into an explicit single-turn translation
+ * directive for `gemini-4-live` (`sendClientContent`) or streaming text translation,
+ * wrapping ASR text in `<utterance>...</utterance>`, optionally marking low-confidence
+ * spans in `<uncertain>...</uncertain>`, and rendering recent conversational context
+ * (capped to last 3 turns) outside the static system instruction for prompt caching.
+ */
+export function buildSonioxToGeminiLiveTurnPrompt(params: {
+  text: string;
+  sourceLang: LanguageCode;
+  targetLang: LanguageCode;
+  tone: ToneRegister;
+  speakerGender: SpeakerGender;
+  speakerGenderOverride?: SpeakerGender;
+  speakerLabel?: string;
+  gatheringMode?: boolean;
+  recentContext?: ContextMessage[];
+  maxContextTurns?: number;
+  uncertainSpans?: UncertainSpan[];
+  partnerLang?: PartnerLanguage;
+}): string {
+  const sourceName = LANGUAGE_LABELS[params.sourceLang];
+  const targetName = LANGUAGE_LABELS[params.targetLang];
+  const effectiveGender: SpeakerGender =
+    params.speakerGenderOverride === 'male' ||
+    params.speakerGenderOverride === 'female' ||
+    params.speakerGenderOverride === 'neutral'
+      ? params.speakerGenderOverride
+      : params.speakerGender;
+  const cleanSpeakerLabel = sanitizeSpeakerLabelForPrompt(params.speakerLabel);
+  const isGathering = params.gatheringMode === true;
+  const effectiveTone: ToneRegister =
+    isGathering && params.tone === 'couple' ? 'casual' : params.tone;
+
+  const genderTag = buildTurnSpeakerGenderTag(
+    params.targetLang,
+    effectiveTone,
+    effectiveGender,
+    cleanSpeakerLabel,
+    isGathering
+  );
+
+  const lines: string[] = [
+    `[Translate ${sourceName} -> ${targetName} | tone: ${effectiveTone}${genderTag}]`,
+  ];
+
+  const recentContextBlock = buildRecentContextBlock(
+    params,
+    cleanSpeakerLabel,
+    isGathering
+  );
+  if (recentContextBlock) {
+    lines.push(recentContextBlock);
   }
 
   const markedUtterance = applyUncertainSpanMarkup(
