@@ -115,6 +115,154 @@ struct RegisterAuditTests {
         let findings = audit("ไปกินข้าวกัน", gender: .male, preset: .service, register: .casual, particle: .khrap)
         #expect(findings == [])
     }
+
+    @Test("Token offsets count UTF-16 code units across non-BMP emoji surrogates")
+    func offsetsCountUTF16CodeUnits() {
+        #expect(
+            audit("😀ขอบคุณค่ะ", gender: .male, preset: .service, register: .polite, particle: .none)
+                == [
+                    RegisterAuditFinding(
+                        issue: .maleFemaleParticle,
+                        token: "ขอบคุณค่ะ",
+                        offset: 2
+                    )
+                ]
+        )
+        #expect(
+            audit("😀😀ครับ", gender: .female, preset: .elder, register: .polite, particle: .none)
+                == [
+                    RegisterAuditFinding(
+                        issue: .femaleMaleParticle,
+                        token: "ครับ",
+                        offset: 4
+                    )
+                ]
+        )
+        #expect(
+            audit("Go😀ครับ", gender: .female, preset: .elder, register: .polite, particle: .none)
+                == [
+                    RegisterAuditFinding(
+                        issue: .femaleMaleParticle,
+                        token: "ครับ",
+                        offset: 4
+                    )
+                ]
+        )
+    }
+
+    @Test("Combining marks stay inside Thai tokens and tokens are NFC-normalized")
+    func combiningMarksStayAttachedAndNormalized() {
+        let raw = "ขอบคุณค\u{0E48}ะ"
+        let findings = audit(raw, gender: .male, preset: .service, register: .polite, particle: .none)
+        // "ค่ะ" is a female-only suffix; the tone mark stays attached to the same token.
+        #expect(findings.count == 1)
+        #expect(findings.first?.issue == .maleFemaleParticle)
+        #expect(findings.first?.offset == 0)
+        #expect(findings.first?.token == raw.precomposedStringWithCanonicalMapping)
+
+        // Marks never split a token or shift following token offsets.
+        let withMark = "นะ ค\u{0E48}ะ"
+        let marked = audit(withMark, gender: .male, preset: .service, register: .polite, particle: .none)
+        #expect(marked == [
+            RegisterAuditFinding(
+                issue: .maleFemaleParticle,
+                token: "ค่ะ",
+                offset: 3
+            )
+        ])
+    }
+
+    @Test("Same-offset findings keep deterministic insertion order")
+    func sameOffsetTieOrder() {
+        let token = "ไปกินข้าวด้วยกันจ๊ะ"
+        let findings = audit(
+            token,
+            gender: .male,
+            preset: .elder,
+            register: .casual,
+            particle: .khrap
+        )
+        #expect(findings == [
+            RegisterAuditFinding(
+                issue: .missingPoliteEnding,
+                token: token,
+                offset: 0
+            ),
+            RegisterAuditFinding(
+                issue: .intimateParticleInFormalPreset,
+                token: token,
+                offset: 0
+            ),
+        ])
+    }
+
+    @Test("Service formal requires polite endings while casual skips only the ending finding")
+    func serviceRegisterFormalityMatrix() {
+        let substituted = "ไปกินข้าวด้วยกัน"
+        #expect(
+            audit(substituted, gender: .male, preset: .service, register: .polite, particle: .khrap)
+                == [
+                    RegisterAuditFinding(
+                        issue: .missingPoliteEnding,
+                        token: substituted,
+                        offset: 0
+                    )
+                ]
+        )
+        #expect(
+            audit(substituted, gender: .male, preset: .service, register: .casual, particle: .khrap)
+                == []
+        )
+
+        let intimate = "ไปกินข้าวด้วยกันจ๊ะ"
+        #expect(
+            audit(intimate, gender: .male, preset: .service, register: .casual, particle: .khrap)
+                == [
+                    RegisterAuditFinding(
+                        issue: .intimateParticleInFormalPreset,
+                        token: intimate,
+                        offset: 0
+                    )
+                ]
+        )
+        // Elder requires a polite ending even for casual register.
+        #expect(
+            audit(substituted, gender: .male, preset: .elder, register: .casual, particle: .khrap)
+                == [
+                    RegisterAuditFinding(
+                        issue: .missingPoliteEnding,
+                        token: substituted,
+                        offset: 0
+                    )
+                ]
+        )
+    }
+
+    @Test("Neutral speaker with particle .none never flags a mismatch")
+    func neutralNoneParticleMismatchPath() {
+        for text in ["ขอบคุณครับ", "ขอบคุณค่ะ", "มากินข้าวด้วยกันจ๊ะครับ"] {
+            let findings = audit(
+                text,
+                gender: .neutral,
+                preset: .service,
+                register: .polite,
+                particle: .none
+            )
+            #expect(
+                findings.allSatisfy { $0.issue != .politeParticleMismatch },
+                "Unexpected mismatch for \(text): \(findings)"
+            )
+        }
+        #expect(
+            audit(
+                "ขอบคุณครับ",
+                gender: .neutral,
+                preset: .service,
+                register: .polite,
+                particle: .none
+            ) == []
+        )
+    }
 }
 
 @Suite("RelationshipPreset and PartnerProfile compatibility")

@@ -47,5 +47,58 @@ struct GuardrailPlatformTests {
         #expect(TranslationGuardrail.constrainedLanguage(of: "   ") == nil)
         // Mixed scripts use the deterministic script ratio rather than NL recognizer variance.
         #expect(TranslationGuardrail.constrainedLanguage(of: "Hello สวัสดี") == .th)
+        #expect(TranslationGuardrail.constrainedLanguage(of: "   ") == nil)
+    }
+
+    @Test("thaiWordTokens handles leading vowels, base-consonant boundaries, marks, and punctuation")
+    func thaiWordTokenTransitions() {
+        // Base consonants split into separate tokens unless attached to a leading vowel.
+        #expect(TranslationGuardrail.thaiWordTokens("กข") == ["ก", "ข"])
+        #expect(TranslationGuardrail.thaiWordTokens("เก") == ["เก"])
+        #expect(TranslationGuardrail.thaiWordTokens("กเก") == ["ก", "เก"])
+        #expect(TranslationGuardrail.thaiWordTokens("เกข") == ["เก", "ข"])
+        #expect(TranslationGuardrail.thaiWordTokens("เเก") == ["เเก"])
+
+        // Combining marks stay attached to the current Thai run and split before the next base.
+        #expect(TranslationGuardrail.thaiWordTokens("กั") == ["กั"])
+        #expect(TranslationGuardrail.thaiWordTokens("กัข") == ["กั", "ข"])
+        #expect(TranslationGuardrail.thaiWordTokens("กฯข") == ["กฯ", "ข"])
+
+        // Thai digits/punctuation attach to an active Thai run; otherwise they stay in a raw token.
+        #expect(TranslationGuardrail.thaiWordTokens("กข๑") == ["ก", "ข๑"])
+        #expect(TranslationGuardrail.thaiWordTokens("๑a") == ["๑a"])
+        #expect(TranslationGuardrail.thaiWordTokens("!ก") == ["ก"])
+        #expect(TranslationGuardrail.thaiWordTokens("ก ข") == ["ก", "ข"])
+        #expect(TranslationGuardrail.thaiWordTokens("Tere, hommikust!") == ["Tere", "hommikust"])
+        #expect(TranslationGuardrail.thaiWordTokens("a\u{0E48}") == ["a", "\u{0E48}"])
+    }
+
+    @Test("hasRepeatedThaiRun skips whitespace separators but not punctuation separators")
+    func repeatedThaiRunWhitespaceSkipping() {
+        let source = String(repeating: "q", count: 40)
+        let twoRepeats = "สวัสดี สวัสดี"
+        #expect(TranslationGuardrail.evaluate(
+            sourceText: source,
+            outputText: twoRepeats,
+            targetLang: "th"
+        ).ok)
+
+        for separator in [" ", "\t", "\n", " \n\t "] {
+            let three = "สวัสดี\(separator)สวัสดี\(separator)สวัสดี"
+            let result = TranslationGuardrail.evaluate(
+                sourceText: source,
+                outputText: three,
+                targetLang: "th"
+            )
+            #expect(result.reason == .repetitionLoop, "separator=\(separator.debugDescription) \(result)")
+        }
+
+        // Non-whitespace punctuation stops whitespace skipping; compression stays below threshold.
+        let commaSeparated = "สวัสดี,สวัสดี,สวัสดี"
+        #expect(TranslationGuardrail.evaluate(
+            sourceText: source,
+            outputText: commaSeparated,
+            targetLang: "th"
+        ).ok)
     }
 }

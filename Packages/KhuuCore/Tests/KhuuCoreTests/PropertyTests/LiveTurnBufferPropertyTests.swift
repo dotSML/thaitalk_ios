@@ -841,4 +841,204 @@ struct LiveTurnBufferPropertyTests {
         """
         #expect(goldenAfter == expectedAfter)
     }
+
+    @Test("completeTurnOrDrain handles non-nil missing turn IDs with drainWhenMissing flip")
+    func completeTurnOrDrainMissingIDBehavior() {
+        let buffer = LiveTurnBuffer()
+        buffer.appendInput(text: "one", turnId: 1, nowMs: 10)
+        buffer.appendOutput(text: "uno", turnId: 1, nowMs: 20)
+        buffer.appendInput(text: "two", turnId: 2, nowMs: 30)
+        buffer.appendOutput(text: "dos", turnId: 2, nowMs: 40)
+
+        // Missing non-nil turn with drainWhenMissing false returns an empty snapshot and keeps turns.
+        let kept = buffer.completeTurnOrDrain(turnId: 99, drainWhenMissing: false)
+        #expect(kept == LiveTurnSnapshot(turnId: 99, updatedAtMs: kept.updatedAtMs))
+        #expect(kept.input.isEmpty)
+        #expect(kept.output.isEmpty)
+        #expect(kept.provisionalInput == nil)
+        #expect(buffer.getTurn(1) != nil)
+        #expect(buffer.getTurn(2) != nil)
+
+        // Missing non-nil turn with drainWhenMissing true drains every buffered turn.
+        let drained = buffer.completeTurnOrDrain(turnId: 99, drainWhenMissing: true)
+        #expect(drained.turnId == 99)
+        #expect(drained.input == "one two")
+        #expect(drained.output == "uno dos")
+        #expect(buffer.getTurn(1) == nil)
+        #expect(buffer.getTurn(2) == nil)
+        #expect(buffer.drainAll().isEmpty)
+
+        // drainWhenMissing true on an empty buffer returns an empty snapshot with the requested id.
+        let empty = buffer.completeTurnOrDrain(turnId: 42, drainWhenMissing: true)
+        #expect(empty.turnId == 42)
+        #expect(empty.input.isEmpty)
+        #expect(empty.output.isEmpty)
+    }
+
+    @Test("Multi-turn drain aggregates finite confidences, newest WPM, and newest speaker tuple")
+    func multiTurnMetadataPrecedence() {
+        let buffer = LiveTurnBuffer()
+        buffer.appendInput(text: "first", turnId: 1, nowMs: 10)
+        buffer.setInputMetadata(
+            turnId: 1,
+            meta: LiveTurnInputMetadata(
+                avgConfidence: 0.2,
+                speakingRateWpm: 100,
+                speakerId: "spk_1",
+                speakerLabel: "One",
+                speakerColorIndex: 1,
+                speakerVoiceStatus: .preset
+            ),
+            nowMs: 11
+        )
+        buffer.appendOutput(text: "one", turnId: 1, nowMs: 12)
+
+        buffer.appendInput(text: "second", turnId: 2, nowMs: 20)
+        buffer.setInputMetadata(
+            turnId: 2,
+            meta: LiveTurnInputMetadata(
+                avgConfidence: .nan,
+                speakingRateWpm: 120,
+                speakerLabel: "Two"
+            ),
+            nowMs: 21
+        )
+        buffer.appendOutput(text: "two", turnId: 2, nowMs: 22)
+
+        buffer.appendInput(text: "third", turnId: 3, nowMs: 30)
+        buffer.setInputMetadata(
+            turnId: 3,
+            meta: LiveTurnInputMetadata(
+                avgConfidence: 0.8,
+                speakingRateWpm: .nan
+            ),
+            nowMs: 31
+        )
+        buffer.appendOutput(text: "three", turnId: 3, nowMs: 32)
+
+        let merged = buffer.completeTurnOrDrain(turnId: nil)
+        #expect(merged.input == "first second third")
+        // Non-finite confidence is ignored by setInputMetadata; average spans 0.2 and 0.8.
+        #expect(merged.avgConfidence == 0.5)
+        // Newest finite non-nil WPM (turn 2's 120) survives later nil/nonfinite values.
+        #expect(merged.speakingRateWpm == 120)
+        // Speaker tuple comes wholly from turn 2 (the newest turn carrying any speaker field).
+        #expect(merged.speakerLabel == "Two")
+        #expect(merged.speakerId == nil)
+        #expect(merged.speakerColorIndex == nil)
+        #expect(merged.speakerVoiceStatus == nil)
+    }
+
+    @Test("Multi-turn UTF-16 span cursor offsets account for trimmed provisional input and emoji")
+    func multiTurnUTF16SpanCursorWithTrimmedProvisional() {
+        let buffer = LiveTurnBuffer()
+
+        // Turn 1: raw "  😀Hello  " + provisional " tail " -> combined "😀Hello tail" (12 UTF-16 units).
+        buffer.appendInput(text: "  😀Hello  ", turnId: 1, nowMs: 10)
+        buffer.setProvisionalInput(turnId: 1, text: " tail ", nowMs: 11)
+        buffer.setInputMetadata(
+            turnId: 1,
+            meta: LiveTurnInputMetadata(
+                uncertainSpans: [
+                    UncertainSpan(start: 4, end: 9, text: "Hello", confidence: 0.2)
+                ]
+            ),
+            nowMs: 12
+        )
+        buffer.appendOutput(text: "one", turnId: 1, nowMs: 13)
+
+        // Turn 2: raw "  สวัสดี  " -> combined "สวัสดี" (6 units) at cursor offset 13.
+        buffer.appendInput(text: "  สวัสดี  ", turnId: 2, nowMs: 20)
+        buffer.setInputMetadata(
+            turnId: 2,
+            meta: LiveTurnInputMetadata(
+                uncertainSpans: [
+                    UncertainSpan(start: 2, end: 8, text: "สวัสดี", confidence: 0.3)
+                ]
+            ),
+            nowMs: 21
+        )
+        buffer.appendOutput(text: "two", turnId: 2, nowMs: 22)
+
+        // Turn 3: input empty, provisional "  😀Hi  " -> trimmed base "😀Hi" at offset 20.
+        buffer.setProvisionalInput(turnId: 3, text: "  😀Hi  ", nowMs: 30)
+        buffer.setInputMetadata(
+            turnId: 3,
+            meta: LiveTurnInputMetadata(
+                uncertainSpans: [
+                    UncertainSpan(start: 4, end: 6, text: "Hi", confidence: 0.4)
+                ]
+            ),
+            nowMs: 31
+        )
+        buffer.appendOutput(text: "three", turnId: 3, nowMs: 32)
+
+        let merged = buffer.completeTurnOrDrain(turnId: nil)
+        #expect(merged.input == "😀Hello tail สวัสดี 😀Hi")
+        #expect(merged.input.utf16.count == 24)
+        let spans = merged.uncertainSpans ?? []
+        #expect(spans.count == 3)
+        #expect(spans.map(\.start) == [2, 13, 22])
+        #expect(spans.map(\.end) == [7, 19, 24])
+        #expect(spans.map(\.text) == ["Hello", "สวัสดี", "Hi"])
+        let units = Array(merged.input.utf16)
+        for span in spans {
+            #expect(String(decoding: units[span.start..<span.end], as: UTF16.self) == span.text)
+        }
+    }
+
+    @Test("Buffer evicts beyond 8 turns and touchTurn(0) wildcard refreshes survivors")
+    func evictionAndTouchZeroWildcard() {
+        let buffer = LiveTurnBuffer()
+        for turnId in 1...10 {
+            buffer.appendInput(text: "t\(turnId)", turnId: turnId, nowMs: Double(turnId * 10))
+        }
+        #expect(buffer.getTurn(1) == nil)
+        #expect(buffer.getTurn(2) == nil)
+        #expect(buffer.getTurn(3) != nil)
+        #expect(buffer.getTurn(10) != nil)
+        #expect(buffer.getActiveTurns().map(\.turnId) == [3, 4, 5, 6, 7, 8, 9, 10])
+
+        // turn 0 is absent, so touchTurn(0) touches every buffered turn.
+        buffer.touchTurn(0, nowMs: 500)
+        for turnId in 3...10 {
+            #expect(buffer.getTurn(turnId)?.updatedAtMs == 500)
+        }
+
+        // Explicit non-zero id only touches that turn.
+        buffer.touchTurn(9, nowMs: 600)
+        #expect(buffer.getTurn(8)?.updatedAtMs == 500)
+        #expect(buffer.getTurn(9)?.updatedAtMs == 600)
+        #expect(buffer.getTurn(10)?.updatedAtMs == 500)
+
+        // Creating a turn when turn 0 exists touches only it, not the wildcard.
+        let withZero = LiveTurnBuffer()
+        withZero.appendInput(text: "zero", turnId: 0, nowMs: 1)
+        withZero.appendInput(text: "one", turnId: 1, nowMs: 2)
+        withZero.touchTurn(0, nowMs: 50)
+        #expect(withZero.getTurn(0)?.updatedAtMs == 50)
+        #expect(withZero.getTurn(1)?.updatedAtMs == 2)
+    }
+
+    @Test("AudioPreRollRingBuffer handles oversize chunks and NaN/negative configs")
+    func preRollOversizeAndInvalidConfig() {
+        var ring = AudioPreRollRingBuffer(sampleRate: 16_000, maxDurationMs: 10)
+        #expect(ring.capacitySamples == 160)
+        ring.append((0..<500).map { Float($0) })
+        #expect(ring.count == 160)
+        #expect(ring.snapshot() == (340..<500).map { Float($0) })
+
+        var negativeRate = AudioPreRollRingBuffer(sampleRate: -10, maxDurationMs: 1_000)
+        #expect(negativeRate.sampleRate == 1)
+        #expect(negativeRate.capacitySamples == 1)
+        negativeRate.append([1, 2, 3])
+        #expect(negativeRate.snapshot() == [3])
+
+        var nanConfig = AudioPreRollRingBuffer(sampleRate: .nan, maxDurationMs: .nan)
+        #expect(nanConfig.sampleRate == 1)
+        #expect(nanConfig.maxDurationMs == 0)
+        #expect(nanConfig.capacitySamples == 0)
+        nanConfig.append([1, 2, 3])
+        #expect(nanConfig.snapshot().isEmpty)
+    }
 }

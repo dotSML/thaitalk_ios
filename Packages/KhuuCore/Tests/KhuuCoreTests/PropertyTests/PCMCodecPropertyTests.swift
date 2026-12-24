@@ -492,4 +492,221 @@ struct PCMCodecPropertyTests {
         }
         PropCheck.expectNoFailure(failure)
     }
+
+    private func patchUInt16LE(_ data: Data, at offset: Int, _ value: UInt16) -> Data {
+        var out = data
+        var le = value.littleEndian
+        withUnsafeBytes(of: &le) { out.replaceSubrange(offset..<(offset + 2), with: $0) }
+        return out
+    }
+
+    private func patchUInt32LE(_ data: Data, at offset: Int, _ value: UInt32) -> Data {
+        var out = data
+        var le = value.littleEndian
+        withUnsafeBytes(of: &le) { out.replaceSubrange(offset..<(offset + 4), with: $0) }
+        return out
+    }
+
+    @Test("WAV decoder characterizes malformed chunk sizes, ordering, padding, and field validation")
+    func malformedWAVChunkCharacterization() throws {
+        let payload = Data([0x01, 0x00, 0xFF, 0xFF])
+        let valid = PCMCodec.wrapRawPCM16AsWavData(pcm: payload, sampleRate: 16_000)
+
+        // Declared data size larger than remaining bytes clamps to available bytes.
+        let oversizedDeclared = patchUInt32LE(valid, at: 40, 1_000)
+        #expect(oversizedDeclared.count == 48)
+        let clamped = try #require(PCMCodec.decodeWavToFloat32PCM(oversizedDeclared))
+        #expect(clamped.sampleRate == 16_000)
+        #expect(clamped.channels == 1)
+        #expect(clamped.samples == PCMCodec.decodeInt16DataToFloat32(payload))
+
+        // Truncated data body also clamps (3 bytes -> 1 decoded sample).
+        var truncatedBody = Data(valid.prefix(44))
+        truncatedBody.append(contentsOf: [0x01, 0x00, 0xFF])
+        truncatedBody = patchUInt32LE(truncatedBody, at: 40, 3)
+        let clampedOdd = try #require(PCMCodec.decodeWavToFloat32PCM(truncatedBody))
+        #expect(clampedOdd.samples == PCMCodec.decodeInt16DataToFloat32(Data([0x01, 0x00])))
+
+        // fmt chunk before data and data chunk before fmt both decode.
+        var reordered = Data()
+        reordered.append(contentsOf: "RIFF".utf8)
+        reordered.append(contentsOf: [0, 0, 0, 0])
+        reordered.append(contentsOf: "WAVE".utf8)
+        reordered.append(contentsOf: "data".utf8)
+        reordered.append(contentsOf: [4, 0, 0, 0])
+        reordered.append(payload)
+        let fmtBody: [UInt8] = [
+            1, 0,             // PCM
+            1, 0,             // mono
+            0x80, 0x3E, 0, 0, // 16_000
+            0, 0x7D, 0, 0,    // byte rate
+            2, 0,             // block align
+            16, 0,            // bits
+        ]
+        reordered.append(contentsOf: "fmt ".utf8)
+        reordered.append(contentsOf: [16, 0, 0, 0])
+        reordered.append(contentsOf: fmtBody)
+        let dataFirst = try #require(PCMCodec.decodeWavToFloat32PCM(reordered))
+        #expect(dataFirst.samples == PCMCodec.decodeInt16DataToFloat32(payload))
+
+        // Odd-sized unknown chunk with a pad byte is skipped correctly.
+        var padded = Data()
+        padded.append(contentsOf: "RIFF".utf8)
+        padded.append(contentsOf: [0, 0, 0, 0])
+        padded.append(contentsOf: "WAVE".utf8)
+        padded.append(contentsOf: "JUNK".utf8)
+        padded.append(contentsOf: [3, 0, 0, 0])
+        padded.append(contentsOf: [0xAA, 0xBB, 0xCC, 0x00]) // 3 body bytes + pad
+        padded.append(contentsOf: valid.dropFirst(12))
+        let withOddChunk = try #require(PCMCodec.decodeWavToFloat32PCM(padded))
+        #expect(withOddChunk.samples == PCMCodec.decodeInt16DataToFloat32(payload))
+
+        // Unsupported formatTag, channels, bitsPerSample, and zero sampleRate reject.
+        #expect(PCMCodec.decodeWavToFloat32PCM(patchUInt16LE(valid, at: 20, 3)) == nil)
+        #expect(PCMCodec.decodeWavToFloat32PCM(patchUInt16LE(valid, at: 22, 0)) == nil)
+        #expect(PCMCodec.decodeWavToFloat32PCM(patchUInt16LE(valid, at: 22, 9)) == nil)
+        #expect(PCMCodec.decodeWavToFloat32PCM(patchUInt16LE(valid, at: 34, 8)) == nil)
+        #expect(PCMCodec.decodeWavToFloat32PCM(patchUInt16LE(valid, at: 34, 24)) == nil)
+        #expect(PCMCodec.decodeWavToFloat32PCM(patchUInt32LE(valid, at: 24, 0)) == nil)
+
+        // Low sample rate floors at 8 kHz.
+        let lowRate = try #require(PCMCodec.decodeWavToFloat32PCM(patchUInt32LE(valid, at: 24, 4_000)))
+        #expect(lowRate.sampleRate == 8_000)
+
+        // Stereo requires at least two decoded samples (4 payload bytes -> 2 samples).
+        let stereo = try #require(PCMCodec.decodeWavToFloat32PCM(patchUInt16LE(valid, at: 22, 2)))
+        #expect(stereo.channels == 2)
+        #expect(stereo.samples.count == 2)
+        var oneSampleStereo = Data(valid.prefix(46))
+        oneSampleStereo = patchUInt16LE(oneSampleStereo, at: 22, 2)
+        oneSampleStereo = patchUInt32LE(oneSampleStereo, at: 40, 2)
+        #expect(PCMCodec.decodeWavToFloat32PCM(oneSampleStereo) == nil)
+
+        // HANDS-OFF latent bug: data-before-fmt with a truncated declared fmt chunk
+        // (declared 100, only 16 bytes present) still clamps and accepts.
+        var truncatedFmt = reordered
+        truncatedFmt = patchUInt32LE(truncatedFmt, at: 28, 100)
+        let acceptedTruncatedFmt = PCMCodec.decodeWavToFloat32PCM(truncatedFmt)
+        #expect(acceptedTruncatedFmt != nil)
+        #expect(acceptedTruncatedFmt?.samples == PCMCodec.decodeInt16DataToFloat32(payload))
+    }
+
+    @Test("ButterworthHighPassFilter reconfiguration clamps, preserves state, and survives nonfinite input")
+    func highPassFilterReconfigureAndNonfinite() {
+        var filter = ButterworthHighPassFilter(cutoffHz: 65, sampleRate: 16_000)
+        #expect(filter.cutoffHz == 65)
+        #expect(filter.sampleRate == 16_000)
+
+        // Cutoff and sample-rate clamping matrix.
+        filter.configure(cutoffHz: 5, sampleRate: 500)
+        #expect(filter.cutoffHz == 40)
+        #expect(filter.sampleRate == 1_000)
+        filter.configure(cutoffHz: 5_000, sampleRate: 44_100)
+        #expect(filter.cutoffHz == 250)
+        #expect(filter.sampleRate == 44_100)
+        filter.configure(cutoffHz: .nan, sampleRate: .nan)
+        #expect(filter.cutoffHz == 40)
+        #expect(filter.sampleRate == 16_000)
+        filter.configure(cutoffHz: -10, sampleRate: .infinity)
+        #expect(filter.cutoffHz == 40)
+        #expect(filter.sampleRate == 16_000)
+        filter.configure(cutoffHz: 40, sampleRate: 8_000)
+        #expect(filter.cutoffHz == 40)
+        filter.configure(cutoffHz: 250, sampleRate: 48_000)
+        #expect(filter.cutoffHz == 250)
+
+        // configure() updates coefficients without resetting delay state (the first
+        // zero-input output is z1 and must match the unchanged-config baseline).
+        var stateful = ButterworthHighPassFilter(cutoffHz: 65, sampleRate: 16_000)
+        var impulse: [Float] = [1.0]
+        stateful.processInPlace(&impulse)
+        var baseline = stateful
+        var baselineZero: [Float] = [0.0]
+        baseline.processInPlace(&baselineZero)
+        let expectedCarried = baselineZero[0]
+        #expect(expectedCarried != 0)
+
+        var carried = stateful
+        carried.configure(cutoffHz: 200, sampleRate: 8_000)
+        var afterConfigure: [Float] = [0.0]
+        carried.processInPlace(&afterConfigure)
+        #expect(afterConfigure[0] == expectedCarried)
+        carried.reset()
+        var afterReset: [Float] = [0.0]
+        carried.processInPlace(&afterReset)
+        #expect(afterReset[0] == 0)
+
+        // Reconfigured + reset filter matches a fresh filter with clamped parameters.
+        var reconfigured = ButterworthHighPassFilter(cutoffHz: 65, sampleRate: 16_000)
+        var warmup: [Float] = [1.0, -1.0, 0.5]
+        reconfigured.processInPlace(&warmup)
+        reconfigured.configure(cutoffHz: 5_000, sampleRate: .nan)
+        #expect(reconfigured.cutoffHz == 250)
+        #expect(reconfigured.sampleRate == 16_000)
+        reconfigured.reset()
+        var probe: [Float] = [0.25, -0.5, 0.75, 0.0, 1.0]
+        var freshProbe = probe
+        var fresh = ButterworthHighPassFilter(cutoffHz: 250, sampleRate: 16_000)
+        reconfigured.processInPlace(&probe)
+        fresh.processInPlace(&freshProbe)
+        #expect(probe == freshProbe)
+
+        // Nonfinite inputs are converted to zero without poisoning state.
+        var nonfiniteFilter = ButterworthHighPassFilter()
+        var nonfinite: [Float] = [.nan, .infinity, -.infinity]
+        nonfiniteFilter.processInPlace(&nonfinite)
+        #expect(nonfinite == [0, 0, 0])
+        var afterNonfinite: [Float] = [0.5]
+        var freshScalar: [Float] = [0.5]
+        nonfiniteFilter.processInPlace(&afterNonfinite)
+        var freshFilter = ButterworthHighPassFilter()
+        freshFilter.processInPlace(&freshScalar)
+        #expect(afterNonfinite == freshScalar)
+
+        // Nonfinite frames mid-stream keep finite output and continue processing.
+        var stream = ButterworthHighPassFilter()
+        var head: [Float] = [1.0, 0.0]
+        stream.processInPlace(&head)
+        var mixed: [Float] = [.nan, 0.5, .infinity, -0.25]
+        stream.processInPlace(&mixed)
+        #expect(mixed.allSatisfy { $0.isFinite })
+    }
+
+    @Test("coalescePCM16Chunks locks max-byte, odd truncation, and split boundaries")
+    func coalesceChunkBoundaries() {
+        // Exact maxChunkBytes joins; maxChunkBytes - 1 splits.
+        let two = [Data([1, 2, 3, 4]), Data([5, 6, 7, 8])]
+        #expect(PCMCodec.coalescePCM16Chunks(two, maxChunkBytes: 8) == [Data([1, 2, 3, 4, 5, 6, 7, 8])])
+        #expect(
+            PCMCodec.coalescePCM16Chunks(two, maxChunkBytes: 7)
+                == [Data([1, 2, 3, 4]), Data([5, 6, 7, 8])]
+        )
+
+        // Odd chunk bytes are truncated before coalescing.
+        let odd = [Data([1, 2, 3]), Data([4, 5, 6, 7])]
+        #expect(PCMCodec.coalescePCM16Chunks(odd) == [Data([1, 2, 4, 5, 6, 7])])
+        // Total 6 splits with the raw (total/4)*2 formula -> 2 + 4 bytes.
+        #expect(
+            PCMCodec.coalescePCM16Chunks(odd, maxChunkBytes: 5)
+                == [Data([1, 2]), Data([4, 5, 6, 7])]
+        )
+        // Total 10 with max 9 splits -> 4 + 6 bytes.
+        let ten = [Data([1, 2, 3, 4]), Data([5, 6, 7, 8]), Data([9, 10])]
+        #expect(
+            PCMCodec.coalescePCM16Chunks(ten, maxChunkBytes: 9)
+                == [Data([1, 2, 3, 4]), Data([5, 6, 7, 8, 9, 10])]
+        )
+
+        // A <2-byte chunk rejects the whole coalesce operation (original array returned).
+        let singleton = [Data([1]), Data([2, 3])]
+        #expect(PCMCodec.coalescePCM16Chunks(singleton) == singleton)
+        let emptyOnly = [Data(), Data()]
+        #expect(PCMCodec.coalescePCM16Chunks(emptyOnly) == emptyOnly)
+        let singleInput = [Data([1, 2, 3])]
+        #expect(PCMCodec.coalescePCM16Chunks(singleInput) == singleInput)
+
+        // Empty chunks are ignored when at least two non-empty even chunks exist.
+        let mixedEmpty = [Data(), Data([1, 2]), Data(), Data([3, 4])]
+        #expect(PCMCodec.coalescePCM16Chunks(mixedEmpty) == [Data([1, 2, 3, 4])])
+    }
 }

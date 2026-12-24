@@ -286,4 +286,426 @@ struct MutationHardeningCoreTests {
         config.emitTurnTelemetry = true
         #expect(!config.isEmpty)
     }
+
+    @Test("AdaptiveEchoShield isFullDuplexLiveSession precedence matrix")
+    func echoShieldFullDuplexMatrix() {
+        // explicit half-duplex always wins
+        #expect(!AdaptiveEchoShield.isFullDuplexLiveSession(
+            turnMode: "auto",
+            sessionModel: "soniox-sts-v6",
+            aecActive: true,
+            runtimeEchoLeak: false,
+            duplexMode: "half-duplex"
+        ))
+        #expect(!AdaptiveEchoShield.isFullDuplexLiveSession(
+            turnMode: "auto",
+            sessionModel: "soniox-sts-v6",
+            duplexMode: "half-duplex"
+        ))
+
+        // explicit full-duplex depends only on auto turn mode (ignores AEC/leak/model)
+        #expect(AdaptiveEchoShield.isFullDuplexLiveSession(
+            turnMode: "auto",
+            sessionModel: "gemini-live-1",
+            aecActive: false,
+            runtimeEchoLeak: true,
+            duplexMode: "full-duplex"
+        ))
+        #expect(!AdaptiveEchoShield.isFullDuplexLiveSession(
+            turnMode: "manual",
+            sessionModel: "soniox-sts-v6",
+            duplexMode: "full-duplex"
+        ))
+
+        // auto/unknown duplex mode requires AEC, no leak, auto mode, and a Soniox prefix
+        for model in ["soniox-helium", "soniox_sts_v6", "soniox-", "soniox_"] {
+            #expect(AdaptiveEchoShield.isFullDuplexLiveSession(
+                turnMode: "auto",
+                sessionModel: model,
+                aecActive: true,
+                runtimeEchoLeak: false,
+                duplexMode: "auto"
+            ), "\(model)")
+        }
+        for model in ["soniox", "Soniox-sts-v6", "gemini-live-1", ""] {
+            #expect(!AdaptiveEchoShield.isFullDuplexLiveSession(
+                turnMode: "auto",
+                sessionModel: model,
+                aecActive: true,
+                runtimeEchoLeak: false,
+                duplexMode: "auto"
+            ), "\(model)")
+        }
+        #expect(!AdaptiveEchoShield.isFullDuplexLiveSession(
+            turnMode: "manual",
+            sessionModel: "soniox-sts-v6"
+        ))
+        #expect(!AdaptiveEchoShield.isFullDuplexLiveSession(
+            turnMode: "auto",
+            sessionModel: "soniox-sts-v6",
+            aecActive: false
+        ))
+        #expect(!AdaptiveEchoShield.isFullDuplexLiveSession(
+            turnMode: "auto",
+            sessionModel: "soniox-sts-v6",
+            runtimeEchoLeak: true
+        ))
+        // Unknown/empty duplexMode falls through to the auto branch.
+        #expect(AdaptiveEchoShield.isFullDuplexLiveSession(
+            turnMode: "auto",
+            sessionModel: "soniox-sts-v6",
+            duplexMode: "bogus"
+        ))
+        #expect(!AdaptiveEchoShield.isFullDuplexLiveSession(
+            turnMode: "auto",
+            sessionModel: "gemini-live-1",
+            duplexMode: ""
+        ))
+    }
+
+    @Test("AdaptiveEchoShield updateConfig reconciles one-sided nonfinite/negative bounds")
+    func echoShieldOneSidedConfigReconciliation() {
+        func decision(
+            config: AdaptiveEchoShieldConfig?,
+            elapsedMs: Double
+        ) -> EchoShieldDecision {
+            let shield = AdaptiveEchoShield(initialConfig: config)
+            return shield.evaluate(
+                EchoShieldInput(
+                    nowMs: 1_000 + elapsedMs,
+                    turnMode: "auto",
+                    voiceOutputMuted: false,
+                    modelResponding: false,
+                    modelRespondingAtMs: 0,
+                    activeLiveSourcesCount: 0,
+                    isExternalPlaybackActive: false,
+                    playbackEndedAtMs: 1_000,
+                    forcedHoldUntilMs: 0,
+                    frameRms: 0.5,
+                    noiseFloor: 0.005,
+                    frameDurationMs: 20
+                )
+            )
+        }
+
+        // Invalid min with valid max below default min collapses both to max.
+        let invalidMin = AdaptiveEchoShieldConfig(decayMinMs: .nan, decayMaxMs: 100)
+        #expect(decision(config: invalidMin, elapsedMs: 99).reason == .decayTail)
+        #expect(decision(config: invalidMin, elapsedMs: 100).reason == .open)
+
+        // Negative min is ignored; valid max above default min keeps min at default.
+        let negativeMin = AdaptiveEchoShieldConfig(decayMinMs: -5, decayMaxMs: 800)
+        #expect(decision(config: negativeMin, elapsedMs: 359).reason == .decayTail)
+        #expect(decision(config: negativeMin, elapsedMs: 799).reason == .decayTail)
+        #expect(decision(config: negativeMin, elapsedMs: 800).reason == .open)
+
+        // Valid min with nonfinite max keeps max at default.
+        let nonfiniteMax = AdaptiveEchoShieldConfig(decayMinMs: 500, decayMaxMs: .nan)
+        #expect(decision(config: nonfiniteMax, elapsedMs: 499).reason == .decayTail)
+        #expect(decision(config: nonfiniteMax, elapsedMs: 919).reason == .decayTail)
+        #expect(decision(config: nonfiniteMax, elapsedMs: 920).reason == .open)
+
+        // Infinite max is rejected and raises default max to a higher min.
+        let infiniteMax = AdaptiveEchoShieldConfig(decayMinMs: 1_000, decayMaxMs: .infinity)
+        #expect(decision(config: infiniteMax, elapsedMs: 999).reason == .decayTail)
+        #expect(decision(config: infiniteMax, elapsedMs: 1_000).reason == .open)
+
+        // Infinite min is rejected and lowers default min to a valid max.
+        let infiniteMin = AdaptiveEchoShieldConfig(decayMinMs: .infinity, decayMaxMs: 200)
+        #expect(decision(config: infiniteMin, elapsedMs: 199).reason == .decayTail)
+        #expect(decision(config: infiniteMin, elapsedMs: 200).reason == .open)
+
+        // updateConfig(nil) restores defaults after a custom configuration.
+        let shield = AdaptiveEchoShield(initialConfig: AdaptiveEchoShieldConfig(decayMinMs: 1_000, decayMaxMs: 2_000))
+        shield.updateConfig(nil)
+        let expired = shield.evaluate(
+            EchoShieldInput(
+                nowMs: 1_920,
+                turnMode: "auto",
+                voiceOutputMuted: false,
+                modelResponding: false,
+                modelRespondingAtMs: 0,
+                activeLiveSourcesCount: 0,
+                isExternalPlaybackActive: false,
+                playbackEndedAtMs: 1_000,
+                forcedHoldUntilMs: 0,
+                frameRms: 0.5,
+                noiseFloor: 0.005,
+                frameDurationMs: 20
+            )
+        )
+        #expect(expired.reason == .open)
+    }
+}
+
+@Suite("WebSocketReconnectPolicy characterization")
+struct WebSocketReconnectPolicyCharacterizationTests {
+    private enum SampleError: Error {
+        case boom
+    }
+
+    @Test("backoffSeconds applies exponential base, caps, jitter clamping, and fallbacks")
+    func backoffSecondsEdges() {
+        #expect(abs(WebSocketReconnectPolicy.backoffSeconds(attempt: -5, maxDelaySeconds: 12, jitterFactor: 1) - 1.6) < 1e-12)
+        #expect(abs(WebSocketReconnectPolicy.backoffSeconds(attempt: 0, maxDelaySeconds: 12, jitterFactor: 1) - 1.6) < 1e-12)
+        #expect(abs(WebSocketReconnectPolicy.backoffSeconds(attempt: 1, maxDelaySeconds: 12, jitterFactor: 1) - 1.6) < 1e-12)
+        #expect(abs(WebSocketReconnectPolicy.backoffSeconds(attempt: 2, maxDelaySeconds: 12, jitterFactor: 1) - 2.56) < 1e-12)
+        #expect(abs(WebSocketReconnectPolicy.backoffSeconds(attempt: 3, maxDelaySeconds: 12, jitterFactor: 1) - 4.096) < 1e-12)
+        #expect(abs(WebSocketReconnectPolicy.backoffSeconds(attempt: 100, maxDelaySeconds: 12, jitterFactor: 1) - 12) < 1e-12)
+        #expect(abs(WebSocketReconnectPolicy.backoffSeconds(attempt: 2, maxDelaySeconds: 2, jitterFactor: 1) - 2) < 1e-12)
+
+        // Invalid max delay falls back to the 12s cap.
+        for maxDelay in [0.0, -5.0, .nan, .infinity, -.infinity] {
+            #expect(abs(WebSocketReconnectPolicy.backoffSeconds(attempt: 100, maxDelaySeconds: maxDelay, jitterFactor: 1) - 12) < 1e-12)
+        }
+
+        // Jitter is clamped to 0.5...1.5; nonfinite jitter becomes 1.0.
+        #expect(abs(WebSocketReconnectPolicy.backoffSeconds(attempt: 1, maxDelaySeconds: 12, jitterFactor: 0.1) - 0.8) < 1e-12)
+        #expect(abs(WebSocketReconnectPolicy.backoffSeconds(attempt: 1, maxDelaySeconds: 12, jitterFactor: -2) - 0.8) < 1e-12)
+        #expect(abs(WebSocketReconnectPolicy.backoffSeconds(attempt: 1, maxDelaySeconds: 12, jitterFactor: 5) - 2.4) < 1e-12)
+        #expect(abs(WebSocketReconnectPolicy.backoffSeconds(attempt: 1, maxDelaySeconds: 12, jitterFactor: .nan) - 1.6) < 1e-12)
+        #expect(abs(WebSocketReconnectPolicy.backoffSeconds(attempt: 1, maxDelaySeconds: 12, jitterFactor: .infinity) - 1.6) < 1e-12)
+
+        // Nil jitter samples deterministic 0.8...1.2 range.
+        for _ in 0..<50 {
+            let value = WebSocketReconnectPolicy.backoffSeconds(attempt: 1, maxDelaySeconds: 12)
+            #expect(value >= 1.6 * 0.8 - 1e-12)
+            #expect(value <= 1.6 * 1.2 + 1e-12)
+        }
+    }
+
+    @Test("hasTimedOut and connect/handshake wrappers enforce boundaries and fail closed")
+    func timeoutBoundaries() {
+        #expect(WebSocketReconnectPolicy.hasTimedOut(startedAtUptime: 100, nowUptime: 110, timeoutSeconds: 10))
+        #expect(!WebSocketReconnectPolicy.hasTimedOut(startedAtUptime: 100, nowUptime: 109.999, timeoutSeconds: 10))
+        #expect(WebSocketReconnectPolicy.hasTimedOut(startedAtUptime: 100, nowUptime: 100, timeoutSeconds: 0))
+        #expect(!WebSocketReconnectPolicy.hasTimedOut(startedAtUptime: 100, nowUptime: 99, timeoutSeconds: 0))
+        #expect(!WebSocketReconnectPolicy.hasTimedOut(startedAtUptime: 100, nowUptime: 110, timeoutSeconds: -1))
+        #expect(!WebSocketReconnectPolicy.hasTimedOut(startedAtUptime: 100, nowUptime: 110, timeoutSeconds: .nan))
+        #expect(!WebSocketReconnectPolicy.hasTimedOut(startedAtUptime: 100, nowUptime: 110, timeoutSeconds: .infinity))
+        #expect(!WebSocketReconnectPolicy.hasTimedOut(startedAtUptime: 0, nowUptime: 10_000, timeoutSeconds: 1))
+        #expect(!WebSocketReconnectPolicy.hasTimedOut(startedAtUptime: -1, nowUptime: 10_000, timeoutSeconds: 1))
+        #expect(!WebSocketReconnectPolicy.hasTimedOut(startedAtUptime: .nan, nowUptime: 10_000, timeoutSeconds: 1))
+        #expect(!WebSocketReconnectPolicy.hasTimedOut(startedAtUptime: 100, nowUptime: .nan, timeoutSeconds: 1))
+        #expect(!WebSocketReconnectPolicy.hasTimedOut(startedAtUptime: 100, nowUptime: .infinity, timeoutSeconds: 1))
+
+        #expect(WebSocketReconnectPolicy.connectTimeoutSeconds == 15)
+        #expect(WebSocketReconnectPolicy.handshakeTimeoutSeconds == 12)
+        #expect(!WebSocketReconnectPolicy.connectTimedOut(startedAtUptime: 1_000, nowUptime: 1_014.999))
+        #expect(WebSocketReconnectPolicy.connectTimedOut(startedAtUptime: 1_000, nowUptime: 1_015))
+        #expect(!WebSocketReconnectPolicy.handshakeTimedOut(startedAtUptime: 1_000, nowUptime: 1_011.999))
+        #expect(WebSocketReconnectPolicy.handshakeTimedOut(startedAtUptime: 1_000, nowUptime: 1_012))
+    }
+
+    @Test("isOfflineError and isOfflineURLErrorCode classify the five offline codes and domains")
+    func offlineErrorClassification() {
+        let offline: [URLError.Code] = [
+            .notConnectedToInternet,
+            .networkConnectionLost,
+            .dataNotAllowed,
+            .internationalRoamingOff,
+            .callIsActive,
+        ]
+        for code in offline {
+            #expect(WebSocketReconnectPolicy.isOfflineURLErrorCode(code.rawValue))
+            #expect(WebSocketReconnectPolicy.isOfflineError(
+                NSError(domain: NSURLErrorDomain, code: code.rawValue)
+            ))
+            // Same numeric code in another domain is not an offline URL error.
+            #expect(!WebSocketReconnectPolicy.isOfflineError(
+                NSError(domain: NSPOSIXErrorDomain, code: code.rawValue)
+            ))
+        }
+        for code in [URLError.timedOut, .cannotConnectToHost, .cancelled, .badURL, .dnsLookupFailed] {
+            #expect(!WebSocketReconnectPolicy.isOfflineURLErrorCode(code.rawValue))
+            #expect(!WebSocketReconnectPolicy.isOfflineError(
+                NSError(domain: NSURLErrorDomain, code: code.rawValue)
+            ))
+        }
+        #expect(!WebSocketReconnectPolicy.isOfflineURLErrorCode(9_999))
+        #expect(!WebSocketReconnectPolicy.isOfflineError(NSError(domain: NSCocoaErrorDomain, code: 4)))
+        #expect(!WebSocketReconnectPolicy.isOfflineError(SampleError.boom))
+    }
+
+    @Test("reconnectDecision resets budgets, handles flapping/exhaustion, and prioritizes reasons")
+    func reconnectDecisionTransitions() {
+        let retry = WebSocketReconnectPolicy.reconnectDecision(
+            attempt: 1,
+            maxAttempts: 3,
+            connectedAtUptime: 0,
+            failedAtUptime: 500
+        )
+        #expect(retry == WebSocketReconnectDecision(
+            shouldRetry: true,
+            nextAttempt: 2,
+            phase: .reconnecting,
+            isTerminal: false,
+            shouldClearTransientState: false,
+            message: nil
+        ))
+
+        // Negative attempts clamp to zero before incrementing.
+        let clampedRetry = WebSocketReconnectPolicy.reconnectDecision(
+            attempt: -4,
+            maxAttempts: 2,
+            connectedAtUptime: 0,
+            failedAtUptime: 500
+        )
+        #expect(clampedRetry.shouldRetry)
+        #expect(clampedRetry.nextAttempt == 1)
+
+        // maxAttempts 0 or negative terminates immediately at the clamped attempt.
+        for maxAttempts in [0, -3] {
+            let terminal = WebSocketReconnectPolicy.reconnectDecision(
+                attempt: 4,
+                maxAttempts: maxAttempts,
+                connectedAtUptime: 0,
+                failedAtUptime: 500
+            )
+            #expect(!terminal.shouldRetry)
+            #expect(terminal.nextAttempt == 4)
+            #expect(terminal.phase == .degraded)
+            #expect(terminal.isTerminal)
+            #expect(terminal.shouldClearTransientState)
+            #expect(terminal.message == "Connection lost. Unable to reconnect.")
+
+            let negativeAttempt = WebSocketReconnectPolicy.reconnectDecision(
+                attempt: -4,
+                maxAttempts: maxAttempts,
+                connectedAtUptime: 0,
+                failedAtUptime: 500
+            )
+            #expect(!negativeAttempt.shouldRetry)
+            #expect(negativeAttempt.nextAttempt == 0)
+            #expect(negativeAttempt.phase == .degraded)
+        }
+
+        // Stable connection resets the budget before deciding (even when attempt is exhausted).
+        let resetRetry = WebSocketReconnectPolicy.reconnectDecision(
+            attempt: 99,
+            maxAttempts: 2,
+            connectedAtUptime: 1_000,
+            failedAtUptime: 1_000 + WebSocketReconnectPolicy.stableConnectionResetSeconds
+        )
+        #expect(resetRetry.shouldRetry)
+        #expect(resetRetry.nextAttempt == 1)
+        #expect(resetRetry.phase == .reconnecting)
+
+        // Flapping connection (< stability window) does not reset.
+        let flapping = WebSocketReconnectPolicy.reconnectDecision(
+            attempt: 2,
+            maxAttempts: 2,
+            connectedAtUptime: 1_000,
+            failedAtUptime: 1_009.999
+        )
+        #expect(!flapping.shouldRetry)
+        #expect(flapping.nextAttempt == 2)
+        #expect(flapping.phase == .degraded)
+        #expect(flapping.isTerminal)
+        #expect(flapping.shouldClearTransientState)
+        #expect(flapping.message == "Connection lost. Unable to reconnect.")
+
+        // Invalid clock values never reset budget.
+        let invalidClock = WebSocketReconnectPolicy.reconnectDecision(
+            attempt: 2,
+            maxAttempts: 2,
+            connectedAtUptime: .nan,
+            failedAtUptime: 5_000
+        )
+        #expect(!invalidClock.shouldRetry)
+        #expect(invalidClock.nextAttempt == 2)
+
+        // Offline terminal phase/message when connectivity is gone.
+        let offline = WebSocketReconnectPolicy.reconnectDecision(
+            attempt: 1,
+            maxAttempts: 1,
+            connectedAtUptime: 0,
+            failedAtUptime: 500,
+            hasConnectivity: false
+        )
+        #expect(!offline.shouldRetry)
+        #expect(offline.phase == .offline)
+        #expect(offline.isTerminal)
+        #expect(offline.message == "You're offline. Waiting for network.")
+
+        // Non-empty trimmed reason wins over connectivity-derived messages.
+        let reasoned = WebSocketReconnectPolicy.reconnectDecision(
+            attempt: 1,
+            maxAttempts: 1,
+            connectedAtUptime: 0,
+            failedAtUptime: 500,
+            hasConnectivity: false,
+            reason: "  server busy  "
+        )
+        #expect(reasoned.phase == .offline)
+        #expect(reasoned.message == "server busy")
+
+        // Whitespace-only reason falls back to connectivity message.
+        let blankReason = WebSocketReconnectPolicy.reconnectDecision(
+            attempt: 1,
+            maxAttempts: 1,
+            connectedAtUptime: 0,
+            failedAtUptime: 500,
+            hasConnectivity: false,
+            reason: " \n\t "
+        )
+        #expect(blankReason.message == "You're offline. Waiting for network.")
+    }
+
+    @Test("Recovery snapshot and decision initializers clamp defaults")
+    func snapshotAndDecisionInitializers() {
+        #expect(WebSocketRecoveryPhase.idle.isTerminal == false)
+        #expect(WebSocketRecoveryPhase.idle.isRecovering == false)
+        #expect(WebSocketRecoveryPhase.connecting.isRecovering)
+        #expect(WebSocketRecoveryPhase.connected.isRecovering == false)
+        #expect(WebSocketRecoveryPhase.reconnecting.isRecovering)
+        #expect(!WebSocketRecoveryPhase.reconnecting.isTerminal)
+        #expect(WebSocketRecoveryPhase.degraded.isTerminal)
+        #expect(WebSocketRecoveryPhase.offline.isTerminal)
+
+        let clamped = WebSocketRecoverySnapshot(
+            phase: .connected,
+            attempt: -3,
+            maxAttempts: -2
+        )
+        #expect(clamped.attempt == 0)
+        #expect(clamped.maxAttempts == 0)
+        #expect(clamped.retryDelaySeconds == nil)
+        #expect(!clamped.isTerminal)
+        #expect(!clamped.shouldClearTransientState)
+        #expect(clamped.message == nil)
+
+        let idle = WebSocketRecoverySnapshot(phase: .idle)
+        #expect(!idle.isTerminal)
+        #expect(idle.shouldClearTransientState)
+
+        let degraded = WebSocketRecoverySnapshot(phase: .degraded, retryDelaySeconds: 1.6, message: "down")
+        #expect(degraded.isTerminal)
+        #expect(degraded.shouldClearTransientState)
+        #expect(degraded.retryDelaySeconds == 1.6)
+        #expect(degraded.message == "down")
+
+        let explicitOverride = WebSocketRecoverySnapshot(
+            phase: .offline,
+            isTerminal: false,
+            shouldClearTransientState: false
+        )
+        #expect(!explicitOverride.isTerminal)
+        #expect(!explicitOverride.shouldClearTransientState)
+
+        let decision = WebSocketReconnectDecision(
+            shouldRetry: false,
+            nextAttempt: -5,
+            phase: .offline,
+            isTerminal: true,
+            shouldClearTransientState: true,
+            message: "offline"
+        )
+        #expect(decision.nextAttempt == 0)
+        #expect(!decision.shouldRetry)
+        #expect(decision.phase == .offline)
+        #expect(decision.isTerminal)
+        #expect(decision.shouldClearTransientState)
+        #expect(decision.message == "offline")
+    }
 }
