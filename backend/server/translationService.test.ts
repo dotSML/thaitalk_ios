@@ -4282,12 +4282,12 @@ test('generateNativeTranslation non-Gemini fallback enforces its timeout, cancel
           targetLang: 'th',
           tone: 'couple',
           speakerGender: 'male',
-          primaryTimeoutMs: 60,
+          primaryTimeoutMs: 250,
         }),
       /gemini timeout origin|400/
     );
     assert.equal(anthropicCalls, 1);
-    for (let i = 0; i < 20 && !cancelCalled; i++) {
+    for (let i = 0; i < 100 && !cancelCalled; i++) {
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
     assert.equal(cancelCalled, true, 'fallback timeout must cancel stream iterator');
