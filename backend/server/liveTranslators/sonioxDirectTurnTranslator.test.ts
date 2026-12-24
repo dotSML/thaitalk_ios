@@ -1,0 +1,1689 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { pcmChunksToWavBase64 } from '../shared/utils/audioCodec.ts';
+import type { GeminiTtsVoice, SonioxTtsVoice } from '../shared/utils/devSettings.ts';
+import { resolveServerDevConfig } from '../shared/utils/devSettings.ts';
+import type { ServerDevConfig } from '../shared/utils/devSettings.ts';
+import type {
+  GatheringSpeakerProfile,
+  LanguageCode,
+  PartnerProfile,
+} from '../shared/types/translator.ts';
+import {
+  SpokenAudioTurnSequencer,
+  SpokenOutputEchoTracker,
+  type SonioxLaneId,
+} from '../shared/utils/sonioxDuplexLogic.ts';
+import {
+  SonioxSessionContextTracker,
+  type SonioxStreamMessage,
+  type SonioxStreamToken,
+} from '../shared/utils/sonioxLiveLogic.ts';
+import { resolveSonioxTtsVoice } from '../shared/utils/sonioxFastLiveLogic.ts';
+import {
+  noteGeminiTextError,
+  resetGeminiTextCooldownForTesting,
+  type StreamLiveTextTranslationResult,
+  type StreamNativeSpeechParams,
+  type StreamNativeSpeechResult,
+} from '../translationService.ts';
+import type {
+  ConnectUnifiedLiveBridgeOptions,
+  DispatchedLiveTurnTask,
+  LiveTranslatorHost,
+  LiveTurnLanguagePair,
+  SonioxLiveSessionParams,
+} from '../liveBridgeTypes.ts';
+import type { SonioxTtsWebSocketClient } from '../sonioxTtsClient.ts';
+import { createSonioxDirectTurnTranslator } from './sonioxDirectTurnTranslator.ts';
+
+interface CapturedTtsStart {
+  turnId: number;
+  targetLang: LanguageCode;
+  voice: string;
+  initialText: string;
+  textEnd?: boolean;
+  onAudio: (audioBase64: string) => void;
+  onDone: (result: { hadError: boolean; receivedAudio: boolean }) => void;
+}
+
+interface TtsRecorder {
+  client: SonioxTtsWebSocketClient;
+  starts: CapturedTtsStart[];
+  appends: Array<{ turnId: number; delta: string }>;
+  finishes: number[];
+  cancelTurns: number[];
+  cancelAllCalls: number;
+  prewarmCalls: number;
+}
+
+function createTtsRecorder(): TtsRecorder {
+  const starts: CapturedTtsStart[] = [];
+  const appends: Array<{ turnId: number; delta: string }> = [];
+  const finishes: number[] = [];
+  const cancelTurns: number[] = [];
+  const recorder: TtsRecorder = {
+    client: null as unknown as SonioxTtsWebSocketClient,
+    starts,
+    appends,
+    finishes,
+    cancelTurns,
+    cancelAllCalls: 0,
+    prewarmCalls: 0,
+  };
+  recorder.client = {
+    prewarm: () => {
+      recorder.prewarmCalls += 1;
+    },
+    startStream: (params: CapturedTtsStart) => {
+      starts.push({
+        turnId: params.turnId,
+        targetLang: params.targetLang,
+        voice: params.voice,
+        initialText: params.initialText,
+        ...(params.textEnd !== undefined ? { textEnd: params.textEnd } : {}),
+        onAudio: params.onAudio,
+        onDone: params.onDone,
+      });
+    },
+    appendText: (turnId: number, delta: string) => {
+      appends.push({ turnId, delta });
+    },
+    finishText: (turnId: number) => {
+      finishes.push(turnId);
+    },
+    cancelTurn: (turnId: number) => {
+      cancelTurns.push(turnId);
+    },
+    cancelAll: () => {
+      recorder.cancelAllCalls += 1;
+    },
+    close: () => {},
+  } as unknown as SonioxTtsWebSocketClient;
+  return recorder;
+}
+
+interface HostHarness {
+  host: LiveTranslatorHost;
+  params: SonioxLiveSessionParams;
+  outputs: Array<{ text: string; turnId: number }>;
+  replaces: Array<{ text: string; turnId: number }>;
+  finals: Array<{ turnId: number; text: string; hadAudibleAudio: boolean }>;
+  completes: Array<{ turnId: number; empty: boolean | undefined }>;
+  telemetry: Array<{ turnId: number; patch: Record<string, unknown> }>;
+  droppedTelemetry: unknown[];
+  progress: number[];
+  health: Array<{
+    code: string;
+    severity?: string;
+    message?: string;
+    detail?: string;
+  }>;
+  guardrail: Array<{
+    turnId?: number;
+    targetLang?: string;
+    reason: string;
+    detail?: string;
+    action: string;
+  }>;
+  polishOutcomes: Array<{ turnId: number; outcome: string }>;
+  clauseSeals: number[];
+  emittedAudio: Array<{ turnId: number; chunk: string }>;
+  cancelTurnCalls: number[];
+  cancelAllCalls: number;
+  cancelledTurnIds: Set<number>;
+  markCancelledCalls: number[];
+  clearDeadlineCalls: number;
+  echoCancelCalls: number;
+  pruneCalls: number;
+  tts: TtsRecorder;
+  contextTracker: SonioxSessionContextTracker;
+  setClosed: (closed: boolean) => void;
+  setSimultaneousActive: (active: boolean) => void;
+  setDevConfig: (patch: Partial<ServerDevConfig>) => void;
+  setDevOverrides: (patch: Partial<ServerDevConfig>) => void;
+  setGatheringSpeakerProfile: (profile: GatheringSpeakerProfile) => void;
+  setFaceToFaceClonedVoice: (
+    sourceLang: LanguageCode,
+    voiceId: string | undefined
+  ) => void;
+  setFaceToFaceMatchedVoice: (
+    sourceLang: LanguageCode,
+    voiceId: string | undefined
+  ) => void;
+  setSonioxVoiceOverride: (
+    targetLang: LanguageCode,
+    voice: SonioxTtsVoice | undefined
+  ) => void;
+  setGeminiVoiceOverride: (
+    targetLang: LanguageCode,
+    voice: GeminiTtsVoice | undefined
+  ) => void;
+  setHasActiveClonedVoices: (value: boolean) => void;
+  setSttLagMs: (value: number) => void;
+}
+
+function createHostHarness(params: SonioxLiveSessionParams): HostHarness {
+  const outputs: HostHarness['outputs'] = [];
+  const replaces: HostHarness['replaces'] = [];
+  const finals: HostHarness['finals'] = [];
+  const completes: HostHarness['completes'] = [];
+  const telemetry: HostHarness['telemetry'] = [];
+  const droppedTelemetry: unknown[] = [];
+  const progress: number[] = [];
+  const health: HostHarness['health'] = [];
+  const guardrail: HostHarness['guardrail'] = [];
+  const polishOutcomes: Array<{ turnId: number; outcome: string }> = [];
+  const clauseSeals: number[] = [];
+  const emittedAudio: HostHarness['emittedAudio'] = [];
+  const cancelledTurnIds = new Set<number>();
+  const markCancelledCalls: number[] = [];
+  let clearDeadlineCalls = 0;
+  let echoCancelCalls = 0;
+  let pruneCalls = 0;
+  const tts = createTtsRecorder();
+  let closed = false;
+  let simultaneousActive = Boolean(params.simultaneousSpeech);
+  let hasActiveClonedVoices = false;
+  let sttLagMs = 0;
+  const devConfig = resolveServerDevConfig(params.devConfig);
+  const devOverrides: Partial<ServerDevConfig> = {};
+  const gatheringProfiles = new Map<string, GatheringSpeakerProfile>();
+  const faceToFaceClonedVoices = new Map<LanguageCode, string>();
+  const faceToFaceMatchedVoices = new Map<LanguageCode, string>();
+  const sonioxVoiceOverrides = new Map<LanguageCode, SonioxTtsVoice>();
+  const geminiVoiceOverrides = new Map<LanguageCode, GeminiTtsVoice>();
+  const turnLanguages = new Map<number, LiveTurnLanguagePair>();
+  const contextTracker = new SonioxSessionContextTracker(
+    params.recentContext,
+    8
+  );
+  const emittedAudioTracker: HostHarness['emittedAudio'] = emittedAudio;
+  const audioSequencer = new SpokenAudioTurnSequencer({
+    emitAudio: (turnId, chunk) => emittedAudioTracker.push({ turnId, chunk }),
+    emitComplete: () => {},
+  });
+  const cancelTurnCalls: number[] = [];
+  let cancelAllCalls = 0;
+  const originalCancelTurn = audioSequencer.cancelTurn.bind(audioSequencer);
+  const originalCancelAll = audioSequencer.cancelAll.bind(audioSequencer);
+  audioSequencer.cancelTurn = (turnId: number) => {
+    cancelTurnCalls.push(turnId);
+    return originalCancelTurn(turnId);
+  };
+  audioSequencer.cancelAll = () => {
+    cancelAllCalls += 1;
+    return originalCancelAll();
+  };
+  const echoTracker = new SpokenOutputEchoTracker({
+    partnerLang: params.partnerLang,
+  });
+  const originalNoteCancelled =
+    echoTracker.notePlaybackCancelled.bind(echoTracker);
+  echoTracker.notePlaybackCancelled = () => {
+    echoCancelCalls += 1;
+    return originalNoteCancelled();
+  };
+
+  const defaultLangPair = (): LiveTurnLanguagePair => {
+    if (
+      params.direction === 'th-to-en' ||
+      params.direction === 'th-to-et'
+    ) {
+      return {
+        sourceLang: 'th',
+        targetLang: params.direction === 'th-to-et' ? 'et' : 'en',
+      };
+    }
+    return {
+      sourceLang: params.direction === 'et-to-th' ? 'et' : 'en',
+      targetLang: 'th',
+    };
+  };
+
+  const host: LiveTranslatorHost = {
+    params,
+    gatheringMode: false,
+    isClosedOrAborted: () => closed,
+    getIsTextOnly: () => Boolean(params.textOnly),
+    getTone: () => params.tone,
+    getEnSpeakerGender: () => params.enSpeakerGender,
+    getThSpeakerGender: () => params.thSpeakerGender,
+    getSpeakerMemory: () => params.speakerMemory,
+    getSessionGlossary: () => params.sessionGlossary ?? '',
+    getScenePreset: () => params.scenePreset ?? 'everyday',
+    getDevConfig: () => devConfig,
+    getDevOverrides: () => devOverrides,
+    getSttRegion: () => 'eu',
+    resolveGeminiVoiceOverride: (targetLang) =>
+      geminiVoiceOverrides.get(targetLang),
+    resolveSonioxVoiceOverride: (targetLang) =>
+      sonioxVoiceOverrides.get(targetLang),
+    resolveFaceToFaceClonedVoice: (sourceLang) =>
+      faceToFaceClonedVoices.get(sourceLang),
+    voiceAutoMatch: false,
+    resolveFaceToFaceMatchedVoice: (sourceLang) =>
+      faceToFaceMatchedVoices.get(sourceLang),
+    getEffectiveSpeakerMemory: () => params.speakerMemory,
+    getKnownCopyThroughTerms: () => [],
+    isSimultaneousSpeechActive: () => simultaneousActive,
+    getGatheringSpeakerProfile: (speakerId) =>
+      gatheringProfiles.get(speakerId),
+    hasActiveOrPendingClonedVoices: () => hasActiveClonedVoices,
+    contextTracker,
+    audioSequencer,
+    echoTracker,
+    getOrCreateSonioxTtsClient: () => tts.client,
+    getExistingSonioxTtsClient: () => tts.client,
+    setTurnLanguages: (turnId, langs) => turnLanguages.set(turnId, langs),
+    getTurnLanguages: (turnId) => turnLanguages.get(turnId),
+    mergeTurnMeta: () => {},
+    emitOutputTranscript: (text, turnId) => outputs.push({ text, turnId }),
+    replaceOutputTranscript: (text, turnId) =>
+      replaces.push({ text, turnId }),
+    getCurrentSttLagMs: () => sttLagMs,
+    setFinalOutputText: (turnId, text, hadAudibleAudio) =>
+      finals.push({ turnId, text, hadAudibleAudio }),
+    emitTurnComplete: (empty, turnId) => completes.push({ turnId, empty }),
+    emitTurnProgress: (turnId) => progress.push(turnId),
+    emitHealthEvent: (event) =>
+      health.push({
+        code: event.code,
+        severity: event.severity,
+        message: event.message,
+        detail: event.detail,
+      }),
+    emitGuardrailEvent: (event) =>
+      guardrail.push({
+        turnId: event.turnId,
+        targetLang: event.targetLang,
+        reason: event.reason,
+        detail: event.detail,
+        action: event.action,
+      }),
+    getPartnerProfile: () => params.partnerProfile,
+    sendAgentText: () => {},
+    attachTurnTelemetry: (turnId, patch) => telemetry.push({ turnId, patch }),
+    emitTurnTelemetry: (value) => droppedTelemetry.push(value),
+    noteTurnPolishOutcome: (turnId, outcome) =>
+      polishOutcomes.push({ turnId, outcome }),
+    noteTurnClauseSeal: (turnId) => clauseSeals.push(turnId),
+    emitRuntimeError: () => {},
+    reportProviderAuthOrConfigError: () => {},
+    isTurnAudioCancelled: (turnId) => cancelledTurnIds.has(turnId),
+    markTurnAudioCancelled: (turnId) => {
+      markCancelledCalls.push(turnId);
+      cancelledTurnIds.add(turnId);
+    },
+    pruneCancelledTurnIds: () => {
+      pruneCalls += 1;
+    },
+    clearClientPlaybackDeadline: () => {
+      clearDeadlineCalls += 1;
+    },
+    resolveLangPairForLane: (lane) => {
+      if (lane === 'th') {
+        return {
+          sourceLang: 'th',
+          targetLang: params.partnerLang === 'et' ? 'et' : 'en',
+        };
+      }
+      if (lane === 'partner') {
+        return {
+          sourceLang: params.partnerLang === 'et' ? 'et' : 'en',
+          targetLang: 'th',
+        };
+      }
+      return defaultLangPair();
+    },
+    reserveLaneFirstAudioBarrier: () => ({
+      prevBarrier: Promise.resolve(),
+      markReady: () => {},
+    }),
+  };
+
+  return {
+    host,
+    params,
+    outputs,
+    replaces,
+    finals,
+    completes,
+    telemetry,
+    droppedTelemetry,
+    progress,
+    health,
+    guardrail,
+    polishOutcomes,
+    clauseSeals,
+    emittedAudio,
+    cancelTurnCalls,
+    get cancelAllCalls() {
+      return cancelAllCalls;
+    },
+    cancelledTurnIds,
+    markCancelledCalls,
+    get clearDeadlineCalls() {
+      return clearDeadlineCalls;
+    },
+    get echoCancelCalls() {
+      return echoCancelCalls;
+    },
+    get pruneCalls() {
+      return pruneCalls;
+    },
+    tts,
+    contextTracker,
+    setClosed: (value) => {
+      closed = value;
+    },
+    setSimultaneousActive: (value) => {
+      simultaneousActive = value;
+    },
+    setDevConfig: (patch) => {
+      Object.assign(devConfig, patch);
+    },
+    setDevOverrides: (patch) => {
+      Object.assign(devOverrides, patch);
+    },
+    setGatheringSpeakerProfile: (profile) => {
+      gatheringProfiles.set(profile.speakerId, profile);
+    },
+    setFaceToFaceClonedVoice: (sourceLang, voiceId) => {
+      if (voiceId === undefined) faceToFaceClonedVoices.delete(sourceLang);
+      else faceToFaceClonedVoices.set(sourceLang, voiceId);
+    },
+    setFaceToFaceMatchedVoice: (sourceLang, voiceId) => {
+      if (voiceId === undefined) faceToFaceMatchedVoices.delete(sourceLang);
+      else faceToFaceMatchedVoices.set(sourceLang, voiceId);
+    },
+    setSonioxVoiceOverride: (targetLang, voice) => {
+      if (voice === undefined) sonioxVoiceOverrides.delete(targetLang);
+      else sonioxVoiceOverrides.set(targetLang, voice);
+    },
+    setGeminiVoiceOverride: (targetLang, voice) => {
+      if (voice === undefined) geminiVoiceOverrides.delete(targetLang);
+      else geminiVoiceOverrides.set(targetLang, voice);
+    },
+    setHasActiveClonedVoices: (value) => {
+      hasActiveClonedVoices = value;
+    },
+    setSttLagMs: (value) => {
+      sttLagMs = value;
+    },
+  };
+}
+
+function makeParams(
+  overrides: Partial<SonioxLiveSessionParams> = {}
+): SonioxLiveSessionParams {
+  return {
+    direction: 'en-to-th',
+    partnerLang: 'en',
+    turnMode: 'auto',
+    tone: 'couple',
+    textOnly: false,
+    liveModel: 'soniox-direct',
+    liveTts: 'soniox-tts-rt-v2',
+    enSpeakerGender: 'male',
+    thSpeakerGender: 'female',
+    enSpeakerName: 'Sten',
+    thSpeakerName: 'Ploy',
+    recentContext: [],
+    speakerMemory: { vocabulary: [], corrections: [] },
+    ...overrides,
+  };
+}
+
+function makeOptions(
+  harness: HostHarness,
+  overrides: Partial<ConnectUnifiedLiveBridgeOptions> = {}
+): ConnectUnifiedLiveBridgeOptions {
+  return {
+    apiKey: 'sk_test_soniox_direct',
+    params: harness.params,
+    isAborted: () => harness.host.isClosedOrAborted(),
+    onInputTranscript: () => {},
+    onOutputTranscript: () => {},
+    onAudioChunk: () => true,
+    onTurnComplete: () => {},
+    onRuntimeError: () => {},
+    onRuntimeClose: () => {},
+    trailingSettleMs: 15,
+    maxSettleMs: 80,
+    waitAfterEndMs: 15,
+    manualFinalizeSettleMs: 15,
+    manualFinalizeMaxSettleMs: 80,
+    manualFinalizeWaitEmptyMs: 15,
+    ...overrides,
+  };
+}
+
+function makeTask(
+  turnId: number,
+  sourceText: string,
+  langs: LiveTurnLanguagePair = { sourceLang: 'en', targetLang: 'th' },
+  lane?: SonioxLaneId
+): DispatchedLiveTurnTask {
+  return {
+    turn: { text: sourceText, reason: 'endpoint' },
+    turnId,
+    langs,
+    ...(lane ? { lane } : {}),
+    cleanedOriginal: sourceText,
+    mtInputText: sourceText,
+    enqueuedAt: Date.now(),
+    sttLagMs: 0,
+  };
+}
+
+function makeStreamResult(
+  fullText: string,
+  overrides: Partial<StreamLiveTextTranslationResult> = {}
+): StreamLiveTextTranslationResult {
+  return {
+    producedOutput: true,
+    fullText,
+    model: 'gemini-4-helium',
+    usedFallback: false,
+    ttftMs: 7,
+    durationMs: 11,
+    ...overrides,
+  };
+}
+
+function makeSpeechResult(
+  overrides: Partial<StreamNativeSpeechResult> = {}
+): StreamNativeSpeechResult {
+  return {
+    emittedAudio: false,
+    totalBytes: 0,
+    chunkCount: 0,
+    model: 'gemini-3.8-flash-tts',
+    ...overrides,
+  };
+}
+
+function makeProfile(
+  speakerId: string,
+  overrides: Partial<GatheringSpeakerProfile> = {}
+): GatheringSpeakerProfile {
+  return {
+    speakerId,
+    label: overrides.label ?? speakerId,
+    gender: overrides.gender ?? 'male',
+    geminiVoiceName: overrides.geminiVoiceName ?? 'Puck',
+    sonioxVoiceName: overrides.sonioxVoiceName ?? `voice-${speakerId}`,
+    voiceStatus: overrides.voiceStatus ?? 'preset',
+    colorIndex: overrides.colorIndex ?? 0,
+    speechDurationMs: overrides.speechDurationMs ?? 1000,
+    ...overrides,
+  };
+}
+
+function makePcmBase64(byteCount = 480, fill = 0x22): string {
+  return Buffer.alloc(byteCount, fill).toString('base64');
+}
+
+function translationToken(
+  text: string,
+  overrides: Partial<SonioxStreamToken> = {}
+): SonioxStreamToken {
+  return {
+    text,
+    is_final: true,
+    language: 'th',
+    source_language: 'en',
+    translation_status: 'translation',
+    ...overrides,
+  };
+}
+
+function originalToken(
+  text: string,
+  overrides: Partial<SonioxStreamToken> = {}
+): SonioxStreamToken {
+  return {
+    text,
+    is_final: true,
+    language: 'en',
+    translation_status: 'original',
+    ...overrides,
+  };
+}
+
+function feedTokens(
+  translator: ReturnType<typeof createSonioxDirectTurnTranslator>,
+  tokens: SonioxStreamToken[]
+): SonioxStreamToken[][] {
+  const pushed: SonioxStreamToken[][] = [];
+  translator.handleRawSttMessage?.({ tokens }, (msg) => {
+    if (msg.tokens) pushed.push(msg.tokens);
+  });
+  return pushed;
+}
+
+async function waitForCondition(
+  predicate: () => boolean,
+  timeoutMs = 2_000,
+  label = 'condition'
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  if (predicate()) return;
+  throw new Error(`Timed out waiting for ${label}`);
+}
+
+async function flushMicrotasks(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+test('sonioxDirectTurnTranslator releases Thai target script at 0ms, holds zero-target prefixes, and bypasses gate when disabled', () => {
+  const heldHarness = createHostHarness(makeParams({ textOnly: true }));
+  const held = createSonioxDirectTurnTranslator(
+    heldHarness.host,
+    makeOptions(heldHarness)
+  );
+  try {
+    held.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    feedTokens(held, [translationToken('Grab', { language: 'th' })]);
+    assert.deepEqual(heldHarness.outputs, []);
+    feedTokens(held, [translationToken(' ครับ', { language: 'th' })]);
+    assert.deepEqual(heldHarness.outputs, [
+      { text: 'Grab ครับ', turnId: 1 },
+    ]);
+  } finally {
+    held.dispose();
+  }
+
+  const immediateHarness = createHostHarness(makeParams({ textOnly: true }));
+  const immediate = createSonioxDirectTurnTranslator(
+    immediateHarness.host,
+    makeOptions(immediateHarness)
+  );
+  try {
+    immediate.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    feedTokens(immediate, [translationToken('สวัสดีครับ', { language: 'th' })]);
+    assert.deepEqual(immediateHarness.outputs, [
+      { text: 'สวัสดีครับ', turnId: 1 },
+    ]);
+  } finally {
+    immediate.dispose();
+  }
+
+  const disabledHarness = createHostHarness(
+    makeParams({ textOnly: true, devConfig: { fastPrefixGateEnabled: false } })
+  );
+  const disabled = createSonioxDirectTurnTranslator(
+    disabledHarness.host,
+    makeOptions(disabledHarness)
+  );
+  try {
+    disabled.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    feedTokens(disabled, [translationToken('Grab', { language: 'th' })]);
+    assert.deepEqual(disabledHarness.outputs, [
+      { text: 'Grab', turnId: 1 },
+    ]);
+  } finally {
+    disabled.dispose();
+  }
+});
+
+test('sonioxDirectTurnTranslator forwards raw originals/errors/empty frames and weights dominant final speaker per lane', async () => {
+  const filterHarness = createHostHarness(makeParams({ textOnly: true }));
+  const filterTranslator = createSonioxDirectTurnTranslator(
+    filterHarness.host,
+    makeOptions(filterHarness)
+  );
+  try {
+    filterTranslator.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    const pushed: SonioxStreamMessage[] = [];
+    const push = (msg: SonioxStreamMessage) => pushed.push(msg);
+    filterTranslator.handleRawSttMessage?.(
+      { error_code: 900, error_message: 'upstream error' },
+      push
+    );
+    filterTranslator.handleRawSttMessage?.({ tokens: [] }, push);
+    filterTranslator.handleRawSttMessage?.(
+      {
+        tokens: [
+          originalToken('Hello'),
+          { text: '<end>', is_final: true },
+          translationToken('สวัสดีครับ'),
+          translationToken('ignored', { is_final: false }),
+          translationToken('Xin chào', { source_language: 'vi' }),
+        ],
+      },
+      push
+    );
+    assert.equal(pushed.length, 3);
+    assert.equal(pushed[0]?.error_code, 900);
+    assert.deepEqual(pushed[1]?.tokens, []);
+    assert.deepEqual(pushed[2]?.tokens, [
+      originalToken('Hello'),
+      { text: '<end>', is_final: true },
+    ]);
+    assert.deepEqual(filterHarness.outputs, [
+      { text: 'สวัสดีครับ', turnId: 1 },
+    ]);
+  } finally {
+    filterTranslator.dispose();
+  }
+
+  const params = makeParams({
+    direction: 'auto',
+    turnMode: 'auto',
+    liveModel: 'soniox-direct',
+    liveTts: 'soniox-tts-rt-v2',
+  });
+  const harness = createHostHarness(params);
+  harness.setGatheringSpeakerProfile(
+    makeProfile('spkA', { sonioxVoiceName: 'voice-A', gender: 'male' })
+  );
+  harness.setGatheringSpeakerProfile(
+    makeProfile('spkB', {
+      sonioxVoiceName: 'voice-B',
+      clonedVoiceId: 'clone-B',
+      voiceStatus: 'cloned',
+      gender: 'female',
+    })
+  );
+  harness.setGatheringSpeakerProfile(
+    makeProfile('spkC', { sonioxVoiceName: 'voice-C', gender: 'male' })
+  );
+  const translator = createSonioxDirectTurnTranslator(
+    harness.host,
+    makeOptions(harness)
+  );
+  try {
+    const pushed: SonioxStreamMessage[] = [];
+    translator.handleRawSttMessage?.(
+      {
+        tokens: [
+          originalToken('Hi', { speaker: 'spkA', language: 'en' }),
+          originalToken('Hello', { speaker: 'spkB', language: 'en' }),
+          originalToken('ignored-long', {
+            speaker: 'spkA',
+            language: 'en',
+            is_final: false,
+          }),
+          originalToken('สวัสดีครับ', { speaker: 'spkC', language: 'th' }),
+        ],
+      },
+      (msg) => pushed.push(msg)
+    );
+    assert.equal(pushed.length, 1);
+    assert.equal(pushed[0]?.tokens?.length, 4);
+
+    translator.onInputTranscriptEmitted?.('partner', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    feedTokens(translator, [
+      translationToken('สวัสดีครับ', { source_language: 'en', language: 'th' }),
+    ]);
+    translator.onTurnDispatched(
+      makeTask(
+        1,
+        'Hello',
+        { sourceLang: 'en', targetLang: 'th' },
+        'partner'
+      )
+    );
+    await waitForCondition(
+      () => harness.tts.starts.length === 1,
+      2_000,
+      'partner lane TTS start'
+    );
+    const partnerTts = harness.tts.starts[0];
+    assert.ok(partnerTts);
+    assert.equal(partnerTts.voice, 'clone-B');
+    assert.equal(partnerTts.turnId, 1);
+    partnerTts.onAudio(makePcmBase64());
+    partnerTts.onDone({ hadError: false, receivedAudio: true });
+    await waitForCondition(
+      () => harness.completes.some((entry) => entry.turnId === 1),
+      2_000,
+      'partner turn complete'
+    );
+
+    translator.onInputTranscriptEmitted?.('th', 2, {
+      sourceLang: 'th',
+      targetLang: 'en',
+    });
+    feedTokens(translator, [
+      translationToken('Hello', { source_language: 'th', language: 'en' }),
+    ]);
+    translator.onTurnDispatched(
+      makeTask(
+        2,
+        'สวัสดีครับ',
+        { sourceLang: 'th', targetLang: 'en' },
+        'th'
+      )
+    );
+    await waitForCondition(
+      () => harness.tts.starts.length === 2,
+      2_000,
+      'th lane TTS start'
+    );
+    const thTts = harness.tts.starts[1];
+    assert.ok(thTts);
+    assert.equal(
+      thTts.voice,
+      resolveSonioxTtsVoice('female', 'th', { voiceAutoMatch: false })
+    );
+    assert.equal(thTts.turnId, 2);
+    thTts.onDone({ hadError: false, receivedAudio: true });
+    await waitForCondition(
+      () => harness.completes.some((entry) => entry.turnId === 2),
+      2_000,
+      'th turn complete'
+    );
+  } finally {
+    translator.dispose();
+  }
+});
+
+test('sonioxDirectTurnTranslator rewrites Thai gendered particles and appends missing polite endings for elder presets', async () => {
+  const profile: PartnerProfile = {
+    register: 'formal',
+    politeParticle: 'kha',
+    customGlossary: {},
+    relationshipPreset: 'elder',
+  };
+  const params = makeParams({
+    liveModel: 'soniox_sts_v6',
+    textOnly: true,
+    partnerProfile: profile,
+  });
+  const harness = createHostHarness(params);
+  const translator = createSonioxDirectTurnTranslator(
+    harness.host,
+    makeOptions(harness)
+  );
+  try {
+    translator.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    feedTokens(translator, [
+      translationToken('สวัสดีค่ะ ไปกินข้าวกัน', { language: 'th' }),
+    ]);
+    translator.onTurnDispatched(makeTask(1, 'Hello, let us eat'));
+    await waitForCondition(
+      () => harness.completes.length === 1,
+      2_000,
+      'register audit completion'
+    );
+    assert.equal(
+      harness.outputs.map((entry) => entry.text).join(''),
+      'สวัสดีครับ ไปกินข้าวกันครับ'
+    );
+    assert.equal(harness.finals.at(-1)?.text, 'สวัสดีครับ ไปกินข้าวกันครับ');
+    assert.equal(harness.completes[0]?.empty, false);
+  } finally {
+    translator.dispose();
+  }
+});
+
+test('sonioxDirectTurnTranslator seals clause 1 on first-audio watchdog, streams clause 2 continuation on TTS done, and reconciles final text', async () => {
+  const params = makeParams({
+    liveModel: 'soniox-direct',
+    liveTts: 'soniox-tts-rt-v2',
+    simultaneousSpeech: true,
+  });
+  const harness = createHostHarness(params);
+  const clause1 = 'สวัสดีครับ, ';
+  const clause2 = 'ไปกินข้าวด้วยกันนะครับวันนี้, ';
+  const translator = createSonioxDirectTurnTranslator(
+    harness.host,
+    makeOptions(harness, {
+      trailingSettleMs: 20,
+      maxSettleMs: 80,
+      waitAfterEndMs: 20,
+      simultaneousFirstAudioSealMs: 15,
+    })
+  );
+  try {
+    translator.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    feedTokens(translator, [translationToken(clause1, { language: 'th' })]);
+    await waitForCondition(
+      () => harness.tts.starts.length === 1,
+      2_000,
+      'clause 1 TTS start'
+    );
+    const clause1Start = harness.tts.starts[0];
+    assert.ok(clause1Start);
+    assert.equal(clause1Start.initialText, clause1);
+    assert.equal(clause1Start.textEnd, false);
+    await waitForCondition(
+      () => harness.clauseSeals.length === 1 && harness.tts.finishes.length === 1,
+      2_000,
+      'clause 1 auto-seal'
+    );
+    assert.deepEqual(harness.clauseSeals, [1]);
+
+    feedTokens(translator, [translationToken(clause2, { language: 'th' })]);
+    assert.equal(
+      harness.outputs.map((entry) => entry.text).join(''),
+      `${clause1}${clause2}`
+    );
+    translator.onTurnDispatched(makeTask(1, 'Hello, how are you today?'));
+    await waitForCondition(
+      () => harness.tts.starts.length === 1,
+      2_000,
+      'waiting for clause 1 settlement'
+    );
+    await new Promise((resolve) => setTimeout(resolve, 35));
+    assert.equal(harness.completes.length, 0);
+
+    clause1Start.onAudio(makePcmBase64());
+    clause1Start.onDone({ hadError: false, receivedAudio: true });
+    await waitForCondition(
+      () => harness.tts.starts.length === 2,
+      2_000,
+      'clause 2 continuation TTS start'
+    );
+    const clause2Start = harness.tts.starts[1];
+    assert.ok(clause2Start);
+    assert.equal(clause2Start.initialText, clause2.trim());
+    assert.equal(clause2Start.textEnd, true);
+    clause2Start.onAudio(makePcmBase64(480, 0x33));
+    clause2Start.onDone({ hadError: false, receivedAudio: true });
+    await waitForCondition(
+      () => harness.completes.length === 1,
+      2_000,
+      'simultaneous turn completion'
+    );
+    assert.equal(harness.completes[0]?.empty, false);
+    assert.equal(
+      harness.outputs.map((entry) => entry.text).join(''),
+      `${clause1}${clause2}`
+    );
+    assert.equal(
+      harness.finals.at(-1)?.text,
+      `${clause1}${clause2}`.trim()
+    );
+    assert.equal(harness.emittedAudio.length, 2);
+  } finally {
+    translator.dispose();
+  }
+});
+
+test('sonioxDirectTurnTranslator polish mode rescues an invalid direct final through fallback text when Gemini polish is cooling down', async () => {
+  const params = makeParams({
+    liveModel: 'soniox_gemini_polish',
+    liveTts: 'soniox-tts-rt-v2',
+    textOnly: true,
+  });
+  const harness = createHostHarness(params);
+  const streamCalls: string[] = [];
+  const translator = createSonioxDirectTurnTranslator(
+    harness.host,
+    makeOptions(harness, {
+      canUseGeminiFallback: () => true,
+      streamTextTranslation: async (streamParams) => {
+        streamCalls.push(streamParams.sourceText ?? '');
+        return makeStreamResult('วันนี้ผมไปไม่ได้ครับ', {
+          model: 'claude-haiku-5-5',
+        });
+      },
+    })
+  );
+  try {
+    noteGeminiTextError({ status: 429, message: 'rate limited' });
+    translator.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    feedTokens(translator, [
+      translationToken('As an AI, I cannot translate that.', { language: 'th' }),
+    ]);
+    translator.onTurnDispatched(makeTask(1, 'I cannot come today'));
+    await waitForCondition(
+      () => harness.completes.length === 1,
+      2_000,
+      'polish rescue completion'
+    );
+    assert.deepEqual(streamCalls, ['I cannot come today']);
+    assert.equal(
+      harness.outputs.map((entry) => entry.text).join(''),
+      'วันนี้ผมไปไม่ได้ครับ'
+    );
+    assert.ok(
+      harness.guardrail.some(
+        (event) =>
+          event.turnId === 1 &&
+          event.action === 'fallback' &&
+          event.detail === 'invalid final direct output'
+      )
+    );
+    assert.deepEqual(harness.polishOutcomes, [
+      { turnId: 1, outcome: 'rescued_invalid' },
+    ]);
+    assert.equal(harness.completes[0]?.empty, false);
+    assert.equal(harness.finals.at(-1)?.text, 'วันนี้ผมไปไม่ได้ครับ');
+    assert.equal(harness.telemetry.length, 1);
+    assert.equal(harness.telemetry[0]?.patch.mtModel, 'claude-haiku-5-5');
+    assert.equal(harness.telemetry[0]?.patch.mtUsedFallback, true);
+  } finally {
+    resetGeminiTextCooldownForTesting();
+    translator.dispose();
+  }
+});
+
+test('sonioxDirectTurnTranslator polish mode falls back to direct output when no polish provider is available', async () => {
+  const params = makeParams({
+    liveModel: 'soniox_gemini_polish',
+    liveTts: 'soniox-tts-rt-v2',
+    textOnly: true,
+  });
+  const harness = createHostHarness(params);
+  let streamTextCalls = 0;
+  const translator = createSonioxDirectTurnTranslator(
+    harness.host,
+    makeOptions(harness, {
+      canUseGeminiFallback: () => false,
+      streamTextTranslation: async () => {
+        streamTextCalls += 1;
+        return makeStreamResult('unused');
+      },
+    })
+  );
+  try {
+    translator.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    feedTokens(translator, [translationToken('สวัสดีครับ', { language: 'th' })]);
+    translator.onTurnDispatched(makeTask(1, 'Hello'));
+    await waitForCondition(
+      () => harness.completes.length === 1,
+      2_000,
+      'direct fallback completion'
+    );
+    assert.equal(streamTextCalls, 0);
+    assert.equal(
+      harness.outputs.map((entry) => entry.text).join(''),
+      'สวัสดีครับ'
+    );
+    assert.deepEqual(harness.polishOutcomes, [
+      { turnId: 1, outcome: 'off' },
+    ]);
+    assert.equal(harness.completes[0]?.empty, false);
+    assert.equal(harness.telemetry.length, 1);
+    assert.equal(harness.telemetry[0]?.patch.mtModel, 'soniox-direct');
+    assert.equal(harness.telemetry[0]?.patch.engineSubMode, 'register_polished');
+  } finally {
+    translator.dispose();
+  }
+});
+
+test('sonioxDirectTurnTranslator empty turn with fallback disabled finalizes empty without invoking text translation', async () => {
+  const params = makeParams({
+    liveModel: 'soniox-direct',
+    liveTts: 'soniox-tts-rt-v2',
+    textOnly: true,
+    devConfig: { allowModelFallback: false },
+  });
+  const harness = createHostHarness(params);
+  let streamTextCalls = 0;
+  const translator = createSonioxDirectTurnTranslator(
+    harness.host,
+    makeOptions(harness, {
+      canUseGeminiFallback: () => true,
+      streamTextTranslation: async () => {
+        streamTextCalls += 1;
+        return makeStreamResult('unused');
+      },
+    })
+  );
+  try {
+    translator.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    translator.onTurnDispatched(makeTask(1, 'Hello there'));
+    await waitForCondition(
+      () => harness.completes.length === 1,
+      2_000,
+      'empty fallback-disabled completion'
+    );
+    assert.equal(streamTextCalls, 0);
+    assert.deepEqual(harness.outputs, []);
+    assert.deepEqual(harness.completes, [{ turnId: 1, empty: true }]);
+    assert.equal(harness.finals.length, 0);
+    assert.equal(harness.telemetry.length, 0);
+  } finally {
+    translator.dispose();
+  }
+});
+
+test('sonioxDirectTurnTranslator missing direct translation falls back to injected text stream, Soniox TTS, then Gemini TTS', async () => {
+  const params = makeParams({
+    liveModel: 'soniox-direct',
+    liveTts: 'soniox-tts-rt-v2',
+    tone: 'polite',
+  });
+  const harness = createHostHarness(params);
+  let streamTextCalls = 0;
+  const streamSystemInstructions: string[] = [];
+  const streamTurnPrompts: string[] = [];
+  const speechCalls: StreamNativeSpeechParams[] = [];
+  const translator = createSonioxDirectTurnTranslator(
+    harness.host,
+    makeOptions(harness, {
+      canUseGeminiFallback: () => true,
+      streamTextTranslation: async (streamParams) => {
+        streamTextCalls += 1;
+        streamSystemInstructions.push(streamParams.systemInstruction);
+        streamTurnPrompts.push(streamParams.turnPrompt);
+        return makeStreamResult('สวัสดีครับ', {
+          model: 'gemini-4-helium',
+          ttftMs: 6,
+          durationMs: 9,
+        });
+      },
+      streamNativeSpeech: async (speechParams) => {
+        speechCalls.push(speechParams);
+        speechParams.onAudioChunk(makePcmBase64(480, 0x44));
+        return makeSpeechResult({
+          emittedAudio: true,
+          totalBytes: 480,
+          chunkCount: 1,
+        });
+      },
+    })
+  );
+  try {
+    translator.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    translator.onTurnDispatched(makeTask(1, 'Hello there'));
+    await waitForCondition(
+      () => harness.tts.starts.length === 1,
+      2_000,
+      'single-shot Soniox fallback TTS start'
+    );
+    assert.equal(streamTextCalls, 1);
+    assert.match(
+      streamSystemInstructions[0] ?? '',
+      /Literal spoken-translation compiler/
+    );
+    assert.match(streamTurnPrompts[0] ?? '', /Hello there/);
+    assert.equal(
+      harness.outputs.map((entry) => entry.text).join(''),
+      'สวัสดีครับ'
+    );
+    const sonioxTts = harness.tts.starts[0];
+    assert.ok(sonioxTts);
+    assert.equal(sonioxTts.turnId, 1);
+    assert.equal(sonioxTts.targetLang, 'th');
+    assert.equal(sonioxTts.initialText, 'สวัสดีครับ');
+    assert.equal(sonioxTts.textEnd, true);
+    sonioxTts.onDone({ hadError: false, receivedAudio: false });
+    await waitForCondition(
+      () => harness.completes.length === 1,
+      2_000,
+      'fallback turn complete'
+    );
+    assert.equal(speechCalls.length, 1);
+    assert.equal(speechCalls[0]?.text, 'สวัสดีครับ');
+    assert.equal(speechCalls[0]?.targetLang, 'th');
+    assert.equal(speechCalls[0]?.sourceLang, 'en');
+    assert.equal(speechCalls[0]?.tone, 'polite');
+    assert.equal(speechCalls[0]?.voiceGender, 'male');
+    assert.equal(harness.emittedAudio.length, 1);
+    assert.equal(harness.health.length, 0);
+    assert.equal(harness.completes[0]?.empty, false);
+    assert.equal(harness.finals.at(-1)?.hadAudibleAudio, true);
+    assert.equal(harness.telemetry.length, 1);
+    assert.equal(harness.telemetry[0]?.patch.mtModel, 'gemini-4-helium');
+    assert.equal(harness.telemetry[0]?.patch.mtTtftMs, 6);
+    assert.equal(harness.telemetry[0]?.patch.mtDurationMs, 9);
+    assert.equal(harness.telemetry[0]?.patch.engineSubMode, 'fast_direct');
+  } finally {
+    translator.dispose();
+  }
+});
+
+test('sonioxDirectTurnTranslator fallback voice uses injected synthesizeFallbackSpeech WAV decoding when no stream TTS is configured', async () => {
+  const params = makeParams({
+    liveModel: 'soniox-direct',
+    liveTts: 'soniox-tts-rt-v2',
+    enSpeakerGender: 'female',
+  });
+  const harness = createHostHarness(params);
+  harness.setSonioxVoiceOverride('th', 'Daniel');
+  harness.setDevConfig({ geminiTtsSlow: true });
+  const pcm = makePcmBase64(480, 0x55);
+  const wav = pcmChunksToWavBase64([pcm], 24_000);
+  assert.ok(wav);
+  const synthCalls: Array<{
+    text: string;
+    targetLang: string;
+    sourceLang?: string;
+    tone: string;
+    voiceGender?: string;
+    voiceNameOverride?: string;
+    slow?: boolean;
+    maxTimeoutMs?: number;
+    skipRetry?: boolean;
+    signal?: AbortSignal;
+  }> = [];
+  const translator = createSonioxDirectTurnTranslator(
+    harness.host,
+    makeOptions(harness, {
+      canUseGeminiFallback: () => true,
+      streamTextTranslation: async () =>
+        makeStreamResult('สวัสดีครับ', { model: 'gemini-4-helium' }),
+      synthesizeFallbackSpeech: async (synthParams) => {
+        synthCalls.push({
+          text: synthParams.text,
+          targetLang: synthParams.targetLang,
+          sourceLang: synthParams.sourceLang,
+          tone: synthParams.tone,
+          voiceGender: synthParams.voiceGender,
+          voiceNameOverride: synthParams.voiceNameOverride,
+          slow: synthParams.slow,
+          maxTimeoutMs: synthParams.maxTimeoutMs,
+          skipRetry: synthParams.skipRetry,
+          signal: synthParams.signal,
+        });
+        return wav;
+      },
+    })
+  );
+  try {
+    translator.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    translator.onTurnDispatched(makeTask(1, 'Hello there'));
+    await waitForCondition(
+      () => harness.tts.starts.length === 1,
+      2_000,
+      'single-shot Soniox TTS start'
+    );
+    assert.equal(harness.tts.starts[0]?.voice, 'Daniel');
+    assert.equal(synthCalls.length, 0);
+    harness.tts.starts[0]?.onDone({ hadError: false, receivedAudio: false });
+    await waitForCondition(
+      () => harness.completes.length === 1,
+      2_000,
+      'synthesize fallback completion'
+    );
+    assert.equal(synthCalls.length, 1);
+    assert.deepEqual(
+      {
+        text: synthCalls[0]?.text,
+        targetLang: synthCalls[0]?.targetLang,
+        sourceLang: synthCalls[0]?.sourceLang,
+        tone: synthCalls[0]?.tone,
+        voiceGender: synthCalls[0]?.voiceGender,
+        slow: synthCalls[0]?.slow,
+        maxTimeoutMs: synthCalls[0]?.maxTimeoutMs,
+        skipRetry: synthCalls[0]?.skipRetry,
+      },
+      {
+        text: 'สวัสดีครับ',
+        targetLang: 'th',
+        sourceLang: 'en',
+        tone: 'couple',
+        voiceGender: 'female',
+        slow: true,
+        maxTimeoutMs: 10_500,
+        skipRetry: false,
+      }
+    );
+    assert.equal(synthCalls[0]?.signal?.aborted, false);
+    assert.equal(harness.emittedAudio.length, 1);
+    assert.equal(harness.emittedAudio[0]?.chunk, pcm);
+    assert.equal(harness.finals.at(-1)?.hadAudibleAudio, true);
+    assert.deepEqual(harness.completes, [{ turnId: 1, empty: false }]);
+  } finally {
+    translator.dispose();
+  }
+});
+
+test('sonioxDirectTurnTranslator Gemini primary TTS with no audio emits model mismatch and engine fallback health then speaks via Soniox', async () => {
+  const params = makeParams({
+    liveModel: 'soniox-direct',
+    liveTts: 'gemini-3.8-tts',
+  });
+  const harness = createHostHarness(params);
+  harness.setGeminiVoiceOverride('th', 'Charon');
+  harness.setSonioxVoiceOverride('th', 'Daniel');
+  harness.setDevConfig({ geminiTtsSlow: true, ttsPcmCoalesceMaxWaitMs: 42 });
+  harness.setDevOverrides({ ttsPcmCoalesceMaxWaitMs: 42 });
+  const speechCalls: StreamNativeSpeechParams[] = [];
+  const translator = createSonioxDirectTurnTranslator(
+    harness.host,
+    makeOptions(harness, {
+      canUseGeminiFallback: () => true,
+      streamTextTranslation: async () =>
+        makeStreamResult('unused'),
+      streamNativeSpeech: async (speechParams) => {
+        speechCalls.push(speechParams);
+        return makeSpeechResult({
+          model: 'gemini-3.8-flash-lite-tts',
+        });
+      },
+    })
+  );
+  try {
+    translator.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    feedTokens(translator, [translationToken('สวัสดีครับ', { language: 'th' })]);
+    translator.onTurnDispatched(makeTask(1, 'Hello'));
+    await waitForCondition(
+      () => harness.tts.starts.length === 1,
+      2_000,
+      'Soniox fallback TTS start'
+    );
+    assert.equal(speechCalls.length, 1);
+    assert.equal(speechCalls[0]?.text, 'สวัสดีครับ');
+    assert.equal(speechCalls[0]?.voiceNameOverride, 'Charon');
+    assert.equal(speechCalls[0]?.slow, true);
+    assert.equal(speechCalls[0]?.pcmCoalesceMaxWaitMs, 42);
+    const ttsStart = harness.tts.starts[0];
+    assert.ok(ttsStart);
+    assert.equal(ttsStart.voice, 'Daniel');
+    assert.equal(ttsStart.targetLang, 'th');
+    assert.equal(ttsStart.initialText, 'สวัสดีครับ');
+    assert.equal(ttsStart.textEnd, true);
+    ttsStart.onAudio(makePcmBase64());
+    ttsStart.onDone({ hadError: false, receivedAudio: true });
+    await waitForCondition(
+      () => harness.completes.length === 1,
+      2_000,
+      'Gemini primary fallback completion'
+    );
+    assert.deepEqual(
+      harness.health
+        .filter((event) => event.code === 'tts_fallback')
+        .map((event) => event.detail),
+      [
+        'from=gemini-3.8-flash-tts to=gemini-3.8-flash-lite-tts',
+        'from=gemini-3.8-tts to=soniox-tts-rt-v2',
+      ]
+    );
+    assert.equal(harness.emittedAudio.length, 1);
+    assert.equal(harness.finals.at(-1)?.hadAudibleAudio, true);
+    assert.equal(harness.completes[0]?.empty, false);
+  } finally {
+    translator.dispose();
+  }
+});
+
+test('sonioxDirectTurnTranslator onFinishTts replaces streamed register-fixed text when full-text rewrite differs', async () => {
+  const profile: PartnerProfile = {
+    register: 'formal',
+    politeParticle: 'kha',
+    customGlossary: {},
+    relationshipPreset: 'elder',
+  };
+  const params = makeParams({
+    liveModel: 'soniox_sts_v6',
+    textOnly: true,
+    partnerProfile: profile,
+  });
+  const harness = createHostHarness(params);
+  const translator = createSonioxDirectTurnTranslator(
+    harness.host,
+    makeOptions(harness)
+  );
+  try {
+    translator.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    feedTokens(translator, [
+      translationToken('สวัสดีตอนเช้า', { language: 'th' }),
+    ]);
+    feedTokens(translator, [translationToken('นะครับ', { language: 'th' })]);
+    translator.onTurnDispatched(makeTask(1, 'Good morning'));
+    await waitForCondition(
+      () => harness.completes.length === 1,
+      2_000,
+      'onFinishTts replacement completion'
+    );
+    assert.equal(
+      harness.outputs.map((entry) => entry.text).join(''),
+      'สวัสดีตอนเช้าครับนะครับ'
+    );
+    assert.deepEqual(harness.replaces, [
+      { text: 'สวัสดีตอนเช้านะครับ', turnId: 1 },
+    ]);
+    assert.equal(harness.finals.at(-1)?.text, 'สวัสดีตอนเช้านะครับ');
+    assert.equal(harness.completes[0]?.empty, false);
+  } finally {
+    translator.dispose();
+  }
+});
+
+test('sonioxDirectTurnTranslator voice mute clears deadline, marks cancelled turns, and aborts active Gemini TTS', async () => {
+  const params = makeParams({
+    liveModel: 'soniox-direct',
+    liveTts: 'gemini-3.8-tts',
+  });
+  const harness = createHostHarness(params);
+  const pendingSpeech: Array<{
+    signal: AbortSignal | undefined;
+    resolve: (result: StreamNativeSpeechResult) => void;
+  }> = [];
+  const translator = createSonioxDirectTurnTranslator(
+    harness.host,
+    makeOptions(harness, {
+      canUseGeminiFallback: () => true,
+      streamNativeSpeech: async (speechParams) =>
+        new Promise<StreamNativeSpeechResult>((resolve) => {
+          pendingSpeech.push({ signal: speechParams.signal, resolve });
+        }),
+    })
+  );
+  try {
+    translator.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    feedTokens(translator, [translationToken('สวัสดีครับ', { language: 'th' })]);
+    translator.onTurnDispatched(makeTask(1, 'Hello'));
+    await waitForCondition(
+      () => pendingSpeech.length === 1,
+      2_000,
+      'active Gemini TTS pending'
+    );
+    const speech = pendingSpeech[0];
+    assert.ok(speech);
+    assert.equal(speech.signal?.aborted, false);
+    translator.onVoiceOutputUpdate?.(true);
+    assert.equal(speech.signal?.aborted, true);
+    assert.equal(harness.clearDeadlineCalls, 1);
+    assert.equal(harness.cancelledTurnIds.has(1), true);
+    assert.equal(harness.markCancelledCalls.includes(1), true);
+    assert.equal(harness.tts.cancelAllCalls, 1);
+    assert.equal(harness.echoCancelCalls, 1);
+    assert.ok(harness.pruneCalls >= 1);
+    speech.resolve(makeSpeechResult());
+    await waitForCondition(
+      () => harness.completes.length === 1,
+      2_000,
+      'muted direct turn complete'
+    );
+    assert.equal(harness.outputs.map((entry) => entry.text).join(''), 'สวัสดีครับ');
+    assert.equal(harness.emittedAudio.length, 0);
+    assert.equal(harness.finals.at(-1)?.hadAudibleAudio, false);
+  } finally {
+    translator.dispose();
+  }
+
+  const sonioxHarness = createHostHarness(
+    makeParams({ liveModel: 'soniox-direct', liveTts: 'soniox-tts-rt-v2' })
+  );
+  const sonioxTranslator = createSonioxDirectTurnTranslator(
+    sonioxHarness.host,
+    makeOptions(sonioxHarness)
+  );
+  try {
+    sonioxTranslator.onSttConnected?.();
+    assert.equal(sonioxHarness.tts.prewarmCalls, 1);
+    sonioxTranslator.onVoiceOutputUpdate?.(false);
+    assert.equal(sonioxHarness.tts.prewarmCalls, 2);
+  } finally {
+    sonioxTranslator.dispose();
+  }
+
+  const geminiHarness = createHostHarness(
+    makeParams({ liveModel: 'soniox-direct', liveTts: 'gemini-3.8-tts' })
+  );
+  const geminiTranslator = createSonioxDirectTurnTranslator(
+    geminiHarness.host,
+    makeOptions(geminiHarness, { canUseGeminiFallback: () => true })
+  );
+  try {
+    geminiTranslator.onSttConnected?.();
+    assert.equal(geminiHarness.tts.prewarmCalls, 0);
+    geminiHarness.setHasActiveClonedVoices(true);
+    geminiTranslator.onVoiceOutputUpdate?.(false);
+    assert.equal(geminiHarness.tts.prewarmCalls, 1);
+  } finally {
+    geminiTranslator.dispose();
+  }
+});
+
+test('sonioxDirectTurnTranslator scoped cancel finalizes only the matching stateful turn and removes it from progress ticks', () => {
+  const params = makeParams({
+    liveModel: 'soniox-direct',
+    liveTts: 'soniox-tts-rt-v2',
+    textOnly: true,
+  });
+  const harness = createHostHarness(params);
+  const translator = createSonioxDirectTurnTranslator(
+    harness.host,
+    makeOptions(harness)
+  );
+  try {
+    translator.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    feedTokens(translator, [translationToken('สวัสดีครับ', { language: 'th' })]);
+    translator.onInputTranscriptEmitted?.('all', 2, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    translator.onCancelPlayback?.(1);
+    assert.deepEqual(harness.tts.cancelTurns, [1]);
+    assert.deepEqual(harness.cancelTurnCalls, [1]);
+    assert.equal(harness.cancelledTurnIds.has(1), true);
+    assert.equal(harness.cancelledTurnIds.has(2), false);
+    assert.equal(harness.clearDeadlineCalls, 1);
+    assert.equal(harness.echoCancelCalls, 1);
+    assert.ok(harness.pruneCalls >= 1);
+    assert.deepEqual(harness.completes, [{ turnId: 1, empty: false }]);
+    harness.progress.length = 0;
+    translator.emitTurnProgressTick();
+    assert.deepEqual(harness.progress, [2]);
+  } finally {
+    translator.dispose();
+  }
+});
+
+test('sonioxDirectTurnTranslator unscoped cancel keeps state active but aborts TTS controller and clears all cancellation flags', async () => {
+  const params = makeParams({
+    liveModel: 'soniox-direct',
+    liveTts: 'gemini-3.8-tts',
+  });
+  const harness = createHostHarness(params);
+  const pendingSpeech: Array<{
+    signal: AbortSignal | undefined;
+    resolve: (result: StreamNativeSpeechResult) => void;
+  }> = [];
+  const translator = createSonioxDirectTurnTranslator(
+    harness.host,
+    makeOptions(harness, {
+      canUseGeminiFallback: () => true,
+      streamNativeSpeech: async (speechParams) =>
+        new Promise<StreamNativeSpeechResult>((resolve) => {
+          pendingSpeech.push({ signal: speechParams.signal, resolve });
+        }),
+    })
+  );
+  try {
+    translator.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    feedTokens(translator, [translationToken('สวัสดีครับ', { language: 'th' })]);
+    translator.onTurnDispatched(makeTask(1, 'Hello'));
+    await waitForCondition(
+      () => pendingSpeech.length === 1,
+      2_000,
+      'active TTS pending'
+    );
+    const speech = pendingSpeech[0];
+    assert.ok(speech);
+    translator.onCancelPlayback?.();
+    assert.equal(speech.signal?.aborted, true);
+    assert.equal(harness.clearDeadlineCalls, 1);
+    assert.equal(harness.cancelAllCalls, 1);
+    assert.equal(harness.tts.cancelAllCalls, 1);
+    assert.equal(harness.cancelledTurnIds.has(1), true);
+    assert.equal(harness.echoCancelCalls, 1);
+    assert.ok(harness.pruneCalls >= 1);
+    harness.progress.length = 0;
+    translator.emitTurnProgressTick();
+    assert.deepEqual(harness.progress, [1]);
+    speech.resolve(makeSpeechResult());
+    await waitForCondition(
+      () => harness.completes.length === 1,
+      2_000,
+      'cancelled turn completes after TTS settle'
+    );
+    assert.equal(harness.completes[0]?.empty, false);
+    assert.equal(harness.outputs.map((entry) => entry.text).join(''), 'สวัสดีครับ');
+  } finally {
+    translator.dispose();
+  }
+});
+
+test('sonioxDirectTurnTranslator dispose aborts text and TTS controllers, clears turn state, and resets coordinator', async () => {
+  const params = makeParams({
+    liveModel: 'soniox-direct',
+    liveTts: 'gemini-3.8-tts',
+  });
+  const harness = createHostHarness(params);
+  const pendingSpeech: Array<{
+    signal: AbortSignal | undefined;
+    resolve: (result: StreamNativeSpeechResult) => void;
+  }> = [];
+  const translator = createSonioxDirectTurnTranslator(
+    harness.host,
+    makeOptions(harness, {
+      canUseGeminiFallback: () => true,
+      streamNativeSpeech: async (speechParams) =>
+        new Promise<StreamNativeSpeechResult>((resolve) => {
+          pendingSpeech.push({ signal: speechParams.signal, resolve });
+        }),
+    })
+  );
+  try {
+    translator.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    feedTokens(translator, [translationToken('สวัสดีครับ', { language: 'th' })]);
+    translator.onTurnDispatched(makeTask(1, 'Hello'));
+    await waitForCondition(
+      () => pendingSpeech.length === 1,
+      2_000,
+      'active TTS pending'
+    );
+    const speech = pendingSpeech[0];
+    assert.ok(speech);
+    translator.onInputTranscriptEmitted?.('all', 3, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    assert.equal(translator.isFastCoordinatorIdle(), false);
+    translator.dispose();
+    assert.equal(speech.signal?.aborted, true);
+    harness.progress.length = 0;
+    translator.emitTurnProgressTick();
+    assert.deepEqual(harness.progress, []);
+    assert.equal(translator.isFastCoordinatorIdle(), true);
+    translator.dispose();
+    harness.setClosed(true);
+    speech.resolve(makeSpeechResult());
+    await flushMicrotasks();
+    assert.equal(harness.completes.length, 0);
+  } finally {
+    translator.dispose();
+  }
+});
+
+test('sonioxDirectTurnTranslator onEchoDropped and onTurnDropped abort active state and mark audio cancelled', async () => {
+  const params = makeParams({
+    liveModel: 'soniox-direct',
+    liveTts: 'soniox-tts-rt-v2',
+    textOnly: true,
+  });
+  const harness = createHostHarness(params);
+  const pendingText: Array<{
+    signal: AbortSignal | undefined;
+    resolve: (result: StreamLiveTextTranslationResult) => void;
+  }> = [];
+  const translator = createSonioxDirectTurnTranslator(
+    harness.host,
+    makeOptions(harness, {
+      canUseGeminiFallback: () => true,
+      streamTextTranslation: async (streamParams) =>
+        new Promise<StreamLiveTextTranslationResult>((resolve) => {
+          pendingText.push({ signal: streamParams.signal, resolve });
+        }),
+    })
+  );
+  try {
+    translator.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    translator.onTurnDispatched(makeTask(1, 'Hello'));
+    await waitForCondition(
+      () => pendingText.length === 1,
+      2_000,
+      'fallback text pending before echo drop'
+    );
+    const pending = pendingText[0];
+    assert.ok(pending);
+    translator.onEchoDropped?.('all', 1);
+    assert.equal(pending.signal?.aborted, true);
+    assert.equal(harness.cancelledTurnIds.has(1), true);
+    assert.deepEqual(harness.tts.cancelTurns, [1]);
+    assert.deepEqual(harness.cancelTurnCalls, [1]);
+    assert.ok(harness.pruneCalls >= 1);
+    harness.progress.length = 0;
+    translator.emitTurnProgressTick();
+    assert.deepEqual(harness.progress, []);
+    pending.resolve(makeStreamResult('สวัสดีครับ'));
+    await flushMicrotasks();
+    assert.equal(harness.outputs.length, 0);
+    assert.equal(harness.completes.length, 0);
+
+    translator.onInputTranscriptEmitted?.('all', 2, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    translator.onTurnDropped?.(undefined, 2);
+    assert.equal(harness.cancelledTurnIds.has(2), true);
+    assert.deepEqual(harness.tts.cancelTurns, [1, 2]);
+    harness.progress.length = 0;
+    translator.emitTurnProgressTick();
+    assert.deepEqual(harness.progress, []);
+  } finally {
+    translator.dispose();
+  }
+});

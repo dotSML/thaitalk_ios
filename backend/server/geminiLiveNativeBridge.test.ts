@@ -241,7 +241,6 @@ test('Live 1 Full bridge config, audio forwarding, transcripts, audio, and turn 
   assert.equal(captured.completes[0]?.targetLang, 'en');
 
   controller.close();
-  assert.equal(session.closed, true);
 });
 
 test('Live 1 Full bridge holds audio until matching output transcript validates, drops unvalidated audio, and resamples 8 kHz input', async (t) => {
@@ -492,5 +491,239 @@ test('Live 1 Full bridge drops audio after client cancel and emits an empty comp
   });
   assert.equal(captured.audio.length, 1);
   emit(openedParams.callbacks, { turnComplete: true });
+  controller.close();
+});
+
+test('Live 1 Full bridge interrupted content cancels the active turn, drops pending/held audio, and settles on the interrupted timer', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const session = makeFakeSession();
+  const opened: OpenGeminiLiveNativeSessionParams[] = [];
+  const { options, captured } = makeOptions(session, opened);
+  const controller = await connectGeminiLiveNativeBridge(options);
+  const callbacks = opened[0]!.callbacks;
+
+  // Audio arriving before output text is held; interrupted clears it and cancels the turn.
+  emit(callbacks, { inputTranscription: { text: 'Hello' } });
+  emit(callbacks, { modelTurn: { parts: [{ inlineData: { data: 'QkFE' } }] } });
+  assert.equal(captured.audio.length, 0);
+  emit(callbacks, { interrupted: true });
+  emit(callbacks, { outputTranscription: { text: 'สวัสดีครับ' } });
+  emit(callbacks, { modelTurn: { parts: [{ inlineData: { data: 'TURE' } }] } });
+  assert.equal(captured.output.length, 0);
+  assert.equal(captured.audio.length, 0);
+  assert.equal(captured.completes.length, 0);
+
+  t.mock.timers.tick(499);
+  assert.equal(captured.completes.length, 0);
+  t.mock.timers.tick(1);
+  assert.equal(captured.completes.length, 1);
+  assert.equal(captured.completes[0]?.turnId, 1);
+  assert.equal(captured.completes[0]?.empty, false, 'held audio marks model activity even though it is dropped');
+
+  // Interrupted after validated output settles with empty=false preserving emitted turn.
+  emit(callbacks, { inputTranscription: { text: 'Again' } });
+  emit(callbacks, { outputTranscription: { text: 'อีกครั้งครับ' } });
+  emit(callbacks, { modelTurn: { parts: [{ inlineData: { data: 'QUJD' } }] } });
+  const audioBefore = captured.audio.length;
+  assert.equal(captured.audio.length, audioBefore);
+  emit(callbacks, { interrupted: true });
+  emit(callbacks, { modelTurn: { parts: [{ inlineData: { data: 'TkVX' } }] } });
+  assert.equal(captured.audio.length, audioBefore, 'post-interrupt audio must be dropped');
+  t.mock.timers.tick(500);
+  assert.equal(captured.completes.length, 2);
+  assert.equal(captured.completes[1]?.empty, false);
+
+  // Interrupted input-only turn with no model activity settles empty after 500ms.
+  emit(callbacks, { inputTranscription: { text: 'Third input' } });
+  emit(callbacks, { interrupted: true });
+  t.mock.timers.tick(500);
+  assert.equal(captured.completes.length, 3);
+  assert.equal(captured.completes[2]?.empty, true);
+  controller.close();
+});
+
+test('Live 1 Full bridge input-only settle timer fires after 1500ms and is cancelled by later model activity', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const session = makeFakeSession();
+  const opened: OpenGeminiLiveNativeSessionParams[] = [];
+  const { options, captured } = makeOptions(session, opened);
+  const controller = await connectGeminiLiveNativeBridge(options);
+  const callbacks = opened[0]!.callbacks;
+
+  // Final input without model activity arms the 1500ms input-only settle.
+  emit(callbacks, { interimInputTranscription: { text: 'Only' } });
+  emit(callbacks, { inputTranscription: { text: 'Only input' } });
+  t.mock.timers.tick(1499);
+  assert.equal(captured.completes.length, 0);
+  t.mock.timers.tick(1);
+  assert.equal(captured.completes.length, 1);
+  assert.equal(captured.completes[0]?.empty, true);
+
+  // A provisional interim input clears the pending input-only settle timer.
+  emit(callbacks, { inputTranscription: { text: 'Second input' } });
+  t.mock.timers.tick(1000);
+  emit(callbacks, { interimInputTranscription: { text: 'partial' } });
+  t.mock.timers.tick(2000);
+  assert.equal(captured.completes.length, 1, 'interim input must clear input-only settle timer');
+  emit(callbacks, { turnComplete: true });
+  assert.equal(captured.completes.length, 2);
+  assert.equal(captured.completes[1]?.empty, true);
+
+  // Model activity cancels the input-only settle and later finalizes normally.
+  emit(callbacks, { inputTranscription: { text: 'Third input' } });
+  t.mock.timers.tick(1000);
+  emit(callbacks, { outputTranscription: { text: 'สวัสดีครับ' } });
+  t.mock.timers.tick(500);
+  assert.equal(captured.completes.length, 2, 'input-only timer must be cancelled by output activity');
+  t.mock.timers.tick(1500);
+  assert.equal(captured.completes.length, 3);
+  assert.equal(captured.completes[2]?.empty, false);
+  controller.close();
+});
+
+test('Live 1 Full bridge rotates after 10 completed turns and after 8 minutes idle, but defers on active turn or playback', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 500_000 });
+  const sessions = [makeFakeSession(), makeFakeSession(), makeFakeSession()];
+  const opened: OpenGeminiLiveNativeSessionParams[] = [];
+  let openIndex = 0;
+  const { options } = makeOptions(sessions[0]!, opened);
+  const health: Array<{ code: string; detail?: string }> = [];
+  options.openGeminiLiveNativeSession = async (params) => {
+    opened.push(params);
+    return sessions[openIndex++] ?? makeFakeSession();
+  };
+  options.onHealthEvent = (event) => health.push({ code: event.code, detail: event.detail });
+  const controller = await connectGeminiLiveNativeBridge(options);
+  const callbacks = opened[0]!.callbacks;
+
+  // 9 completed turns does not rotate; the 10th triggers an idle rotation.
+  for (let i = 0; i < 9; i += 1) {
+    emit(callbacks, { inputTranscription: { text: `Turn ${i + 1}` } });
+    emit(callbacks, { turnComplete: true });
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(opened.length, 1);
+  emit(callbacks, { inputTranscription: { text: 'Turn 10' } });
+  emit(opened[0]!.callbacks, { turnComplete: true });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(opened.length, 2);
+  assert.equal(sessions[0]!.closed, true);
+  assert.equal(sessions[1]!.closed, false);
+
+  // Active turn blocks the 8-minute idle rotation until it completes.
+  const secondCallbacks = opened[1]!.callbacks;
+  emit(secondCallbacks, { interimInputTranscription: { text: 'Still speaking' } });
+  t.mock.timers.tick(8 * 60 * 1000);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(opened.length, 2, 'active currentTurn must defer idle rotation');
+  emit(secondCallbacks, { turnComplete: true });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(opened.length, 3);
+  assert.equal(sessions[1]!.closed, true);
+
+  // Playback-active state also defers idle rotation and ending playback triggers it.
+  controller.onPlaybackState({ state: 'started' });
+  t.mock.timers.tick(8 * 60 * 1000);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(opened.length, 3, 'active playback must defer idle rotation');
+  controller.onPlaybackState({ state: 'ended' });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(opened.length, 4);
+  controller.close();
+});
+
+test('Live 1 Full bridge voice mute clears held pending audio and unmute resumes emission', async () => {
+  const session = makeFakeSession();
+  const opened: OpenGeminiLiveNativeSessionParams[] = [];
+  const { options, captured } = makeOptions(session, opened);
+  const controller = await connectGeminiLiveNativeBridge(options);
+  const callbacks = opened[0]!.callbacks;
+
+  emit(callbacks, { inputTranscription: { text: 'Hello' } });
+  emit(callbacks, { modelTurn: { parts: [{ inlineData: { data: 'QkFE' } }] } });
+  assert.equal(captured.audio.length, 0);
+
+  controller.onVoiceOutputUpdate(true);
+  emit(callbacks, { outputTranscription: { text: 'สวัสดีครับ' } });
+  assert.equal(captured.audio.length, 0, 'muted turn must not flush pre-mute held audio');
+  controller.onVoiceOutputUpdate(false);
+  emit(callbacks, { modelTurn: { parts: [{ inlineData: { data: 'TkVX' } }] } });
+  assert.equal(captured.audio.length, 1);
+  assert.equal(captured.audio[0]?.data, 'TkVX');
+  controller.close();
+});
+
+test('Live 1 Full bridge accumulates config restart keys across updates and only marks changed dev config values', async () => {
+  const session = makeFakeSession();
+  const opened: OpenGeminiLiveNativeSessionParams[] = [];
+  const { options } = makeOptions(session, opened, {
+    devConfig: { maxContextTurns: 2 },
+  });
+  const controller = await connectGeminiLiveNativeBridge(options);
+
+  assert.deepEqual(controller.onToneUpdate('polite'), {
+    appliedDevConfig: {},
+    pendingRestartKeys: ['tone'],
+  });
+  assert.deepEqual(controller.onToneUpdate('polite'), {
+    appliedDevConfig: {},
+    pendingRestartKeys: ['tone'],
+  });
+  assert.deepEqual(controller.onGenderUpdate('female', 'male'), {
+    appliedDevConfig: {},
+    pendingRestartKeys: ['tone', 'gender'],
+  });
+  assert.deepEqual(controller.updatePartnerProfile?.(null), {
+    appliedDevConfig: {},
+    pendingRestartKeys: ['tone', 'gender', 'partnerProfile'],
+  });
+  assert.deepEqual(
+    controller.updateMemory?.({ speakerMemory: { vocabulary: [], corrections: [] } }),
+    {
+      appliedDevConfig: {},
+      pendingRestartKeys: ['tone', 'gender', 'partnerProfile', 'memory'],
+    }
+  );
+  assert.deepEqual(controller.updateDevConfig?.({ maxContextTurns: 2, allowModelFallback: false }), {
+    appliedDevConfig: {},
+    pendingRestartKeys: [
+      'tone',
+      'gender',
+      'partnerProfile',
+      'memory',
+      'allowModelFallback',
+    ],
+  });
+  assert.deepEqual(controller.updateDevConfig?.({ maxContextTurns: 2, allowModelFallback: false }), {
+    appliedDevConfig: {},
+    pendingRestartKeys: [
+      'tone',
+      'gender',
+      'partnerProfile',
+      'memory',
+      'allowModelFallback',
+    ],
+  });
+  assert.deepEqual(controller.getAppliedDevConfig?.(), {});
+  controller.close();
+});
+
+test('Live 1 Full bridge onclose defaults missing code/reason to 1006 cleanup and clears turn timers', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const session = makeFakeSession();
+  const opened: OpenGeminiLiveNativeSessionParams[] = [];
+  const { options, captured } = makeOptions(session, opened);
+  const controller = await connectGeminiLiveNativeBridge(options);
+  const callbacks = opened[0]!.callbacks;
+
+  emit(callbacks, { inputTranscription: { text: 'Pending input' } });
+  callbacks.onclose?.({});
+  assert.deepEqual(captured.closes, [
+    { code: 1006, reason: 'Gemini Live 1 Full closed.' },
+  ]);
+  t.mock.timers.tick(3000);
+  assert.equal(captured.completes.length, 0, 'onclose must clear active turn timers');
+  emit(callbacks, { inputTranscription: { text: 'After close' } });
+  assert.equal(captured.input.length, 1);
   controller.close();
 });

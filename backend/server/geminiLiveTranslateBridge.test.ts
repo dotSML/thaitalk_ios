@@ -712,3 +712,428 @@ test('Gemini Live Translate resolves voice by speaker gender and safely handles 
   assert.equal(events.completes[0]?.turnId, 1);
   controller.close();
 });
+
+test('Gemini Live Translate reconnect backoff increments per attempt, ignores stale callbacks, and closes cleanly during backoff', async () => {
+  const opens: OpenGeminiLiveTranslateSessionParams[] = [];
+  const closedSessions: number[] = [];
+  const backoffAttempts: number[] = [];
+  const health: Array<{ code: string; detail?: string }> = [];
+  const { options, events } = createBaseOptions(
+    makeParams({ direction: 'en-to-th' }),
+    {
+      reconnectBackoffMs: (attempt) => {
+        backoffAttempts.push(attempt);
+        return 0;
+      },
+      onHealthEvent: (event) => health.push({ code: event.code, detail: event.detail }),
+      openLiveTranslateSession: async (params) => {
+        opens.push(params);
+        const index = opens.length;
+        return {
+          sendRealtimeInput: () => {},
+          close: () => closedSessions.push(index),
+        } satisfies GeminiLiveTranslateSessionLike;
+      },
+    }
+  );
+  const controller = await connectGeminiLiveTranslateBridge(options);
+  assert.equal(opens.length, 1);
+  const firstCallbacks = opens[0]!.callbacks;
+
+  firstCallbacks.onerror?.(new Error('socket lost'));
+  // Old generation callbacks during backoff are ignored.
+  firstCallbacks.onmessage({
+    serverContent: {
+      outputTranscription: { text: 'Stale output' },
+      turnComplete: true,
+    },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(opens.length, 2);
+  assert.deepEqual(backoffAttempts, [1]);
+  assert.equal(health.length, 1);
+  assert.equal(health[0]?.code, 'model_fallback');
+  assert.match(health[0]?.detail ?? '', /socket lost/);
+  assert.deepEqual(closedSessions, [1]);
+  assert.equal(events.outputs.length, 0);
+
+  // Stale callbacks from the superseded session never affect the new session.
+  firstCallbacks.onmessage({
+    serverContent: { outputTranscription: { text: 'Old again' }, turnComplete: true },
+  });
+  firstCallbacks.onerror?.(new Error('old error'));
+  firstCallbacks.onclose?.({ code: 1006 });
+  assert.equal(opens.length, 2);
+  assert.equal(health.length, 1);
+  assert.equal(events.outputs.length, 0);
+
+  // New session works.
+  opens[1]!.callbacks.onmessage({
+    serverContent: { outputTranscription: { text: 'สวัสดี' }, turnComplete: true },
+  });
+  assert.equal(events.outputs.length, 1);
+  assert.equal(events.outputs[0]?.text, 'สวัสดี');
+
+  // A second failure after a successful rebind starts backoff at attempt 1 again.
+  opens[1]!.callbacks.onclose?.({ code: 1006 });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(opens.length, 3);
+  assert.deepEqual(backoffAttempts, [1, 1]);
+  controller.close();
+
+  // Closing while a reconnect backoff is pending suppresses the scheduled open.
+  const pendingOpens: OpenGeminiLiveTranslateSessionParams[] = [];
+  const pendingCallbacks: Array<OpenGeminiLiveTranslateSessionParams['callbacks']> = [];
+  const pending = createBaseOptions(makeParams({ direction: 'en-to-th' }), {
+    reconnectBackoffMs: () => 25,
+    openLiveTranslateSession: async (params) => {
+      pendingOpens.push(params);
+      pendingCallbacks.push(params.callbacks);
+      return {
+        sendRealtimeInput: () => {},
+        close: () => {},
+      } satisfies GeminiLiveTranslateSessionLike;
+    },
+  });
+  const pendingController = await connectGeminiLiveTranslateBridge(pending.options);
+  pendingCallbacks[0]!.onerror?.(new Error('drop'));
+  pendingController.close();
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(pendingOpens.length, 1, 'closed bridge must not open after backoff');
+});
+
+test('Gemini Live Translate reconnect exhaustion calls backoff for attempts 1..6 before fatal close', async () => {
+  const attempts: number[] = [];
+  let opened = 0;
+  let firstCallbacks: OpenGeminiLiveTranslateSessionParams['callbacks'] | null = null;
+  const errors: string[] = [];
+  const closes: Array<{ code: number; reason: string }> = [];
+  const { options } = createBaseOptions(makeParams({ direction: 'en-to-th' }), {
+    reconnectBackoffMs: (attempt) => {
+      attempts.push(attempt);
+      return 0;
+    },
+    onRuntimeError: (message) => errors.push(message),
+    onRuntimeClose: (code, reason) => closes.push({ code, reason }),
+    openLiveTranslateSession: async (params) => {
+      opened += 1;
+      if (opened === 1) {
+        firstCallbacks = params.callbacks;
+        return {
+          sendRealtimeInput: () => {},
+          close: () => {},
+        } satisfies GeminiLiveTranslateSessionLike;
+      }
+      throw new Error('still down');
+    },
+  });
+  const controller = await connectGeminiLiveTranslateBridge(options);
+  firstCallbacks!.onerror?.(new Error('lost'));
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.deepEqual(attempts, [1, 2, 3, 4, 5, 6]);
+  assert.equal(opened, 7);
+  assert.equal(errors.length, 1);
+  assert.equal(closes.length, 1);
+  assert.equal(closes[0]?.code, 1011);
+  controller.close();
+});
+
+test('Gemini Live Translate silent audio pauses after 15s idle and a non-silent frame resumes forwarding', async () => {
+  const sent: Array<Record<string, unknown>> = [];
+  let closedCount = 0;
+  const { options } = createBaseOptions(makeParams({ direction: 'en-to-th' }), {
+    idleTeardownMs: 60_000,
+    openLiveTranslateSession: async () => ({
+      sendRealtimeInput: (payload) => sent.push(payload),
+      close: () => {
+        closedCount += 1;
+      },
+    }),
+  });
+  const controller = await connectGeminiLiveTranslateBridge(options);
+  const silentOneSecond = Buffer.alloc(32_000, 0).toString('base64');
+  const nonSilent = Buffer.alloc(320, 0);
+  for (let i = 0; i + 1 < nonSilent.length; i += 2) {
+    nonSilent.writeInt16LE(1000, i);
+  }
+
+  for (let i = 0; i < 15; i += 1) {
+    controller.sendAudioBase64(silentOneSecond);
+  }
+  assert.equal(sent.length, 14, '15th silent second crosses pause threshold and is dropped');
+  controller.sendAudioBase64(silentOneSecond);
+  assert.equal(sent.length, 14, 'paused bridge drops further silent frames');
+  controller.sendAudioBase64(nonSilent.toString('base64'));
+  assert.equal(sent.length, 15, 'non-silent frame unpauses and forwards');
+  assert.equal(closedCount, 0);
+  controller.close();
+  assert.equal(closedCount, 1);
+});
+
+test('Gemini Live Translate paused silent frames still refresh lastAudioAt for idle teardown (current behavior)', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 100_000 });
+  let closedCount = 0;
+  const { options } = createBaseOptions(makeParams({ direction: 'en-to-th' }), {
+    idleTeardownMs: 30,
+    openLiveTranslateSession: async () => ({
+      sendRealtimeInput: () => {},
+      close: () => {
+        closedCount += 1;
+      },
+    }),
+  });
+  const controller = await connectGeminiLiveTranslateBridge(options);
+  const silentOneSecond = Buffer.alloc(32_000, 0).toString('base64');
+  for (let i = 0; i < 15; i += 1) controller.sendAudioBase64(silentOneSecond);
+
+  t.mock.timers.tick(20);
+  controller.sendAudioBase64(silentOneSecond); // paused, but updates lastAudioAt
+  t.mock.timers.tick(20);
+  assert.equal(closedCount, 0, 'paused silent frame reset idle teardown clock');
+  t.mock.timers.tick(30);
+  assert.equal(closedCount, 1, 'teardown fires once no frames update lastAudioAt');
+  controller.close();
+});
+
+test('Gemini Live Translate scoped cancel and playback-ended select only the matching multi-slot turn', async () => {
+  const opens: OpenGeminiLiveTranslateSessionParams[] = [];
+  const { options, events } = createBaseOptions(
+    makeParams({ direction: 'auto', partnerLang: 'en' }),
+    {
+      openLiveTranslateSession: async (params) => {
+        opens.push(params);
+        return {
+          sendRealtimeInput: () => {},
+          close: () => {},
+        } satisfies GeminiLiveTranslateSessionLike;
+      },
+    }
+  );
+  const controller = await connectGeminiLiveTranslateBridge(options);
+  const toTh = opens.find(
+    (open) =>
+      (open.config as { translationConfig?: { targetLanguageCode?: string } })
+        .translationConfig?.targetLanguageCode === 'th'
+  )!;
+  const toEn = opens.find(
+    (open) =>
+      (open.config as { translationConfig?: { targetLanguageCode?: string } })
+        .translationConfig?.targetLanguageCode === 'en'
+  )!;
+
+  // Open one active turn on each slot.
+  toTh.callbacks.onmessage({
+    serverContent: {
+      inputTranscription: { text: 'Hello', languageCode: 'en-US' },
+      outputTranscription: { text: 'สวัสดี' },
+    },
+  });
+  toEn.callbacks.onmessage({
+    serverContent: {
+      inputTranscription: { text: 'สวัสดีครับ', languageCode: 'th-TH' },
+      outputTranscription: { text: 'Hello there' },
+    },
+  });
+  assert.equal(events.outputs.length, 2);
+
+  // Scoped cancel on turn 1 emits bargeIn only for the to-th slot and suppresses its stale output.
+  controller.onCancelPlayback?.(1);
+  assert.equal(events.bargeIns.length, 1);
+  assert.deepEqual(events.bargeIns[0], {
+    turnId: 1,
+    sourceLang: 'en',
+    text: 'สวัสดี',
+  });
+  toTh.callbacks.onmessage({
+    serverContent: {
+      outputTranscription: { text: 'STALE' },
+      turnComplete: true,
+    },
+  });
+  assert.equal(events.outputs.length, 2, 'cancelled to-th slot drops stale output');
+
+  // Turn 2 on the other slot is still active and can be completed via playback ended with no turnId
+  // once it is the only in-flight turn.
+  controller.onPlaybackState?.({ state: 'ended' });
+  assert.equal(events.completes.length, 1);
+  assert.equal(events.completes[0]?.turnId, 2);
+
+  // A fresh genuine input on to-th clears suppression and creates a new turn; ended turnId=0
+  // is treated as unspecified and completes it because it is now the only active turn.
+  toTh.callbacks.onmessage({
+    serverContent: {
+      inputTranscription: { text: 'Good morning', languageCode: 'en-US' },
+      outputTranscription: { text: 'อรุณสวัสดิ์ครับ' },
+    },
+  });
+  assert.equal(events.outputs.length, 3);
+  controller.onPlaybackState?.({ state: 'ended', turnId: 0 });
+  assert.equal(events.completes.length, 2);
+  assert.equal(
+    events.completes[1]?.turnId,
+    4,
+    'stale turnComplete without an active turn consumes a turnId before the fresh turn'
+  );
+
+  // Explicit unknown turnId does not complete any active turn.
+  toTh.callbacks.onmessage({
+    serverContent: {
+      inputTranscription: { text: 'See you', languageCode: 'en-US' },
+      outputTranscription: { text: 'เจอกัน' },
+    },
+  });
+  controller.onPlaybackState?.({ state: 'ended', turnId: 999 });
+  assert.equal(events.completes.length, 2);
+  controller.close();
+});
+
+test('Gemini Live Translate emits a pre-turn foreign-language guardrail event once and recovers on allowed input', async () => {
+  let callbacks: OpenGeminiLiveTranslateSessionParams['callbacks'] | null = null;
+  const { options, events } = createBaseOptions(
+    makeParams({ direction: 'en-to-th' }),
+    {
+      openLiveTranslateSession: async (params) => {
+        callbacks = params.callbacks;
+        return {
+          sendRealtimeInput: () => {},
+          close: () => {},
+        } satisfies GeminiLiveTranslateSessionLike;
+      },
+    }
+  );
+  const controller = await connectGeminiLiveTranslateBridge(options);
+  const cb = callbacks!;
+  cb.onmessage({
+    serverContent: {
+      inputTranscription: { text: 'Xin chào', languageCode: 'vi-VN' },
+    },
+  });
+  assert.equal(events.guardrail.length, 1);
+  assert.equal('turnId' in (events.guardrail[0] ?? {}), false);
+  assert.equal(events.guardrail[0]?.reason, 'foreign_language');
+  assert.equal(events.guardrail[0]?.detail, 'vi');
+  assert.equal(events.guardrail[0]?.action, 'rejected');
+  assert.equal(events.guardrail[0]?.targetLang, 'th');
+  assert.equal(events.inputs.length, 0);
+
+  // Duplicate foreign language in the same suppressed state does not emit a second pre-turn event.
+  cb.onmessage({
+    serverContent: {
+      inputTranscription: { text: 'cảm ơn', languageCode: 'vi-VN' },
+    },
+  });
+  assert.equal(events.guardrail.length, 1);
+
+  // Genuine allowed input clears rejection and emits caption/output.
+  cb.onmessage({
+    serverContent: {
+      inputTranscription: { text: 'Hello', languageCode: 'en-US' },
+      outputTranscription: { text: 'สวัสดีครับ' },
+      turnComplete: true,
+    },
+  });
+  assert.equal(events.inputs.length, 1);
+  assert.equal(events.outputs.length, 1);
+  assert.equal(events.outputs[0]?.text, 'สวัสดีครับ');
+  assert.equal(events.completes.length, 1);
+  controller.close();
+});
+
+test('Gemini Live Translate gender/memory updates are no-ops and later rebind still uses initial snapshots', async () => {
+  const opens: OpenGeminiLiveTranslateSessionParams[] = [];
+  const params = makeParams({
+    direction: 'en-to-th',
+    enSpeakerGender: 'male',
+    thSpeakerGender: 'female',
+    scenePreset: 'everyday',
+    sessionGlossary: 'InitialTerm',
+    speakerMemory: { vocabulary: ['Alpha'], corrections: [] },
+    partnerProfile: {
+      politeParticle: 'khrap',
+      register: 'formal',
+      customGlossary: { Siam: 'สยาม' },
+    },
+  });
+  const { options } = createBaseOptions(params, {
+    openLiveTranslateSession: async (openParams) => {
+      opens.push(openParams);
+      return {
+        sendRealtimeInput: () => {},
+        close: () => {},
+      } satisfies GeminiLiveTranslateSessionLike;
+    },
+  });
+  const controller = await connectGeminiLiveTranslateBridge(options);
+  assert.equal(opens.length, 1);
+  const firstConfig = opens[0]?.config as {
+    systemInstruction?: string;
+    speechConfig?: { voiceConfig?: { prebuiltVoiceConfig?: { voiceName?: string } } };
+  };
+  assert.equal(firstConfig.speechConfig?.voiceConfig?.prebuiltVoiceConfig?.voiceName, 'Puck');
+  assert.match(firstConfig.systemInstruction ?? '', /Alpha/);
+  assert.match(firstConfig.systemInstruction ?? '', /InitialTerm/);
+  assert.match(firstConfig.systemInstruction ?? '', /Scene: everyday/);
+  assert.match(firstConfig.systemInstruction ?? '', /Register: formal/);
+  assert.match(firstConfig.systemInstruction ?? '', /"Siam" -> "สยาม"/);
+
+  // Gender update is a no-op on this bridge; state and open sessions are untouched.
+  controller.onGenderUpdate('female', 'male');
+  assert.equal(opens.length, 1);
+  assert.equal(params.enSpeakerGender, 'male');
+  assert.equal(params.thSpeakerGender, 'female');
+
+  // Memory update is a no-op and does not mutate params or rotate.
+  controller.updateMemory?.({
+    speakerMemory: { vocabulary: ['Beta'], corrections: [] },
+    sessionGlossary: 'LateTerm',
+    scenePreset: 'travel',
+  });
+  assert.equal(opens.length, 1);
+  assert.deepEqual(params.speakerMemory.vocabulary, ['Alpha']);
+  assert.equal(params.sessionGlossary, 'InitialTerm');
+  assert.equal(params.scenePreset, 'everyday');
+
+  // A tone update rotates; it still uses stale gender/memory snapshots.
+  controller.onToneUpdate('polite');
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(opens.length, 2);
+  const secondConfig = opens[1]?.config as {
+    systemInstruction?: string;
+    speechConfig?: { voiceConfig?: { prebuiltVoiceConfig?: { voiceName?: string } } };
+  };
+  assert.equal(secondConfig.speechConfig?.voiceConfig?.prebuiltVoiceConfig?.voiceName, 'Puck');
+  assert.match(secondConfig.systemInstruction ?? '', /Alpha/);
+  assert.match(secondConfig.systemInstruction ?? '', /InitialTerm/);
+  assert.doesNotMatch(secondConfig.systemInstruction ?? '', /Beta|LateTerm/);
+
+  // Same partnerProfile JSON does not rotate; a changed profile rotates and applies new glossary.
+  const sameProfile = {
+    politeParticle: 'khrap' as const,
+    register: 'formal' as const,
+    customGlossary: { Siam: 'สยาม' },
+  };
+  controller.updatePartnerProfile?.(sameProfile);
+  assert.equal(opens.length, 2);
+  controller.updatePartnerProfile?.({
+    politeParticle: 'kha',
+    register: 'polite',
+    customGlossary: { Pad: 'ผัด' },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(opens.length, 3);
+  const thirdConfig = opens[2]?.config as { systemInstruction?: string };
+  assert.match(thirdConfig.systemInstruction ?? '', /Register: polite/);
+  assert.match(thirdConfig.systemInstruction ?? '', /"Pad" -> "ผัด"/);
+  assert.doesNotMatch(thirdConfig.systemInstruction ?? '', /"Siam"/);
+  assert.match(thirdConfig.systemInstruction ?? '', /Alpha/);
+  assert.match(thirdConfig.systemInstruction ?? '', /InitialTerm/);
+
+  // Null profile clears and rotates.
+  controller.updatePartnerProfile?.(null);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(opens.length, 4);
+  const fourthConfig = opens[3]?.config as { systemInstruction?: string };
+  assert.doesNotMatch(fourthConfig.systemInstruction ?? '', /"Pad"/);
+  assert.equal(params.partnerProfile, undefined);
+  controller.close();
+});

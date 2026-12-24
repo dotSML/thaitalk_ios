@@ -409,3 +409,439 @@ test('Gemini Transcribe Live 1 buffers multi-chunk final transcription and emits
   ]);
   adapter.close();
 });
+
+async function flushImmediate(): Promise<void> {
+  await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+test('Gemini Transcribe Live abortBeforeStart stops a connected adapter before start and reports unavailable/aborted health', async () => {
+  const opened: Array<{ params: OpenGeminiTranscribeSessionParams; session: FakeRealtimeSession }> = [];
+  const adapter = await GeminiTranscribeSttSession.connect({
+    inputSampleRate: 16000,
+    turnMode: 'auto',
+    isAborted: () => false,
+    buildSessionHints: () => ({ languageCodes: ['en-US'], customVocabulary: [] }),
+    openSession: async (params) => {
+      const session = makeFakeSession();
+      opened.push({ params, session });
+      return session;
+    },
+  });
+  const { handlers } = makeHandlers();
+  adapter.abortBeforeStart();
+  assert.equal(opened[0]?.session.closed, true);
+  adapter.start(handlers);
+  adapter.sendAudioBase64(Buffer.alloc(320, 1).toString('base64'));
+  assert.equal(opened[0]?.session.sent.length, 0, 'aborted adapter must not send audio');
+  assert.equal(adapter.sendFinalize(), false);
+  assert.equal(adapter.sendAgentText('x', true), false);
+  assert.equal(adapter.getCurrentSttLagMs(), 0);
+  assert.throws(
+    () => adapter.assertPostHandshakeHealthy(),
+    /Gemini Transcribe Live session is unavailable\./
+  );
+  adapter.close();
+  assert.equal(opened.length, 1);
+
+  // When isAborted() flips true, the post-handshake error names client disconnect and closes the session.
+  const abortedOpened: FakeRealtimeSession[] = [];
+  let aborted = false;
+  const abortedAdapter = await GeminiTranscribeSttSession.connect({
+    inputSampleRate: 16000,
+    turnMode: 'auto',
+    isAborted: () => aborted,
+    buildSessionHints: () => ({ languageCodes: [], customVocabulary: [] }),
+    openSession: async () => {
+      const session = makeFakeSession();
+      abortedOpened.push(session);
+      return session;
+    },
+  });
+  aborted = true;
+  assert.throws(
+    () => abortedAdapter.assertPostHandshakeHealthy(),
+    /Client disconnected during Gemini Transcribe Live setup\./
+  );
+  assert.equal(abortedOpened[0]?.closed, true);
+});
+
+test('Gemini Transcribe Live manual pending finals coalesce with language precedence and send activityEnd only when activity is open', async () => {
+  const opened: Array<{ params: OpenGeminiTranscribeSessionParams; session: FakeRealtimeSession }> = [];
+  const adapter = await GeminiTranscribeSttSession.connect({
+    inputSampleRate: 16000,
+    turnMode: 'manual',
+    isAborted: () => false,
+    buildSessionHints: () => ({ languageCodes: [], customVocabulary: [] }),
+    openSession: async (params) => {
+      const session = makeFakeSession();
+      opened.push({ params, session });
+      return session;
+    },
+  });
+  const session = opened[0]!.session;
+  const params = opened[0]!.params;
+  const { handlers, messages } = makeHandlers();
+  adapter.start(handlers);
+
+  // Activity open + multi-chunk pending final: last explicit language wins, undefined preserves.
+  adapter.sendAudioBase64(Buffer.alloc(160, 1).toString('base64'));
+  emitServerContent(params.callbacks, {
+    inputTranscription: { text: 'Hello', languageCode: 'en-US' },
+  });
+  emitServerContent(params.callbacks, {
+    inputTranscription: { text: ' world' },
+  });
+  emitServerContent(params.callbacks, {
+    inputTranscription: { text: ' again', languageCode: 'th-TH' },
+  });
+  assert.equal(messages.length, 0, 'manual final transcripts buffer before finalize');
+  assert.equal(adapter.sendFinalize(), true);
+  assert.deepEqual(session.sent.at(-1), { activityEnd: {} });
+  assert.equal(messages.length, 1);
+  assert.deepEqual(messages[0]?.tokens, [
+    { text: 'Hello world again', is_final: true, language: 'th' },
+    { text: '<fin>', is_final: true },
+  ]);
+
+  // Pending final with no open manual activity emits without sending activityEnd.
+  session.sent.length = 0;
+  emitServerContent(params.callbacks, {
+    inputTranscription: { text: 'No', languageCode: 'en-US' },
+  });
+  emitServerContent(params.callbacks, {
+    inputTranscription: { text: ' audio' },
+  });
+  assert.equal(adapter.sendFinalize(), true);
+  assert.equal(session.sent.length, 0, 'no activityEnd when activity was never opened');
+  assert.equal(messages.length, 2);
+  assert.deepEqual(messages[1]?.tokens, [
+    { text: 'No audio', is_final: true, language: 'en' },
+    { text: '<fin>', is_final: true },
+  ]);
+
+  // Empty finalize requests remote finalize; a later final emits immediately with <fin>.
+  assert.equal(adapter.sendFinalize(), true);
+  assert.deepEqual(session.sent, [{ activityEnd: {} }]);
+  emitServerContent(params.callbacks, {
+    inputTranscription: { text: 'After finalize', languageCode: 'en-US' },
+  });
+  assert.equal(messages.length, 3);
+  assert.deepEqual(messages[2]?.tokens, [
+    { text: 'After finalize', is_final: true, language: 'en' },
+    { text: '<fin>', is_final: true },
+  ]);
+  adapter.close();
+});
+
+test('Gemini Transcribe Live auto final fallback emits after 80ms, resets on new chunks, and turnComplete flushes immediately', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let callbacks: OpenGeminiTranscribeSessionParams['callbacks'] | null = null;
+  const adapter = await GeminiTranscribeSttSession.connect({
+    inputSampleRate: 16000,
+    turnMode: 'auto',
+    isAborted: () => false,
+    buildSessionHints: () => ({ languageCodes: ['en-US'], customVocabulary: [] }),
+    openSession: async (params) => {
+      callbacks = params.callbacks;
+      return makeFakeSession();
+    },
+  });
+  const { handlers, messages } = makeHandlers();
+  adapter.start(handlers);
+
+  emitServerContent(callbacks!, { inputTranscription: { text: 'Hello' } });
+  t.mock.timers.tick(79);
+  assert.equal(messages.length, 0);
+  emitServerContent(callbacks!, { inputTranscription: { text: ' there' } });
+  t.mock.timers.tick(79);
+  assert.equal(messages.length, 0, 'second chunk resets the 80ms fallback timer');
+  t.mock.timers.tick(1);
+  assert.equal(messages.length, 1);
+  assert.deepEqual(messages[0]?.tokens, [
+    { text: 'Hello there', is_final: true },
+    { text: '<end>', is_final: true },
+  ]);
+
+  emitServerContent(callbacks!, {
+    inputTranscription: { text: 'Third', languageCode: 'en-US' },
+  });
+  t.mock.timers.tick(50);
+  emitServerContent(callbacks!, { turnComplete: true });
+  assert.equal(messages.length, 2, 'turnComplete flushes buffered final immediately');
+  assert.deepEqual(messages[1]?.tokens, [
+    { text: 'Third', is_final: true, language: 'en' },
+    { text: '<end>', is_final: true },
+  ]);
+  t.mock.timers.tick(100);
+  assert.equal(messages.length, 2, 'cleared fallback timer must not double-emit');
+  adapter.close();
+});
+
+test('Gemini Transcribe Live caps deferred audio at 250 frames during rotation and preserves callback order', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const sessions: FakeRealtimeSession[] = [];
+  const commits: string[] = [];
+  let rotatedCount = 0;
+  const adapter = await GeminiTranscribeSttSession.connect({
+    inputSampleRate: 16000,
+    turnMode: 'auto',
+    isAborted: () => false,
+    buildSessionHints: () => ({ languageCodes: ['en-US'], customVocabulary: [] }),
+    openSession: async () => {
+      const session = makeFakeSession();
+      sessions.push(session);
+      return session;
+    },
+  });
+  const { handlers } = makeHandlers();
+  handlers.onBeforeSocketCommit = (reason) => commits.push(reason);
+  handlers.onSessionRotated = () => {
+    rotatedCount += 1;
+  };
+  adapter.start(handlers);
+  adapter.scheduleMemoryRefresh();
+  t.mock.timers.tick(250); // poll triggers rotation and suspends while opening fresh session
+
+  const callbackValues: number[] = [];
+  for (let i = 1; i <= 251; i += 1) {
+    adapter.sendAudioBase64(
+      Buffer.from([i & 0xff, 0, 0, 0]).toString('base64'),
+      (pcm) => callbackValues.push(pcm[0] ?? -1)
+    );
+  }
+  await flushImmediate();
+  await flushImmediate();
+  assert.deepEqual(commits, ['memory_refresh']);
+  assert.equal(rotatedCount, 1);
+  assert.equal(sessions.length, 2);
+  assert.equal(sessions[0]?.closed, true);
+  assert.equal(callbackValues.length, 250);
+  assert.equal(callbackValues[0], 2, 'oldest deferred frame is dropped by count cap');
+  assert.equal(callbackValues[249], 251);
+  const forwarded = sessions[1]!.sent.filter((entry) => 'audio' in entry);
+  assert.equal(forwarded.length, 250);
+  const firstAudio = forwarded[0]?.audio as { data: string } | undefined;
+  assert.equal(firstAudio?.data, Buffer.from([2, 0, 0, 0]).toString('base64'));
+  adapter.close();
+});
+
+test('Gemini Transcribe Live defers audio during reconnect, drops oldest over 250 frames, and replays in order after reconnect', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const sessions: FakeRealtimeSession[] = [];
+  const adapter = await GeminiTranscribeSttSession.connect({
+    inputSampleRate: 16000,
+    turnMode: 'auto',
+    isAborted: () => false,
+    buildSessionHints: () => ({ languageCodes: ['en-US'], customVocabulary: [] }),
+    openSession: async () => {
+      const session = makeFakeSession();
+      sessions.push(session);
+      return session;
+    },
+  });
+  const { handlers } = makeHandlers();
+  adapter.start(handlers);
+  adapter.terminateActiveSocket();
+  assert.equal(sessions[0]?.closed, true);
+
+  const callbackValues: number[] = [];
+  for (let i = 1; i <= 251; i += 1) {
+    adapter.sendAudioBase64(
+      Buffer.from([i & 0xff, 0, 0, 0]).toString('base64'),
+      (pcm) => callbackValues.push(pcm[0] ?? -1)
+    );
+  }
+  assert.equal(sessions.length, 1, 'reconnect waits for the 250ms timer');
+  t.mock.timers.tick(250);
+  await flushImmediate();
+  await flushImmediate();
+  assert.equal(sessions.length, 2);
+  assert.equal(callbackValues.length, 250);
+  assert.equal(callbackValues[0], 2);
+  assert.equal(callbackValues[249], 251);
+  const forwarded = sessions[1]!.sent.filter((entry) => 'audio' in entry);
+  assert.equal(forwarded.length, 250);
+  const firstAudio = forwarded[0]?.audio as { data: string } | undefined;
+  assert.equal(firstAudio?.data, Buffer.from([2, 0, 0, 0]).toString('base64'));
+  const lastAudio = forwarded[249]?.audio as { data: string } | undefined;
+  assert.equal(lastAudio?.data, Buffer.from([251, 0, 0, 0]).toString('base64'));
+  adapter.close();
+});
+
+test('Gemini Transcribe Live reconnect exhaustion reports runtime error and 1011 close after two failed reconnects', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let openCalls = 0;
+  const errors: string[] = [];
+  const closes: Array<{ code: number; reason: string }> = [];
+  const adapter = await GeminiTranscribeSttSession.connect({
+    inputSampleRate: 16000,
+    turnMode: 'auto',
+    isAborted: () => false,
+    buildSessionHints: () => ({ languageCodes: ['en-US'], customVocabulary: [] }),
+    openSession: async () => {
+      openCalls += 1;
+      if (openCalls === 1) return makeFakeSession();
+      throw new Error('reconnect down');
+    },
+  });
+  const { handlers, health } = makeHandlers();
+  handlers.onRuntimeError = (msg) => errors.push(msg);
+  handlers.onRuntimeClose = (code, reason) => closes.push({ code, reason });
+  adapter.start(handlers);
+
+  adapter.terminateActiveSocket();
+  t.mock.timers.tick(250);
+  await flushImmediate();
+  await flushImmediate();
+  assert.equal(openCalls, 2);
+  assert.equal(errors.length, 0);
+  t.mock.timers.tick(750);
+  await flushImmediate();
+  await flushImmediate();
+  assert.equal(openCalls, 3);
+  assert.deepEqual(errors, [
+    'Gemini Transcribe Live connection lost: reconnect down',
+  ]);
+  assert.deepEqual(closes, [{ code: 1011, reason: 'reconnect down' }]);
+  const healthDetails = health as Array<{ code?: string; detail?: string }>;
+  assert.equal(healthDetails.length, 2);
+  assert.equal(healthDetails[0]?.code, 'asr_stall');
+  assert.equal(healthDetails[0]?.detail, 'terminated');
+  assert.equal(healthDetails[1]?.detail, 'reconnect down');
+  adapter.close();
+});
+
+test('Gemini Transcribe Live idle memory-refresh polls every 250ms until router is idle', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const sessions: FakeRealtimeSession[] = [];
+  const commits: string[] = [];
+  let rotatedCount = 0;
+  let routerIdle = false;
+  const adapter = await GeminiTranscribeSttSession.connect({
+    inputSampleRate: 16000,
+    turnMode: 'auto',
+    isAborted: () => false,
+    buildSessionHints: () => ({ languageCodes: ['en-US'], customVocabulary: [] }),
+    openSession: async () => {
+      const session = makeFakeSession();
+      sessions.push(session);
+      return session;
+    },
+  });
+  const { handlers } = makeHandlers();
+  handlers.isRouterIdle = () => routerIdle;
+  handlers.onBeforeSocketCommit = (reason) => commits.push(reason);
+  handlers.onSessionRotated = () => {
+    rotatedCount += 1;
+  };
+  adapter.start(handlers);
+  adapter.scheduleMemoryRefresh();
+
+  t.mock.timers.tick(250);
+  await flushImmediate();
+  assert.equal(sessions.length, 1, 'busy router defers memory refresh');
+  t.mock.timers.tick(250);
+  await flushImmediate();
+  assert.equal(sessions.length, 1);
+  assert.deepEqual(commits, []);
+
+  routerIdle = true;
+  t.mock.timers.tick(250);
+  await flushImmediate();
+  await flushImmediate();
+  assert.equal(sessions.length, 2);
+  assert.deepEqual(commits, ['memory_refresh']);
+  assert.equal(rotatedCount, 1);
+  assert.equal(sessions[0]?.closed, true);
+  assert.equal(sessions[1]?.closed, false);
+  // One-shot: once consumed, further polls must not rotate again.
+  t.mock.timers.tick(500);
+  await flushImmediate();
+  assert.equal(sessions.length, 2);
+  adapter.close();
+});
+
+test('Gemini Transcribe Live ignores invalid/oversized audio, truncates odd PCM16 bytes, and computes STT lag', async () => {
+  const opened: Array<{ params: OpenGeminiTranscribeSessionParams; session: FakeRealtimeSession }> = [];
+  const adapter = await GeminiTranscribeSttSession.connect({
+    inputSampleRate: 16000,
+    turnMode: 'auto',
+    isAborted: () => false,
+    buildSessionHints: () => ({ languageCodes: ['en-US'], customVocabulary: [] }),
+    openSession: async (params) => {
+      const session = makeFakeSession();
+      opened.push({ params, session });
+      return session;
+    },
+  });
+  const session = opened[0]!.session;
+  const { handlers } = makeHandlers();
+  adapter.start(handlers);
+
+  adapter.sendAudioBase64('');
+  adapter.sendAudioBase64('A'.repeat(262_145));
+  assert.equal(session.sent.length, 0, 'empty and oversized base64 audio are ignored');
+
+  const callbacks: Array<{ length: number; at: number }> = [];
+  const odd = Buffer.from([1, 2, 3]);
+  adapter.sendAudioBase64(odd.toString('base64'), (pcm, now) =>
+    callbacks.push({ length: pcm.length, at: now })
+  );
+  assert.equal(callbacks.length, 1);
+  assert.equal(callbacks[0]?.length, 2, 'odd trailing PCM byte is truncated');
+  adapter.sendAudioBase64(Buffer.alloc(318, 5).toString('base64'));
+  const sentAudio = session.sent[0]?.audio as { data: string } | undefined;
+  assert.equal(sentAudio?.data, Buffer.from([1, 2]).toString('base64'));
+  assert.equal(adapter.getCurrentSttLagMs(), 0, 'no proc time recorded yet');
+
+  // Add 318 more bytes so total forwarded = 320 bytes.
+  // bytesPerMs = (16000*2)/1000 = 32 bytes/ms => 10ms sent.
+  adapter.noteFinalAudioProcMs(Number.NaN);
+  adapter.noteFinalAudioProcMs(-3);
+  adapter.noteFinalAudioProcMs(4);
+  assert.equal(adapter.getCurrentSttLagMs(), 6);
+  adapter.noteFinalAudioProcMs(3); // lower value ignored
+  assert.equal(adapter.getCurrentSttLagMs(), 6);
+  adapter.noteFinalAudioProcMs(Number.POSITIVE_INFINITY);
+  assert.equal(adapter.getCurrentSttLagMs(), 6);
+  adapter.noteFinalAudioProcMs(20);
+  assert.equal(adapter.getCurrentSttLagMs(), 0, 'lag clamps at zero');
+  adapter.close();
+});
+
+test('Gemini Transcribe Live manual memory-refresh poll waits until manual activityEnd clears activity', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const sessions: FakeRealtimeSession[] = [];
+  const commits: string[] = [];
+  const adapter = await GeminiTranscribeSttSession.connect({
+    inputSampleRate: 16000,
+    turnMode: 'manual',
+    isAborted: () => false,
+    buildSessionHints: () => ({ languageCodes: [], customVocabulary: [] }),
+    openSession: async () => {
+      const session = makeFakeSession();
+      sessions.push(session);
+      return session;
+    },
+  });
+  const { handlers } = makeHandlers();
+  handlers.onBeforeSocketCommit = (reason) => commits.push(reason);
+  adapter.start(handlers);
+  adapter.sendAudioBase64(Buffer.alloc(160, 1).toString('base64'));
+  adapter.scheduleMemoryRefresh();
+
+  t.mock.timers.tick(250);
+  await flushImmediate();
+  t.mock.timers.tick(250);
+  await flushImmediate();
+  assert.equal(sessions.length, 1, 'open manual activity defers memory refresh');
+  assert.deepEqual(commits, []);
+
+  adapter.sendFinalize();
+  t.mock.timers.tick(250);
+  await flushImmediate();
+  await flushImmediate();
+  assert.equal(sessions.length, 2);
+  assert.deepEqual(commits, ['memory_refresh']);
+  adapter.close();
+});

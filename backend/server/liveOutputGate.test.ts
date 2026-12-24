@@ -118,3 +118,133 @@ test('decodedBase64ByteLength accounts for padding and payload size', () => {
   assert.equal(decodedBase64ByteLength('QUI='), 2);
   assert.equal(decodedBase64ByteLength(Buffer.alloc(1000, 7).toString('base64')), 1000);
 });
+
+test('evaluateLiveOutputGate uses guardrailSourceText only for guardrail length/script checks', () => {
+  const output = 'สวัสดีครับวันนี้เราจะไปกินข้าวด้วยกันที่ร้านใกล้บ้านนะครับ';
+  // Long source keeps the guardrail ratio valid; the other checks still use sourceText.
+  const defaultSourceVerdict = evaluateLiveOutputGate({
+    outputText: output,
+    sourceText: 'x'.repeat(100),
+    targetLang: 'th',
+    partnerLang: 'en',
+    isFinal: false,
+  });
+  assert.equal(defaultSourceVerdict.ok, true);
+
+  // Explicit guardrailSourceText overrides only the guardrail source length,
+  // turning the same output into a short-source length_ratio rejection.
+  const overrideVerdict = evaluateLiveOutputGate({
+    outputText: output,
+    sourceText: 'x'.repeat(100),
+    guardrailSourceText: 'x',
+    targetLang: 'th',
+    partnerLang: 'en',
+    isFinal: false,
+  });
+  assert.equal(overrideVerdict.ok, false);
+  assert.equal(overrideVerdict.reason, 'length_ratio');
+  assert.match(overrideVerdict.detail ?? '', /short-source expansion/);
+
+  // A short sourceText alone is rescued by a long guardrailSourceText override.
+  const rescuedVerdict = evaluateLiveOutputGate({
+    outputText: output,
+    sourceText: 'Hi',
+    guardrailSourceText: 'x'.repeat(100),
+    targetLang: 'th',
+    partnerLang: 'en',
+    isFinal: false,
+  });
+  assert.equal(rescuedVerdict.ok, true);
+
+  // Without targetLang the guardrail (and its override) is skipped entirely.
+  const noTargetVerdict = evaluateLiveOutputGate({
+    outputText: 'Clean English output here',
+    sourceText: '',
+    guardrailSourceText: 'x',
+    partnerLang: 'en',
+    isFinal: false,
+  });
+  assert.equal(noTargetVerdict.ok, true);
+
+  // The override never replaces sourceText for same-language echo detection.
+  const echoUsesSourceText = evaluateLiveOutputGate({
+    outputText: 'Hello',
+    sourceText: 'Hello',
+    guardrailSourceText: 'x'.repeat(100),
+    partnerLang: 'en',
+    isFinal: false,
+  });
+  assert.equal(echoUsesSourceText.ok, false);
+  assert.equal(echoUsesSourceText.reason, 'echo');
+});
+
+test('shouldReleaseLiveOutputBuffer handles missing targetLang and failed gates before target-language release checks', () => {
+  // No targetLang: a clean gate result releases immediately without calling shouldReleaseLiveOpeningBuffer.
+  assert.equal(
+    shouldReleaseLiveOutputBuffer({
+      outputText: 'Clean English output',
+      sourceText: '',
+      partnerLang: 'en',
+    }),
+    true
+  );
+
+  // No targetLang still fails when the shared gate rejects (same-language echo here).
+  assert.equal(
+    shouldReleaseLiveOutputBuffer({
+      outputText: 'Hello',
+      sourceText: 'Hello',
+      partnerLang: 'en',
+    }),
+    false
+  );
+
+  // Missing targetLang meta-commentary is rejected by the gate.
+  assert.equal(
+    shouldReleaseLiveOutputBuffer({
+      outputText: '"Mino" is an affectionate term often used between couples in Thai.',
+      sourceText: 'The couple smiled.',
+      partnerLang: 'en',
+    }),
+    false
+  );
+
+  // With targetLang, a failed guardrail rejects before target-script release.
+  assert.equal(
+    shouldReleaseLiveOutputBuffer({
+      outputText: 'สวัสดีครับวันนี้เราจะไปกินข้าวด้วยกันที่ร้านใกล้บ้านนะครับ',
+      sourceText: 'x'.repeat(100),
+      guardrailSourceText: 'x',
+      targetLang: 'th',
+      partnerLang: 'en',
+    }),
+    false
+  );
+});
+
+test('decodedBase64ByteLength clamps malformed and excessive padding edge lengths', () => {
+  const cases: Array<[string, number]> = [
+    ['=', 0],
+    ['==', 0],
+    ['===', 0],
+    ['====', 1],
+    ['A', 0],
+    ['AA', 1],
+    ['AAA', 2],
+    ['AAAA', 3],
+    ['A===', 1],
+    ['AA==', 1],
+    ['AAA=', 2],
+    ['QUJDRA==', 4],
+    ['QUJDRA=', 4],
+    ['QUJDRA===', 4],
+    ['QUJDRA====', 5],
+  ];
+  for (const [base64, expected] of cases) {
+    assert.equal(
+      decodedBase64ByteLength(base64),
+      expected,
+      `unexpected decoded byte length for ${JSON.stringify(base64)}`
+    );
+  }
+});
