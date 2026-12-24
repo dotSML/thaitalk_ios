@@ -11,6 +11,13 @@ import type {
 } from '../types/translator.ts';
 import { buildSpeakerMemoryPromptBlock } from './speakerMemoryLogic.ts';
 
+const MAX_CONTEXT_MESSAGE_CHARS = 200;
+const DEFAULT_CONTEXT_HISTORY_ITEMS = 3;
+const LIVE_INTERPRETER_CONTEXT_TURNS = 4;
+const MAX_NATIVE_GLOSSARY_ENTRIES = 24;
+const MAX_NATIVE_GLOSSARY_TERM_CHARS = 48;
+const MAX_TRANSLATION_ALTERNATIVES = 3;
+
 export type ThaiPoliteParticle = 'khrap' | 'kha' | 'none';
 export type ThaiSpeechRegister = 'polite' | 'casual' | 'formal';
 
@@ -208,28 +215,159 @@ export function escapePromptTranscript(text: string): string {
     .replace(/[\r\n\t]/g, ' ');
 }
 
+function sanitizePromptContextField(value: unknown): string {
+  return typeof value === 'string'
+    ? escapePromptTranscript(
+        value.trim().slice(0, MAX_CONTEXT_MESSAGE_CHARS)
+      )
+    : '';
+}
+
 export function sanitizePromptContextHistory(
   raw: ContextMessage[] | undefined,
-  maxItems = 3
+  maxItems = DEFAULT_CONTEXT_HISTORY_ITEMS
 ): ContextMessage[] {
   if (!Array.isArray(raw)) return [];
   const clean: ContextMessage[] = [];
   for (const item of raw.slice(-maxItems)) {
     if (!item || typeof item !== 'object') continue;
-    const orig =
-      typeof item.originalText === 'string'
-        ? escapePromptTranscript(item.originalText.trim().slice(0, 200))
-        : '';
-    const trans =
-      typeof item.translatedText === 'string'
-        ? escapePromptTranscript(item.translatedText.trim().slice(0, 200))
-        : '';
+    const orig = sanitizePromptContextField(item.originalText);
+    const trans = sanitizePromptContextField(item.translatedText);
     if (!orig && !trans) continue;
     const speaker: LanguageCode =
       item.speaker === 'th' || item.speaker === 'et' ? item.speaker : 'en';
     clean.push({ speaker, originalText: orig, translatedText: trans });
   }
   return clean;
+}
+
+function languageDisplayName(lang: LanguageCode): string {
+  return lang === 'th' ? 'Thai' : lang === 'et' ? 'Estonian' : 'English';
+}
+
+function buildThaiRegisterRule(params: {
+  register: EffectiveSpeechRegister;
+  tone: ToneRegister;
+  effectivePoliteParticle: ThaiPoliteParticle;
+}): string {
+  const { register, tone, effectivePoliteParticle } = params;
+  const coupleThaiRule =
+    'Use warm, intimate everyday couple Thai (soft particles like นะ, จัง, เลย, อ่ะ; natural pronoun omission; avoid stiff คุณ/ฉัน and formal ครับ/ค่ะ in casual couple talk, but respectful ครับ/ค่ะ endings remain allowed when addressing elders or strangers).';
+  if (register === 'polite' || register === 'formal') {
+    if (effectivePoliteParticle === 'khrap') {
+      return 'Use polite/formal Thai for this male speaker: statements end with ครับ, questions end with ครับ, soft requests end with นะครับ; never mix in female ค่ะ/คะ particles.';
+    }
+    if (effectivePoliteParticle === 'kha') {
+      return 'Use polite/formal Thai for this female speaker: statements end with ค่ะ, questions end with คะ, soft requests end with นะคะ; never mix in male ครับ particles.';
+    }
+    return 'Use polite/formal Thai that stays naturally polite: statements end with ครับ (male) / ค่ะ (female), questions end with ครับ (male) / คะ (female), soft requests end with นะครับ / นะคะ; default to the speaker’s gender when known rather than dropping endings and sounding abrupt, and never mix male and female particles.';
+  }
+  if (register === 'couple') {
+    return coupleThaiRule;
+  }
+  if (register === 'casual') {
+    return tone === 'couple'
+      ? coupleThaiRule
+      : 'Use relaxed casual everyday Thai (particles like นะ, เลย, อะ; avoid formal ครับ/ค่ะ in casual peer talk, though respectful endings remain allowed when addressing elders).';
+  }
+  return 'Use warm, natural conversational phrasing matching the requested register. Respectful ครับ/ค่ะ endings remain allowed when addressing elders or strangers.';
+}
+
+function buildEstonianRegisterRule(register: EffectiveSpeechRegister): string {
+  if (
+    register === 'polite' ||
+    register === 'formal' ||
+    register === 'couple'
+  ) {
+    return register === 'couple'
+      ? 'Use warm, natural spoken Estonian for a couple: address the listener as "sina", use relaxed everyday phrasing and softener particles (noh, eks, ju, vä), and never stiff textbook Estonian.'
+      : 'Use respectful polite Estonian: address the listener with "teie" where appropriate, use courteous phrasing (palun, võiks te, aitäh), and avoid stiff textbook constructions.';
+  }
+  return 'Use warm, natural spoken Estonian: address the listener as "sina" with relaxed everyday phrasing (noh, eks, ju, vä, kuule where fitting) and never stiff textbook Estonian.';
+}
+
+function buildNativeRegisterRule(params: {
+  targetLang: LanguageCode;
+  register: EffectiveSpeechRegister;
+  tone: ToneRegister;
+  effectivePoliteParticle: ThaiPoliteParticle;
+}): string {
+  // Thai politeness particles (ครับ/ค่ะ/นะ) only make sense when the OUTPUT is
+  // Thai. For Estonian targets emit Estonian-specific register guidance
+  // instead; for English targets omit the Thai rule entirely.
+  if (params.targetLang === 'th') {
+    return buildThaiRegisterRule({
+      register: params.register,
+      tone: params.tone,
+      effectivePoliteParticle: params.effectivePoliteParticle,
+    });
+  }
+  if (params.targetLang === 'et') {
+    return buildEstonianRegisterRule(params.register);
+  }
+  return '';
+}
+
+function buildEstonianToThaiGuidance(
+  sourceLang: LanguageCode,
+  targetLang: LanguageCode
+): string {
+  return sourceLang === 'et' && targetLang === 'th'
+    ? 'Estonian → Thai spoken guidance: render spoken Estonian particles/fillers naturally (noh → softener like นะ/นี่นะ, eks → tag question ใช่ไหม/หรือเปล่า, ju → emphasis แล้ว/เลย/นี่ไง) rather than literally; translate "kas" questions with Thai question particles (ไหม/หรือเปล่า) and preserve "?"; map "sina" to natural singular เธอ/แก/นาย per register and "teie" to respectful คุณ/พวกคุณ; adapt Estonian number/currency conventions naturally (poolteist → หนึ่งลูกครึ่ง or หนึ่งชั่วโมงครึ่ง as fitting, decimal comma 3,50 € → 3.50 ยูโร, euros → ยูโร) while preserving exact numeric values.'
+    : '';
+}
+
+function buildThaiToEstonianGuidance(
+  sourceLang: LanguageCode,
+  targetLang: LanguageCode
+): string {
+  return sourceLang === 'th' && targetLang === 'et'
+    ? 'Thai → Estonian spoken guidance: translate directly from Thai into idiomatic, natural spoken Estonian using Estonian orthography (ä, ö, ü, õ, š, ž). NEVER output Finnish (never minä, sinä, kyllä, tämä, tuo, hyvä, kiitos, anteeksi, en ole) and never robotic English-pivot calques. Use natural Estonian compounds and case forms (e.g., lennujaama, trammipeatus, poodi) and everyday spoken contractions/particles where fitting (ma, sa, ei tea, pole, noh, kuule, vä, ei viitsi). Map Thai polite particles (ครับ/ค่ะ/นะ) and kin terms (พี่/น้อง/คุณ) into natural Estonian warmth or respect rather than literal "phi/nong" or awkward English fillers. Convert Thai 6-hour clock times into natural Estonian 24h/12h clock (e.g., สามทุ่ม → "kell üheksa õhtul" / "kell 21", ตีห้า → "kell viis hommikul") and Buddhist-era years (2567 → 2024) naturally. Preserve English brands and loanwords naturally when appropriate.'
+    : '';
+}
+
+function buildThaiToEnglishGuidance(
+  sourceLang: LanguageCode,
+  targetLang: LanguageCode
+): string {
+  return sourceLang === 'th' && targetLang === 'en'
+    ? 'Thai → English spoken guidance: translate directly from Thai into idiomatic, natural spoken English. NEVER output Finnish or any other third language. Map Thai polite particles (ครับ/ค่ะ/นะ) and kin terms (พี่/น้อง/คุณ) naturally (e.g., softeners or "older sister/brother" only when meaningful) rather than literal "khrap/kha/phi/nong". Convert Thai 6-hour clock times into natural English 12-hour clock (e.g., สามทุ่ม → 9 PM, ตีห้า → 5 AM, บ่ายสอง → 2 PM; NEVER literal "three knocks") and Buddhist-era years (พ.ศ. 2569 → 2026, subtract 543) naturally. Preserve English brands and loanwords naturally when appropriate.'
+    : '';
+}
+
+function buildNativeGenderRule(params: {
+  targetLang: LanguageCode;
+  speakerGender: SpeakerGender;
+  partnerLangName: string;
+}): string {
+  if (params.targetLang === 'th') {
+    return params.speakerGender === 'male'
+      ? 'The active speaker is male.'
+      : params.speakerGender === 'female'
+      ? 'The active speaker is female.'
+      : 'The active speaker gender is unspecified.';
+  }
+  return (
+    'Speak in the first person as the active speaker in natural conversational ' +
+    params.partnerLangName +
+    '.'
+  );
+}
+
+function formatNativeGlossaryLines(
+  glossary: Record<string, string> | undefined
+): string[] {
+  if (!glossary) return [];
+  return Object.entries(glossary)
+    .slice(0, MAX_NATIVE_GLOSSARY_ENTRIES)
+    .map(
+      ([src, dst]) =>
+        `"${escapePromptTranscript(
+          src.slice(0, MAX_NATIVE_GLOSSARY_TERM_CHARS)
+        )}" -> "${escapePromptTranscript(
+          dst.slice(0, MAX_NATIVE_GLOSSARY_TERM_CHARS)
+        )}"`
+    );
 }
 
 /**
@@ -257,11 +395,10 @@ export function buildNativeTranslationPrompt(params: {
 
   const partnerLang: PartnerLanguage =
     sourceLang === 'et' || targetLang === 'et' ? 'et' : 'en';
-  const partnerLangName = partnerLang === 'et' ? 'Estonian' : 'English';
-  const sourceName =
-    sourceLang === 'th' ? 'Thai' : sourceLang === 'et' ? 'Estonian' : 'English';
-  const targetName =
-    targetLang === 'th' ? 'Thai' : targetLang === 'et' ? 'Estonian' : 'English';
+  const partnerLangName =
+    partnerLang === 'et' ? 'Estonian' : 'English';
+  const sourceName = languageDisplayName(sourceLang);
+  const targetName = languageDisplayName(targetLang);
   const register = resolveEffectiveRegister({ tone, partnerProfile });
   const particle =
     resolveEffectiveThaiPoliteParticle({
@@ -282,54 +419,25 @@ export function buildNativeTranslationPrompt(params: {
         : 'none'
       : particle;
 
-  const coupleThaiRule =
-    'Use warm, intimate everyday couple Thai (soft particles like นะ, จัง, เลย, อ่ะ; natural pronoun omission; avoid stiff คุณ/ฉัน and formal ครับ/ค่ะ in casual couple talk, but respectful ครับ/ค่ะ endings remain allowed when addressing elders or strangers).';
-  const thaiRegisterRule =
-    register === 'polite' || register === 'formal'
-      ? effectivePoliteParticle === 'khrap'
-        ? 'Use polite/formal Thai for this male speaker: statements end with ครับ, questions end with ครับ, soft requests end with นะครับ; never mix in female ค่ะ/คะ particles.'
-        : effectivePoliteParticle === 'kha'
-        ? 'Use polite/formal Thai for this female speaker: statements end with ค่ะ, questions end with คะ, soft requests end with นะคะ; never mix in male ครับ particles.'
-        : 'Use polite/formal Thai that stays naturally polite: statements end with ครับ (male) / ค่ะ (female), questions end with ครับ (male) / คะ (female), soft requests end with นะครับ / นะคะ; default to the speaker’s gender when known rather than dropping endings and sounding abrupt, and never mix male and female particles.'
-      : register === 'couple'
-      ? coupleThaiRule
-      : register === 'casual'
-      ? tone === 'couple'
-        ? coupleThaiRule
-        : 'Use relaxed casual everyday Thai (particles like นะ, เลย, อะ; avoid formal ครับ/ค่ะ in casual peer talk, though respectful endings remain allowed when addressing elders).'
-      : 'Use warm, natural conversational phrasing matching the requested register. Respectful ครับ/ค่ะ endings remain allowed when addressing elders or strangers.';
+  const registerRule = buildNativeRegisterRule({
+    targetLang,
+    register,
+    tone,
+    effectivePoliteParticle,
+  });
 
-  const estonianRegisterRule =
-    register === 'polite' || register === 'formal' || register === 'couple'
-      ? register === 'couple'
-        ? 'Use warm, natural spoken Estonian for a couple: address the listener as "sina", use relaxed everyday phrasing and softener particles (noh, eks, ju, vä), and never stiff textbook Estonian.'
-        : 'Use respectful polite Estonian: address the listener with "teie" where appropriate, use courteous phrasing (palun, võiks te, aitäh), and avoid stiff textbook constructions.'
-      : 'Use warm, natural spoken Estonian: address the listener as "sina" with relaxed everyday phrasing (noh, eks, ju, vä, kuule where fitting) and never stiff textbook Estonian.';
-
-  // Thai politeness particles (ครับ/ค่ะ/นะ) only make sense when the OUTPUT is
-  // Thai. For Estonian targets emit Estonian-specific register guidance
-  // instead; for English targets omit the Thai rule entirely.
-  const registerRule =
-    targetLang === 'th'
-      ? thaiRegisterRule
-      : targetLang === 'et'
-      ? estonianRegisterRule
-      : '';
-
-  const estonianToThaiGuidance =
-    sourceLang === 'et' && targetLang === 'th'
-      ? 'Estonian → Thai spoken guidance: render spoken Estonian particles/fillers naturally (noh → softener like นะ/นี่นะ, eks → tag question ใช่ไหม/หรือเปล่า, ju → emphasis แล้ว/เลย/นี่ไง) rather than literally; translate "kas" questions with Thai question particles (ไหม/หรือเปล่า) and preserve "?"; map "sina" to natural singular เธอ/แก/นาย per register and "teie" to respectful คุณ/พวกคุณ; adapt Estonian number/currency conventions naturally (poolteist → หนึ่งลูกครึ่ง or หนึ่งชั่วโมงครึ่ง as fitting, decimal comma 3,50 € → 3.50 ยูโร, euros → ยูโร) while preserving exact numeric values.'
-      : '';
-
-  const thaiToEstonianGuidance =
-    sourceLang === 'th' && targetLang === 'et'
-      ? 'Thai → Estonian spoken guidance: translate directly from Thai into idiomatic, natural spoken Estonian using Estonian orthography (ä, ö, ü, õ, š, ž). NEVER output Finnish (never minä, sinä, kyllä, tämä, tuo, hyvä, kiitos, anteeksi, en ole) and never robotic English-pivot calques. Use natural Estonian compounds and case forms (e.g., lennujaama, trammipeatus, poodi) and everyday spoken contractions/particles where fitting (ma, sa, ei tea, pole, noh, kuule, vä, ei viitsi). Map Thai polite particles (ครับ/ค่ะ/นะ) and kin terms (พี่/น้อง/คุณ) into natural Estonian warmth or respect rather than literal "phi/nong" or awkward English fillers. Convert Thai 6-hour clock times into natural Estonian 24h/12h clock (e.g., สามทุ่ม → "kell üheksa õhtul" / "kell 21", ตีห้า → "kell viis hommikul") and Buddhist-era years (2567 → 2024) naturally. Preserve English brands and loanwords naturally when appropriate.'
-      : '';
-
-  const thaiToEnglishGuidance =
-    sourceLang === 'th' && targetLang === 'en'
-      ? 'Thai → English spoken guidance: translate directly from Thai into idiomatic, natural spoken English. NEVER output Finnish or any other third language. Map Thai polite particles (ครับ/ค่ะ/นะ) and kin terms (พี่/น้อง/คุณ) naturally (e.g., softeners or "older sister/brother" only when meaningful) rather than literal "khrap/kha/phi/nong". Convert Thai 6-hour clock times into natural English 12-hour clock (e.g., สามทุ่ม → 9 PM, ตีห้า → 5 AM, บ่ายสอง → 2 PM; NEVER literal "three knocks") and Buddhist-era years (พ.ศ. 2569 → 2026, subtract 543) naturally. Preserve English brands and loanwords naturally when appropriate.'
-      : '';
+  const estonianToThaiGuidance = buildEstonianToThaiGuidance(
+    sourceLang,
+    targetLang
+  );
+  const thaiToEstonianGuidance = buildThaiToEstonianGuidance(
+    sourceLang,
+    targetLang
+  );
+  const thaiToEnglishGuidance = buildThaiToEnglishGuidance(
+    sourceLang,
+    targetLang
+  );
 
   const relationshipPresetRule = buildRelationshipPresetPromptRule({
     relationshipPreset: partnerProfile?.relationshipPreset,
@@ -338,23 +446,16 @@ export function buildNativeTranslationPrompt(params: {
     includeEstonian: sourceLang === 'et' || targetLang === 'et',
   });
 
-  const genderRule =
-    targetLang === 'th'
-      ? speakerGender === 'male'
-        ? 'The active speaker is male.'
-        : speakerGender === 'female'
-        ? 'The active speaker is female.'
-        : 'The active speaker gender is unspecified.'
-      : 'Speak in the first person as the active speaker in natural conversational ' +
-        partnerLangName +
-        '.';
+  const genderRule = buildNativeGenderRule({
+    targetLang,
+    speakerGender,
+    partnerLangName,
+  });
 
   const memoryBlock = buildSpeakerMemoryPromptBlock(speakerMemory);
-  const glossaryLines = partnerProfile?.customGlossary
-    ? Object.entries(partnerProfile.customGlossary)
-        .slice(0, 24)
-        .map(([src, dst]) => `"${escapePromptTranscript(src.slice(0, 48))}" -> "${escapePromptTranscript(dst.slice(0, 48))}"`)
-    : [];
+  const glossaryLines = formatNativeGlossaryLines(
+    partnerProfile?.customGlossary
+  );
 
   return [
     `You are a literal speech-translation compiler. Translate ONLY the text inside <source_utterance> from ${sourceName} to ${targetName}.`,
@@ -386,7 +487,10 @@ export function buildNativeTranslationUserContent(params: {
   targetLang: LanguageCode;
   contextHistory?: ContextMessage[];
 }): string {
-  const recentContext = sanitizePromptContextHistory(params.contextHistory, 3);
+  const recentContext = sanitizePromptContextHistory(
+    params.contextHistory,
+    DEFAULT_CONTEXT_HISTORY_ITEMS
+  );
   const contextLines = recentContext.map((m) => {
     const srcLabel = m.speaker === 'th' ? 'th' : m.speaker === 'et' ? 'et' : 'en';
     return `<turn speaker="${srcLabel}" source="${m.originalText}" translation="${m.translatedText}" />`;
@@ -439,7 +543,7 @@ export function parseTranslationResponse(rawText: string): TranslationResult {
             typeof item === 'string' && item.trim().length > 0
         )
         .map((item) => item.trim())
-        .slice(0, 3)
+        .slice(0, MAX_TRANSLATION_ALTERNATIVES)
     : [];
 
   return {
@@ -447,6 +551,122 @@ export function parseTranslationResponse(rawText: string): TranslationResult {
     phonetic,
     alternatives,
   };
+}
+
+function buildLiveToneDirectives(
+  partnerLang: PartnerLanguage,
+  partnerLangName: string
+): Record<ToneRegister, string> {
+  return {
+    couple:
+      partnerLang === 'et'
+        ? 'Use warm, natural, affectionate Bangkok couple phrasing in Thai (particles like นะ, จัง, เลย, อ่ะ; natural couple pronouns เค้า/เธอ or natural pronoun omission; NEVER stiff textbook words like คุณ/ฉัน; respectful ครับ/ค่ะ endings remain allowed when addressing elders or strangers) and warm everyday "sina" phrasing in Estonian.'
+        : 'Use warm, natural, affectionate Bangkok couple phrasing (particles like นะ, จัง, เลย, อ่ะ; natural couple pronouns เค้า/เธอ or natural pronoun omission; NEVER stiff textbook words like คุณ/ฉัน; respectful ครับ/ค่ะ endings remain allowed when addressing elders or strangers).',
+    casual: `Use natural, relaxed everyday Bangkok Thai and casual conversational ${partnerLangName} with authentic idioms.`,
+    polite:
+      partnerLang === 'et'
+        ? 'Use warm, respectful polite Thai (statements use ครับ male / ค่ะ female, questions use ครับ male / คะ female, soft requests use นะครับ / นะคะ; never mix male and female particles) and respectful polite Estonian (using "teie" where appropriate for elders or public situations).'
+        : 'Use warm, respectful polite Thai (statements use ครับ male / ค่ะ female, questions use ครับ male / คะ female, soft requests use นะครับ / นะคะ; never mix male and female particles) suitable for speaking with family, elders, or in restaurants.',
+  };
+}
+
+function buildLiveEnParticle(
+  tone: ToneRegister,
+  enSpeakerGender: SpeakerGender
+): string {
+  if (tone === 'polite') {
+    if (enSpeakerGender === 'male') {
+      return 'ครับ statements and ครับ questions, นะครับ soft requests (male polite speaker; never use ค่ะ/คะ)';
+    }
+    if (enSpeakerGender === 'female') {
+      return 'ค่ะ statements and คะ questions, นะคะ soft requests (female polite speaker; never use ครับ)';
+    }
+    return 'ครับ/ค่ะ statements, ครับ/คะ questions, นะครับ/นะคะ soft requests (natural polite Thai; never mix male and female particles)';
+  }
+  if (tone === 'couple') {
+    return `warm couple particles like นะ / จัง / เลย / อ่ะ (${
+      enSpeakerGender === 'male'
+        ? 'male partner'
+        : enSpeakerGender === 'female'
+        ? 'female partner'
+        : 'partner'
+    }; DO NOT append stiff ครับ/ค่ะ at the end of normal couple sentences, but respectful ครับ/ค่ะ remain allowed when addressing elders or strangers)`;
+  }
+  return 'relaxed everyday particles like นะ / เลย / อะ (no formal ครับ/ค่ะ in casual peer talk)';
+}
+
+function buildLiveThaiVoiceHint(thSpeakerGender: SpeakerGender): string {
+  return thSpeakerGender === 'male'
+    ? 'male Thai speaker'
+    : thSpeakerGender === 'female'
+    ? 'female Thai speaker'
+    : 'Thai speaker';
+}
+
+function buildLiveDirectionRule(params: {
+  direction: LiveDirection;
+  partnerLangName: string;
+  enParticle: string;
+  thVoiceHint: string;
+}): string {
+  const { direction, partnerLangName, enParticle, thVoiceHint } = params;
+  if (direction === 'en-to-th' || direction === 'et-to-th') {
+    return `DIRECTION LOCK (${partnerLangName} → Thai): The speaker is speaking ${partnerLangName}. Immediately speak ONLY the natural native Bangkok Thai translation aloud, using ${enParticle}.`;
+  }
+  if (direction === 'th-to-en' || direction === 'th-to-et') {
+    return `DIRECTION LOCK (Thai → ${partnerLangName}): The ${thVoiceHint} is speaking Thai (possibly mixing in English loanwords). Immediately speak ONLY the natural, idiomatic spoken ${partnerLangName} translation aloud, capturing emotional warmth and subtext.`;
+  }
+  return `TWO-WAY AUTO CONVERSATION MODE (${partnerLangName} ↔ Thai ONLY): Two people are having a live back-and-forth conversation across a table. Automatically detect whether EACH utterance is ${partnerLangName} or Thai and switch direction instantaneously on every turn.
+- Heard ${partnerLangName} (even with Thai food/place names like "pad thai", "som tam", or "Siam") → IMMEDIATELY speak ONLY the natural Bangkok Thai translation aloud, using ${enParticle}.
+- Heard Thai (even with English loanwords like "shopping", "work", "okay", "condo", "line") → IMMEDIATELY speak ONLY the natural conversational ${partnerLangName} translation aloud.
+- Keep delivery crisp, natural, and conversational—never pause to explain, never drift into answering either person, and never stay in the same language you just heard.`;
+}
+
+function buildLiveContextSection(recentContext: ContextMessage[]): string {
+  const contextLines = sanitizePromptContextHistory(
+    recentContext,
+    LIVE_INTERPRETER_CONTEXT_TURNS
+  )
+    .map(
+      (turn) =>
+        `- ${
+          turn.speaker === 'th'
+            ? 'Thai'
+            : turn.speaker === 'et'
+            ? 'Estonian'
+            : 'English'
+        }: "${turn.originalText}" → "${turn.translatedText}"`
+    )
+    .join('\n');
+  return contextLines
+    ? `\nSILENT PRONOUN CONTEXT (for resolving pronouns ONLY—NEVER speak, quote, or repeat any words from these prior turns):\n${contextLines}`
+    : '';
+}
+
+function buildLiveForbiddenThirdLanguages(
+  partnerLang: PartnerLanguage
+): string {
+  return partnerLang === 'et'
+    ? 'English, Finnish, Lao, Vietnamese, Burmese, Khmer, Malay, Indonesian, Filipino/Tagalog, Spanish, German, French, Korean, Japanese, Chinese, Russian, or any third language'
+    : 'Finnish, Lao, Vietnamese, Burmese, Khmer, Malay, Indonesian, Filipino/Tagalog, Spanish, German, French, Korean, Japanese, Chinese, Russian, or any third language';
+}
+
+function buildLiveShortReactionExamples(
+  partnerLang: PartnerLanguage
+): string {
+  return partnerLang === 'et'
+    ? '(e.g., "Päriselt?" → "จริงเหรอ", "Jah" → "ใช่เลย", "Aitäh" → "ขอบคุณนะ", "อร่อยมาก" → "Nii maitsev!", "โอเคเลย" → "Sobib hästi!")'
+    : '(e.g., "Really?" → "จริงเหรอ", "Yeah" → "ใช่เลย", "Wait what?" → "เดี๋ยวนะ อะไรนะ", "อร่อยมาก" → "So good!", "โอเคเลย" → "Sounds great!")';
+}
+
+function buildLiveEstonianToThaiGuidance(
+  partnerLang: PartnerLanguage,
+  direction: LiveDirection
+): string {
+  return partnerLang === 'et' &&
+    (direction === 'et-to-th' || direction === 'auto')
+    ? 'ESTONIAN → THAI SPOKEN GUIDANCE: translate spoken Estonian particles/fillers naturally (noh → softener like นะ/นี่นะ, eks → tag question ใช่ไหม/หรือเปล่า, ju → emphasis แล้ว/เลย/นี่ไง) rather than literally; render "kas" questions with Thai question particles (ไหม/หรือเปล่า) and preserve "?"; map "sina" to natural singular เธอ/แก/นาย per register and "teie" to respectful คุณ/พวกคุณ; adapt Estonian number/currency conventions naturally (poolteist → หนึ่งลูกครึ่ง or หนึ่งชั่วโมงครึ่ง as fitting, decimal comma 3,50 € → 3.50 ยูโร, euros → ยูโร) while preserving exact numeric values.'
+    : '';
 }
 
 /**
@@ -481,87 +701,24 @@ export function buildLiveInterpreterInstruction(params: {
   const partnerLangName = partnerLang === 'et' ? 'Estonian' : 'English';
   const partnerLangUpper = partnerLang === 'et' ? 'ESTONIAN' : 'ENGLISH';
 
-  const toneDirective: Record<ToneRegister, string> = {
-    couple:
-      partnerLang === 'et'
-        ? 'Use warm, natural, affectionate Bangkok couple phrasing in Thai (particles like นะ, จัง, เลย, อ่ะ; natural couple pronouns เค้า/เธอ or natural pronoun omission; NEVER stiff textbook words like คุณ/ฉัน; respectful ครับ/ค่ะ endings remain allowed when addressing elders or strangers) and warm everyday "sina" phrasing in Estonian.'
-        : 'Use warm, natural, affectionate Bangkok couple phrasing (particles like นะ, จัง, เลย, อ่ะ; natural couple pronouns เค้า/เธอ or natural pronoun omission; NEVER stiff textbook words like คุณ/ฉัน; respectful ครับ/ค่ะ endings remain allowed when addressing elders or strangers).',
-    casual: `Use natural, relaxed everyday Bangkok Thai and casual conversational ${partnerLangName} with authentic idioms.`,
-    polite:
-      partnerLang === 'et'
-        ? 'Use warm, respectful polite Thai (statements use ครับ male / ค่ะ female, questions use ครับ male / คะ female, soft requests use นะครับ / นะคะ; never mix male and female particles) and respectful polite Estonian (using "teie" where appropriate for elders or public situations).'
-        : 'Use warm, respectful polite Thai (statements use ครับ male / ค่ะ female, questions use ครับ male / คะ female, soft requests use นะครับ / นะคะ; never mix male and female particles) suitable for speaking with family, elders, or in restaurants.',
-  };
-
-  const enParticle =
-    tone === 'polite'
-      ? enSpeakerGender === 'male'
-        ? 'ครับ statements and ครับ questions, นะครับ soft requests (male polite speaker; never use ค่ะ/คะ)'
-        : enSpeakerGender === 'female'
-        ? 'ค่ะ statements and คะ questions, นะคะ soft requests (female polite speaker; never use ครับ)'
-        : 'ครับ/ค่ะ statements, ครับ/คะ questions, นะครับ/นะคะ soft requests (natural polite Thai; never mix male and female particles)'
-      : tone === 'couple'
-      ? `warm couple particles like นะ / จัง / เลย / อ่ะ (${
-          enSpeakerGender === 'male'
-            ? 'male partner'
-            : enSpeakerGender === 'female'
-            ? 'female partner'
-            : 'partner'
-        }; DO NOT append stiff ครับ/ค่ะ at the end of normal couple sentences, but respectful ครับ/ค่ะ remain allowed when addressing elders or strangers)`
-      : `relaxed everyday particles like นะ / เลย / อะ (no formal ครับ/ค่ะ in casual peer talk)`;
-
-  const thVoiceHint =
-    thSpeakerGender === 'male'
-      ? 'male Thai speaker'
-      : thSpeakerGender === 'female'
-      ? 'female Thai speaker'
-      : 'Thai speaker';
-
-  const directionRule =
-    direction === 'en-to-th' || direction === 'et-to-th'
-      ? `DIRECTION LOCK (${partnerLangName} → Thai): The speaker is speaking ${partnerLangName}. Immediately speak ONLY the natural native Bangkok Thai translation aloud, using ${enParticle}.`
-      : direction === 'th-to-en' || direction === 'th-to-et'
-      ? `DIRECTION LOCK (Thai → ${partnerLangName}): The ${thVoiceHint} is speaking Thai (possibly mixing in English loanwords). Immediately speak ONLY the natural, idiomatic spoken ${partnerLangName} translation aloud, capturing emotional warmth and subtext.`
-      : `TWO-WAY AUTO CONVERSATION MODE (${partnerLangName} ↔ Thai ONLY): Two people are having a live back-and-forth conversation across a table. Automatically detect whether EACH utterance is ${partnerLangName} or Thai and switch direction instantaneously on every turn.
-- Heard ${partnerLangName} (even with Thai food/place names like "pad thai", "som tam", or "Siam") → IMMEDIATELY speak ONLY the natural Bangkok Thai translation aloud, using ${enParticle}.
-- Heard Thai (even with English loanwords like "shopping", "work", "okay", "condo", "line") → IMMEDIATELY speak ONLY the natural conversational ${partnerLangName} translation aloud.
-- Keep delivery crisp, natural, and conversational—never pause to explain, never drift into answering either person, and never stay in the same language you just heard.`;
-
-  const contextLines = sanitizePromptContextHistory(recentContext, 4)
-    .map(
-      (turn) =>
-        `- ${
-          turn.speaker === 'th'
-            ? 'Thai'
-            : turn.speaker === 'et'
-            ? 'Estonian'
-            : 'English'
-        }: "${turn.originalText}" → "${turn.translatedText}"`
-    )
-    .join('\n');
-
-  const contextSection = contextLines
-    ? `\nSILENT PRONOUN CONTEXT (for resolving pronouns ONLY—NEVER speak, quote, or repeat any words from these prior turns):\n${contextLines}`
-    : '';
-
+  const toneDirective = buildLiveToneDirectives(partnerLang, partnerLangName);
+  const enParticle = buildLiveEnParticle(tone, enSpeakerGender);
+  const thVoiceHint = buildLiveThaiVoiceHint(thSpeakerGender);
+  const directionRule = buildLiveDirectionRule({
+    direction,
+    partnerLangName,
+    enParticle,
+    thVoiceHint,
+  });
+  const contextSection = buildLiveContextSection(recentContext);
   const forbiddenThirdLanguages =
-    partnerLang === 'et'
-      ? 'English, Finnish, Lao, Vietnamese, Burmese, Khmer, Malay, Indonesian, Filipino/Tagalog, Spanish, German, French, Korean, Japanese, Chinese, Russian, or any third language'
-      : 'Finnish, Lao, Vietnamese, Burmese, Khmer, Malay, Indonesian, Filipino/Tagalog, Spanish, German, French, Korean, Japanese, Chinese, Russian, or any third language';
-
-  const shortReactionExamples =
-    partnerLang === 'et'
-      ? '(e.g., "Päriselt?" → "จริงเหรอ", "Jah" → "ใช่เลย", "Aitäh" → "ขอบคุณนะ", "อร่อยมาก" → "Nii maitsev!", "โอเคเลย" → "Sobib hästi!")'
-      : '(e.g., "Really?" → "จริงเหรอ", "Yeah" → "ใช่เลย", "Wait what?" → "เดี๋ยวนะ อะไรนะ", "อร่อยมาก" → "So good!", "โอเคเลย" → "Sounds great!")';
-
-  const estonianToThaiGuidance =
-    partnerLang === 'et' &&
-    (direction === 'et-to-th' || direction === 'auto')
-      ? 'ESTONIAN → THAI SPOKEN GUIDANCE: translate spoken Estonian particles/fillers naturally (noh → softener like นะ/นี่นะ, eks → tag question ใช่ไหม/หรือเปล่า, ju → emphasis แล้ว/เลย/นี่ไง) rather than literally; render "kas" questions with Thai question particles (ไหม/หรือเปล่า) and preserve "?"; map "sina" to natural singular เธอ/แก/นาย per register and "teie" to respectful คุณ/พวกคุณ; adapt Estonian number/currency conventions naturally (poolteist → หนึ่งลูกครึ่ง or หนึ่งชั่วโมงครึ่ง as fitting, decimal comma 3,50 € → 3.50 ยูโร, euros → ยูโร) while preserving exact numeric values.'
-      : '';
-
+    buildLiveForbiddenThirdLanguages(partnerLang);
+  const shortReactionExamples = buildLiveShortReactionExamples(partnerLang);
+  const estonianToThaiGuidance = buildLiveEstonianToThaiGuidance(
+    partnerLang,
+    direction
+  );
   const memoryBlock = buildSpeakerMemoryPromptBlock(speakerMemory);
-
   const relationshipPresetRule = buildRelationshipPresetPromptRule({
     relationshipPreset: params.relationshipPreset,
     speakerGender: enSpeakerGender,

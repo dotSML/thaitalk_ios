@@ -16,6 +16,8 @@ export interface LiveSttSpec {
 
 export const DEFAULT_LIVE_STT: LiveSttBackend = 'soniox-stt-rt-v6';
 
+const SONIOX_STT_SESSION_PREFIX = 'soniox-stt-rt-v6';
+
 const SONIOX_STT_RT_V6_SPEC: LiveSttSpec = Object.freeze({
   id: 'soniox-stt-rt-v6',
   apiModelId: 'stt-rt-v6',
@@ -85,5 +87,7 @@ export function getLiveSttSpec(id: LiveSttBackend): LiveSttSpec {
 export function getLiveSttSessionPrefix(id: LiveSttBackend): string {
   const spec = getLiveSttSpec(id);
   // Historical Soniox session model names use the provider-qualified prefix.
-  return spec.id === 'soniox-stt-rt-v6' ? 'soniox-stt-rt-v6' : spec.apiModelId;
+  return spec.id === 'soniox-stt-rt-v6'
+    ? SONIOX_STT_SESSION_PREFIX
+    : spec.apiModelId;
 }

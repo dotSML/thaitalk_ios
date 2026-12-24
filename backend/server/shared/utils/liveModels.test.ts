@@ -354,7 +354,7 @@ test('getLiveModelSpec returns matching spec and safely defaults on unknown runt
   assert.equal(getLiveModelSpec(unknownId).id, DEFAULT_LIVE_MODEL);
 });
 
-test('buildLiveSessionModelName preserves soniox-stt-rt-v6+ prefix invariant across all live models in voice and textOnly modes', () => {
+test('buildLiveSessionModelName encodes per-pipeline names in voice and textOnly modes, using the soniox-stt-rt-v6+ prefix for STT-backed models', () => {
   // soniox-direct
   assert.equal(
     buildLiveSessionModelName('soniox-direct', true),
