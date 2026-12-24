@@ -20,11 +20,11 @@ func jsRound(_ value: Double) -> Double {
     floor(value + 0.5)
 }
 
-func jsRoundInt(_ value: Double) -> Int {
+private func jsRoundInt(_ value: Double) -> Int {
     Int(jsRound(value))
 }
 
-func stripControlCharsSingleLine(_ text: String, maxChars: Int) -> String {
+private func stripControlCharsSingleLine(_ text: String, maxChars: Int) -> String {
     var out = ""
     for scalar in text.unicodeScalars {
         let cp = scalar.value
@@ -44,11 +44,16 @@ func stripControlCharsSingleLine(_ text: String, maxChars: Int) -> String {
         .trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
-func computeMedian(_ values: [Double]) -> Double {
+private func computeMedian(_ values: [Double]) -> Double {
     let sorted = values.sorted()
     let mid = sorted.count / 2
     if sorted.count % 2 == 1 { return sorted[mid] }
     return (sorted[mid - 1] + sorted[mid]) / 2
+}
+
+private enum SpeakerSampleRateDefaults {
+    static let lowHz = 8_000
+    static let standardHz = 16_000
 }
 
 public enum SpeakerPitchEstimator {
@@ -60,6 +65,133 @@ public enum SpeakerPitchEstimator {
     private static let maxFrames = 240
     private static let yinAbsoluteThreshold = 0.15
     private static let yinFallbackThreshold = 0.25
+    private static let boundarySkipThreshold = 0.05
+
+    private static func decodePcm16Samples(_ pcm16: Data, sampleCount: Int) -> [Int16] {
+        var out = [Int16](repeating: 0, count: sampleCount)
+        pcm16.withUnsafeBytes { raw in
+            for i in 0..<sampleCount {
+                let value = raw.loadUnaligned(fromByteOffset: i * 2, as: Int16.self)
+                out[i] = Int16(littleEndian: value)
+            }
+        }
+        return out
+    }
+
+    private static func normalizeFrame(
+        samples: [Int16],
+        start: Int,
+        frameSamples: Int,
+        frame: inout [Double]
+    ) -> Double {
+        var mean = 0.0
+        for i in 0..<frameSamples {
+            let sample = Double(samples[start + i]) / 32768.0
+            frame[i] = sample
+            mean += sample
+        }
+        mean /= Double(frameSamples)
+
+        var energy = 0.0
+        for i in 0..<frameSamples {
+            let centered = frame[i] - mean
+            frame[i] = centered
+            energy += centered * centered
+        }
+        return sqrt(energy / Double(frameSamples))
+    }
+
+    private static func computeCmndf(
+        frame: [Double],
+        cmndf: inout [Double],
+        maxLag: Int,
+        windowSize: Int
+    ) {
+        cmndf[0] = 1
+        var runningSum = 0.0
+        for tau in 1...maxLag {
+            var diff = 0.0
+            for j in 0..<windowSize {
+                let delta = frame[j] - frame[j + tau]
+                diff += delta * delta
+            }
+            runningSum += diff
+            cmndf[tau] = runningSum > 0 ? (diff * Double(tau)) / runningSum : 1
+        }
+    }
+
+    private static func selectBestTau(
+        cmndf: [Double],
+        minLag: Int,
+        maxLag: Int
+    ) -> Int {
+        var bestTau = -1
+        for tau in minLag...maxLag {
+            if cmndf[tau] < yinAbsoluteThreshold {
+                var localMin = tau
+                while localMin + 1 <= maxLag && cmndf[localMin + 1] < cmndf[localMin] {
+                    localMin += 1
+                }
+                bestTau = localMin
+                break
+            }
+        }
+        if bestTau == -1 {
+            var globalMinTau = minLag
+            var globalMinVal = cmndf[minLag]
+            for tau in (minLag + 1)...maxLag {
+                let val = cmndf[tau]
+                if val < globalMinVal {
+                    globalMinVal = val
+                    globalMinTau = tau
+                }
+            }
+            if globalMinVal < yinFallbackThreshold {
+                bestTau = globalMinTau
+            }
+        }
+        return bestTau
+    }
+
+    private static func shouldSkipBoundaryLag(
+        bestTau: Int,
+        minLag: Int,
+        maxLag: Int,
+        cmndf: [Double]
+    ) -> Bool {
+        if bestTau == maxLag && cmndf[maxLag] < cmndf[maxLag - 1] && cmndf[maxLag] >= boundarySkipThreshold {
+            return true
+        }
+        if bestTau == minLag && cmndf[minLag] < cmndf[minLag + 1] && cmndf[minLag] >= boundarySkipThreshold {
+            return true
+        }
+        return false
+    }
+
+    private static func refinedPitchHz(
+        sampleRate: Double,
+        bestTau: Int,
+        minLag: Int,
+        maxLag: Int,
+        cmndf: [Double]
+    ) -> Double? {
+        var refinedTau = Double(bestTau)
+        if bestTau > minLag && bestTau < maxLag {
+            let s0 = cmndf[bestTau - 1]
+            let s1 = cmndf[bestTau]
+            let s2 = cmndf[bestTau + 1]
+            let denom = 2 * (2 * s1 - s2 - s0)
+            if abs(denom) > 1e-12 {
+                let shift = max(-0.5, min(0.5, (s0 - s2) / denom))
+                refinedTau = Double(bestTau) + shift
+            }
+        }
+        let f0 = sampleRate / refinedTau
+        if f0.isFinite && f0 >= pitchMinHz && f0 <= pitchMaxHz {
+            return f0
+        }
+        return nil
+    }
 
     public static func estimateSpeakerPitchHz(
         pcm16: Data,
@@ -82,102 +214,32 @@ public enum SpeakerPitchEstimator {
             ? max(baseHop, Int(ceil(Double(maxStart) / Double(maxFrames))))
             : baseHop
 
-        let samples: [Int16] = {
-            var out = [Int16](repeating: 0, count: totalSamples)
-            pcm16.withUnsafeBytes { raw in
-                for i in 0..<totalSamples {
-                    let value = raw.loadUnaligned(fromByteOffset: i * 2, as: Int16.self)
-                    out[i] = Int16(littleEndian: value)
-                }
-            }
-            return out
-        }()
-
+        let samples = decodePcm16Samples(pcm16, sampleCount: totalSamples)
         var frame = [Double](repeating: 0, count: frameSamples)
         var cmndf = [Double](repeating: 0, count: maxLag + 1)
         var voicedF0s: [Double] = []
 
         var start = 0
         while start <= maxStart {
-            var mean = 0.0
-            for i in 0..<frameSamples {
-                let sample = Double(samples[start + i]) / 32768.0
-                frame[i] = sample
-                mean += sample
-            }
-            mean /= Double(frameSamples)
-
-            var energy = 0.0
-            for i in 0..<frameSamples {
-                let centered = frame[i] - mean
-                frame[i] = centered
-                energy += centered * centered
-            }
-            let rms = sqrt(energy / Double(frameSamples))
+            let rms = normalizeFrame(
+                samples: samples,
+                start: start,
+                frameSamples: frameSamples,
+                frame: &frame
+            )
             if rms >= voicedRmsMin {
-                cmndf[0] = 1
-                var runningSum = 0.0
-                for tau in 1...maxLag {
-                    var diff = 0.0
-                    for j in 0..<windowSize {
-                        let delta = frame[j] - frame[j + tau]
-                        diff += delta * delta
-                    }
-                    runningSum += diff
-                    cmndf[tau] = runningSum > 0 ? (diff * Double(tau)) / runningSum : 1
-                }
-
-                var bestTau = -1
-                for tau in minLag...maxLag {
-                    if cmndf[tau] < yinAbsoluteThreshold {
-                        var localMin = tau
-                        while localMin + 1 <= maxLag && cmndf[localMin + 1] < cmndf[localMin] {
-                            localMin += 1
-                        }
-                        bestTau = localMin
-                        break
-                    }
-                }
-                if bestTau == -1 {
-                    var globalMinTau = minLag
-                    var globalMinVal = cmndf[minLag]
-                    for tau in (minLag + 1)...maxLag {
-                        let val = cmndf[tau]
-                        if val < globalMinVal {
-                            globalMinVal = val
-                            globalMinTau = tau
-                        }
-                    }
-                    if globalMinVal < yinFallbackThreshold {
-                        bestTau = globalMinTau
-                    }
-                }
-
-                if bestTau >= minLag {
-                    var skip = false
-                    if bestTau == maxLag && cmndf[maxLag] < cmndf[maxLag - 1] && cmndf[maxLag] >= 0.05 {
-                        skip = true
-                    }
-                    if bestTau == minLag && cmndf[minLag] < cmndf[minLag + 1] && cmndf[minLag] >= 0.05 {
-                        skip = true
-                    }
-                    if !skip {
-                        var refinedTau = Double(bestTau)
-                        if bestTau > minLag && bestTau < maxLag {
-                            let s0 = cmndf[bestTau - 1]
-                            let s1 = cmndf[bestTau]
-                            let s2 = cmndf[bestTau + 1]
-                            let denom = 2 * (2 * s1 - s2 - s0)
-                            if abs(denom) > 1e-12 {
-                                let shift = max(-0.5, min(0.5, (s0 - s2) / denom))
-                                refinedTau = Double(bestTau) + shift
-                            }
-                        }
-                        let f0 = sampleRate / refinedTau
-                        if f0.isFinite && f0 >= pitchMinHz && f0 <= pitchMaxHz {
-                            voicedF0s.append(f0)
-                        }
-                    }
+                computeCmndf(frame: frame, cmndf: &cmndf, maxLag: maxLag, windowSize: windowSize)
+                let bestTau = selectBestTau(cmndf: cmndf, minLag: minLag, maxLag: maxLag)
+                if bestTau >= minLag,
+                   !shouldSkipBoundaryLag(bestTau: bestTau, minLag: minLag, maxLag: maxLag, cmndf: cmndf),
+                   let f0 = refinedPitchHz(
+                       sampleRate: sampleRate,
+                       bestTau: bestTau,
+                       minLag: minLag,
+                       maxLag: maxLag,
+                       cmndf: cmndf
+                   ) {
+                    voicedF0s.append(f0)
                 }
             }
             start += hop
@@ -224,7 +286,9 @@ public final class SpeakerPcmRingBuffer {
         } else {
             maxDurationMsValue = GatheringVoices.ringBufferDefaultMs
         }
-        sampleRateValue = options.sampleRate == 8000 ? 8000 : 16000
+        sampleRateValue = options.sampleRate == SpeakerSampleRateDefaults.lowHz
+            ? SpeakerSampleRateDefaults.lowHz
+            : SpeakerSampleRateDefaults.standardHz
     }
 
     public var sampleRate: Int { sampleRateValue }
@@ -262,7 +326,7 @@ public final class SpeakerPcmRingBuffer {
         if !startMs.isFinite || !endMs.isFinite || endMs <= startMs {
             return (Data(), 0)
         }
-        var slices: [Data] = []
+        var pcm = Data()
         for chunk in chunks {
             if chunk.playbackActive { continue }
             if chunk.endMs <= startMs || chunk.startMs >= endMs { continue }
@@ -272,11 +336,9 @@ public final class SpeakerPcmRingBuffer {
             let startSample = max(0, Int(floor(((ovStart - chunk.startMs) / 1000) * Double(sampleRateValue))))
             let endSample = min(chunkSamples, Int(ceil(((ovEnd - chunk.startMs) / 1000) * Double(sampleRateValue))))
             if endSample > startSample {
-                slices.append(chunk.pcm.subdata(in: (startSample * 2)..<(endSample * 2)))
+                pcm.append(chunk.pcm.subdata(in: (startSample * 2)..<(endSample * 2)))
             }
         }
-        var pcm = Data()
-        for slice in slices { pcm.append(slice) }
         let durationMs = (Double(pcm.count) / 2 / Double(sampleRateValue)) * 1000
         return (pcm, durationMs)
     }
@@ -374,6 +436,9 @@ private struct InternalSpeakerState {
 
 /// Mirrors `GatheringSpeakerRegistry` in `backend/server/shared/utils/gatheringLogic.ts`.
 public final class GatheringSpeakerRegistry {
+    private static let pitchHistoryLimit = 16
+    private static let pitchChangeThresholdHz = 5.0
+
     private let maxClonedSpeakers: Int
     private var cloneMinSpeechMs: Double
     private let now: () -> Double
@@ -536,6 +601,101 @@ public final class GatheringSpeakerRegistry {
         speakerOrder.compactMap { speakers[$0].map(toProfile) }
     }
 
+    private func resolveEffectiveNowMs(_ nowMs: Double?) -> Double {
+        if let nowMs, nowMs.isFinite { return nowMs }
+        return now()
+    }
+
+    private func appendEnrollmentAudio(
+        entry: inout InternalSpeakerState,
+        pcm: Data,
+        evenBytes: Int,
+        validSampleRate: Double
+    ) {
+        let chunkDurationMs = (Double(evenBytes) / 2 / validSampleRate) * 1000
+        entry.speechDurationMs += chunkDurationMs
+
+        if case .preset(var enrollment) = entry.voice {
+            if let prevRate = enrollment.sampleRate, prevRate != validSampleRate {
+                enrollment.chunks = []
+                enrollment.bytes = 0
+                enrollment.durationMs = 0
+            }
+            enrollment.sampleRate = validSampleRate
+            let maxEnrollmentBytes = Int(floor((GatheringVoices.cloneMaxAudioMs / 1000) * validSampleRate)) * 2
+            let remainingBytes = maxEnrollmentBytes - enrollment.bytes
+            if remainingBytes >= 2 {
+                let takeBytes = min(evenBytes, remainingBytes - (remainingBytes % 2))
+                if takeBytes > 0 {
+                    enrollment.chunks.append(pcm.subdata(in: 0..<takeBytes))
+                    enrollment.bytes += takeBytes
+                    enrollment.durationMs =
+                        (Double(enrollment.bytes) / 2 / validSampleRate) * 1000
+                }
+            }
+            entry.voice = .preset(enrollment)
+        }
+    }
+
+    private func updatePitchAndGender(
+        entry: inout InternalSpeakerState,
+        pcm: Data,
+        validSampleRate: Double,
+        changed: inout Bool
+    ) {
+        guard let estimatedPitch = SpeakerPitchEstimator.estimateSpeakerPitchHz(
+            pcm16: pcm,
+            sampleRate: validSampleRate
+        ) else { return }
+        entry.pitchSamplesHz.append(estimatedPitch)
+        if entry.pitchSamplesHz.count > Self.pitchHistoryLimit {
+            entry.pitchSamplesHz.removeFirst()
+        }
+        let prevPitch = entry.estimatedPitchHz
+        let nextPitch = jsRound(computeMedian(entry.pitchSamplesHz) * 10) / 10
+        entry.estimatedPitchHz = nextPitch
+        if prevPitch == nil || abs(nextPitch - (prevPitch ?? 0)) >= Self.pitchChangeThresholdHz {
+            changed = true
+        }
+        if !entry.genderLockedByUser {
+            let inferred = inferGenderFromPitchHz(nextPitch)
+            if inferred != entry.gender {
+                entry.gender = inferred
+                reassignVoices(entry: &entry, gender: inferred)
+                changed = true
+            }
+        }
+    }
+
+    private func reassignVoices(entry: inout InternalSpeakerState, gender: SpeakerGender) {
+        entry.geminiVoiceName = pickDistinctVoice(
+            pool: geminiPool(for: gender),
+            currentVoice: entry.geminiVoiceName,
+            excludeSpeakerId: entry.speakerId,
+            getUsedVoice: { $0.geminiVoiceName },
+            ordinal: entry.ordinal
+        )
+        entry.sonioxVoiceName = pickDistinctVoice(
+            pool: sonioxPool(for: gender),
+            currentVoice: entry.sonioxVoiceName,
+            excludeSpeakerId: entry.speakerId,
+            getUsedVoice: { $0.sonioxVoiceName },
+            ordinal: entry.ordinal
+        )
+    }
+
+    private func cloneReadiness(
+        for entry: InternalSpeakerState
+    ) -> (readyForClone: Bool, enrollmentBytes: Int) {
+        if case .preset(let enrollment) = entry.voice,
+           enrollment.durationMs >= cloneMinSpeechMs,
+           countActiveClones() < maxClonedSpeakers {
+            let enrollmentBytes = enrollment.chunks.reduce(0) { $0 + $1.count }
+            return (true, enrollmentBytes)
+        }
+        return (false, 0)
+    }
+
     public func recordSpeakerSpeech(
         speakerId: String,
         pcm: Data,
@@ -544,91 +704,38 @@ public final class GatheringSpeakerRegistry {
     ) -> RecordSpeakerSpeechResult {
         let createdPair = getOrCreateInternal(speakerId)
         var entry = createdPair.entry
-        let effectiveNow = (nowMs?.isFinite == true) ? (nowMs ?? now()) : now()
+        let effectiveNow = resolveEffectiveNowMs(nowMs)
         lastRoomSpeakerId = entry.speakerId
         lastRoomSpeakerAtMs = effectiveNow
 
         var changed = createdPair.created
-        let validSampleRate = (sampleRate.isFinite && sampleRate >= 4000) ? sampleRate : 16000
+        let validSampleRate = (sampleRate.isFinite && sampleRate >= 4000)
+            ? sampleRate
+            : Double(SpeakerSampleRateDefaults.standardHz)
         let evenBytes = pcm.count - (pcm.count % 2)
 
         if evenBytes > 0 {
-            let chunkDurationMs = (Double(evenBytes) / 2 / validSampleRate) * 1000
-            entry.speechDurationMs += chunkDurationMs
-
-            if case .preset(var enrollment) = entry.voice {
-                if let prevRate = enrollment.sampleRate, prevRate != validSampleRate {
-                    enrollment.chunks = []
-                    enrollment.bytes = 0
-                    enrollment.durationMs = 0
-                }
-                enrollment.sampleRate = validSampleRate
-                let maxEnrollmentBytes = Int(floor((GatheringVoices.cloneMaxAudioMs / 1000) * validSampleRate)) * 2
-                let remainingBytes = maxEnrollmentBytes - enrollment.bytes
-                if remainingBytes >= 2 {
-                    let takeBytes = min(evenBytes, remainingBytes - (remainingBytes % 2))
-                    if takeBytes > 0 {
-                        enrollment.chunks.append(pcm.subdata(in: 0..<takeBytes))
-                        enrollment.bytes += takeBytes
-                        enrollment.durationMs =
-                            (Double(enrollment.bytes) / 2 / validSampleRate) * 1000
-                    }
-                }
-                entry.voice = .preset(enrollment)
-            }
-
-            if let estimatedPitch = SpeakerPitchEstimator.estimateSpeakerPitchHz(pcm16: pcm, sampleRate: validSampleRate) {
-                entry.pitchSamplesHz.append(estimatedPitch)
-                if entry.pitchSamplesHz.count > 16 {
-                    entry.pitchSamplesHz.removeFirst()
-                }
-                let prevPitch = entry.estimatedPitchHz
-                let nextPitch = jsRound(computeMedian(entry.pitchSamplesHz) * 10) / 10
-                entry.estimatedPitchHz = nextPitch
-                if prevPitch == nil || abs(nextPitch - (prevPitch ?? 0)) >= 5 {
-                    changed = true
-                }
-                if !entry.genderLockedByUser {
-                    let inferred = inferGenderFromPitchHz(nextPitch)
-                    if inferred != entry.gender {
-                        entry.gender = inferred
-                        entry.geminiVoiceName = pickDistinctVoice(
-                            pool: geminiPool(for: inferred),
-                            currentVoice: entry.geminiVoiceName,
-                            excludeSpeakerId: entry.speakerId,
-                            getUsedVoice: { $0.geminiVoiceName },
-                            ordinal: entry.ordinal
-                        )
-                        entry.sonioxVoiceName = pickDistinctVoice(
-                            pool: sonioxPool(for: inferred),
-                            currentVoice: entry.sonioxVoiceName,
-                            excludeSpeakerId: entry.speakerId,
-                            getUsedVoice: { $0.sonioxVoiceName },
-                            ordinal: entry.ordinal
-                        )
-                        changed = true
-                    }
-                }
-            }
+            appendEnrollmentAudio(
+                entry: &entry,
+                pcm: pcm,
+                evenBytes: evenBytes,
+                validSampleRate: validSampleRate
+            )
+            updatePitchAndGender(
+                entry: &entry,
+                pcm: pcm,
+                validSampleRate: validSampleRate,
+                changed: &changed
+            )
         }
 
         speakers[entry.speakerId] = entry
-        let readyForClone: Bool
-        let enrollmentBytes: Int
-        if case .preset(let enrollment) = entry.voice,
-           enrollment.durationMs >= cloneMinSpeechMs,
-           countActiveClones() < maxClonedSpeakers {
-            readyForClone = true
-            enrollmentBytes = enrollment.chunks.reduce(0) { $0 + $1.count }
-        } else {
-            readyForClone = false
-            enrollmentBytes = 0
-        }
+        let readiness = cloneReadiness(for: entry)
         return RecordSpeakerSpeechResult(
             profile: toProfile(entry),
             changed: changed,
-            readyForClone: readyForClone,
-            enrollmentPcmBytes: enrollmentBytes
+            readyForClone: readiness.readyForClone,
+            enrollmentPcmBytes: readiness.enrollmentBytes
         )
     }
 
@@ -649,20 +756,7 @@ public final class GatheringSpeakerRegistry {
             entry.genderLockedByUser = true
             if gender != entry.gender {
                 entry.gender = gender
-                entry.geminiVoiceName = pickDistinctVoice(
-                    pool: geminiPool(for: gender),
-                    currentVoice: entry.geminiVoiceName,
-                    excludeSpeakerId: entry.speakerId,
-                    getUsedVoice: { $0.geminiVoiceName },
-                    ordinal: entry.ordinal
-                )
-                entry.sonioxVoiceName = pickDistinctVoice(
-                    pool: sonioxPool(for: gender),
-                    currentVoice: entry.sonioxVoiceName,
-                    excludeSpeakerId: entry.speakerId,
-                    getUsedVoice: { $0.sonioxVoiceName },
-                    ordinal: entry.ordinal
-                )
+                reassignVoices(entry: &entry, gender: gender)
             }
         }
         speakers[entry.speakerId] = entry
@@ -705,7 +799,7 @@ public final class GatheringSpeakerRegistry {
     }
 
     public func resolveEffectiveSpeakerId(rawSpeaker: String? = nil, nowMs: Double? = nil) -> String {
-        let effectiveNow = (nowMs?.isFinite == true) ? (nowMs ?? now()) : now()
+        let effectiveNow = resolveEffectiveNowMs(nowMs)
         let cleaned = stripControlCharsSingleLine(rawSpeaker ?? "", maxChars: 24)
         if !cleaned.isEmpty {
             lastRoomSpeakerId = cleaned

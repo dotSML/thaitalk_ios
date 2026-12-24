@@ -101,7 +101,7 @@ public enum SpeakerMemoryLogic {
         "กัน", "กับ", "แถว", "ที่", "อยู่", "ไป", "มา", "กิน", "ข้าว", "น้ำ", "รอ",
         "ไม่", "ได้", "จะ", "ให้", "เอา", "อยาก", "ต้อง", "ซื้อ", "ดู", "สั่ง", "ส่ง",
         "ชอบ", "จอง", "เจอ", "ใช้", "กำลัง", "เพิ่ง", "วันนี้", "ตอน", "เช้า", "เย็น",
-        "บ่าย", "เรา", "ฉัน", "คุณ", "เขา", "เธอ", "กับ", "ร้าน", "บ้าน", "เพื่อน",
+        "บ่าย", "เรา", "ฉัน", "คุณ", "เขา", "เธอ", "ร้าน", "บ้าน", "เพื่อน",
     ]
 
     /// Rejects unspaced multi-word Thai sentences from being promoted into vocabulary
@@ -204,6 +204,36 @@ public enum SpeakerMemoryLogic {
         return (heardClean, meantClean)
     }
 
+    private static func extractWordDiffCorrectionPair(
+        origWords: [String],
+        nextWords: [String]
+    ) -> (heard: String, meant: String)? {
+        guard origWords.count > 1 && nextWords.count > 1 else { return nil }
+        var prefix = 0
+        while prefix < origWords.count && prefix < nextWords.count {
+            let a = stripEdgePunctuation(origWords[prefix]).lowercased()
+            let b = stripEdgePunctuation(nextWords[prefix]).lowercased()
+            if a != b { break }
+            prefix += 1
+        }
+        var suffix = 0
+        while suffix < origWords.count - prefix && suffix < nextWords.count - prefix {
+            let a = stripEdgePunctuation(origWords[origWords.count - 1 - suffix]).lowercased()
+            let b = stripEdgePunctuation(nextWords[nextWords.count - 1 - suffix]).lowercased()
+            if a != b { break }
+            suffix += 1
+        }
+        let heardDiff = origWords[prefix..<(origWords.count - suffix)]
+            .map(stripEdgePunctuation)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        let meantDiff = nextWords[prefix..<(nextWords.count - suffix)]
+            .map(stripEdgePunctuation)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        return validateCorrectionPair(heard: heardDiff, meant: meantDiff)
+    }
+
     /// Extracts the narrowest changed word/phrase pair between an original transcript
     /// and a user's corrected turn so whole sentences are never learned as vocabulary.
     /// Mirrors `extractCorrectionPair` in `backend/server/shared/utils/speakerMemoryLogic.ts`.
@@ -220,32 +250,8 @@ public enum SpeakerMemoryLogic {
         let origWords = orig.split(whereSeparator: { $0.isWhitespace }).map(String.init)
         let nextWords = next.split(whereSeparator: { $0.isWhitespace }).map(String.init)
 
-        if origWords.count > 1 && nextWords.count > 1 {
-            var prefix = 0
-            while prefix < origWords.count && prefix < nextWords.count {
-                let a = stripEdgePunctuation(origWords[prefix]).lowercased()
-                let b = stripEdgePunctuation(nextWords[prefix]).lowercased()
-                if a != b { break }
-                prefix += 1
-            }
-            var suffix = 0
-            while suffix < origWords.count - prefix && suffix < nextWords.count - prefix {
-                let a = stripEdgePunctuation(origWords[origWords.count - 1 - suffix]).lowercased()
-                let b = stripEdgePunctuation(nextWords[nextWords.count - 1 - suffix]).lowercased()
-                if a != b { break }
-                suffix += 1
-            }
-            let heardDiff = origWords[prefix..<(origWords.count - suffix)]
-                .map(stripEdgePunctuation)
-                .filter { !$0.isEmpty }
-                .joined(separator: " ")
-            let meantDiff = nextWords[prefix..<(nextWords.count - suffix)]
-                .map(stripEdgePunctuation)
-                .filter { !$0.isEmpty }
-                .joined(separator: " ")
-            if let valid = validateCorrectionPair(heard: heardDiff, meant: meantDiff) {
-                return valid
-            }
+        if let valid = extractWordDiffCorrectionPair(origWords: origWords, nextWords: nextWords) {
+            return valid
         }
 
         if containsThaiScalar(orig) || containsThaiScalar(next) {
@@ -307,16 +313,16 @@ public enum SpeakerMemoryLogic {
         let meantSlice = String(String.UnicodeScalarView(nextScalars[start..<max(start, nextEnd)]))
         let heard = stripEdgePunctuation(heardSlice.trimmingCharacters(in: .whitespacesAndNewlines))
         let meant = stripEdgePunctuation(meantSlice.trimmingCharacters(in: .whitespacesAndNewlines))
-        // Strip a shared Thai word prefix/suffix (e.g. common "กับ") when present so the
+        // Strip a shared Thai word prefix (e.g. common "กับ") when present so the
         // learned pair stays narrow enough for vocabulary/context-term use.
-        let (narrowedHeard, narrowedMeant) = narrowSharedThaiAffixes(heard: heard, meant: meant)
+        let (narrowedHeard, narrowedMeant) = stripSharedThaiPrefixes(heard: heard, meant: meant)
         if let valid = validateCorrectionPair(heard: narrowedHeard, meant: narrowedMeant) {
             return valid
         }
         return validateCorrectionPair(heard: heard, meant: meant)
     }
 
-    private static func narrowSharedThaiAffixes(
+    private static func stripSharedThaiPrefixes(
         heard: String,
         meant: String
     ) -> (String, String) {
@@ -350,11 +356,10 @@ public enum SpeakerMemoryLogic {
         SpeakerMemory(vocabulary: [], corrections: [])
     }
 
-    public static func sanitizeSpeakerMemory(_ raw: RawSpeakerMemory?) -> SpeakerMemory {
-        guard let raw else { return createEmptySpeakerMemory() }
+    private static func sanitizeVocabulary(_ rawItems: [String]?) -> [String] {
         var vocabSeen = Set<String>()
         var vocabulary: [String] = []
-        for item in raw.vocabulary ?? [] {
+        for item in rawItems ?? [] {
             let cleaned = cleanShortTerm(item, maxLen: maxVocabTermLen)
             if !isUsefulVocabTerm(cleaned) { continue }
             let key = cleaned.lowercased()
@@ -363,10 +368,13 @@ public enum SpeakerMemoryLogic {
             vocabulary.append(cleaned)
             if vocabulary.count >= maxVocabulary { break }
         }
+        return vocabulary
+    }
 
+    private static func sanitizeCorrections(_ rawItems: [RawLearnedCorrection]?) -> [LearnedCorrection] {
         var corrSeen = Set<String>()
         var corrections: [LearnedCorrection] = []
-        for item in raw.corrections ?? [] {
+        for item in rawItems ?? [] {
             let heard = cleanShortTerm(item.heard ?? "", maxLen: 40)
             let meant = cleanShortTerm(item.meant ?? "", maxLen: 40)
             let lang: LanguageCode =
@@ -381,6 +389,13 @@ public enum SpeakerMemoryLogic {
             corrections.append(LearnedCorrection(id: id, heard: heard, meant: meant, lang: lang))
             if corrections.count >= maxCorrections { break }
         }
+        return corrections
+    }
+
+    public static func sanitizeSpeakerMemory(_ raw: RawSpeakerMemory?) -> SpeakerMemory {
+        guard let raw else { return createEmptySpeakerMemory() }
+        let vocabulary = sanitizeVocabulary(raw.vocabulary)
+        let corrections = sanitizeCorrections(raw.corrections)
         return SpeakerMemory(vocabulary: vocabulary, corrections: corrections)
     }
 
