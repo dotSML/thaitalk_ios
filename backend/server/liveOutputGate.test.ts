@@ -5,108 +5,112 @@ import {
   evaluateLiveOutputGate,
   shouldReleaseLiveOutputBuffer,
   LIVE_AUDIO_HOLD_BUDGET_MS,
+  type LiveOutputGateParams,
 } from './liveOutputGate.ts';
+
+function gateParams(
+  overrides: Partial<LiveOutputGateParams> & { outputText: string }
+): LiveOutputGateParams {
+  return {
+    sourceText: 'Hello',
+    targetLang: 'th',
+    partnerLang: 'en',
+    isFinal: true,
+    ...overrides,
+  };
+}
 
 test('evaluateLiveOutputGate accepts clean translations and rejects guardrail violations', () => {
   assert.equal(LIVE_AUDIO_HOLD_BUDGET_MS, 400);
   assert.deepEqual(
-    evaluateLiveOutputGate({
-      outputText: 'สวัสดีครับ',
-      sourceText: 'Hello',
-      targetLang: 'th',
-      partnerLang: 'en',
-      isFinal: true,
-    }),
+    evaluateLiveOutputGate(gateParams({ outputText: 'สวัสดีครับ' })),
     { ok: true }
   );
 
-  const ratio = evaluateLiveOutputGate({
-    outputText:
-      'ไม่เป็นไรนะ — This phrase carries a warm Thai nuance that softens the refusal and explains the cultural context at length.',
-    sourceText: 'Never mind',
-    targetLang: 'th',
-    partnerLang: 'en',
-    isFinal: true,
-  });
+  const ratio = evaluateLiveOutputGate(
+    gateParams({
+      outputText:
+        'ไม่เป็นไรนะ — This phrase carries a warm Thai nuance that softens the refusal and explains the cultural context at length.',
+      sourceText: 'Never mind',
+    })
+  );
   assert.equal(ratio.ok, false);
   assert.ok(ratio.reason);
 
-  const empty = evaluateLiveOutputGate({
-    outputText: '   ',
-    sourceText: 'Hello',
-    targetLang: 'th',
-  });
+  const empty = evaluateLiveOutputGate(
+    gateParams({ outputText: '   ', isFinal: false })
+  );
   assert.equal(empty.ok, false);
   assert.equal(empty.reason, 'empty_output');
 });
 
 test('evaluateLiveOutputGate rejects interpreter meta-commentary, invalid live output, echo, and stale context parrot', () => {
-  const meta = evaluateLiveOutputGate({
-    outputText:
-      '"Mino" is an affectionate term often used between couples in Thai.',
-    sourceText: 'The couple smiled and talked about dinner plans.',
-    targetLang: 'en',
-    partnerLang: 'en',
-    isFinal: true,
-  });
+  const meta = evaluateLiveOutputGate(
+    gateParams({
+      outputText:
+        '"Mino" is an affectionate term often used between couples in Thai.',
+      sourceText: 'The couple smiled and talked about dinner plans.',
+      targetLang: 'en',
+      partnerLang: 'en',
+    })
+  );
   assert.equal(meta.ok, false);
   assert.equal(meta.reason, 'meta_commentary');
 
-  const leakedDirective = evaluateLiveOutputGate({
-    outputText: 'tone: polite | ok',
-    sourceText: '',
-    targetLang: 'th',
-    partnerLang: 'en',
-    isFinal: true,
-  });
+  const leakedDirective = evaluateLiveOutputGate(
+    gateParams({
+      outputText: 'tone: polite | ok',
+      sourceText: '',
+    })
+  );
   assert.equal(leakedDirective.ok, false);
   assert.equal(leakedDirective.reason, 'invalid_live_output');
 
-  const echo = evaluateLiveOutputGate({
-    outputText: 'Good morning',
-    sourceText: 'Good morning',
-    targetLang: 'th',
-    partnerLang: 'en',
-    isFinal: false,
-  });
+  const echo = evaluateLiveOutputGate(
+    gateParams({
+      outputText: 'Good morning',
+      sourceText: 'Good morning',
+      isFinal: false,
+    })
+  );
   assert.equal(echo.ok, false);
   assert.equal(echo.reason, 'echo');
 
-  const parrot = evaluateLiveOutputGate({
-    outputText: 'สวัสดีตอนเช้า',
-    sourceText: 'See you soon',
-    targetLang: 'th',
-    partnerLang: 'en',
-    isFinal: true,
-    recentContext: [
-      {
-        speaker: 'en',
-        originalText: 'Good morning',
-        translatedText: 'สวัสดีตอนเช้า',
-      },
-    ],
-  });
+  const parrot = evaluateLiveOutputGate(
+    gateParams({
+      outputText: 'สวัสดีตอนเช้า',
+      sourceText: 'See you soon',
+      recentContext: [
+        {
+          speaker: 'en',
+          originalText: 'Good morning',
+          translatedText: 'สวัสดีตอนเช้า',
+        },
+      ],
+    })
+  );
   assert.equal(parrot.ok, false);
   assert.equal(parrot.reason, 'stale_context_parrot');
 });
 
 test('shouldReleaseLiveOutputBuffer waits for validated target-language evidence', () => {
   assert.equal(
-    shouldReleaseLiveOutputBuffer({
-      outputText: 'Sure, I can help you translate that!',
-      sourceText: 'Can you help me?',
-      targetLang: 'th',
-      partnerLang: 'en',
-    }),
+    shouldReleaseLiveOutputBuffer(
+      gateParams({
+        outputText: 'Sure, I can help you translate that!',
+        sourceText: 'Can you help me?',
+        isFinal: false,
+      })
+    ),
     false
   );
   assert.equal(
-    shouldReleaseLiveOutputBuffer({
-      outputText: 'สวัสดีครับ',
-      sourceText: 'Hello',
-      targetLang: 'th',
-      partnerLang: 'en',
-    }),
+    shouldReleaseLiveOutputBuffer(
+      gateParams({
+        outputText: 'สวัสดีครับ',
+        isFinal: false,
+      })
+    ),
     true
   );
 });
@@ -122,58 +126,64 @@ test('decodedBase64ByteLength accounts for padding and payload size', () => {
 test('evaluateLiveOutputGate uses guardrailSourceText only for guardrail length/script checks', () => {
   const output = 'สวัสดีครับวันนี้เราจะไปกินข้าวด้วยกันที่ร้านใกล้บ้านนะครับ';
   // Long source keeps the guardrail ratio valid; the other checks still use sourceText.
-  const defaultSourceVerdict = evaluateLiveOutputGate({
-    outputText: output,
-    sourceText: 'x'.repeat(100),
-    targetLang: 'th',
-    partnerLang: 'en',
-    isFinal: false,
-  });
+  const defaultSourceVerdict = evaluateLiveOutputGate(
+    gateParams({
+      outputText: output,
+      sourceText: 'x'.repeat(100),
+      isFinal: false,
+    })
+  );
   assert.equal(defaultSourceVerdict.ok, true);
 
   // Explicit guardrailSourceText overrides only the guardrail source length,
   // turning the same output into a short-source length_ratio rejection.
-  const overrideVerdict = evaluateLiveOutputGate({
-    outputText: output,
-    sourceText: 'x'.repeat(100),
-    guardrailSourceText: 'x',
-    targetLang: 'th',
-    partnerLang: 'en',
-    isFinal: false,
-  });
+  const overrideVerdict = evaluateLiveOutputGate(
+    gateParams({
+      outputText: output,
+      sourceText: 'x'.repeat(100),
+      guardrailSourceText: 'x',
+      isFinal: false,
+    })
+  );
   assert.equal(overrideVerdict.ok, false);
   assert.equal(overrideVerdict.reason, 'length_ratio');
   assert.match(overrideVerdict.detail ?? '', /short-source expansion/);
 
   // A short sourceText alone is rescued by a long guardrailSourceText override.
-  const rescuedVerdict = evaluateLiveOutputGate({
-    outputText: output,
-    sourceText: 'Hi',
-    guardrailSourceText: 'x'.repeat(100),
-    targetLang: 'th',
-    partnerLang: 'en',
-    isFinal: false,
-  });
+  const rescuedVerdict = evaluateLiveOutputGate(
+    gateParams({
+      outputText: output,
+      sourceText: 'Hi',
+      guardrailSourceText: 'x'.repeat(100),
+      isFinal: false,
+    })
+  );
   assert.equal(rescuedVerdict.ok, true);
 
   // Without targetLang the guardrail (and its override) is skipped entirely.
-  const noTargetVerdict = evaluateLiveOutputGate({
-    outputText: 'Clean English output here',
-    sourceText: '',
-    guardrailSourceText: 'x',
-    partnerLang: 'en',
-    isFinal: false,
-  });
+  const noTargetVerdict = evaluateLiveOutputGate(
+    gateParams({
+      outputText: 'Clean English output here',
+      sourceText: '',
+      guardrailSourceText: 'x',
+      targetLang: undefined,
+      partnerLang: 'en',
+      isFinal: false,
+    })
+  );
   assert.equal(noTargetVerdict.ok, true);
 
   // The override never replaces sourceText for same-language echo detection.
-  const echoUsesSourceText = evaluateLiveOutputGate({
-    outputText: 'Hello',
-    sourceText: 'Hello',
-    guardrailSourceText: 'x'.repeat(100),
-    partnerLang: 'en',
-    isFinal: false,
-  });
+  const echoUsesSourceText = evaluateLiveOutputGate(
+    gateParams({
+      outputText: 'Hello',
+      sourceText: 'Hello',
+      guardrailSourceText: 'x'.repeat(100),
+      targetLang: undefined,
+      partnerLang: 'en',
+      isFinal: false,
+    })
+  );
   assert.equal(echoUsesSourceText.ok, false);
   assert.equal(echoUsesSourceText.reason, 'echo');
 });
@@ -181,43 +191,57 @@ test('evaluateLiveOutputGate uses guardrailSourceText only for guardrail length/
 test('shouldReleaseLiveOutputBuffer handles missing targetLang and failed gates before target-language release checks', () => {
   // No targetLang: a clean gate result releases immediately without calling shouldReleaseLiveOpeningBuffer.
   assert.equal(
-    shouldReleaseLiveOutputBuffer({
-      outputText: 'Clean English output',
-      sourceText: '',
-      partnerLang: 'en',
-    }),
+    shouldReleaseLiveOutputBuffer(
+      gateParams({
+        outputText: 'Clean English output',
+        sourceText: '',
+        targetLang: undefined,
+        partnerLang: 'en',
+        isFinal: false,
+      })
+    ),
     true
   );
 
   // No targetLang still fails when the shared gate rejects (same-language echo here).
   assert.equal(
-    shouldReleaseLiveOutputBuffer({
-      outputText: 'Hello',
-      sourceText: 'Hello',
-      partnerLang: 'en',
-    }),
+    shouldReleaseLiveOutputBuffer(
+      gateParams({
+        outputText: 'Hello',
+        sourceText: 'Hello',
+        targetLang: undefined,
+        partnerLang: 'en',
+        isFinal: false,
+      })
+    ),
     false
   );
 
   // Missing targetLang meta-commentary is rejected by the gate.
   assert.equal(
-    shouldReleaseLiveOutputBuffer({
-      outputText: '"Mino" is an affectionate term often used between couples in Thai.',
-      sourceText: 'The couple smiled.',
-      partnerLang: 'en',
-    }),
+    shouldReleaseLiveOutputBuffer(
+      gateParams({
+        outputText: '"Mino" is an affectionate term often used between couples in Thai.',
+        sourceText: 'The couple smiled.',
+        targetLang: undefined,
+        partnerLang: 'en',
+        isFinal: false,
+      })
+    ),
     false
   );
 
   // With targetLang, a failed guardrail rejects before target-script release.
   assert.equal(
-    shouldReleaseLiveOutputBuffer({
-      outputText: 'สวัสดีครับวันนี้เราจะไปกินข้าวด้วยกันที่ร้านใกล้บ้านนะครับ',
-      sourceText: 'x'.repeat(100),
-      guardrailSourceText: 'x',
-      targetLang: 'th',
-      partnerLang: 'en',
-    }),
+    shouldReleaseLiveOutputBuffer(
+      gateParams({
+        outputText: 'สวัสดีครับวันนี้เราจะไปกินข้าวด้วยกันที่ร้านใกล้บ้านนะครับ',
+        sourceText: 'x'.repeat(100),
+        guardrailSourceText: 'x',
+        partnerLang: 'en',
+        isFinal: false,
+      })
+    ),
     false
   );
 });

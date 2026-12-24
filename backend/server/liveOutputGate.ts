@@ -59,9 +59,17 @@ export interface LiveOutputGateResult {
 export function evaluateLiveOutputGate(
   params: LiveOutputGateParams
 ): LiveOutputGateResult {
+  const reject = (
+    reason: LiveOutputGateReason,
+    detail?: string
+  ): LiveOutputGateResult => ({
+    ok: false,
+    reason,
+    ...(detail ? { detail } : {}),
+  });
   const output = params.outputText.trim();
   if (!output) {
-    return { ok: false, reason: 'empty_output', detail: 'empty output' };
+    return reject('empty_output', 'empty output');
   }
 
   if (params.targetLang) {
@@ -73,11 +81,10 @@ export function evaluateLiveOutputGate(
       ...(params.sourceLang ? { sourceLang: params.sourceLang } : {}),
     });
     if (!guardrail.ok) {
-      return {
-        ok: false,
-        reason: guardrail.reason ?? 'meta_commentary',
-        ...(guardrail.detail ? { detail: guardrail.detail } : {}),
-      };
+      return reject(
+        guardrail.reason ?? 'meta_commentary',
+        guardrail.detail
+      );
     }
   }
 
@@ -86,19 +93,11 @@ export function evaluateLiveOutputGate(
   const source = params.sourceText ?? '';
 
   if (isInterpreterMetaCommentary(output, source, effectivePartnerLang)) {
-    return {
-      ok: false,
-      reason: 'meta_commentary',
-      detail: 'interpreter meta-commentary',
-    };
+    return reject('meta_commentary', 'interpreter meta-commentary');
   }
 
   if (source.trim() && isSameLanguageEcho(source, output, effectivePartnerLang)) {
-    return {
-      ok: false,
-      reason: 'echo',
-      detail: 'same-language echo of source speech',
-    };
+    return reject('echo', 'same-language echo of source speech');
   }
 
   if (
@@ -110,11 +109,7 @@ export function evaluateLiveOutputGate(
       recentContext: params.recentContext,
     })
   ) {
-    return {
-      ok: false,
-      reason: 'stale_context_parrot',
-      detail: 'parroted stale context output',
-    };
+    return reject('stale_context_parrot', 'parroted stale context output');
   }
 
   if (
@@ -128,11 +123,7 @@ export function evaluateLiveOutputGate(
       ...(params.knownTerms ? { knownTerms: params.knownTerms } : {}),
     })
   ) {
-    return {
-      ok: false,
-      reason: 'invalid_live_output',
-      detail: 'invalid live translation output',
-    };
+    return reject('invalid_live_output', 'invalid live translation output');
   }
 
   return { ok: true };
