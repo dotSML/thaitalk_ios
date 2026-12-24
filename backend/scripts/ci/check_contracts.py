@@ -134,7 +134,7 @@ def validate_repo(repo_root: Path) -> list[str]:
         _TRANSLATION_SERVICE_TS,
         _SONIOX_STT_SESSION_TS,
         _SONIOX_DIRECT_TRANSLATOR_TS,
-        "server/shared/types/translator.ts",
+        _TRANSLATOR_TS,
         _LIVE_MODELS_TS,
         "server/shared/utils/liveProtocolLogic.ts",
         _SONIOX_LIVE_LOGIC_TS,
