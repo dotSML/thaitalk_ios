@@ -216,6 +216,90 @@ async function waitForCondition(
   throw new Error(`Timed out waiting for ${label}`);
 }
 
+
+type TranscriptChunk =
+  | string
+  | Array<{ text: string; transcription_type: 'final' | 'interim' }>;
+
+function pushTranscript(
+  session: FakeDuplexSession,
+  source: 'user' | 'model',
+  transcriptId: string,
+  chunks: TranscriptChunk,
+  stop = true
+): void {
+  session.push({
+    event_type: 'output.transcript.start',
+    transcript_id: transcriptId,
+    source,
+  });
+  const entries =
+    typeof chunks === 'string'
+      ? [{ text: chunks, transcription_type: 'final' as const }]
+      : chunks;
+  for (const entry of entries) {
+    session.push({
+      event_type: 'output.transcript.delta',
+      transcript_id: transcriptId,
+      text: entry.text,
+      transcription_type: entry.transcription_type,
+    });
+  }
+  if (stop) {
+    session.push({
+      event_type: 'output.transcript.stop',
+      transcript_id: transcriptId,
+    });
+  }
+}
+
+function pushUserTranscript(
+  session: FakeDuplexSession,
+  transcriptId: string,
+  chunks: TranscriptChunk,
+  stop = true
+): void {
+  pushTranscript(session, 'user', transcriptId, chunks, stop);
+}
+
+function pushModelTranscript(
+  session: FakeDuplexSession,
+  transcriptId: string,
+  chunks: TranscriptChunk,
+  stop = true
+): void {
+  pushTranscript(session, 'model', transcriptId, chunks, stop);
+}
+
+function pushAudioStream(
+  session: FakeDuplexSession,
+  streamId: string,
+  data: string | string[],
+  options: { start?: boolean; stop?: boolean; mimeType?: string } = {}
+): void {
+  const { start = true, stop = true, mimeType } = options;
+  if (start) {
+    session.push({
+      event_type: 'output.audio.start',
+      stream_id: streamId,
+      ...(mimeType ? { mime_type: mimeType } : {}),
+    });
+  }
+  for (const chunk of Array.isArray(data) ? data : [data]) {
+    session.push({
+      event_type: 'output.audio.append',
+      stream_id: streamId,
+      data: chunk,
+    });
+  }
+  if (stop) {
+    session.push({
+      event_type: 'output.audio.stop',
+      stream_id: streamId,
+    });
+  }
+}
+
 test('Duplex bridge forwards audio, maps transcripts/audio into turns, emits complete, and closes cleanly', async () => {
   const first = new FakeDuplexSession('int_1');
   const opened: OpenGeminiLiveDuplexSessionParams[] = [];
@@ -237,24 +321,10 @@ test('Duplex bridge forwards audio, maps transcripts/audio into turns, emits com
   });
 
   // User speaks Thai; interim provisional then final transcript.
-  first.push({
-    event_type: 'output.transcript.start',
-    transcript_id: 'u1',
-    source: 'user',
-  });
-  first.push({
-    event_type: 'output.transcript.delta',
-    transcript_id: 'u1',
-    text: 'สวัสดี',
-    transcription_type: 'interim',
-  });
-  first.push({
-    event_type: 'output.transcript.delta',
-    transcript_id: 'u1',
-    text: 'สวัสดีครับ',
-    transcription_type: 'final',
-  });
-  first.push({ event_type: 'output.transcript.stop', transcript_id: 'u1' });
+  pushUserTranscript(first, 'u1', [
+    { text: 'สวัสดี', transcription_type: 'interim' },
+    { text: 'สวัสดีครับ', transcription_type: 'final' },
+  ]);
   await flush();
 
   assert.ok(
@@ -271,29 +341,8 @@ test('Duplex bridge forwards audio, maps transcripts/audio into turns, emits com
   );
 
   // Model translates to English and streams audio on the same turn.
-  first.push({
-    event_type: 'output.transcript.start',
-    transcript_id: 'm1',
-    source: 'model',
-  });
-  first.push({
-    event_type: 'output.transcript.delta',
-    transcript_id: 'm1',
-    text: 'Hello.',
-    transcription_type: 'final',
-  });
-  first.push({ event_type: 'output.transcript.stop', transcript_id: 'm1' });
-  first.push({
-    event_type: 'output.audio.start',
-    stream_id: 's1',
-    mime_type: 'audio/pcm;rate=24000',
-  });
-  first.push({
-    event_type: 'output.audio.append',
-    stream_id: 's1',
-    data: 'QUJD',
-  });
-  first.push({ event_type: 'output.audio.stop', stream_id: 's1' });
+  pushModelTranscript(first, 'm1', 'Hello.');
+  pushAudioStream(first, 's1', 'QUJD', { mimeType: 'audio/pcm;rate=24000' });
   await flush();
 
   assert.deepEqual(captured.outputTranscripts[0], {
@@ -348,70 +397,22 @@ test('Duplex bridge drops trailing audio for a cancelled turn and starts fresh a
   const { options, captured } = makeOptions([first], opened);
   const controller = await connectGeminiLiveDuplexBridge(options);
 
-  first.push({
-    event_type: 'output.transcript.start',
-    transcript_id: 'u1',
-    source: 'user',
-  });
-  first.push({
-    event_type: 'output.transcript.delta',
-    transcript_id: 'u1',
-    text: 'Hello',
-    transcription_type: 'final',
-  });
-  first.push({ event_type: 'output.transcript.stop', transcript_id: 'u1' });
+  pushUserTranscript(first, 'u1', 'Hello');
   // Matching output transcript validates the turn before audio is released.
-  first.push({
-    event_type: 'output.transcript.start',
-    transcript_id: 'm1',
-    source: 'model',
-  });
-  first.push({
-    event_type: 'output.transcript.delta',
-    transcript_id: 'm1',
-    text: 'สวัสดี',
-    transcription_type: 'final',
-  });
-  first.push({ event_type: 'output.transcript.stop', transcript_id: 'm1' });
-  first.push({ event_type: 'output.audio.start', stream_id: 's1' });
-  first.push({
-    event_type: 'output.audio.append',
-    stream_id: 's1',
-    data: 'TURB',
-  });
+  pushModelTranscript(first, 'm1', 'สวัสดี');
+  pushAudioStream(first, 's1', 'TURB', { stop: false });
   await flush();
   assert.equal(captured.audioChunks.length, 1);
   const firstTurnId = captured.audioChunks[0]!.turnId;
 
   controller.onCancelPlayback?.(firstTurnId);
-  first.push({
-    event_type: 'output.audio.append',
-    stream_id: 's1',
-    data: 'RFJPUA==',
-  });
-  first.push({ event_type: 'output.audio.stop', stream_id: 's1' });
+  pushAudioStream(first, 's1', 'RFJPUA==', { start: false });
   await flush();
   assert.equal(captured.audioChunks.length, 1);
 
   // A new validated output stream after the cancelled one plays on a fresh turn.
-  first.push({
-    event_type: 'output.transcript.start',
-    transcript_id: 'm2',
-    source: 'model',
-  });
-  first.push({
-    event_type: 'output.transcript.delta',
-    transcript_id: 'm2',
-    text: 'ขอบคุณ',
-    transcription_type: 'final',
-  });
-  first.push({ event_type: 'output.transcript.stop', transcript_id: 'm2' });
-  first.push({ event_type: 'output.audio.start', stream_id: 's2' });
-  first.push({
-    event_type: 'output.audio.append',
-    stream_id: 's2',
-    data: 'TkVX',
-  });
+  pushModelTranscript(first, 'm2', 'ขอบคุณ');
+  pushAudioStream(first, 's2', 'TkVX', { stop: false });
   await waitForCondition(
     () => captured.audioChunks.length === 2,
     1_500,
@@ -432,25 +433,13 @@ test('Duplex bridge rejects meta-commentary, echo, and unvalidated audio with ze
   const controller = await connectGeminiLiveDuplexBridge(options);
 
   // Turn 1: meta-commentary transcript + audio -> zero output/audio + guardrail event.
-  first.push({ event_type: 'output.transcript.start', transcript_id: 'u1', source: 'user' });
-  first.push({
-    event_type: 'output.transcript.delta',
-    transcript_id: 'u1',
-    text: 'Hello',
-    transcription_type: 'final',
-  });
-  first.push({ event_type: 'output.transcript.stop', transcript_id: 'u1' });
-  first.push({ event_type: 'output.transcript.start', transcript_id: 'm1', source: 'model' });
-  first.push({
-    event_type: 'output.transcript.delta',
-    transcript_id: 'm1',
-    text: 'Sure, I can help you translate that! This phrase carries a warm nuance.',
-    transcription_type: 'final',
-  });
-  first.push({ event_type: 'output.transcript.stop', transcript_id: 'm1' });
-  first.push({ event_type: 'output.audio.start', stream_id: 's1' });
-  first.push({ event_type: 'output.audio.append', stream_id: 's1', data: 'QkFE' });
-  first.push({ event_type: 'output.audio.stop', stream_id: 's1' });
+  pushUserTranscript(first, 'u1', 'Hello');
+  pushModelTranscript(
+    first,
+    'm1',
+    'Sure, I can help you translate that! This phrase carries a warm nuance.'
+  );
+  pushAudioStream(first, 's1', 'QkFE');
   await flush();
   assert.equal(captured.outputTranscripts.length, 0);
   assert.equal(captured.audioChunks.length, 0);
@@ -458,25 +447,9 @@ test('Duplex bridge rejects meta-commentary, echo, and unvalidated audio with ze
   assert.equal(captured.guardrail[0]?.action, 'rejected');
 
   // Turn 2 (new user input clears rejection suppression): same-language echo rejected.
-  first.push({ event_type: 'output.transcript.start', transcript_id: 'u2', source: 'user' });
-  first.push({
-    event_type: 'output.transcript.delta',
-    transcript_id: 'u2',
-    text: 'Good morning',
-    transcription_type: 'final',
-  });
-  first.push({ event_type: 'output.transcript.stop', transcript_id: 'u2' });
-  first.push({ event_type: 'output.transcript.start', transcript_id: 'm2', source: 'model' });
-  first.push({
-    event_type: 'output.transcript.delta',
-    transcript_id: 'm2',
-    text: 'Good morning',
-    transcription_type: 'final',
-  });
-  first.push({ event_type: 'output.transcript.stop', transcript_id: 'm2' });
-  first.push({ event_type: 'output.audio.start', stream_id: 's2' });
-  first.push({ event_type: 'output.audio.append', stream_id: 's2', data: 'QkFE' });
-  first.push({ event_type: 'output.audio.stop', stream_id: 's2' });
+  pushUserTranscript(first, 'u2', 'Good morning');
+  pushModelTranscript(first, 'm2', 'Good morning');
+  pushAudioStream(first, 's2', 'QkFE');
   await flush();
   assert.equal(captured.outputTranscripts.length, 0);
   assert.equal(captured.audioChunks.length, 0);
@@ -484,17 +457,8 @@ test('Duplex bridge rejects meta-commentary, echo, and unvalidated audio with ze
   assert.equal(captured.guardrail[1]?.reason, 'echo');
 
   // Turn 3: audio-only output without a transcript is dropped rather than spoken.
-  first.push({ event_type: 'output.transcript.start', transcript_id: 'u3', source: 'user' });
-  first.push({
-    event_type: 'output.transcript.delta',
-    transcript_id: 'u3',
-    text: 'Thank you',
-    transcription_type: 'final',
-  });
-  first.push({ event_type: 'output.transcript.stop', transcript_id: 'u3' });
-  first.push({ event_type: 'output.audio.start', stream_id: 's3' });
-  first.push({ event_type: 'output.audio.append', stream_id: 's3', data: 'T1JQ' });
-  first.push({ event_type: 'output.audio.stop', stream_id: 's3' });
+  pushUserTranscript(first, 'u3', 'Thank you');
+  pushAudioStream(first, 's3', 'T1JQ');
   t.mock.timers.tick(LIVE_AUDIO_HOLD_BUDGET_MS);
   assert.equal(captured.audioChunks.length, 0);
   controller.close();
@@ -612,48 +576,15 @@ test('Duplex bridge cleans input transcripts, rejects foreign noise, and reports
     baseOnInput(text, turnId, meta);
   };
   const bridge = await connectGeminiLiveDuplexBridge(hygieneOptions);
-  second.push({
-    event_type: 'output.transcript.start',
-    transcript_id: 'u1',
-    source: 'user',
-  });
-  second.push({
-    event_type: 'output.transcript.delta',
-    transcript_id: 'u1',
-    text: '  Hello   there  ',
-    transcription_type: 'final',
-  });
-  second.push({ event_type: 'output.transcript.stop', transcript_id: 'u1' });
+  pushUserTranscript(second, 'u1', '  Hello   there  ');
   await flush();
   const finalHello = metas.find((entry) => entry.text === 'Hello there');
   assert.ok(finalHello, 'Expected cleaned final transcript');
   assert.equal(finalHello?.echoFiltered, false);
 
   // Third-language foreign noise (Cyrillic) is rejected and suppresses model output.
-  second.push({
-    event_type: 'output.transcript.start',
-    transcript_id: 'u2',
-    source: 'user',
-  });
-  second.push({
-    event_type: 'output.transcript.delta',
-    transcript_id: 'u2',
-    text: 'Привет',
-    transcription_type: 'final',
-  });
-  second.push({ event_type: 'output.transcript.stop', transcript_id: 'u2' });
-  second.push({
-    event_type: 'output.transcript.start',
-    transcript_id: 'm2',
-    source: 'model',
-  });
-  second.push({
-    event_type: 'output.transcript.delta',
-    transcript_id: 'm2',
-    text: 'สวัสดี',
-    transcription_type: 'final',
-  });
-  second.push({ event_type: 'output.transcript.stop', transcript_id: 'm2' });
+  pushUserTranscript(second, 'u2', 'Привет');
+  pushModelTranscript(second, 'm2', 'สวัสดี');
   await flush();
   assert.equal(
     metas.some((entry) => entry.text.includes('Привет')),
@@ -782,46 +713,21 @@ test('Duplex bridge output.interrupted cancels the active turn, drops its stream
   const { options, captured } = makeOptions([session], opened);
   const controller = await connectGeminiLiveDuplexBridge(options);
 
-  session.push({ event_type: 'output.transcript.start', transcript_id: 'u1', source: 'user' });
-  session.push({
-    event_type: 'output.transcript.delta',
-    transcript_id: 'u1',
-    text: 'Hello',
-    transcription_type: 'final',
-  });
-  session.push({ event_type: 'output.transcript.stop', transcript_id: 'u1' });
-  session.push({ event_type: 'output.transcript.start', transcript_id: 'm1', source: 'model' });
-  session.push({
-    event_type: 'output.transcript.delta',
-    transcript_id: 'm1',
-    text: 'สวัสดีครับ',
-    transcription_type: 'final',
-  });
-  session.push({ event_type: 'output.transcript.stop', transcript_id: 'm1' });
-  session.push({ event_type: 'output.audio.start', stream_id: 's1' });
-  session.push({ event_type: 'output.audio.append', stream_id: 's1', data: 'QUJD' });
-  session.push({ event_type: 'output.audio.stop', stream_id: 's1' });
+  pushUserTranscript(session, 'u1', 'Hello');
+  pushModelTranscript(session, 'm1', 'สวัสดีครับ');
+  pushAudioStream(session, 's1', 'QUJD');
   await flush();
   assert.equal(captured.audioChunks.length, 1);
   const firstTurnId = captured.audioChunks[0]!.turnId;
 
   session.push({ event_type: 'output.interrupted' });
-  session.push({ event_type: 'output.audio.append', stream_id: 's1', data: 'RFJPUA==' });
-  session.push({ event_type: 'output.audio.stop', stream_id: 's1' });
+  pushAudioStream(session, 's1', 'RFJPUA==', { start: false });
   await flush();
   assert.equal(captured.audioChunks.length, 1, 'trailing bytes on the interrupted stream must be dropped');
 
   // After the interrupted stream is released, the same stream id can carry a fresh turn.
-  session.push({ event_type: 'output.transcript.start', transcript_id: 'm2', source: 'model' });
-  session.push({
-    event_type: 'output.transcript.delta',
-    transcript_id: 'm2',
-    text: 'ขอบคุณครับ',
-    transcription_type: 'final',
-  });
-  session.push({ event_type: 'output.transcript.stop', transcript_id: 'm2' });
-  session.push({ event_type: 'output.audio.start', stream_id: 's1' });
-  session.push({ event_type: 'output.audio.append', stream_id: 's1', data: 'TkVX' });
+  pushModelTranscript(session, 'm2', 'ขอบคุณครับ');
+  pushAudioStream(session, 's1', 'TkVX', { stop: false });
   await flush();
   assert.equal(captured.audioChunks.length, 2);
   assert.notEqual(captured.audioChunks[1]?.turnId, firstTurnId);
@@ -837,34 +743,19 @@ test('Duplex bridge onVoiceOutputUpdate(true) clears held pending audio and late
   const { options, captured } = makeOptions([session], opened);
   const controller = await connectGeminiLiveDuplexBridge(options);
 
-  session.push({ event_type: 'output.transcript.start', transcript_id: 'u1', source: 'user' });
-  session.push({
-    event_type: 'output.transcript.delta',
-    transcript_id: 'u1',
-    text: 'Hello',
-    transcription_type: 'final',
-  });
-  session.push({ event_type: 'output.transcript.stop', transcript_id: 'u1' });
+  pushUserTranscript(session, 'u1', 'Hello');
   // Audio arrives before the matching output transcript, so it is held.
-  session.push({ event_type: 'output.audio.start', stream_id: 's1' });
-  session.push({ event_type: 'output.audio.append', stream_id: 's1', data: 'QUJD' });
+  pushAudioStream(session, 's1', 'QUJD', { stop: false });
   await flush();
   assert.equal(captured.audioChunks.length, 0);
 
   controller.onVoiceOutputUpdate(true);
-  session.push({ event_type: 'output.transcript.start', transcript_id: 'm1', source: 'model' });
-  session.push({
-    event_type: 'output.transcript.delta',
-    transcript_id: 'm1',
-    text: 'สวัสดีครับ',
-    transcription_type: 'final',
-  });
-  session.push({ event_type: 'output.transcript.stop', transcript_id: 'm1' });
+  pushModelTranscript(session, 'm1', 'สวัสดีครับ');
   await flush();
   assert.equal(captured.audioChunks.length, 0, 'muted turn must never flush pre-mute held audio');
 
   controller.onVoiceOutputUpdate(false);
-  session.push({ event_type: 'output.audio.append', stream_id: 's1', data: 'TkVX' });
+  pushAudioStream(session, 's1', 'TkVX', { start: false, stop: false });
   await flush();
   assert.equal(captured.audioChunks.length, 1);
   assert.equal(captured.audioChunks[0]?.data, 'TkVX');
@@ -888,22 +779,8 @@ test('Duplex bridge idle rotation triggers after 10 minutes only when no turn is
   const controller = await connectGeminiLiveDuplexBridge(options);
 
   // Complete a short turn so it is not left active before the idle window.
-  first.push({ event_type: 'output.transcript.start', transcript_id: 'u1', source: 'user' });
-  first.push({
-    event_type: 'output.transcript.delta',
-    transcript_id: 'u1',
-    text: 'Hello',
-    transcription_type: 'final',
-  });
-  first.push({ event_type: 'output.transcript.stop', transcript_id: 'u1' });
-  first.push({ event_type: 'output.transcript.start', transcript_id: 'm1', source: 'model' });
-  first.push({
-    event_type: 'output.transcript.delta',
-    transcript_id: 'm1',
-    text: 'สวัสดีครับ',
-    transcription_type: 'final',
-  });
-  first.push({ event_type: 'output.transcript.stop', transcript_id: 'm1' });
+  pushUserTranscript(first, 'u1', 'Hello');
+  pushModelTranscript(first, 'm1', 'สวัสดีครับ');
   await flush();
 
   t.mock.timers.tick(10 * 60 * 1000);
@@ -922,14 +799,7 @@ test('Duplex bridge idle rotation triggers after 10 minutes only when no turn is
   const blockedOpened: OpenGeminiLiveDuplexSessionParams[] = [];
   const blocked = makeOptions([activeSession], blockedOpened);
   const blockedController = await connectGeminiLiveDuplexBridge(blocked.options);
-  activeSession.push({ event_type: 'output.transcript.start', transcript_id: 'u2', source: 'user' });
-  activeSession.push({
-    event_type: 'output.transcript.delta',
-    transcript_id: 'u2',
-    text: 'Hello',
-    transcription_type: 'interim',
-  });
-  await flush();
+  pushUserTranscript(activeSession, 'u2', 'Hello', false);
   t.mock.timers.tick(10 * 60 * 1000 + 2_000);
   await flush();
   assert.equal(blockedOpened.length, 1, 'incomplete turn must defer idle rotation');
