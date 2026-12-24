@@ -43,6 +43,20 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
         var text: String
         var emittedStart: Bool = false
         var completedAtMs: Double?
+
+        var textOrNil: String? {
+            text.isEmpty ? nil : text
+        }
+
+        func makeUpdate(playedMs: Int, audioEnded: Bool) -> Update {
+            Update(
+                turnId: turnId,
+                playedMs: playedMs,
+                durationMs: durationMs,
+                audioEnded: audioEnded,
+                text: textOrNil
+            )
+        }
     }
 
     private var entries: [Entry] = []
@@ -141,17 +155,15 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
             guard drained && entry.emittedStart else { return nil }
         }
         entries[idx].finished = true
-        let update = Update(
-            turnId: entry.turnId,
-            playedMs: entry.durationMs,
-            durationMs: entry.durationMs,
-            audioEnded: true,
-            text: entry.text.isEmpty ? nil : entry.text
-        )
+        let update = entry.makeUpdate(playedMs: entry.durationMs, audioEnded: true)
+        removeFinishedLeadingEntries()
+        return update
+    }
+
+    private mutating func removeFinishedLeadingEntries() {
         while let first = entries.first, first.finished {
             entries.removeFirst()
         }
-        return update
     }
 
     /// Force-finalizes one pending turn with terminal `audioEnded: true` (e.g. when
@@ -172,12 +184,9 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
         for idx in entries.indices where !entries[idx].finished {
             let entry = entries[idx]
             updates.append(
-                Update(
-                    turnId: entry.turnId,
+                entry.makeUpdate(
                     playedMs: min(max(0, entry.playedMs), entry.durationMs),
-                    durationMs: entry.durationMs,
-                    audioEnded: true,
-                    text: entry.text.isEmpty ? nil : entry.text
+                    audioEnded: true
                 )
             )
             entries[idx].finished = true
@@ -190,16 +199,11 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
         guard idx >= 0, idx < entries.count, !entries[idx].finished else { return nil }
         let entry = entries[idx]
         entries[idx].finished = true
-        let update = Update(
-            turnId: entry.turnId,
+        let update = entry.makeUpdate(
             playedMs: min(max(0, entry.playedMs), entry.durationMs),
-            durationMs: entry.durationMs,
-            audioEnded: true,
-            text: entry.text.isEmpty ? nil : entry.text
+            audioEnded: true
         )
-        while let first = entries.first, first.finished {
-            entries.removeFirst()
-        }
+        removeFinishedLeadingEntries()
         return update
     }
 
@@ -213,28 +217,20 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
                 return nil
             }
             let entry = entries.remove(at: idx)
-            while let first = entries.first, first.finished {
-                entries.removeFirst()
-            }
+            removeFinishedLeadingEntries()
             guard entry.emittedStart || entry.playedMs > 0 else { return nil }
-            return Update(
-                turnId: entry.turnId,
+            return entry.makeUpdate(
                 playedMs: min(entry.playedMs, entry.durationMs),
-                durationMs: entry.durationMs,
-                audioEnded: true,
-                text: entry.text.isEmpty ? nil : entry.text
+                audioEnded: true
             )
         }
 
         let front = entries.first { !$0.finished }
         entries.removeAll(keepingCapacity: false)
         guard let front, front.emittedStart || front.playedMs > 0 else { return nil }
-        return Update(
-            turnId: front.turnId,
+        return front.makeUpdate(
             playedMs: min(front.playedMs, front.durationMs),
-            durationMs: front.durationMs,
-            audioEnded: true,
-            text: front.text.isEmpty ? nil : front.text
+            audioEnded: true
         )
     }
 
@@ -257,6 +253,10 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
         }
         isPlaying = false
         lastTickAtMs = nil
+        return drainForPlaybackStop()
+    }
+
+    private mutating func drainForPlaybackStop() -> [Update] {
         var updates: [Update] = []
         var remaining: [Entry] = []
         for var entry in entries {
@@ -264,19 +264,10 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
                 remaining.append(entry)
                 continue
             }
-            let text = entry.text.isEmpty ? nil : entry.text
             if entry.streamCompleted {
                 entry.finished = true
                 remaining.append(entry)
-                updates.append(
-                    Update(
-                        turnId: entry.turnId,
-                        playedMs: entry.durationMs,
-                        durationMs: entry.durationMs,
-                        audioEnded: true,
-                        text: text
-                    )
-                )
+                updates.append(entry.makeUpdate(playedMs: entry.durationMs, audioEnded: true))
             } else {
                 // Keep an open simultaneous turn buffered for further clauses; mark it
                 // drained without terminating the backend `agent_text` segment.
@@ -284,22 +275,12 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
                 entry.emittedStart = true
                 remaining.append(entry)
                 if entry.durationMs > 0 {
-                    updates.append(
-                        Update(
-                            turnId: entry.turnId,
-                            playedMs: entry.durationMs,
-                            durationMs: entry.durationMs,
-                            audioEnded: false,
-                            text: text
-                        )
-                    )
+                    updates.append(entry.makeUpdate(playedMs: entry.durationMs, audioEnded: false))
                 }
             }
         }
         entries = remaining
-        while let first = entries.first, first.finished {
-            entries.removeFirst()
-        }
+        removeFinishedLeadingEntries()
         return updates
     }
 
@@ -333,7 +314,6 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
                 idx += 1
                 continue
             }
-            let text = entry.text.isEmpty ? nil : entry.text
             let remaining = max(0, entry.durationMs - entry.playedMs)
             if remaining == 0 {
                 let hasQueuedNewerTurn = entries.count > 1
@@ -344,15 +324,7 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
                     // the FIFO queue forever.
                     entry.finished = true
                     entries[idx] = entry
-                    updates.append(
-                        Update(
-                            turnId: entry.turnId,
-                            playedMs: entry.durationMs,
-                            durationMs: entry.durationMs,
-                            audioEnded: true,
-                            text: text
-                        )
-                    )
+                    updates.append(entry.makeUpdate(playedMs: entry.durationMs, audioEnded: true))
                     idx += 1
                     continue
                 }
@@ -364,49 +336,23 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
                 if entry.streamCompleted {
                     entry.finished = true
                     entries[idx] = entry
-                    updates.append(
-                        Update(
-                            turnId: entry.turnId,
-                            playedMs: entry.durationMs,
-                            durationMs: entry.durationMs,
-                            audioEnded: true,
-                            text: text
-                        )
-                    )
+                    updates.append(entry.makeUpdate(playedMs: entry.durationMs, audioEnded: true))
                     idx += 1
                     continue
                 }
                 entry.emittedStart = true
                 entries[idx] = entry
-                updates.append(
-                    Update(
-                        turnId: entry.turnId,
-                        playedMs: entry.durationMs,
-                        durationMs: entry.durationMs,
-                        audioEnded: false,
-                        text: text
-                    )
-                )
+                updates.append(entry.makeUpdate(playedMs: entry.durationMs, audioEnded: false))
                 break
             }
             entry.playedMs += remainingDelta
             remainingDelta = 0
             entry.emittedStart = true
             entries[idx] = entry
-            updates.append(
-                Update(
-                    turnId: entry.turnId,
-                    playedMs: entry.playedMs,
-                    durationMs: entry.durationMs,
-                    audioEnded: false,
-                    text: text
-                )
-            )
+            updates.append(entry.makeUpdate(playedMs: entry.playedMs, audioEnded: false))
             break
         }
-        while let first = entries.first, first.finished {
-            entries.removeFirst()
-        }
+        removeFinishedLeadingEntries()
         return updates
     }
 

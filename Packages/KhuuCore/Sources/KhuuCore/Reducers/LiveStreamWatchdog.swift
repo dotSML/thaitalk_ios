@@ -45,6 +45,10 @@ public struct LiveStreamWatchdog: Sendable, Equatable {
 
     public init() {}
 
+    private static func resolvedNowMs(_ nowMs: Double) -> Double {
+        nowMs.isFinite ? nowMs : KhuuTiming.monotonicNowMs
+    }
+
     public mutating func reset() {
         lastServerFrameAtMs = 0
         awaitingServerSinceMs = nil
@@ -59,7 +63,7 @@ public struct LiveStreamWatchdog: Sendable, Equatable {
     /// Returns true when the stalled state transitioned back to healthy.
     @discardableResult
     public mutating func noteServerFrame(nowMs: Double) -> Bool {
-        let safeNow = nowMs.isFinite ? nowMs : KhuuTiming.monotonicNowMs
+        let safeNow = Self.resolvedNowMs(nowMs)
         lastServerFrameAtMs = safeNow
         lastInboundAtMs = safeNow
         stallFirstObservedAtMs = nil
@@ -78,31 +82,50 @@ public struct LiveStreamWatchdog: Sendable, Equatable {
     /// Wi-Fi/cellular socket, suspended background path). Uses injected timestamps so tests
     /// and the 500 ms watchdog tick stay deterministic; a non-finite `nowMs` falls back to
     /// the monotonic uptime clock instead of wall-clock `Date`.
-    @discardableResult
-    public mutating func evaluateSocketLiveness(
-        isConnected: Bool,
-        lastInboundAtMs observedInboundAtMs: Double? = nil,
-        nowMs: Double,
-        staleThresholdMs: Double? = nil,
-        forceReconnectAfterMs: Double? = nil
-    ) -> SocketLivenessDecision {
-        let safeNow = nowMs.isFinite ? nowMs : KhuuTiming.monotonicNowMs
+    private mutating func noteObservedInbound(_ observedInboundAtMs: Double?) {
         if let observedInboundAtMs,
            observedInboundAtMs.isFinite,
            observedInboundAtMs > 0 {
             lastInboundAtMs = max(lastInboundAtMs, observedInboundAtMs)
         }
-        if !isConnected {
-            lastInboundAtMs = 0
-            let changed = isSocketStale
-            isSocketStale = false
-            didForceReconnectForSocketStale = false
-            return SocketLivenessDecision(
-                stale: false,
-                staleStateChanged: changed,
-                shouldForceReconnect: false
-            )
+    }
+
+    private mutating func resetDisconnectedSocketState() -> SocketLivenessDecision {
+        lastInboundAtMs = 0
+        let changed = isSocketStale
+        isSocketStale = false
+        didForceReconnectForSocketStale = false
+        return SocketLivenessDecision(
+            stale: false,
+            staleStateChanged: changed,
+            shouldForceReconnect: false
+        )
+    }
+
+    private func resolvedStaleThresholdMs(_ staleThresholdMs: Double?) -> Double {
+        if let staleThresholdMs, staleThresholdMs.isFinite, staleThresholdMs > 0 {
+            return staleThresholdMs
         }
+        return socketStaleThresholdMs.isFinite && socketStaleThresholdMs > 0
+            ? socketStaleThresholdMs
+            : 35_000
+    }
+
+    private func resolvedForceDeadlineMs(
+        _ forceReconnectAfterMs: Double?,
+        validThreshold: Double
+    ) -> Double {
+        if let forceReconnectAfterMs, forceReconnectAfterMs.isFinite, forceReconnectAfterMs > 0 {
+            return max(validThreshold, forceReconnectAfterMs)
+        }
+        return validThreshold
+    }
+
+    private mutating func evaluateConnectedSocketLiveness(
+        safeNow: Double,
+        staleThresholdMs: Double?,
+        forceReconnectAfterMs: Double?
+    ) -> SocketLivenessDecision {
         if lastInboundAtMs <= 0 {
             if lastServerFrameAtMs > 0 && lastServerFrameAtMs.isFinite {
                 lastInboundAtMs = lastServerFrameAtMs
@@ -110,20 +133,11 @@ public struct LiveStreamWatchdog: Sendable, Equatable {
                 lastInboundAtMs = safeNow
             }
         }
-        let validThreshold: Double
-        if let staleThresholdMs, staleThresholdMs.isFinite, staleThresholdMs > 0 {
-            validThreshold = staleThresholdMs
-        } else {
-            validThreshold = socketStaleThresholdMs.isFinite && socketStaleThresholdMs > 0
-                ? socketStaleThresholdMs
-                : 35_000
-        }
-        let forceDeadline: Double
-        if let forceReconnectAfterMs, forceReconnectAfterMs.isFinite, forceReconnectAfterMs > 0 {
-            forceDeadline = max(validThreshold, forceReconnectAfterMs)
-        } else {
-            forceDeadline = validThreshold
-        }
+        let validThreshold = resolvedStaleThresholdMs(staleThresholdMs)
+        let forceDeadline = resolvedForceDeadlineMs(
+            forceReconnectAfterMs,
+            validThreshold: validThreshold
+        )
         let elapsed = safeNow - lastInboundAtMs
         let stale = elapsed > validThreshold
         let changed = stale != isSocketStale
@@ -146,6 +160,26 @@ public struct LiveStreamWatchdog: Sendable, Equatable {
         )
     }
 
+    @discardableResult
+    public mutating func evaluateSocketLiveness(
+        isConnected: Bool,
+        lastInboundAtMs observedInboundAtMs: Double? = nil,
+        nowMs: Double,
+        staleThresholdMs: Double? = nil,
+        forceReconnectAfterMs: Double? = nil
+    ) -> SocketLivenessDecision {
+        let safeNow = Self.resolvedNowMs(nowMs)
+        noteObservedInbound(observedInboundAtMs)
+        if !isConnected {
+            return resetDisconnectedSocketState()
+        }
+        return evaluateConnectedSocketLiveness(
+            safeNow: safeNow,
+            staleThresholdMs: staleThresholdMs,
+            forceReconnectAfterMs: forceReconnectAfterMs
+        )
+    }
+
     public mutating func evaluate(
         liveMode: String?,
         liveState: LiveStreamState,
@@ -153,15 +187,7 @@ public struct LiveStreamWatchdog: Sendable, Equatable {
         isVoiceDetected: Bool,
         nowMs: Double
     ) -> StreamWatchdogDecision {
-        let safeNow = nowMs.isFinite ? nowMs : KhuuTiming.monotonicNowMs
-
-        func clearStall() -> StreamWatchdogDecision {
-            awaitingServerSinceMs = nil
-            stallFirstObservedAtMs = nil
-            let changed = isStreamStalled
-            isStreamStalled = false
-            return StreamWatchdogDecision(stalled: false, stallStateChanged: changed, shouldForceReconnect: false)
-        }
+        let safeNow = Self.resolvedNowMs(nowMs)
 
         guard liveMode != nil,
               liveState != .idle,
@@ -214,5 +240,13 @@ public struct LiveStreamWatchdog: Sendable, Equatable {
             stallStateChanged: stateChanged,
             shouldForceReconnect: shouldForceReconnect
         )
+    }
+
+    private mutating func clearStall() -> StreamWatchdogDecision {
+        awaitingServerSinceMs = nil
+        stallFirstObservedAtMs = nil
+        let changed = isStreamStalled
+        isStreamStalled = false
+        return StreamWatchdogDecision(stalled: false, stallStateChanged: changed, shouldForceReconnect: false)
     }
 }
