@@ -22,6 +22,8 @@ DEFAULT_ICON_URL = (
     "Khuu/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png"
 )
 MAX_VERSIONS = 20
+DEFAULT_RELEASE_NOTES = "Automated unsigned iOS 26.2+ build for SideStore."
+DEFAULT_DEVELOPER_NAME = "ThaiTalk Khuu Personal Build"
 
 DEFAULT_PRIVACY: dict[str, str] = {
     "NSMicrophoneUsageDescription": (
@@ -87,6 +89,59 @@ def compute_sha256_and_size(ipa_path: Path) -> tuple[str, int]:
     return hasher.hexdigest(), total_bytes
 
 
+def _extract_existing_versions_and_news(
+    existing: dict[str, Any] | None,
+    version: str,
+    build_version: str,
+) -> tuple[list[Any], list[dict[str, Any]]]:
+    prior_versions: list[dict[str, Any]] = []
+    preserved_news: list[Any] = []
+    if existing:
+        if isinstance(existing.get("news"), list):
+            preserved_news = list(existing["news"])
+        if isinstance(existing.get("apps"), list):
+            for app in existing["apps"]:
+                if isinstance(app, dict) and app.get("bundleIdentifier") == BUNDLE_ID:
+                    existing_versions = app.get("versions", [])
+                    if isinstance(existing_versions, list):
+                        prior_versions = [
+                            v
+                            for v in existing_versions
+                            if isinstance(v, dict)
+                            and not (
+                                v.get("version") == version
+                                and str(v.get("buildVersion", "")) == str(build_version)
+                            )
+                        ]
+                    break
+    return preserved_news, prior_versions
+
+
+def _load_existing_source_document(
+    existing_arg: Path | None,
+    output_path: Path,
+) -> tuple[dict[str, Any] | None, bool]:
+    explicit_existing = existing_arg is not None
+    existing_path = existing_arg or (output_path if output_path.is_file() else None)
+    existing_doc: dict[str, Any] | None = None
+    if existing_path and existing_path.is_file():
+        try:
+            parsed: Any = json.loads(existing_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            print(f"ERROR: Corrupt JSON in existing source file {existing_path}: {exc}", file=sys.stderr)
+            if explicit_existing:
+                return None, True
+            parsed = None
+        if parsed is not None:
+            if not isinstance(parsed, dict):
+                print(f"ERROR: Existing source file {existing_path} must contain a JSON object.", file=sys.stderr)
+                if explicit_existing:
+                    return None, True
+            else:
+                existing_doc = parsed
+    return existing_doc, False
+
+
 def build_source_document(
     *,
     ipa_path: Path,
@@ -94,8 +149,8 @@ def build_source_document(
     build_version: str,
     download_url: str,
     min_os_version: str = DEFAULT_MIN_OS_VERSION,
-    release_notes: str = "Automated unsigned iOS 26.2+ build for SideStore.",
-    developer_name: str = "ThaiTalk Khuu Personal Build",
+    release_notes: str = DEFAULT_RELEASE_NOTES,
+    developer_name: str = DEFAULT_DEVELOPER_NAME,
     icon_url: str = DEFAULT_ICON_URL,
     existing: dict[str, Any] | None = None,
     release_date_iso: str | None = None,
@@ -121,26 +176,9 @@ def build_source_document(
         "minOSVersion": min_os_version,
     }
 
-    prior_versions: list[dict[str, Any]] = []
-    preserved_news: list[Any] = []
-    if existing:
-        if isinstance(existing.get("news"), list):
-            preserved_news = list(existing["news"])
-        if isinstance(existing.get("apps"), list):
-            for app in existing["apps"]:
-                if isinstance(app, dict) and app.get("bundleIdentifier") == BUNDLE_ID:
-                    existing_versions = app.get("versions", [])
-                    if isinstance(existing_versions, list):
-                        prior_versions = [
-                            v
-                            for v in existing_versions
-                            if isinstance(v, dict)
-                            and not (
-                                v.get("version") == version
-                                and str(v.get("buildVersion", "")) == str(build_version)
-                            )
-                        ]
-                    break
+    preserved_news, prior_versions = _extract_existing_versions_and_news(
+        existing, version, build_version
+    )
 
     merged_versions = [new_version_entry, *prior_versions][:MAX_VERSIONS]
     privacy = load_privacy_descriptions(info_plist_path)
@@ -186,8 +224,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--existing", type=Path, default=None, help="Optional existing source.json to merge")
     parser.add_argument("--info-plist", type=Path, default=None, help="Optional Info.plist path for privacy keys")
     parser.add_argument("--min-os-version", default=DEFAULT_MIN_OS_VERSION, help="Minimum iOS version (default 26.2)")
-    parser.add_argument("--release-notes", default="Automated unsigned iOS 26.2+ build for SideStore.")
-    parser.add_argument("--developer-name", default="ThaiTalk Khuu Personal Build")
+    parser.add_argument("--release-notes", default=DEFAULT_RELEASE_NOTES)
+    parser.add_argument("--developer-name", default=DEFAULT_DEVELOPER_NAME)
     parser.add_argument("--icon-url", default=DEFAULT_ICON_URL, help="Direct HTTPS URL to 1024x1024 PNG app icon")
     return parser.parse_args(argv)
 
@@ -204,24 +242,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: IPA file not found: {args.ipa}", file=sys.stderr)
         return 1
 
-    existing_doc: dict[str, Any] | None = None
-    explicit_existing = args.existing is not None
-    existing_path = args.existing or (args.output if args.output.is_file() else None)
-    if existing_path and existing_path.is_file():
-        try:
-            parsed = json.loads(existing_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as exc:
-            print(f"ERROR: Corrupt JSON in existing source file {existing_path}: {exc}", file=sys.stderr)
-            if explicit_existing:
-                return 1
-            parsed = None
-        if parsed is not None:
-            if not isinstance(parsed, dict):
-                print(f"ERROR: Existing source file {existing_path} must contain a JSON object.", file=sys.stderr)
-                if explicit_existing:
-                    return 1
-            else:
-                existing_doc = parsed
+    existing_doc, existing_failed = _load_existing_source_document(
+        args.existing, args.output
+    )
+    if existing_failed:
+        return 1
 
     try:
         doc = build_source_document(

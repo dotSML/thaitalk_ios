@@ -14,6 +14,15 @@ function makeTempStorePath(): { dir: string; filePath: string } {
   return { dir, filePath: path.join(dir, 'nested', 'saved-voices.json') };
 }
 
+function withTempStore(run: (filePath: string) => void): void {
+  const { dir, filePath } = makeTempStorePath();
+  try {
+    run(filePath);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 function makeRecord(
   overrides: Partial<SavedVoiceRecord> = {}
 ): SavedVoiceRecord {
@@ -29,8 +38,7 @@ function makeRecord(
 }
 
 test('SavedVoicesStore returns empty state for missing and corrupt JSON files without throwing', () => {
-  const { dir, filePath } = makeTempStorePath();
-  try {
+  withTempStore((filePath) => {
     const missingStore = new SavedVoicesStore(filePath);
     assert.deepEqual(missingStore.getAll(), { partner: null, th: null });
     assert.equal(missingStore.get('partner'), null);
@@ -43,14 +51,11 @@ test('SavedVoicesStore returns empty state for missing and corrupt JSON files wi
     fs.writeFileSync(filePath, JSON.stringify({ partner: { voiceId: 'bad id' } }), 'utf8');
     const malformedStore = new SavedVoicesStore(filePath);
     assert.deepEqual(malformedStore.getAll(), { partner: null, th: null });
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
+  });
 });
 
 test('SavedVoicesStore persists, reloads, replaces, and deletes records atomically', () => {
-  const { dir, filePath } = makeTempStorePath();
-  try {
+  withTempStore((filePath) => {
     const store = new SavedVoicesStore(filePath);
     const partner = makeRecord();
     const afterSet = store.set(partner);
@@ -103,9 +108,7 @@ test('SavedVoicesStore persists, reloads, replaces, and deletes records atomical
     const snapshot = afterReload.getAll();
     if (snapshot.th) snapshot.th.name = 'mutated';
     assert.equal(afterReload.get('th')?.name, 'khuu-saved-th');
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
+  });
 });
 
 test('sanitizeClonedVoiceId trims and validates cloned voice IDs', () => {
@@ -122,8 +125,7 @@ test('sanitizeClonedVoiceId trims and validates cloned voice IDs', () => {
 });
 
 test('SavedVoicesStore.set rejects invalid slots and IDs before persisting', () => {
-  const { dir, filePath } = makeTempStorePath();
-  try {
+  withTempStore((filePath) => {
     const store = new SavedVoicesStore(filePath);
     const invalidSlot = 'bogus' as unknown as SavedVoiceRecord['slot'];
     assert.throws(
@@ -138,14 +140,11 @@ test('SavedVoicesStore.set rejects invalid slots and IDs before persisting', () 
     }
     assert.deepEqual(store.getAll(), { partner: null, th: null });
     assert.equal(fs.existsSync(filePath), false);
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
+  });
 });
 
 test('SavedVoicesStore set accepts the exact 128-char ID boundary and preserves padded IDs until reload trims them', () => {
-  const { dir, filePath } = makeTempStorePath();
-  try {
+  withTempStore((filePath) => {
     const store = new SavedVoicesStore(filePath);
     const maxId = 'a'.repeat(128);
     assert.equal(sanitizeClonedVoiceId(maxId), maxId);
@@ -164,14 +163,11 @@ test('SavedVoicesStore set accepts the exact 128-char ID boundary and preserves 
 
     const reloaded = new SavedVoicesStore(filePath);
     assert.equal(reloaded.get('partner')?.voiceId, 'voice_abc');
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
+  });
 });
 
 test('SavedVoicesStore load-time sanitization filters duration/region and falls back for missing names/timestamps', () => {
-  const { dir, filePath } = makeTempStorePath();
-  try {
+  withTempStore((filePath) => {
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     const raw = {
       partner: {
@@ -225,14 +221,11 @@ test('SavedVoicesStore load-time sanitization filters duration/region and falls 
     assert.equal(longStore.get('partner')?.durationSec, 1.5);
     assert.equal(longStore.get('partner')?.region, 'global');
     assert.equal(longStore.get('th'), null);
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
+  });
 });
 
 test('SavedVoicesStore treats non-object JSON roots as empty state', () => {
-  const { dir, filePath } = makeTempStorePath();
-  try {
+  withTempStore((filePath) => {
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     for (const payload of ['[]', 'null', '"text"', '42', 'true']) {
       fs.writeFileSync(filePath, payload, 'utf8');
@@ -243,14 +236,11 @@ test('SavedVoicesStore treats non-object JSON roots as empty state', () => {
         `payload ${payload} should load empty`
       );
     }
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
+  });
 });
 
 test('SavedVoicesStore cleans up temp files and keeps prior state when atomic rename fails', () => {
-  const { dir, filePath } = makeTempStorePath();
-  try {
+  withTempStore((filePath) => {
     const store = new SavedVoicesStore(filePath);
     const initial = makeRecord();
     store.set(initial);
@@ -268,14 +258,11 @@ test('SavedVoicesStore cleans up temp files and keeps prior state when atomic re
     assert.deepEqual(fs.readdirSync(path.dirname(filePath)), [
       'saved-voices.json',
     ]);
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
+  });
 });
 
 test('SavedVoicesStore cleans up a partially written temp file when writing fails', () => {
-  const { dir, filePath } = makeTempStorePath();
-  try {
+  withTempStore((filePath) => {
     const store = new SavedVoicesStore(filePath);
     const initial = makeRecord();
     store.set(initial);
@@ -311,7 +298,5 @@ test('SavedVoicesStore cleans up a partially written temp file when writing fail
     assert.deepEqual(fs.readdirSync(path.dirname(filePath)), [
       'saved-voices.json',
     ]);
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
+  });
 });

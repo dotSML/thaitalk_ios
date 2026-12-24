@@ -28,6 +28,10 @@ const MAX_APNS_WEBHOOK_TIMEOUT_MS = 30_000;
 const MAX_WEBHOOK_URL_LENGTH = 2048;
 const MAX_BEARER_TOKEN_LENGTH = 4096;
 const MAX_RESPONSE_TEXT_LENGTH = 16_384;
+const MAX_NOTIFICATION_PREVIEW_CHARS = 240;
+const MAX_SENDER_NAME_CHARS = 60;
+const MAX_IDEMPOTENCY_KEY_LENGTH = 128;
+const MESSAGE_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
 
 function containsControlChar(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
@@ -35,6 +39,10 @@ function containsControlChar(value: string): boolean {
     if (code < 0x20 || code === 0x7f) return true;
   }
   return false;
+}
+
+function containsWhitespaceOrControlChar(value: string): boolean {
+  return /\s/.test(value) || containsControlChar(value);
 }
 
 export interface ApnsWebhookConfig {
@@ -162,7 +170,7 @@ function normalizeWebhookUrl(raw: unknown): string | null {
   if (!trimmed || trimmed.length > MAX_WEBHOOK_URL_LENGTH) return null;
   // Reject whitespace/control characters before URL parsing (prevents parser
   // differentials where embedded tabs/newlines get silently stripped).
-  if (/\s/.test(trimmed) || containsControlChar(trimmed)) return null;
+  if (containsWhitespaceOrControlChar(trimmed)) return null;
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
@@ -180,7 +188,7 @@ function normalizeBearerToken(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > MAX_BEARER_TOKEN_LENGTH) return null;
-  if (/\s/.test(trimmed) || containsControlChar(trimmed)) return null;
+  if (containsWhitespaceOrControlChar(trimmed)) return null;
   return trimmed;
 }
 
@@ -280,37 +288,65 @@ function sanitizeNotificationText(raw: unknown, maxChars: number): string {
 function sanitizeMessageId(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
-  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(trimmed)) return null;
+  if (!MESSAGE_ID_PATTERN.test(trimmed)) return null;
   return trimmed;
 }
 
-function isValidNotificationInput(input: WalkieNotificationInput): boolean {
-  if (!input || typeof input !== 'object') return false;
-  if (typeof input.roomCode !== 'string') return false;
+interface NormalizedNotificationInput {
+  roomCode: string;
+  senderSlot: WalkieMemberSlot;
+  recipientSlot: WalkieMemberSlot;
+  messageId: string | null;
+  senderName: string;
+  preview: string;
+  sourceLang: LanguageCode | null;
+  targetLang: LanguageCode | null;
+}
+
+function normalizeNotificationInput(
+  input: WalkieNotificationInput
+): NormalizedNotificationInput | null {
+  if (!input || typeof input !== 'object') return null;
+  if (typeof input.roomCode !== 'string') return null;
   const roomCode = normalizeRoomCode(input.roomCode);
-  if (!isValidRoomCode(roomCode)) return false;
+  if (!isValidRoomCode(roomCode)) return null;
   const senderSlot = sanitizeSlot(input.senderSlot);
   const recipientSlot = sanitizeSlot(input.recipientSlot);
-  if (!senderSlot || !recipientSlot || senderSlot === recipientSlot) return false;
-  if (typeof input.translatedText !== 'string') return false;
-  const preview = sanitizeNotificationText(input.translatedText, 240);
-  if (!preview) return false;
-  return true;
+  if (!senderSlot || !recipientSlot || senderSlot === recipientSlot) return null;
+  if (typeof input.translatedText !== 'string') return null;
+  const preview = sanitizeNotificationText(
+    input.translatedText,
+    MAX_NOTIFICATION_PREVIEW_CHARS
+  );
+  if (!preview) return null;
+  return {
+    roomCode,
+    senderSlot,
+    recipientSlot,
+    messageId: sanitizeMessageId(input.messageId),
+    senderName:
+      sanitizeNotificationText(input.senderName, MAX_SENDER_NAME_CHARS) ||
+      'Khuu',
+    preview,
+    sourceLang: sanitizeLang(input.sourceLang),
+    targetLang: sanitizeLang(input.targetLang),
+  };
 }
 
 function buildSanitizedPayload(
-  input: WalkieNotificationInput,
+  input: NormalizedNotificationInput,
   nowMs: number
 ): Record<string, unknown> {
-  const roomCode = normalizeRoomCode(input.roomCode);
-  const senderSlot = sanitizeSlot(input.senderSlot) ?? 'creator';
-  const recipientSlot = sanitizeSlot(input.recipientSlot) ?? 'partner';
-  const messageId = sanitizeMessageId(input.messageId);
-  const senderName =
-    sanitizeNotificationText(input.senderName, 60) || 'Khuu';
-  const preview = sanitizeNotificationText(input.translatedText, 240);
-  const sourceLang = sanitizeLang(input.sourceLang);
-  const targetLang = sanitizeLang(input.targetLang);
+  const {
+    roomCode,
+    senderSlot,
+    recipientSlot,
+    messageId,
+    senderName,
+    preview,
+    sourceLang,
+    targetLang,
+  } = input;
   return {
     type: 'walkie.message',
     roomCode,
@@ -355,7 +391,8 @@ export async function sendWalkieNotification(
   if (!config.configured || !config.webhookUrl || !config.bearerToken) {
     return { delivered: false, reason: 'unconfigured' };
   }
-  if (!isValidNotificationInput(input)) {
+  const normalized = normalizeNotificationInput(input);
+  if (!normalized) {
     return { delivered: false, reason: 'invalid_input' };
   }
 
@@ -367,11 +404,11 @@ export async function sendWalkieNotification(
   const webhookUrl = config.webhookUrl;
   const bearerToken = config.bearerToken;
   const timeoutMs = config.timeoutMs;
-  const roomCode = normalizeRoomCode(input.roomCode);
-  const messageId = sanitizeMessageId(input.messageId);
+  const roomCode = normalized.roomCode;
+  const messageId = normalized.messageId;
   const nowRaw = options.nowMs ?? input.createdAtMs ?? Date.now();
   const nowMs = Number.isFinite(nowRaw) ? Math.floor(nowRaw) : Date.now();
-  const payload = buildSanitizedPayload(input, nowMs);
+  const payload = buildSanitizedPayload(normalized, nowMs);
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -380,9 +417,9 @@ export async function sendWalkieNotification(
     'User-Agent': 'KhuuNotificationBridge/1',
   };
   if (messageId) {
-    headers['Idempotency-Key'] = `walkie:${roomCode}:${input.recipientSlot}:${messageId}`.slice(
+    headers['Idempotency-Key'] = `walkie:${roomCode}:${normalized.recipientSlot}:${messageId}`.slice(
       0,
-      128
+      MAX_IDEMPOTENCY_KEY_LENGTH
     );
   }
 

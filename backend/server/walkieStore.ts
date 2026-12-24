@@ -27,6 +27,17 @@ import {
 
 const MAX_CLIENT_CLOCK_PAST_MS = 24 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_POLICY_OVERRIDE_MS = 365 * DAY_MS;
+const MAX_ROOM_CODE_ALLOCATION_ATTEMPTS = 24;
+const MIN_MEMBER_TOKEN_LENGTH = 16;
+const MAX_MEMBER_TOKEN_LENGTH = 256;
+const MAX_WALKIE_NAME_CHARS = 60;
+const MAX_MESSAGE_TEXT_CHARS = 2000;
+const MAX_MESSAGE_PHONETIC_CHARS = 1000;
+const MAX_MESSAGE_PREVIEW_CHARS = 240;
+const MESSAGE_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
+const REVOKED_TOKEN_SENTINEL_PREFIX = 'revoked:';
+const REVOKED_TOKEN_SENTINEL_RANDOM_BYTES = 16;
 
 /**
  * Session policy defaults. Every value is intentionally env-overridable and
@@ -66,6 +77,10 @@ const POLICY_ENV_BOUNDS = {
   participantHeartbeatTimeoutMs: { min: 60_000, max: DAY_MS },
 } as const;
 
+function clampBoundedInt(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, Math.floor(value)));
+}
+
 function parseBoundedIntEnv(
   raw: string | undefined,
   fallback: number,
@@ -76,7 +91,7 @@ function parseBoundedIntEnv(
   if (!trimmed) return fallback;
   const parsed = Number(trimmed);
   if (!Number.isFinite(parsed)) return fallback;
-  return Math.max(bounds.min, Math.min(bounds.max, Math.floor(parsed)));
+  return clampBoundedInt(parsed, bounds.min, bounds.max);
 }
 
 function sanitizePolicyOverride(
@@ -86,7 +101,7 @@ function sanitizePolicyOverride(
   max: number
 ): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
-  return Math.max(min, Math.min(max, Math.floor(value)));
+  return clampBoundedInt(value, min, max);
 }
 
 /**
@@ -250,17 +265,14 @@ interface MemberRow {
   room_code: string;
   slot: string;
   device_id: string;
-  token_hash: string;
   display_name: string;
   lang: string;
   ui_locale: string;
   gender: string;
   status: string;
   voice_auto_play: number;
-  push_enabled?: number;
   last_seen_at_ms: number;
   updated_at_ms: number;
-  token_revoked_at_ms?: number;
 }
 
 interface MessageRow {
@@ -278,7 +290,6 @@ interface MessageRow {
   input_mode: string;
   client_created_at_ms: number;
   server_created_at_ms: number;
-  updated_at_ms: number;
 }
 
 function hashToken(token: string): string {
@@ -568,6 +579,44 @@ export class WalkieStore {
     this.runMigrations();
   }
 
+  private withImmediateTransaction<T>(
+    operation: () => T,
+    onError?: (err: unknown) => void
+  ): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = operation();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      if (onError) {
+        onError(err);
+      }
+      throw err;
+    }
+  }
+
+  private getMemberRow(
+    roomCode: string,
+    slot: WalkieMemberSlot
+  ): MemberRow | undefined {
+    return this.db
+      .prepare('SELECT * FROM walkie_members WHERE room_code = ? AND slot = ?')
+      .get(roomCode, slot) as MemberRow | undefined;
+  }
+
+  private resolveFiniteFloorOption(
+    raw: unknown,
+    fallback: () => number,
+    accepts: (value: number) => boolean
+  ): number {
+    if (typeof raw === 'number' && Number.isFinite(raw) && accepts(raw)) {
+      return Math.floor(raw);
+    }
+    return fallback();
+  }
+
   private resolveStorePolicy(options?: WalkieStoreOptions): WalkiePolicyConfig {
     if (options?.policy) {
       const overrides = options.policy;
@@ -577,13 +626,13 @@ export class WalkieStore {
           overrides.roomIdleTtlMs,
           defaults.roomIdleTtlMs,
           0,
-          365 * DAY_MS
+          MAX_POLICY_OVERRIDE_MS
         ),
         roomMaxLifetimeMs: sanitizePolicyOverride(
           overrides.roomMaxLifetimeMs,
           defaults.roomMaxLifetimeMs,
           0,
-          365 * DAY_MS
+          MAX_POLICY_OVERRIDE_MS
         ),
         maxMessagesPerRoom: sanitizePolicyOverride(
           overrides.maxMessagesPerRoom,
@@ -595,7 +644,7 @@ export class WalkieStore {
           overrides.participantHeartbeatTimeoutMs,
           defaults.participantHeartbeatTimeoutMs,
           1,
-          365 * DAY_MS
+          MAX_POLICY_OVERRIDE_MS
         ),
       };
     }
@@ -693,7 +742,11 @@ export class WalkieStore {
     const check = this.db.prepare(
       'SELECT 1 FROM walkie_rooms WHERE room_code = ?'
     );
-    for (let attempt = 0; attempt < 24; attempt += 1) {
+    for (
+      let attempt = 0;
+      attempt < MAX_ROOM_CODE_ALLOCATION_ATTEMPTS;
+      attempt += 1
+    ) {
       const code = generateRoomCode();
       if (!check.get(code)) {
         return code;
@@ -718,8 +771,8 @@ export class WalkieStore {
     const now = this.now();
     const roomCode = this.allocateRoomCode();
     const deviceId = sanitizeDeviceId(input.deviceId);
-    const displayName = clampString(input.displayName || 'You', 60) || 'You';
-    const roomName = clampString(input.roomName || 'Couple Room', 60) || 'Couple Room';
+    const displayName = clampString(input.displayName || 'You', MAX_WALKIE_NAME_CHARS) || 'You';
+    const roomName = clampString(input.roomName || 'Couple Room', MAX_WALKIE_NAME_CHARS) || 'Couple Room';
     const lang = sanitizeLang(input.lang, 'en');
     const uiLocale = sanitizeLang(input.uiLocale, lang);
     const gender = sanitizeGender(input.gender, 'neutral');
@@ -731,8 +784,7 @@ export class WalkieStore {
     const memberToken = createOpaqueMemberToken();
     const tokenHash = hashToken(memberToken);
 
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+    this.withImmediateTransaction(() => {
       this.db
         .prepare(
           `INSERT INTO walkie_rooms (
@@ -753,12 +805,7 @@ export class WalkieStore {
            ) VALUES (?, 'creator', ?, ?, ?, ?, ?, ?, 'online', 1, ?, ?)`
         )
         .run(roomCode, deviceId, tokenHash, displayName, lang, uiLocale, gender, now, now);
-
-      this.db.exec('COMMIT');
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
+    });
 
     const snapshot = this.getRoomSnapshot(roomCode);
     if (!snapshot) {
@@ -784,7 +831,7 @@ export class WalkieStore {
 
     const now = this.now();
     const deviceId = sanitizeDeviceId(input.deviceId);
-    const displayName = clampString(input.displayName || 'Partner', 60) || 'Partner';
+    const displayName = clampString(input.displayName || 'Partner', MAX_WALKIE_NAME_CHARS) || 'Partner';
     const lang = sanitizeLang(input.lang, 'th');
     const uiLocale = sanitizeLang(input.uiLocale, lang);
     const gender = sanitizeGender(input.gender, 'neutral');
@@ -814,11 +861,7 @@ export class WalkieStore {
       }
     }
 
-    this.db.exec('BEGIN IMMEDIATE');
-    let assignedSlot: WalkieMemberSlot;
-    let memberToken: string;
-    let effectiveDeviceId = deviceId;
-    try {
+    const joinResult = this.withImmediateTransaction(() => {
       const room = this.db
         .prepare('SELECT * FROM walkie_rooms WHERE room_code = ?')
         .get(cleanCode) as RoomRow | undefined;
@@ -835,13 +878,14 @@ export class WalkieStore {
         );
       }
 
+      let effectiveDeviceId = deviceId;
       if (room.creator_device_id === deviceId) {
         // Second tab on same device without token: allocate a fresh partner device id
         effectiveDeviceId = generateDeviceId();
       }
 
-      assignedSlot = 'partner';
-      memberToken = createOpaqueMemberToken();
+      const assignedSlot: WalkieMemberSlot = 'partner';
+      const memberToken = createOpaqueMemberToken();
       const tokenHash = hashToken(memberToken);
 
       this.db
@@ -884,11 +928,8 @@ export class WalkieStore {
           now
         );
 
-      this.db.exec('COMMIT');
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
+      return { assignedSlot, memberToken, effectiveDeviceId };
+    });
 
     const snapshot = this.getRoomSnapshot(cleanCode);
     if (!snapshot) {
@@ -896,9 +937,9 @@ export class WalkieStore {
     }
     return {
       ...snapshot,
-      slot: assignedSlot,
-      memberToken,
-      deviceId: effectiveDeviceId,
+      slot: joinResult.assignedSlot,
+      memberToken: joinResult.memberToken,
+      deviceId: joinResult.effectiveDeviceId,
     };
   }
 
@@ -907,7 +948,7 @@ export class WalkieStore {
   ): WalkieMemberAuthContext | null {
     if (typeof rawToken !== 'string') return null;
     const clean = rawToken.trim();
-    if (clean.length < 16 || clean.length > 256) return null;
+    if (clean.length < MIN_MEMBER_TOKEN_LENGTH || clean.length > MAX_MEMBER_TOKEN_LENGTH) return null;
     const digest = hashToken(clean);
     const row = this.db
       .prepare(
@@ -983,18 +1024,14 @@ export class WalkieStore {
     }
     const now = this.now();
     const nextName =
-      typeof patch.name === 'string' && clampString(patch.name, 60)
-        ? clampString(patch.name, 60)
-        : existing.name;
-    const nextTone = patch.tone
-      ? sanitizeTone(patch.tone, sanitizeTone(existing.tone))
-      : sanitizeTone(existing.tone);
-    const nextPartnerLang = patch.partnerLanguage
-      ? sanitizePartnerLang(
-          patch.partnerLanguage,
-          sanitizePartnerLang(existing.partner_language)
-        )
-      : sanitizePartnerLang(existing.partner_language);
+      (typeof patch.name === 'string'
+        ? clampString(patch.name, MAX_WALKIE_NAME_CHARS)
+        : '') || existing.name;
+    const nextTone = sanitizeTone(patch.tone, sanitizeTone(existing.tone));
+    const nextPartnerLang = sanitizePartnerLang(
+      patch.partnerLanguage,
+      sanitizePartnerLang(existing.partner_language)
+    );
 
     this.db
       .prepare(
@@ -1013,11 +1050,7 @@ export class WalkieStore {
 
   upsertMember(input: UpsertMemberInput): WalkieRoomMember {
     const cleanCode = normalizeRoomCode(input.roomCode);
-    const existing = this.db
-      .prepare(
-        'SELECT * FROM walkie_members WHERE room_code = ? AND slot = ?'
-      )
-      .get(cleanCode, input.slot) as MemberRow | undefined;
+    const existing = this.getMemberRow(cleanCode, input.slot);
 
     if (!existing) {
       throw new WalkieStoreError(404, 'Room member slot not found.');
@@ -1025,21 +1058,13 @@ export class WalkieStore {
 
     const now = this.now();
     const nextDisplayName =
-      typeof input.displayName === 'string' && clampString(input.displayName, 60)
-        ? clampString(input.displayName, 60)
-        : existing.display_name;
-    const nextLang = input.lang
-      ? sanitizeLang(input.lang, sanitizeLang(existing.lang))
-      : sanitizeLang(existing.lang);
-    const nextUiLocale = input.uiLocale
-      ? sanitizeLang(input.uiLocale, sanitizeLang(existing.ui_locale))
-      : sanitizeLang(existing.ui_locale);
-    const nextGender = input.gender
-      ? sanitizeGender(input.gender, sanitizeGender(existing.gender))
-      : sanitizeGender(existing.gender);
-    const nextStatus = input.status
-      ? sanitizeStatus(input.status, sanitizeStatus(existing.status))
-      : sanitizeStatus(existing.status);
+      (typeof input.displayName === 'string'
+        ? clampString(input.displayName, MAX_WALKIE_NAME_CHARS)
+        : '') || existing.display_name;
+    const nextLang = sanitizeLang(input.lang, sanitizeLang(existing.lang));
+    const nextUiLocale = sanitizeLang(input.uiLocale, sanitizeLang(existing.ui_locale));
+    const nextGender = sanitizeGender(input.gender, sanitizeGender(existing.gender));
+    const nextStatus = sanitizeStatus(input.status, sanitizeStatus(existing.status));
     const nextAutoPlay =
       typeof input.voiceAutoPlay === 'boolean'
         ? input.voiceAutoPlay
@@ -1068,11 +1093,7 @@ export class WalkieStore {
         input.slot
       );
 
-    const updated = this.db
-      .prepare(
-        'SELECT * FROM walkie_members WHERE room_code = ? AND slot = ?'
-      )
-      .get(cleanCode, input.slot) as MemberRow | undefined;
+    const updated = this.getMemberRow(cleanCode, input.slot);
 
     if (!updated) {
       throw new WalkieStoreError(404, 'Room member slot not found.');
@@ -1090,8 +1111,8 @@ export class WalkieStore {
       throw new WalkieStoreError(404, 'Room not found.');
     }
 
-    const originalText = clampString(input.originalText, 2000);
-    const translatedText = clampString(input.translatedText, 2000);
+    const originalText = clampString(input.originalText, MAX_MESSAGE_TEXT_CHARS);
+    const translatedText = clampString(input.translatedText, MAX_MESSAGE_TEXT_CHARS);
     if (!originalText || !translatedText) {
       throw new WalkieStoreError(400, 'Message original and translated text are required.');
     }
@@ -1106,111 +1127,108 @@ export class WalkieStore {
     );
     const rawId = typeof input.id === 'string' ? input.id.trim() : '';
     const id =
-      rawId && /^[a-zA-Z0-9_-]{1,128}$/.test(rawId)
+      rawId && MESSAGE_ID_PATTERN.test(rawId)
         ? rawId
         : createReverseChronoMessageId(serverCreatedAtMs);
     const senderDeviceId =
       typeof input.senderDeviceId === 'string'
         ? input.senderDeviceId.trim()
         : '';
-    const senderName = clampString(input.senderName || 'Khuu', 60) || 'Khuu';
-    const phonetic = clampString(input.phonetic || '', 1000);
+    const senderName = clampString(input.senderName || 'Khuu', MAX_WALKIE_NAME_CHARS) || 'Khuu';
+    const phonetic = clampString(input.phonetic || '', MAX_MESSAGE_PHONETIC_CHARS);
     const sourceLang = sanitizeLang(input.sourceLang, 'en');
     const targetLang = sanitizeLang(input.targetLang, sourceLang === 'th' ? 'en' : 'th');
     const tone = sanitizeTone(input.tone, sanitizeTone(room.tone));
     const inputMode = input.inputMode === 'text' ? 'text' : 'voice';
-    const preview = clampString(translatedText, 240);
+    const preview = clampString(translatedText, MAX_MESSAGE_PREVIEW_CHARS);
 
     let replayed = false;
     let replayedRow: MessageRow | undefined;
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const collision = this.db
-        .prepare('SELECT * FROM walkie_messages WHERE id = ?')
-        .get(id) as MessageRow | undefined;
-      if (collision) {
-        const sameSenderIdentity =
-          collision.room_code === room.room_code &&
-          collision.sender_slot === input.senderSlot &&
-          (senderDeviceId === '' ||
-            collision.sender_device_id === senderDeviceId);
-        if (!sameSenderIdentity) {
+    this.withImmediateTransaction(
+      () => {
+        const collision = this.db
+          .prepare('SELECT * FROM walkie_messages WHERE id = ?')
+          .get(id) as MessageRow | undefined;
+        if (collision) {
+          const sameSenderIdentity =
+            collision.room_code === room.room_code &&
+            collision.sender_slot === input.senderSlot &&
+            (senderDeviceId === '' ||
+              collision.sender_device_id === senderDeviceId);
+          if (!sameSenderIdentity) {
+            throw new WalkieStoreError(
+              409,
+              'Message ID already exists. Retry with a new message ID.'
+            );
+          }
+          // Idempotent replay: same room + sender retry after a lost HTTP
+          // response. Do not insert a duplicate or mutate room metadata.
+          replayed = true;
+          replayedRow = collision;
+        } else {
+          this.db
+            .prepare(
+              `INSERT INTO walkie_messages (
+                 id, room_code, sender_slot, sender_device_id, sender_name,
+                 source_lang, target_lang, original_text, translated_text,
+                 phonetic, tone, input_mode, client_created_at_ms,
+                 server_created_at_ms, updated_at_ms
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            )
+            .run(
+              id,
+              room.room_code,
+              input.senderSlot,
+              senderDeviceId,
+              senderName,
+              sourceLang,
+              targetLang,
+              originalText,
+              translatedText,
+              phonetic,
+              tone,
+              inputMode,
+              clientCreatedAtMs,
+              serverCreatedAtMs,
+              now
+            );
+
+          this.db
+            .prepare(
+              `UPDATE walkie_rooms
+               SET last_message_preview = ?, last_message_sender_slot = ?, updated_at_ms = ?
+               WHERE room_code = ?`
+            )
+            .run(preview, input.senderSlot, now, room.room_code);
+
+          // Keep message history bounded at the configured per-room policy limit.
+          this.db
+            .prepare(
+              `DELETE FROM walkie_messages
+               WHERE room_code = ? AND id NOT IN (
+                 SELECT id FROM walkie_messages
+                 WHERE room_code = ?
+                 ORDER BY CASE WHEN server_created_at_ms > 0
+                               THEN server_created_at_ms
+                               ELSE client_created_at_ms END DESC,
+                          id DESC
+                 LIMIT ?
+               )`
+            )
+            .run(room.room_code, room.room_code, this.policy.maxMessagesPerRoom);
+        }
+      },
+      (err) => {
+        if (err instanceof WalkieStoreError) throw err;
+        const message = err instanceof Error ? err.message : '';
+        if (/UNIQUE constraint failed|PRIMARY KEY/i.test(message)) {
           throw new WalkieStoreError(
             409,
             'Message ID already exists. Retry with a new message ID.'
           );
         }
-        // Idempotent replay: same room + sender retry after a lost HTTP
-        // response. Do not insert a duplicate or mutate room metadata.
-        replayed = true;
-        replayedRow = collision;
-        this.db.exec('COMMIT');
-      } else {
-        this.db
-          .prepare(
-            `INSERT INTO walkie_messages (
-               id, room_code, sender_slot, sender_device_id, sender_name,
-               source_lang, target_lang, original_text, translated_text,
-               phonetic, tone, input_mode, client_created_at_ms,
-               server_created_at_ms, updated_at_ms
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-          )
-          .run(
-            id,
-            room.room_code,
-            input.senderSlot,
-            senderDeviceId,
-            senderName,
-            sourceLang,
-            targetLang,
-            originalText,
-            translatedText,
-            phonetic,
-            tone,
-            inputMode,
-            clientCreatedAtMs,
-            serverCreatedAtMs,
-            now
-          );
-
-        this.db
-          .prepare(
-            `UPDATE walkie_rooms
-             SET last_message_preview = ?, last_message_sender_slot = ?, updated_at_ms = ?
-             WHERE room_code = ?`
-          )
-          .run(preview, input.senderSlot, now, room.room_code);
-
-        // Keep message history bounded at the configured per-room policy limit.
-        this.db
-          .prepare(
-            `DELETE FROM walkie_messages
-             WHERE room_code = ? AND id NOT IN (
-               SELECT id FROM walkie_messages
-               WHERE room_code = ?
-               ORDER BY CASE WHEN server_created_at_ms > 0
-                             THEN server_created_at_ms
-                             ELSE client_created_at_ms END DESC,
-                        id DESC
-               LIMIT ?
-             )`
-          )
-          .run(room.room_code, room.room_code, this.policy.maxMessagesPerRoom);
-
-        this.db.exec('COMMIT');
       }
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      if (err instanceof WalkieStoreError) throw err;
-      const message = err instanceof Error ? err.message : '';
-      if (/UNIQUE constraint failed|PRIMARY KEY/i.test(message)) {
-        throw new WalkieStoreError(
-          409,
-          'Message ID already exists. Retry with a new message ID.'
-        );
-      }
-      throw err;
-    }
+    );
 
     const updatedRoom = this.getRoomRow(room.room_code);
     if (!updatedRoom) {
@@ -1255,12 +1273,12 @@ export class WalkieStore {
       throw new WalkieStoreError(403, 'Only the message author can correct it.');
     }
 
-    const originalText = clampString(input.originalText, 2000);
-    const translatedText = clampString(input.translatedText, 2000);
+    const originalText = clampString(input.originalText, MAX_MESSAGE_TEXT_CHARS);
+    const translatedText = clampString(input.translatedText, MAX_MESSAGE_TEXT_CHARS);
     if (!originalText || !translatedText) {
       throw new WalkieStoreError(400, 'Corrected original and translated text are required.');
     }
-    const phonetic = clampString(input.phonetic || '', 1000);
+    const phonetic = clampString(input.phonetic || '', MAX_MESSAGE_PHONETIC_CHARS);
     const now = this.now();
 
     this.db
@@ -1286,8 +1304,7 @@ export class WalkieStore {
       throw new WalkieStoreError(404, 'Room not found.');
     }
     const now = this.now();
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+    this.withImmediateTransaction(() => {
       this.db
         .prepare('DELETE FROM walkie_messages WHERE room_code = ?')
         .run(room.room_code);
@@ -1298,11 +1315,7 @@ export class WalkieStore {
            WHERE room_code = ?`
         )
         .run(now, room.room_code);
-      this.db.exec('COMMIT');
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
+    });
   }
 
   deleteRoom(roomCode: string, slot: WalkieMemberSlot): void {
@@ -1330,7 +1343,7 @@ export class WalkieStore {
     const cleanCode = normalizeRoomCode(roomCode);
     if (!isValidRoomCode(cleanCode)) return false;
     if (slot !== 'creator' && slot !== 'partner') return false;
-    const now = Number.isFinite(nowMs) ? Math.floor(nowMs) : this.now();
+    const now = this.resolveFiniteFloorOption(nowMs, () => this.now(), () => true);
     const result = this.db
       .prepare(
         `UPDATE walkie_members
@@ -1349,13 +1362,12 @@ export class WalkieStore {
     nowMs: number = this.now(),
     options?: { participantHeartbeatTimeoutMs?: number }
   ): WalkieExpiredPresence[] {
-    const now = Number.isFinite(nowMs) ? Math.floor(nowMs) : this.now();
-    const timeout =
-      typeof options?.participantHeartbeatTimeoutMs === 'number' &&
-      Number.isFinite(options.participantHeartbeatTimeoutMs) &&
-      options.participantHeartbeatTimeoutMs > 0
-        ? Math.floor(options.participantHeartbeatTimeoutMs)
-        : this.policy.participantHeartbeatTimeoutMs;
+    const now = this.resolveFiniteFloorOption(nowMs, () => this.now(), () => true);
+    const timeout = this.resolveFiniteFloorOption(
+      options?.participantHeartbeatTimeoutMs,
+      () => this.policy.participantHeartbeatTimeoutMs,
+      (value) => value > 0
+    );
     if (timeout <= 0) return [];
     const cutoff = now - timeout;
     if (!Number.isFinite(cutoff)) return [];
@@ -1368,8 +1380,7 @@ export class WalkieStore {
       .all(cutoff) as unknown as MemberRow[];
     if (staleRows.length === 0) return [];
 
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+    this.withImmediateTransaction(() => {
       const update = this.db.prepare(
         `UPDATE walkie_members
          SET status = 'offline', updated_at_ms = ?
@@ -1379,11 +1390,7 @@ export class WalkieStore {
       for (const row of staleRows) {
         update.run(now, row.room_code, row.slot, cutoff);
       }
-      this.db.exec('COMMIT');
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
+    });
 
     return staleRows.map((row) => {
       const updated: MemberRow = {
@@ -1411,15 +1418,11 @@ export class WalkieStore {
     if (!room) {
       throw new WalkieStoreError(404, 'Room not found.');
     }
-    const existing = this.db
-      .prepare(
-        'SELECT * FROM walkie_members WHERE room_code = ? AND slot = ?'
-      )
-      .get(room.room_code, slot) as MemberRow | undefined;
+    const existing = this.getMemberRow(room.room_code, slot);
     if (!existing) {
       throw new WalkieStoreError(404, 'Room member slot not found.');
     }
-    const now = Number.isFinite(nowMs) ? Math.floor(nowMs) : this.now();
+    const now = this.resolveFiniteFloorOption(nowMs, () => this.now(), () => true);
     const memberToken = createOpaqueMemberToken();
     this.db
       .prepare(
@@ -1451,18 +1454,15 @@ export class WalkieStore {
     if (!room) {
       throw new WalkieStoreError(404, 'Room not found.');
     }
-    const existing = this.db
-      .prepare(
-        'SELECT * FROM walkie_members WHERE room_code = ? AND slot = ?'
-      )
-      .get(room.room_code, slot) as MemberRow | undefined;
+    const existing = this.getMemberRow(room.room_code, slot);
     if (!existing) {
       throw new WalkieStoreError(404, 'Room member slot not found.');
     }
-    const now = Number.isFinite(nowMs) ? Math.floor(nowMs) : this.now();
-    const revokedSentinel = `revoked:${crypto.randomBytes(16).toString('hex')}`;
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+    const now = this.resolveFiniteFloorOption(nowMs, () => this.now(), () => true);
+    const revokedSentinel = `${REVOKED_TOKEN_SENTINEL_PREFIX}${crypto.randomBytes(
+      REVOKED_TOKEN_SENTINEL_RANDOM_BYTES
+    ).toString('hex')}`;
+    this.withImmediateTransaction(() => {
       this.db
         .prepare(
           `UPDATE walkie_members
@@ -1480,16 +1480,8 @@ export class WalkieStore {
           )
           .run(now, room.room_code);
       }
-      this.db.exec('COMMIT');
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
-    const updatedRow = this.db
-      .prepare(
-        'SELECT * FROM walkie_members WHERE room_code = ? AND slot = ?'
-      )
-      .get(room.room_code, slot) as MemberRow | undefined;
+    });
+    const updatedRow = this.getMemberRow(room.room_code, slot);
     if (!updatedRow) {
       throw new WalkieStoreError(404, 'Room member slot not found.');
     }
@@ -1505,28 +1497,26 @@ export class WalkieStore {
   cleanupExpiredRooms(
     options: WalkieCleanupOptions = {}
   ): WalkieCleanupReport {
-    const now =
-      typeof options.nowMs === 'number' && Number.isFinite(options.nowMs)
-        ? Math.floor(options.nowMs)
-        : this.now();
-    const idleTtlMs =
-      typeof options.roomIdleTtlMs === 'number' &&
-      Number.isFinite(options.roomIdleTtlMs) &&
-      options.roomIdleTtlMs >= 0
-        ? Math.floor(options.roomIdleTtlMs)
-        : this.policy.roomIdleTtlMs;
-    const maxLifetimeMs =
-      typeof options.roomMaxLifetimeMs === 'number' &&
-      Number.isFinite(options.roomMaxLifetimeMs) &&
-      options.roomMaxLifetimeMs >= 0
-        ? Math.floor(options.roomMaxLifetimeMs)
-        : this.policy.roomMaxLifetimeMs;
-    const heartbeatTimeoutMs =
-      typeof options.participantHeartbeatTimeoutMs === 'number' &&
-      Number.isFinite(options.participantHeartbeatTimeoutMs) &&
-      options.participantHeartbeatTimeoutMs > 0
-        ? Math.floor(options.participantHeartbeatTimeoutMs)
-        : this.policy.participantHeartbeatTimeoutMs;
+    const now = this.resolveFiniteFloorOption(
+      options.nowMs,
+      () => this.now(),
+      () => true
+    );
+    const idleTtlMs = this.resolveFiniteFloorOption(
+      options.roomIdleTtlMs,
+      () => this.policy.roomIdleTtlMs,
+      (value) => value >= 0
+    );
+    const maxLifetimeMs = this.resolveFiniteFloorOption(
+      options.roomMaxLifetimeMs,
+      () => this.policy.roomMaxLifetimeMs,
+      (value) => value >= 0
+    );
+    const heartbeatTimeoutMs = this.resolveFiniteFloorOption(
+      options.participantHeartbeatTimeoutMs,
+      () => this.policy.participantHeartbeatTimeoutMs,
+      (value) => value > 0
+    );
 
     const expiredPresenceAll = this.expireStalePresence(now, {
       participantHeartbeatTimeoutMs: heartbeatTimeoutMs,
@@ -1615,19 +1605,14 @@ export class WalkieStore {
     }
     if (expiredCodes.length === 0) return [];
 
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+    this.withImmediateTransaction(() => {
       const remove = this.db.prepare(
         'DELETE FROM walkie_rooms WHERE room_code = ?'
       );
       for (const code of expiredCodes) {
         remove.run(code);
       }
-      this.db.exec('COMMIT');
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
+    });
     return expiredCodes;
   }
 

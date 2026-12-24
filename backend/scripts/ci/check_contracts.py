@@ -66,11 +66,40 @@ REQUIRED_GUARDRAIL_REASONS = (
     "repetition_loop",
 )
 
+_LIVE_MODELS_TS = "server/shared/utils/liveModels.ts"
+_TRANSLATOR_TS = "server/shared/types/translator.ts"
+_TRANSLATION_SERVICE_TS = "server/translationService.ts"
+_SONIOX_LIVE_LOGIC_TS = "server/shared/utils/sonioxLiveLogic.ts"
+_SONIOX_STT_SESSION_TS = "server/sonioxSttSession.ts"
+_SONIOX_DIRECT_TRANSLATOR_TS = (
+    "server/liveTranslators/sonioxDirectTurnTranslator.ts"
+)
+_UNIFIED_LIVE_BRIDGE_TS = "server/unifiedLiveBridge.ts"
+_TRANSLATION_GUARDRAIL_TS = "server/shared/utils/translationGuardrail.ts"
+
 
 def _read_text(path: Path) -> str:
     if not path.is_file():
         raise FileNotFoundError(f"Missing expected file: {path}")
     return path.read_text(encoding="utf-8")
+
+
+def _entry_ids(entries: Any) -> set[Any]:
+    return {
+        entry.get("id")
+        for entry in (entries or [])
+        if isinstance(entry, dict)
+    }
+
+
+def _contains_quoted_literal(source: str, literal: str, quote: str = "'") -> bool:
+    return f"{quote}{literal}{quote}" in source
+
+
+def _any_contains_quoted_literal(source: str, literal: str) -> bool:
+    return _contains_quoted_literal(
+        source, literal, "'"
+    ) or _contains_quoted_literal(source, literal, '"')
 
 
 def validate_repo(repo_root: Path) -> list[str]:
@@ -102,14 +131,14 @@ def validate_repo(repo_root: Path) -> list[str]:
         "server/walkieStore.ts",
         "server/unifiedLiveBridge.ts",
         "server/geminiLiveTranslateBridge.ts",
-        "server/translationService.ts",
-        "server/sonioxSttSession.ts",
-        "server/liveTranslators/sonioxDirectTurnTranslator.ts",
-        "server/shared/types/translator.ts",
-        "server/shared/utils/liveModels.ts",
+        _TRANSLATION_SERVICE_TS,
+        _SONIOX_STT_SESSION_TS,
+        _SONIOX_DIRECT_TRANSLATOR_TS,
+        _TRANSLATOR_TS,
+        _LIVE_MODELS_TS,
         "server/shared/utils/liveProtocolLogic.ts",
-        "server/shared/utils/sonioxLiveLogic.ts",
-        "server/shared/utils/translationGuardrail.ts",
+        _SONIOX_LIVE_LOGIC_TS,
+        _TRANSLATION_GUARDRAIL_TS,
     )
     try:
         source_map = {
@@ -141,38 +170,35 @@ def validate_repo(repo_root: Path) -> list[str]:
         errors.append("http_live_capabilities.json defaultModel must be soniox_gemini_polish")
     if caps.get("defaultTts") != "soniox-tts-rt-v2":
         errors.append("http_live_capabilities.json defaultTts must be soniox-tts-rt-v2")
-    tts_ids = {
-        t.get("id")
-        for t in (caps.get("ttsBackends") or [])
-        if isinstance(t, dict)
-    }
+    tts_ids = _entry_ids(caps.get("ttsBackends"))
     for tts_id in ("gemini-3.8-tts", "soniox-tts-rt-v2"):
         if tts_id not in tts_ids:
             errors.append(f"http_live_capabilities.json missing TTS backend: {tts_id}")
     if caps.get("defaultStt") != "soniox-stt-rt-v6":
         errors.append("http_live_capabilities.json defaultStt must be soniox-stt-rt-v6")
-    stt_ids = {
-        s.get("id")
-        for s in (caps.get("sttBackends") or [])
-        if isinstance(s, dict)
-    }
+    stt_ids = _entry_ids(caps.get("sttBackends"))
     for stt_id in ("soniox-stt-rt-v6", "gemini-transcribe-live-1"):
         if stt_id not in stt_ids:
             errors.append(f"http_live_capabilities.json missing STT backend: {stt_id}")
     model_ids = {m.get("id") for m in caps.get("models", []) if isinstance(m, dict)}
+    live_models_source = source_map[_LIVE_MODELS_TS]
     for model_id in REQUIRED_LIVE_MODELS:
         if model_id not in model_ids:
             errors.append(f"http_live_capabilities.json missing model: {model_id}")
-        if f"'{model_id}'" not in source_map["server/shared/utils/liveModels.ts"] and f'"{model_id}"' not in source_map["server/shared/utils/liveModels.ts"]:
+        if not _any_contains_quoted_literal(live_models_source, model_id):
             errors.append(f"liveModels.ts missing model catalog entry: {model_id}")
     for provider in REQUIRED_LIVE_PROVIDERS:
         if provider == "apple":
-            if "'apple'" not in source_map["server/shared/types/translator.ts"] and '"apple"' not in source_map["server/shared/utils/liveModels.ts"]:
+            if not _contains_quoted_literal(
+                source_map[_TRANSLATOR_TS], "apple"
+            ) and not _contains_quoted_literal(
+                live_models_source, "apple", '"'
+            ):
                 errors.append("Backend missing apple provider support")
-        elif f"'{provider}'" not in source_map["server/shared/utils/liveModels.ts"] and f'"{provider}"' not in source_map["server/shared/utils/liveModels.ts"]:
+        elif not _any_contains_quoted_literal(live_models_source, provider):
             errors.append(f"liveModels.ts missing provider support: {provider}")
     for tts_id in ("gemini-3.8-tts", "soniox-tts-rt-v2"):
-        if f"'{tts_id}'" not in source_map["server/shared/utils/liveModels.ts"]:
+        if not _contains_quoted_literal(live_models_source, tts_id):
             errors.append(f"liveModels.ts missing TTS backend: {tts_id}")
     client_frames = loaded["ws_live_client_frames.json"].get("frames", [])
     client_types = {f.get("type") for f in client_frames if isinstance(f, dict)}
@@ -189,20 +215,24 @@ def validate_repo(repo_root: Path) -> list[str]:
         if frame_type not in ts_sources:
             errors.append(f"Backend missing server frame emission: {frame_type}")
 
-    if "enable_agent_text_input" not in source_map["server/shared/utils/sonioxLiveLogic.ts"]:
+    if "enable_agent_text_input" not in source_map[_SONIOX_LIVE_LOGIC_TS]:
         errors.append("sonioxLiveLogic.ts missing enable_agent_text_input")
-    if "type: 'agent_text'" not in source_map["server/sonioxSttSession.ts"]:
+    if "type: 'agent_text'" not in source_map[_SONIOX_STT_SESSION_TS]:
         errors.append("sonioxSttSession.ts missing agent_text frame emission")
-    if "STRICT_TRANSLATION_RESPONSE_SCHEMA" not in source_map["server/translationService.ts"]:
+    if "STRICT_TRANSLATION_RESPONSE_SCHEMA" not in source_map[_TRANSLATION_SERVICE_TS]:
         errors.append("translationService.ts missing schema-locked translation response schema")
-    if "'gemini-3.5-flash-lite'" not in source_map["server/translationService.ts"] and '"gemini-3.5-flash-lite"' not in source_map["server/translationService.ts"]:
+    if not _any_contains_quoted_literal(
+        source_map[_TRANSLATION_SERVICE_TS], "gemini-3.5-flash-lite"
+    ):
         errors.append("translationService.ts missing gemini-3.5-flash-lite polish model")
-    if "polishRegisterTranslation" not in source_map["server/translationService.ts"] or "polishRegisterTranslation" not in source_map["server/liveTranslators/sonioxDirectTurnTranslator.ts"]:
+    if "polishRegisterTranslation" not in source_map[_TRANSLATION_SERVICE_TS] or "polishRegisterTranslation" not in source_map[_SONIOX_DIRECT_TRANSLATOR_TS]:
         errors.append("Backend missing Soniox Gemini polish path")
-    if "connectGeminiLiveTranslateBridge" not in source_map["server/unifiedLiveBridge.ts"]:
+    if "connectGeminiLiveTranslateBridge" not in source_map[_UNIFIED_LIVE_BRIDGE_TS]:
         errors.append("unifiedLiveBridge.ts missing Gemini Live Translate branch")
     for reason in REQUIRED_GUARDRAIL_REASONS:
-        if f"'{reason}'" not in source_map["server/shared/utils/translationGuardrail.ts"] and f'"{reason}"' not in source_map["server/shared/utils/translationGuardrail.ts"]:
+        if not _any_contains_quoted_literal(
+            source_map[_TRANSLATION_GUARDRAIL_TS], reason
+        ):
             errors.append(f"translationGuardrail.ts missing reason: {reason}")
 
     return errors

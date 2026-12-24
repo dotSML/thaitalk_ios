@@ -72,6 +72,7 @@ import {
   sanitizeClonedVoiceId,
   type SavedVoiceRecord,
   type SavedVoiceSlot,
+  type SavedVoicesState,
 } from './savedVoicesStore.ts';
 import {
   createSonioxClonedVoice,
@@ -88,6 +89,19 @@ const MAX_VOICE_AUDIO_BASE64_LENGTH = 16_000_000; // ~12 MB raw audio ceiling
 const MAX_SAVED_VOICE_AUDIO_BASE64_LENGTH = 14_000_000; // ~10 MB JSON upload ceiling
 const SAVED_VOICE_ENROLL_POLL_TIMEOUT_MS = 30_000;
 const REST_SONIOX_TTS_TIMEOUT_MS = 12_000;
+const MAX_CONTEXT_HISTORY_ITEMS = 6;
+const MAX_CONTEXT_ITEM_TEXT_CHARS = 400;
+const MAX_SAVED_VOICE_LABEL_CHARS = 32;
+const MAX_TRANSLATE_TEXT_CHARS = 2000;
+const MAX_SPEAKER_NAME_CHARS = 24;
+const VOICE_TURN_TOTAL_BUDGET_MS = 36_000;
+const VOICE_TURN_MIN_TTS_BUDGET_MS = 4_500;
+const VOICE_TURN_TTS_BUDGET_MARGIN_MS = 500;
+const VOICE_TURN_SKIP_RETRY_BUDGET_MS = 18_000;
+const INVALID_VOICE_SLOT_ERROR =
+  'Invalid voice slot. Expected "partner" or "th".';
+const GUARDRAIL_TRANSLATION_REJECTED_ERROR =
+  'Translation was withheld because it failed deterministic safety validation.';
 const ALLOWED_AUDIO_MIME_TYPES = new Set([
   'audio/wav',
   'audio/wave',
@@ -117,9 +131,13 @@ function parseLanguageCode(value: unknown): LanguageCode | undefined {
   return value === 'en' || value === 'et' || value === 'th' ? value : undefined;
 }
 
+function parseOptionalBoolean(value: unknown): boolean | undefined {
+  return typeof value === 'boolean' ? value : undefined;
+}
+
 function sanitizeIncomingContextHistory(
   raw: unknown,
-  maxItems = 6
+  maxItems = MAX_CONTEXT_HISTORY_ITEMS
 ): ContextMessage[] {
   if (!Array.isArray(raw)) return [];
   const clean: ContextMessage[] = [];
@@ -130,11 +148,11 @@ function sanitizeIncomingContextHistory(
     if (!speaker) continue;
     const originalText =
       typeof obj.originalText === 'string'
-        ? obj.originalText.trim().slice(0, 400)
+        ? obj.originalText.trim().slice(0, MAX_CONTEXT_ITEM_TEXT_CHARS)
         : '';
     const translatedText =
       typeof obj.translatedText === 'string'
-        ? obj.translatedText.trim().slice(0, 400)
+        ? obj.translatedText.trim().slice(0, MAX_CONTEXT_ITEM_TEXT_CHARS)
         : '';
     if (!originalText && !translatedText) continue;
     clean.push({ speaker, originalText, translatedText });
@@ -255,8 +273,27 @@ export interface SavedVoiceCloneApiOps {
 
 function getConfiguredSonioxApiKey(): string | undefined {
   const raw = process.env.SONIOX_API_KEY;
-  if (!isSonioxLiveEnabled(raw)) return undefined;
-  return raw!.trim();
+  if (typeof raw !== 'string' || !isSonioxLiveEnabled(raw)) return undefined;
+  return raw.trim();
+}
+
+function getProviderAvailability() {
+  return {
+    soniox: isSonioxLiveEnabled(process.env.SONIOX_API_KEY),
+    gemini: isGeminiConfigured(process.env.GEMINI_API_KEY),
+    anthropic: isAnthropicConfigured(process.env.ANTHROPIC_API_KEY),
+    openrouter: isOpenRouterConfigured(process.env.OPENROUTER_API_KEY),
+    apple: true,
+  };
+}
+
+function findSavedVoiceRegion(
+  state: SavedVoicesState,
+  voiceId: string
+): 'eu' | 'global' | undefined {
+  if (state.partner?.voiceId === voiceId) return state.partner.region;
+  if (state.th?.voiceId === voiceId) return state.th.region;
+  return undefined;
 }
 
 function parseSavedVoiceSlot(value: unknown): SavedVoiceSlot | undefined {
@@ -270,7 +307,7 @@ function buildSavedVoiceName(slot: SavedVoiceSlot, rawLabel: unknown): string {
     .trim()
     .replace(/[^A-Za-z0-9_-]+/g, '-')
     .replace(/^-+|-+$/g, '')
-    .slice(0, 32);
+    .slice(0, MAX_SAVED_VOICE_LABEL_CHARS);
   return sanitized ? `${base}-${sanitized}` : base;
 }
 
@@ -279,7 +316,7 @@ export function registerApiRoutes(
   options: {
     walkieStore?: WalkieStore;
     metrics?: MetricsRegistry;
-    /** Optional read-only callback for the Walkie room gauge (Wave 3 wiring). */
+    /** Optional read-only callback for the Walkie room gauge. */
     getWalkieActiveRooms?: () => number;
     /** Persistent saved cloned-voice store; falls back to a temp-backed store in tests. */
     savedVoicesStore?: SavedVoicesStore;
@@ -371,7 +408,382 @@ export function registerApiRoutes(
     return false;
   };
 
-  app.get('/metrics', (req, res) => {
+  const handleVoiceTurn = async (
+    req: Request,
+    res: Response
+  ) => {
+    if (!enforceApiAuth(req, res)) return;
+    if (!enforceAiRateLimit(req, res)) return;
+    const { signal, cleanup } = createResponseAbortController(res);
+    const startedAt = Date.now();
+    let transcribeMs = 0;
+    let translateMs = 0;
+    let ttsMs = 0;
+    let metricsSourceLang: unknown;
+    let metricsTargetLang: unknown;
+    let telemetrySource = 'en';
+    let telemetryTarget = 'th';
+    let pipelineStartedAt: number | null = null;
+    const recordPipelineDuration = (): void => {
+      if (pipelineStartedAt === null) return;
+      const metricStart = pipelineStartedAt;
+      pipelineStartedAt = null;
+      recordTurnDuration(
+        'gemini',
+        metricsSourceLang,
+        metricsTargetLang,
+        metricStart
+      );
+    };
+    try {
+      const {
+        audioBase64,
+        mimeType = 'audio/wav',
+        sourceLang = 'en',
+        targetLang = 'th',
+        partnerLanguage,
+        tone = 'couple',
+        speakerGender = 'neutral',
+        enSpeakerName = '',
+        thSpeakerName = '',
+        ambientNoisy = false,
+        contextHistory = [],
+        speakerMemory,
+        includeAudio = true,
+        proMode = true,
+        partnerProfile,
+        partner_profile,
+      } = req.body ?? {};
+      const voiceId = sanitizeClonedVoiceId(req.body?.voiceId);
+      const voiceAutoMatch: boolean | undefined = parseOptionalBoolean(
+        req.body?.voiceAutoMatch
+      );
+      const hasVoiceAutoMatch = voiceAutoMatch !== undefined;
+      telemetrySource =
+        sourceLang === 'th' ? 'th' : sourceLang === 'et' ? 'et' : 'en';
+      telemetryTarget =
+        targetLang === 'th' ? 'th' : targetLang === 'et' ? 'et' : 'en';
+
+      if (
+        typeof audioBase64 !== 'string' ||
+        audioBase64.length < 32 ||
+        audioBase64.length > MAX_VOICE_AUDIO_BASE64_LENGTH
+      ) {
+        emitUsageTelemetry('rest_voice_turn', {
+          src: telemetrySource,
+          tgt: telemetryTarget,
+          status: 'error',
+          reason: 'invalid_audio',
+          transcribeMs: 0,
+          translateMs: 0,
+          ttsMs: 0,
+          totalMs: Math.max(0, Date.now() - startedAt),
+          hasAudio: false,
+        });
+        return res.status(400).json({
+          error:
+            typeof audioBase64 === 'string' &&
+            audioBase64.length > MAX_VOICE_AUDIO_BASE64_LENGTH
+              ? 'Audio recording is too long. Please keep turns shorter and try again.'
+              : 'No audio recording was captured. Please try speaking again.',
+        });
+      }
+
+      const safeContextHistory = sanitizeIncomingContextHistory(
+        contextHistory,
+        MAX_CONTEXT_HISTORY_ITEMS
+      );
+
+      const isAutoSource = sourceLang === 'auto';
+      const cleanSource: LanguageCode | 'auto' = isAutoSource
+        ? 'auto'
+        : sourceLang === 'th'
+        ? 'th'
+        : sourceLang === 'et'
+        ? 'et'
+        : 'en';
+      const cleanTarget: LanguageCode =
+        targetLang === 'th' ? 'th' : targetLang === 'et' ? 'et' : 'en';
+      const partnerLangForTurn: PartnerLanguage =
+        partnerLanguage === 'et' || cleanSource === 'et' || cleanTarget === 'et'
+          ? 'et'
+          : 'en';
+      const validTone = parseTone(tone);
+      const validGender = parseGender(speakerGender, 'neutral');
+      const cleanMemory = speakerMemory
+        ? sanitizeSpeakerMemory(speakerMemory)
+        : undefined;
+      const cleanPartnerProfile = sanitizePartnerProfile(
+        partnerProfile ?? partner_profile
+      );
+      metricsSourceLang = isAutoSource
+        ? partnerLangForTurn === 'et'
+          ? 'et'
+          : 'en'
+        : cleanSource;
+      metricsTargetLang = cleanTarget;
+      telemetrySource =
+        isAutoSource ? partnerLangForTurn : cleanSource;
+      telemetryTarget = cleanTarget;
+
+      // Step 1: Accurate speech transcription with automatic hallucination self-healing
+      pipelineStartedAt = Date.now();
+      const transcribeStartedAt = Date.now();
+      const transcript = await transcribeVoiceAudio({
+        audioBase64,
+        mimeType: sanitizeAudioMimeType(mimeType),
+        sourceLang: cleanSource,
+        partnerLang: partnerLangForTurn,
+        enSpeakerName: typeof enSpeakerName === 'string' ? enSpeakerName.slice(0, MAX_SPEAKER_NAME_CHARS) : '',
+        thSpeakerName: typeof thSpeakerName === 'string' ? thSpeakerName.slice(0, MAX_SPEAKER_NAME_CHARS) : '',
+        ambientNoisy: Boolean(ambientNoisy),
+        contextHistory: safeContextHistory,
+        speakerMemory: cleanMemory,
+        signal,
+      });
+      transcribeMs = Math.max(0, Date.now() - transcribeStartedAt);
+
+      if (signal.aborted || res.writableEnded) return;
+
+      if (!transcript || isForeignOrNoiseHallucination(transcript, partnerLangForTurn)) {
+        recordPipelineDuration();
+        emitUsageTelemetry('rest_voice_turn', {
+          src: isAutoSource ? partnerLangForTurn : cleanSource,
+          tgt: cleanTarget,
+          status: 'empty_transcript',
+          reason: 'empty_transcript',
+          transcribeMs,
+          translateMs: 0,
+          ttsMs: 0,
+          totalMs: Math.max(0, Date.now() - startedAt),
+          hasAudio: false,
+        });
+        return res.status(422).json({
+          error:
+            "Couldn't catch clear speech over the background noise. Hold closer and try again.",
+        });
+      }
+
+      const effectiveSource: LanguageCode =
+        cleanSource === 'auto'
+          ? detectPrimaryLanguage(transcript, partnerLangForTurn)
+          : cleanSource;
+      const effectiveTarget: LanguageCode =
+        cleanSource === 'auto'
+          ? effectiveSource === 'th'
+            ? partnerLangForTurn
+            : 'th'
+          : cleanTarget;
+      metricsSourceLang = effectiveSource;
+      metricsTargetLang = effectiveTarget;
+      telemetrySource = effectiveSource;
+      telemetryTarget = effectiveTarget;
+
+      // Step 2: Native translation with full couple/cultural tone
+      const translateStartedAt = Date.now();
+      const translated = await generateNativeTranslation({
+        text: transcript,
+        sourceLang: effectiveSource,
+        targetLang: effectiveTarget,
+        partnerLanguage: partnerLangForTurn,
+        tone: validTone,
+        speakerGender: validGender,
+        contextHistory: sanitizeIncomingContextHistory(contextHistory, MAX_CONTEXT_HISTORY_ITEMS),
+        speakerMemory: cleanMemory,
+        proMode: Boolean(proMode),
+        ...(cleanPartnerProfile ? { partnerProfile: cleanPartnerProfile } : {}),
+        signal,
+      });
+      translateMs = Math.max(0, Date.now() - translateStartedAt);
+
+      if (signal.aborted || res.writableEnded) return;
+
+      // Step 3: Native voice TTS playback bounded within overall request budget
+      // (returns text cleanly without audio if noop, budget tight, or TTS fails)
+      let ttsBase64: string | undefined;
+      let matchedVoiceId: string | undefined;
+      const remainingBudgetMs = VOICE_TURN_TOTAL_BUDGET_MS - (Date.now() - startedAt);
+      if (
+        includeAudio &&
+        translated.status === 'translated' &&
+        translated.translation.trim().length > 0 &&
+        remainingBudgetMs >= VOICE_TURN_MIN_TTS_BUDGET_MS
+      ) {
+        const ttsStartedAt = Date.now();
+        const voiceTurnTtsTimeoutMs = Math.min(
+          REST_SONIOX_TTS_TIMEOUT_MS,
+          remainingBudgetMs - VOICE_TURN_TTS_BUDGET_MARGIN_MS
+        );
+        try {
+          let clonedAudioBase64: string | undefined;
+          let presetAudioBase64: string | undefined;
+          const sonioxKey =
+            voiceId || hasVoiceAutoMatch
+              ? getConfiguredSonioxApiKey()
+              : undefined;
+          if (voiceId && sonioxKey) {
+            const matchedRegion = findSavedVoiceRegion(
+              savedVoicesStore.getAll(),
+              voiceId
+            );
+            try {
+              clonedAudioBase64 = await synthesizeSoniox({
+                apiKey: sonioxKey,
+                voice: voiceId,
+                targetLang: effectiveTarget,
+                text: translated.translation,
+                region: matchedRegion ?? resolveDefaultSonioxRegion(),
+                timeoutMs: voiceTurnTtsTimeoutMs,
+                signal,
+              });
+            } catch (sonioxErr) {
+              if (signal.aborted || res.writableEnded) return;
+              console.warn(
+                '[Khuu API] Soniox cloned-voice TTS failed for voice-turn; falling back to Gemini TTS:',
+                sonioxErr instanceof Error ? sonioxErr.message : sonioxErr
+              );
+            }
+          }
+          if (
+            !voiceId &&
+            hasVoiceAutoMatch &&
+            sonioxKey
+          ) {
+            const matchedPreset =
+              voiceAutoMatch === true
+                ? matchSonioxPresetVoice({
+                    gender: validGender,
+                    sourceLang: effectiveSource,
+                    acoustics: extractVoiceAcousticProfileFromWav(
+                      Buffer.from(audioBase64, 'base64')
+                    ),
+                  })
+                : undefined;
+            const presetVoiceId =
+              voiceAutoMatch === true
+                ? matchedPreset!.voiceId
+                : resolveSonioxTtsVoice(validGender, effectiveSource, {
+                    voiceAutoMatch: false,
+                  });
+            try {
+              presetAudioBase64 = await synthesizeSoniox({
+                apiKey: sonioxKey,
+                voice: presetVoiceId,
+                targetLang: effectiveTarget,
+                text: translated.translation,
+                region: resolveDefaultSonioxRegion(),
+                timeoutMs: voiceTurnTtsTimeoutMs,
+                signal,
+              });
+              if (matchedPreset) {
+                matchedVoiceId = matchedPreset.voiceId;
+              }
+            } catch (sonioxErr) {
+              if (signal.aborted || res.writableEnded) return;
+              console.warn(
+                '[Khuu API] Soniox preset-voice TTS failed for voice-turn; falling back to Gemini TTS:',
+                sonioxErr instanceof Error ? sonioxErr.message : sonioxErr
+              );
+            }
+          }
+          if (clonedAudioBase64 || presetAudioBase64) {
+            ttsBase64 = clonedAudioBase64 ?? presetAudioBase64;
+          } else {
+            ttsBase64 = await synthesizeSpeech({
+              text: translated.translation,
+              targetLang: effectiveTarget,
+              ...(voiceAutoMatch === false
+                ? {}
+                : { sourceLang: effectiveSource }),
+              tone: validTone,
+              voiceGender: validGender,
+              maxTimeoutMs: voiceTurnTtsTimeoutMs,
+              skipRetry: remainingBudgetMs < VOICE_TURN_SKIP_RETRY_BUDGET_MS,
+              signal,
+            });
+          }
+        } catch (ttsErr) {
+          console.error(
+            'TTS synthesis fallback (returning text without audio):',
+            ttsErr
+          );
+        } finally {
+          ttsMs = Math.max(0, Date.now() - ttsStartedAt);
+        }
+      }
+
+      if (signal.aborted || res.writableEnded) return;
+      recordPipelineDuration();
+      emitUsageTelemetry('rest_voice_turn', {
+        src: effectiveSource,
+        tgt: effectiveTarget,
+        status: translated.status,
+        transcribeMs,
+        translateMs,
+        ttsMs,
+        totalMs: Math.max(0, Date.now() - startedAt),
+        hasAudio: Boolean(ttsBase64),
+      });
+      return res.json({
+        transcript,
+        ...translated,
+        audioBase64: ttsBase64,
+        audioMimeType: ttsBase64 ? 'audio/wav' : undefined,
+        ...(matchedVoiceId ? { matchedVoiceId } : {}),
+      });
+    } catch (err) {
+      if (signal.aborted || res.writableEnded) {
+        emitUsageTelemetry('rest_voice_turn', {
+          src: telemetrySource,
+          tgt: telemetryTarget,
+          status: 'aborted',
+          reason: 'client_aborted',
+          transcribeMs,
+          translateMs,
+          ttsMs,
+          totalMs: Math.max(0, Date.now() - startedAt),
+          hasAudio: false,
+        });
+        return;
+      }
+      recordPipelineDuration();
+      if (err instanceof TranslationGuardrailError) {
+        recordGuardrailIntervention('gemini', err.reason);
+        emitUsageTelemetry('rest_voice_turn', {
+          src: telemetrySource,
+          tgt: telemetryTarget,
+          status: 'guardrail_rejected',
+          reason: err.reason,
+          transcribeMs,
+          translateMs,
+          ttsMs,
+          totalMs: Math.max(0, Date.now() - startedAt),
+          hasAudio: false,
+        });
+        return res.status(422).json({
+          error: GUARDRAIL_TRANSLATION_REJECTED_ERROR,
+        });
+      }
+      const mapped = mapGeminiError(err);
+      emitUsageTelemetry('rest_voice_turn', {
+        src: telemetrySource,
+        tgt: telemetryTarget,
+        status: 'error',
+        reason: voiceTurnErrorReason(mapped.status),
+        transcribeMs,
+        translateMs,
+        ttsMs,
+        totalMs: Math.max(0, Date.now() - startedAt),
+        hasAudio: false,
+      });
+      return res.status(mapped.status).json({ error: mapped.message });
+    } finally {
+      cleanup();
+    }
+  };
+
+  const registerMetricsAndHealthRoutes = (app: Express) => {
+    app.get('/metrics', (req, res) => {
     res.set('Cache-Control', 'no-store');
     const access = evaluateMetricsAccess(req);
     if (!access.allowed) {
@@ -401,13 +813,7 @@ export function registerApiRoutes(
 
   app.get('/api/ready', (_req, res) => {
     res.set('Cache-Control', 'no-store');
-    const providers = {
-      soniox: isSonioxLiveEnabled(process.env.SONIOX_API_KEY),
-      gemini: isGeminiConfigured(process.env.GEMINI_API_KEY),
-      anthropic: isAnthropicConfigured(process.env.ANTHROPIC_API_KEY),
-      openrouter: isOpenRouterConfigured(process.env.OPENROUTER_API_KEY),
-      apple: true,
-    };
+    const providers = getProviderAvailability();
     const walkieDb = options.walkieStore ? options.walkieStore.ping() : true;
     if (isProductionAuthMisconfigured()) {
       res.status(503).json({
@@ -424,17 +830,13 @@ export function registerApiRoutes(
     }
     res.json({ ok: true, providers, walkieDb });
   });
+  };
 
-  app.get('/api/live-capabilities', (req, res) => {
+  const registerLiveCapabilitiesRoute = (app: Express) => {
+    app.get('/api/live-capabilities', (req, res) => {
     if (!enforceApiAuth(req, res)) return;
     res.set('Cache-Control', 'no-store');
-    const providers = {
-      soniox: isSonioxLiveEnabled(process.env.SONIOX_API_KEY),
-      gemini: isGeminiConfigured(process.env.GEMINI_API_KEY),
-      anthropic: isAnthropicConfigured(process.env.ANTHROPIC_API_KEY),
-      openrouter: isOpenRouterConfigured(process.env.OPENROUTER_API_KEY),
-      apple: true,
-    };
+    const providers = getProviderAvailability();
     const sttBackends = LIVE_STT_OPTIONS.map((spec) => ({
       id: spec.id,
       provider: spec.provider,
@@ -498,8 +900,10 @@ export function registerApiRoutes(
       devConfigEnabled: process.env.DISABLE_CLIENT_DEV_CONFIG !== '1',
     });
   });
+  };
 
-  app.get('/api/voices', (req, res) => {
+  const registerSavedVoiceRoutes = (app: Express) => {
+    app.get('/api/voices', (req, res) => {
     if (!enforceApiAuth(req, res)) return;
     res.set('Cache-Control', 'no-store');
     res.json({
@@ -516,7 +920,7 @@ export function registerApiRoutes(
       const slot = parseSavedVoiceSlot(req.body?.slot);
       if (!slot) {
         return res.status(400).json({
-          error: 'Invalid voice slot. Expected "partner" or "th".',
+          error: INVALID_VOICE_SLOT_ERROR,
         });
       }
       const audioBase64 = req.body?.audioBase64;
@@ -644,7 +1048,7 @@ export function registerApiRoutes(
     const slot = parseSavedVoiceSlot(req.params?.slot);
     if (!slot) {
       return res.status(400).json({
-        error: 'Invalid voice slot. Expected "partner" or "th".',
+        error: INVALID_VOICE_SLOT_ERROR,
       });
     }
     const { removed, state } = savedVoicesStore.delete(slot);
@@ -659,9 +1063,11 @@ export function registerApiRoutes(
     res.set('Cache-Control', 'no-store');
     return res.json({ deleted: Boolean(removed), voices: state });
   }));
+  };
 
-  // Native English/Estonian <-> Thai text translation
-  app.post('/api/translate', asyncRoute(async (req, res) => {
+  const registerTranslationRoutes = (app: Express) => {
+    // Native English/Estonian <-> Thai text translation
+    app.post('/api/translate', asyncRoute(async (req, res) => {
     if (!enforceApiAuth(req, res)) return;
     if (!enforceAiRateLimit(req, res)) return;
     const { signal, cleanup } = createResponseAbortController(res);
@@ -686,7 +1092,7 @@ export function registerApiRoutes(
       if (typeof text !== 'string' || text.trim().length === 0) {
         return res.status(400).json({ error: 'Please enter text to translate.' });
       }
-      if (text.length > 2000) {
+      if (text.length > MAX_TRANSLATE_TEXT_CHARS) {
         return res
           .status(400)
           .json({ error: 'Message is too long (maximum 2,000 characters).' });
@@ -709,7 +1115,7 @@ export function registerApiRoutes(
         partnerLanguage: partnerForMetrics,
         tone: parseTone(tone),
         speakerGender: parseGender(speakerGender, 'neutral'),
-        contextHistory: sanitizeIncomingContextHistory(contextHistory, 6),
+        contextHistory: sanitizeIncomingContextHistory(contextHistory, MAX_CONTEXT_HISTORY_ITEMS),
         speakerMemory: speakerMemory ? sanitizeSpeakerMemory(speakerMemory) : undefined,
         proMode: Boolean(proMode),
         ...(() => {
@@ -744,8 +1150,7 @@ export function registerApiRoutes(
       if (err instanceof TranslationGuardrailError) {
         recordGuardrailIntervention('gemini', err.reason);
         return res.status(422).json({
-          error:
-            'Translation was withheld because it failed deterministic safety validation.',
+          error: GUARDRAIL_TRANSLATION_REJECTED_ERROR,
         });
       }
       const mapped = mapGeminiError(err);
@@ -756,377 +1161,7 @@ export function registerApiRoutes(
   }));
 
   // Turn-by-turn Voice Translation: Transcribe -> Native Translate -> Optional TTS
-  app.post('/api/voice-turn', asyncRoute(async (req, res) => {
-    if (!enforceApiAuth(req, res)) return;
-    if (!enforceAiRateLimit(req, res)) return;
-    const { signal, cleanup } = createResponseAbortController(res);
-    const startedAt = Date.now();
-    let transcribeMs = 0;
-    let translateMs = 0;
-    let ttsMs = 0;
-    let metricsSourceLang: unknown;
-    let metricsTargetLang: unknown;
-    let telemetrySource = 'en';
-    let telemetryTarget = 'th';
-    let pipelineStartedAt: number | null = null;
-    const recordPipelineDuration = (): void => {
-      if (pipelineStartedAt === null) return;
-      const metricStart = pipelineStartedAt;
-      pipelineStartedAt = null;
-      recordTurnDuration(
-        'gemini',
-        metricsSourceLang,
-        metricsTargetLang,
-        metricStart
-      );
-    };
-    try {
-      const {
-        audioBase64,
-        mimeType = 'audio/wav',
-        sourceLang = 'en',
-        targetLang = 'th',
-        partnerLanguage,
-        tone = 'couple',
-        speakerGender = 'neutral',
-        enSpeakerName = '',
-        thSpeakerName = '',
-        ambientNoisy = false,
-        contextHistory = [],
-        speakerMemory,
-        includeAudio = true,
-        proMode = true,
-        partnerProfile,
-        partner_profile,
-      } = req.body ?? {};
-      const voiceId = sanitizeClonedVoiceId(req.body?.voiceId);
-      const hasVoiceAutoMatch = typeof req.body?.voiceAutoMatch === 'boolean';
-      const voiceAutoMatch: boolean | undefined = hasVoiceAutoMatch
-        ? Boolean(req.body.voiceAutoMatch)
-        : undefined;
-      telemetrySource =
-        sourceLang === 'th' ? 'th' : sourceLang === 'et' ? 'et' : 'en';
-      telemetryTarget =
-        targetLang === 'th' ? 'th' : targetLang === 'et' ? 'et' : 'en';
-
-      if (
-        typeof audioBase64 !== 'string' ||
-        audioBase64.length < 32 ||
-        audioBase64.length > MAX_VOICE_AUDIO_BASE64_LENGTH
-      ) {
-        emitUsageTelemetry('rest_voice_turn', {
-          src: telemetrySource,
-          tgt: telemetryTarget,
-          status: 'error',
-          reason: 'invalid_audio',
-          transcribeMs: 0,
-          translateMs: 0,
-          ttsMs: 0,
-          totalMs: Math.max(0, Date.now() - startedAt),
-          hasAudio: false,
-        });
-        return res.status(400).json({
-          error:
-            typeof audioBase64 === 'string' &&
-            audioBase64.length > MAX_VOICE_AUDIO_BASE64_LENGTH
-              ? 'Audio recording is too long. Please keep turns shorter and try again.'
-              : 'No audio recording was captured. Please try speaking again.',
-        });
-      }
-
-      const safeContextHistory = sanitizeIncomingContextHistory(contextHistory, 6);
-
-      const isAutoSource = sourceLang === 'auto';
-      const cleanSource: LanguageCode | 'auto' = isAutoSource
-        ? 'auto'
-        : sourceLang === 'th'
-        ? 'th'
-        : sourceLang === 'et'
-        ? 'et'
-        : 'en';
-      const cleanTarget: LanguageCode =
-        targetLang === 'th' ? 'th' : targetLang === 'et' ? 'et' : 'en';
-      const partnerLangForTurn: PartnerLanguage =
-        partnerLanguage === 'et' || cleanSource === 'et' || cleanTarget === 'et'
-          ? 'et'
-          : 'en';
-      const validTone = parseTone(tone);
-      const validGender = parseGender(speakerGender, 'neutral');
-      const cleanMemory = speakerMemory
-        ? sanitizeSpeakerMemory(speakerMemory)
-        : undefined;
-      const cleanPartnerProfile = sanitizePartnerProfile(
-        partnerProfile ?? partner_profile
-      );
-      metricsSourceLang = isAutoSource
-        ? partnerLangForTurn === 'et'
-          ? 'et'
-          : 'en'
-        : cleanSource;
-      metricsTargetLang = cleanTarget;
-      telemetrySource =
-        isAutoSource ? partnerLangForTurn : cleanSource;
-      telemetryTarget = cleanTarget;
-
-      // Step 1: Accurate speech transcription with automatic hallucination self-healing
-      pipelineStartedAt = Date.now();
-      const transcribeStartedAt = Date.now();
-      const transcript = await transcribeVoiceAudio({
-        audioBase64,
-        mimeType: sanitizeAudioMimeType(mimeType),
-        sourceLang: cleanSource,
-        partnerLang: partnerLangForTurn,
-        enSpeakerName: typeof enSpeakerName === 'string' ? enSpeakerName.slice(0, 24) : '',
-        thSpeakerName: typeof thSpeakerName === 'string' ? thSpeakerName.slice(0, 24) : '',
-        ambientNoisy: Boolean(ambientNoisy),
-        contextHistory: safeContextHistory,
-        speakerMemory: cleanMemory,
-        signal,
-      });
-      transcribeMs = Math.max(0, Date.now() - transcribeStartedAt);
-
-      if (signal.aborted || res.writableEnded) return;
-
-      if (!transcript || isForeignOrNoiseHallucination(transcript, partnerLangForTurn)) {
-        recordPipelineDuration();
-        emitUsageTelemetry('rest_voice_turn', {
-          src: isAutoSource ? partnerLangForTurn : cleanSource,
-          tgt: cleanTarget,
-          status: 'empty_transcript',
-          reason: 'empty_transcript',
-          transcribeMs,
-          translateMs: 0,
-          ttsMs: 0,
-          totalMs: Math.max(0, Date.now() - startedAt),
-          hasAudio: false,
-        });
-        return res.status(422).json({
-          error:
-            "Couldn't catch clear speech over the background noise. Hold closer and try again.",
-        });
-      }
-
-      const effectiveSource: LanguageCode =
-        cleanSource === 'auto'
-          ? detectPrimaryLanguage(transcript, partnerLangForTurn)
-          : cleanSource;
-      const effectiveTarget: LanguageCode =
-        cleanSource === 'auto'
-          ? effectiveSource === 'th'
-            ? partnerLangForTurn
-            : 'th'
-          : cleanTarget;
-      metricsSourceLang = effectiveSource;
-      metricsTargetLang = effectiveTarget;
-      telemetrySource = effectiveSource;
-      telemetryTarget = effectiveTarget;
-
-      // Step 2: Native translation with full couple/cultural tone
-      const translateStartedAt = Date.now();
-      const translated = await generateNativeTranslation({
-        text: transcript,
-        sourceLang: effectiveSource,
-        targetLang: effectiveTarget,
-        partnerLanguage: partnerLangForTurn,
-        tone: validTone,
-        speakerGender: validGender,
-        contextHistory: sanitizeIncomingContextHistory(contextHistory, 6),
-        speakerMemory: cleanMemory,
-        proMode: Boolean(proMode),
-        ...(cleanPartnerProfile ? { partnerProfile: cleanPartnerProfile } : {}),
-        signal,
-      });
-      translateMs = Math.max(0, Date.now() - translateStartedAt);
-
-      if (signal.aborted || res.writableEnded) return;
-
-      // Step 3: Native voice TTS playback bounded within overall request budget
-      // (returns text cleanly without audio if noop, budget tight, or TTS fails)
-      let ttsBase64: string | undefined;
-      let matchedVoiceId: string | undefined;
-      const remainingBudgetMs = 36_000 - (Date.now() - startedAt);
-      if (
-        includeAudio &&
-        translated.status === 'translated' &&
-        translated.translation.trim().length > 0 &&
-        remainingBudgetMs >= 4_500
-      ) {
-        const ttsStartedAt = Date.now();
-        const voiceTurnTtsTimeoutMs = Math.min(
-          REST_SONIOX_TTS_TIMEOUT_MS,
-          remainingBudgetMs - 500
-        );
-        try {
-          let clonedAudioBase64: string | undefined;
-          let presetAudioBase64: string | undefined;
-          const sonioxKey =
-            voiceId || hasVoiceAutoMatch
-              ? getConfiguredSonioxApiKey()
-              : undefined;
-          if (voiceId && sonioxKey) {
-            const savedState = savedVoicesStore.getAll();
-            const matchedRegion =
-              savedState.partner?.voiceId === voiceId
-                ? savedState.partner.region
-                : savedState.th?.voiceId === voiceId
-                  ? savedState.th.region
-                  : undefined;
-            try {
-              clonedAudioBase64 = await synthesizeSoniox({
-                apiKey: sonioxKey,
-                voice: voiceId,
-                targetLang: effectiveTarget,
-                text: translated.translation,
-                region: matchedRegion ?? resolveDefaultSonioxRegion(),
-                timeoutMs: voiceTurnTtsTimeoutMs,
-                signal,
-              });
-            } catch (sonioxErr) {
-              if (signal.aborted || res.writableEnded) return;
-              console.warn(
-                '[Khuu API] Soniox cloned-voice TTS failed for voice-turn; falling back to Gemini TTS:',
-                sonioxErr instanceof Error ? sonioxErr.message : sonioxErr
-              );
-            }
-          }
-          if (
-            !voiceId &&
-            hasVoiceAutoMatch &&
-            sonioxKey
-          ) {
-            const matchedPreset =
-              voiceAutoMatch === true
-                ? matchSonioxPresetVoice({
-                    gender: validGender,
-                    sourceLang: effectiveSource,
-                    acoustics: extractVoiceAcousticProfileFromWav(
-                      Buffer.from(audioBase64, 'base64')
-                    ),
-                  })
-                : undefined;
-            const presetVoiceId =
-              voiceAutoMatch === true
-                ? matchedPreset!.voiceId
-                : resolveSonioxTtsVoice(validGender, effectiveSource, {
-                    voiceAutoMatch: false,
-                  });
-            try {
-              presetAudioBase64 = await synthesizeSoniox({
-                apiKey: sonioxKey,
-                voice: presetVoiceId,
-                targetLang: effectiveTarget,
-                text: translated.translation,
-                region: resolveDefaultSonioxRegion(),
-                timeoutMs: voiceTurnTtsTimeoutMs,
-                signal,
-              });
-              if (matchedPreset) {
-                matchedVoiceId = matchedPreset.voiceId;
-              }
-            } catch (sonioxErr) {
-              if (signal.aborted || res.writableEnded) return;
-              console.warn(
-                '[Khuu API] Soniox preset-voice TTS failed for voice-turn; falling back to Gemini TTS:',
-                sonioxErr instanceof Error ? sonioxErr.message : sonioxErr
-              );
-            }
-          }
-          if (clonedAudioBase64 || presetAudioBase64) {
-            ttsBase64 = clonedAudioBase64 ?? presetAudioBase64;
-          } else {
-            ttsBase64 = await synthesizeSpeech({
-              text: translated.translation,
-              targetLang: effectiveTarget,
-              ...(voiceAutoMatch === false
-                ? {}
-                : { sourceLang: effectiveSource }),
-              tone: validTone,
-              voiceGender: validGender,
-              maxTimeoutMs: voiceTurnTtsTimeoutMs,
-              skipRetry: remainingBudgetMs < 18_000,
-              signal,
-            });
-          }
-        } catch (ttsErr) {
-          console.error(
-            'TTS synthesis fallback (returning text without audio):',
-            ttsErr
-          );
-        } finally {
-          ttsMs = Math.max(0, Date.now() - ttsStartedAt);
-        }
-      }
-
-      if (signal.aborted || res.writableEnded) return;
-      recordPipelineDuration();
-      emitUsageTelemetry('rest_voice_turn', {
-        src: effectiveSource,
-        tgt: effectiveTarget,
-        status: translated.status,
-        transcribeMs,
-        translateMs,
-        ttsMs,
-        totalMs: Math.max(0, Date.now() - startedAt),
-        hasAudio: Boolean(ttsBase64),
-      });
-      return res.json({
-        transcript,
-        ...translated,
-        audioBase64: ttsBase64,
-        audioMimeType: ttsBase64 ? 'audio/wav' : undefined,
-        ...(matchedVoiceId ? { matchedVoiceId } : {}),
-      });
-    } catch (err) {
-      if (signal.aborted || res.writableEnded) {
-        emitUsageTelemetry('rest_voice_turn', {
-          src: telemetrySource,
-          tgt: telemetryTarget,
-          status: 'aborted',
-          reason: 'client_aborted',
-          transcribeMs,
-          translateMs,
-          ttsMs,
-          totalMs: Math.max(0, Date.now() - startedAt),
-          hasAudio: false,
-        });
-        return;
-      }
-      recordPipelineDuration();
-      if (err instanceof TranslationGuardrailError) {
-        recordGuardrailIntervention('gemini', err.reason);
-        emitUsageTelemetry('rest_voice_turn', {
-          src: telemetrySource,
-          tgt: telemetryTarget,
-          status: 'guardrail_rejected',
-          reason: err.reason,
-          transcribeMs,
-          translateMs,
-          ttsMs,
-          totalMs: Math.max(0, Date.now() - startedAt),
-          hasAudio: false,
-        });
-        return res.status(422).json({
-          error:
-            'Translation was withheld because it failed deterministic safety validation.',
-        });
-      }
-      const mapped = mapGeminiError(err);
-      emitUsageTelemetry('rest_voice_turn', {
-        src: telemetrySource,
-        tgt: telemetryTarget,
-        status: 'error',
-        reason: voiceTurnErrorReason(mapped.status),
-        transcribeMs,
-        translateMs,
-        ttsMs,
-        totalMs: Math.max(0, Date.now() - startedAt),
-        hasAudio: false,
-      });
-      return res.status(mapped.status).json({ error: mapped.message });
-    } finally {
-      cleanup();
-    }
-  }));
+  app.post('/api/voice-turn', asyncRoute(handleVoiceTurn));
 
   // On-demand native Text-to-Speech endpoint (for replay & slow pronunciation practice)
   app.post('/api/tts', asyncRoute(async (req, res) => {
@@ -1155,10 +1190,10 @@ export function registerApiRoutes(
       const targetForTts: LanguageCode =
         targetLang === 'en' ? 'en' : targetLang === 'et' ? 'et' : 'th';
       const voiceId = sanitizeClonedVoiceId(req.body?.voiceId);
-      const hasVoiceAutoMatch = typeof req.body?.voiceAutoMatch === 'boolean';
-      const voiceAutoMatch: boolean | undefined = hasVoiceAutoMatch
-        ? Boolean(req.body.voiceAutoMatch)
-        : undefined;
+      const voiceAutoMatch: boolean | undefined = parseOptionalBoolean(
+        req.body?.voiceAutoMatch
+      );
+      const hasVoiceAutoMatch = voiceAutoMatch !== undefined;
       const parsedVoiceGender = parseGender(voiceGender, 'female');
       const isSlowPlayback = Boolean(slow);
       let audioBase64: string | undefined;
@@ -1167,13 +1202,10 @@ export function registerApiRoutes(
           ? getConfiguredSonioxApiKey()
           : undefined;
       if (voiceId && !isSlowPlayback && sonioxKey) {
-        const savedState = savedVoicesStore.getAll();
-        const matchedRegion =
-          savedState.partner?.voiceId === voiceId
-            ? savedState.partner.region
-            : savedState.th?.voiceId === voiceId
-              ? savedState.th.region
-              : undefined;
+        const matchedRegion = findSavedVoiceRegion(
+          savedVoicesStore.getAll(),
+          voiceId
+        );
         try {
           audioBase64 = await synthesizeSoniox({
             apiKey: sonioxKey,
@@ -1281,4 +1313,10 @@ export function registerApiRoutes(
       cleanup();
     }
   }));
+  };
+
+  registerMetricsAndHealthRoutes(app);
+  registerLiveCapabilitiesRoute(app);
+  registerSavedVoiceRoutes(app);
+  registerTranslationRoutes(app);
 }

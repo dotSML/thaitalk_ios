@@ -4,6 +4,7 @@ import { GoogleGenAI } from '@google/genai';
 type GeminiApiVersion = 'default' | 'v1beta' | 'v1alpha';
 
 const cachedClients = new Map<string, GoogleGenAI>();
+const MAX_CACHED_GEMINI_CLIENTS = 6;
 
 /**
  * Returns true when a Gemini API key is configured (non-empty trimmed string
@@ -21,12 +22,12 @@ export function isGeminiConfigured(
 
 function resolveGeminiApiKey(): string {
   const raw = process.env.GEMINI_API_KEY;
-  if (!isGeminiConfigured(raw)) {
+  if (typeof raw !== 'string' || !isGeminiConfigured(raw)) {
     throw new Error(
       'GEMINI_API_KEY is not configured. Please check your Secrets settings.'
     );
   }
-  return raw!.trim();
+  return raw.trim();
 }
 
 function getOrCreateGeminiClient(version: GeminiApiVersion): GoogleGenAI {
@@ -41,7 +42,7 @@ function getOrCreateGeminiClient(version: GeminiApiVersion): GoogleGenAI {
   if (existing) return existing;
 
   // Keep cache bounded to current key rotations
-  if (cachedClients.size > 6) {
+  if (cachedClients.size > MAX_CACHED_GEMINI_CLIENTS) {
     cachedClients.clear();
   }
 

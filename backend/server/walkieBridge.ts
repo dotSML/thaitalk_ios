@@ -42,12 +42,25 @@ const WALKIE_WS_MAX_BUFFERED_BYTES = 1024 * 1024;
 const WALKIE_AUTH_TIMEOUT_MS = 5_000;
 const WALKIE_PING_INTERVAL_MS = 25_000;
 const DEFAULT_ROOM_CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
+const WALKIE_RATE_LIMIT_WINDOW_MS = 60_000;
+const WALKIE_JOIN_RATE_LIMIT_PER_WINDOW = 30;
+const WALKIE_ROOM_RATE_LIMIT_PER_WINDOW = 120;
+const WALKIE_MUTATION_RATE_LIMIT_PER_WINDOW = 60;
 
 interface ConnectedWalkieSocket {
   ws: WebSocket;
   roomCode: string;
   slot: WalkieMemberSlot;
   deviceId: string;
+}
+
+interface WalkieConnectionState {
+  ws: WebSocket;
+  expectedRoomCode: string;
+  authed: ConnectedWalkieSocket | null;
+  missedPongs: number;
+  authTimer: ReturnType<typeof setTimeout> | null;
+  pingTimer: ReturnType<typeof setInterval> | null;
 }
 
 export interface WalkieHub {
@@ -89,6 +102,30 @@ function parseOptionalStatus(value: unknown): WalkieMemberStatus | undefined {
     : undefined;
 }
 
+function parseOptionalString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+function parseOptionalBoolean(value: unknown): boolean | undefined {
+  return typeof value === 'boolean' ? value : undefined;
+}
+
+function closeOrTerminateSocket(
+  ws: WebSocket,
+  code: number,
+  reason: string
+): void {
+  try {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.close(code, reason);
+    } else {
+      ws.terminate();
+    }
+  } catch {
+    // Ignore close race
+  }
+}
+
 function safeParseUrl(req: http.IncomingMessage): URL {
   const host = req.headers.host || 'localhost';
   try {
@@ -127,16 +164,16 @@ export function createWalkieHub(
     maxPayload: WALKIE_WS_MAX_PAYLOAD_BYTES,
   });
   const joinRateLimiter = new SlidingWindowRateLimiter({
-    maxRequests: 30,
-    windowMs: 60_000,
+    maxRequests: WALKIE_JOIN_RATE_LIMIT_PER_WINDOW,
+    windowMs: WALKIE_RATE_LIMIT_WINDOW_MS,
   });
   const roomRateLimiter = new SlidingWindowRateLimiter({
-    maxRequests: 120,
-    windowMs: 60_000,
+    maxRequests: WALKIE_ROOM_RATE_LIMIT_PER_WINDOW,
+    windowMs: WALKIE_RATE_LIMIT_WINDOW_MS,
   });
   const mutationRateLimiter = new SlidingWindowRateLimiter({
-    maxRequests: 60,
-    windowMs: 60_000,
+    maxRequests: WALKIE_MUTATION_RATE_LIMIT_PER_WINDOW,
+    windowMs: WALKIE_RATE_LIMIT_WINDOW_MS,
   });
 
   const enforceLimiter = (
@@ -152,6 +189,21 @@ export function createWalkieHub(
       return false;
     }
     return true;
+  };
+
+  const enforceMutationRateLimit = (
+    req: Request,
+    res: Response,
+    roomCode: string,
+    errorMessage: string
+  ): boolean => {
+    const ip = getTrustedClientIpFromRequest(req);
+    return enforceLimiter(
+      mutationRateLimiter,
+      `${ip}:${roomCode}`,
+      res,
+      errorMessage
+    );
   };
 
   const roomSockets = new Map<string, Set<ConnectedWalkieSocket>>();
@@ -215,15 +267,7 @@ export function createWalkieHub(
     if (!set) return;
     roomSockets.delete(roomCode);
     for (const entry of set) {
-      try {
-        if (entry.ws.readyState === WebSocket.OPEN) {
-          entry.ws.close(1000, reason);
-        } else {
-          entry.ws.terminate();
-        }
-      } catch {
-        // Ignore close race
-      }
+      closeOrTerminateSocket(entry.ws, 1000, reason);
     }
   };
 
@@ -250,15 +294,7 @@ export function createWalkieHub(
     if (!set) return;
     for (const entry of [...set]) {
       if (entry.slot !== slot) continue;
-      try {
-        if (entry.ws.readyState === WebSocket.OPEN) {
-          entry.ws.close(1000, reason);
-        } else {
-          entry.ws.terminate();
-        }
-      } catch {
-        // Ignore close race
-      }
+      closeOrTerminateSocket(entry.ws, 1000, reason);
     }
   };
 
@@ -313,7 +349,7 @@ export function createWalkieHub(
     return verified;
   };
 
-  const registerRoutes = (app: Express) => {
+  const registerRoomRoutes = (app: Express) => {
     // Host creates a new 2-device Walkie room (protected by KHUU_API_TOKEN when configured)
     app.post(
       '/api/walkie/rooms',
@@ -328,10 +364,9 @@ export function createWalkieHub(
         try {
           const body = (req.body ?? {}) as Record<string, unknown>;
           const created = store.createRoom({
-            deviceId: typeof body.deviceId === 'string' ? body.deviceId : undefined,
-            displayName:
-              typeof body.displayName === 'string' ? body.displayName : undefined,
-            roomName: typeof body.roomName === 'string' ? body.roomName : undefined,
+            deviceId: parseOptionalString(body.deviceId),
+            displayName: parseOptionalString(body.displayName),
+            roomName: parseOptionalString(body.roomName),
             lang: parseOptionalLang(body.lang),
             uiLocale: parseOptionalLang(body.uiLocale),
             gender: parseOptionalGender(body.gender),
@@ -362,15 +397,14 @@ export function createWalkieHub(
         try {
           const body = (req.body ?? {}) as Record<string, unknown>;
           const existingToken =
-            typeof body.memberToken === 'string'
-              ? body.memberToken
-              : extractWalkieMemberToken(req) ?? undefined;
+            parseOptionalString(body.memberToken) ??
+            extractWalkieMemberToken(req) ??
+            undefined;
           const joined = store.joinRoom({
             roomCode: String(req.params.code ?? ''),
-            deviceId: typeof body.deviceId === 'string' ? body.deviceId : undefined,
+            deviceId: parseOptionalString(body.deviceId),
             memberToken: existingToken,
-            displayName:
-              typeof body.displayName === 'string' ? body.displayName : undefined,
+            displayName: parseOptionalString(body.displayName),
             lang: parseOptionalLang(body.lang),
             uiLocale: parseOptionalLang(body.uiLocale),
             gender: parseOptionalGender(body.gender),
@@ -416,12 +450,11 @@ export function createWalkieHub(
       asyncRoute(async (req, res) => {
         const member = requireMemberAuth(req, res);
         if (!member) return;
-        const ip = getTrustedClientIpFromRequest(req);
         if (
-          !enforceLimiter(
-            mutationRateLimiter,
-            `${ip}:${member.roomCode}`,
+          !enforceMutationRateLimit(
+            req,
             res,
+            member.roomCode,
             'Too many room updates. Please slow down.'
           )
         ) {
@@ -430,7 +463,7 @@ export function createWalkieHub(
         try {
           const body = (req.body ?? {}) as Record<string, unknown>;
           const room = store.updateRoomMeta(member.roomCode, {
-            name: typeof body.name === 'string' ? body.name : undefined,
+            name: parseOptionalString(body.name),
             tone: parseOptionalTone(body.tone),
             partnerLanguage: parseOptionalPartnerLang(body.partnerLanguage),
           });
@@ -441,18 +474,19 @@ export function createWalkieHub(
         }
       })
     );
+  };
 
+  const registerMemberRoutes = (app: Express) => {
     app.patch(
       '/api/walkie/rooms/:code/member',
       asyncRoute(async (req, res) => {
         const member = requireMemberAuth(req, res);
         if (!member) return;
-        const ip = getTrustedClientIpFromRequest(req);
         if (
-          !enforceLimiter(
-            mutationRateLimiter,
-            `${ip}:${member.roomCode}`,
+          !enforceMutationRateLimit(
+            req,
             res,
+            member.roomCode,
             'Too many member updates. Please slow down.'
           )
         ) {
@@ -463,16 +497,12 @@ export function createWalkieHub(
           const updated = store.upsertMember({
             roomCode: member.roomCode,
             slot: member.slot,
-            displayName:
-              typeof body.displayName === 'string' ? body.displayName : undefined,
+            displayName: parseOptionalString(body.displayName),
             lang: parseOptionalLang(body.lang),
             uiLocale: parseOptionalLang(body.uiLocale),
             gender: parseOptionalGender(body.gender),
             status: parseOptionalStatus(body.status),
-            voiceAutoPlay:
-              typeof body.voiceAutoPlay === 'boolean'
-                ? body.voiceAutoPlay
-                : undefined,
+            voiceAutoPlay: parseOptionalBoolean(body.voiceAutoPlay),
           });
           broadcastToRoom(member.roomCode, {
             type: 'memberUpdated',
@@ -490,12 +520,11 @@ export function createWalkieHub(
       asyncRoute(async (req, res) => {
         const member = requireMemberAuth(req, res);
         if (!member) return;
-        const ip = getTrustedClientIpFromRequest(req);
         if (
-          !enforceLimiter(
-            mutationRateLimiter,
-            `${ip}:${member.roomCode}`,
+          !enforceMutationRateLimit(
+            req,
             res,
+            member.roomCode,
             'Too many token rotation requests. Please slow down.'
           )
         ) {
@@ -519,12 +548,11 @@ export function createWalkieHub(
       asyncRoute(async (req, res) => {
         const member = requireMemberAuth(req, res);
         if (!member) return;
-        const ip = getTrustedClientIpFromRequest(req);
         if (
-          !enforceLimiter(
-            mutationRateLimiter,
-            `${ip}:${member.roomCode}`,
+          !enforceMutationRateLimit(
+            req,
             res,
+            member.roomCode,
             'Too many token revocation requests. Please slow down.'
           )
         ) {
@@ -558,7 +586,9 @@ export function createWalkieHub(
         }
       })
     );
+  };
 
+  const registerMessageRoutes = (app: Express) => {
     app.post(
       '/api/walkie/rooms/:code/messages',
       asyncRoute(async (req, res) => {
@@ -573,9 +603,10 @@ export function createWalkieHub(
           const body = (req.body ?? {}) as Record<string, unknown>;
           const snapshotBefore = store.getRoomSnapshot(member.roomCode);
           const myMember = snapshotBefore?.members[member.slot];
+          const rawSenderName = parseOptionalString(body.senderName);
           const senderName =
-            typeof body.senderName === 'string' && body.senderName.trim()
-              ? body.senderName.trim()
+            rawSenderName && rawSenderName.trim()
+              ? rawSenderName.trim()
               : myMember?.displayName || 'Khuu';
 
           const { message, room, replayed } = store.createMessage({
@@ -585,14 +616,12 @@ export function createWalkieHub(
             senderName,
             sourceLang: parseOptionalLang(body.sourceLang) ?? myMember?.lang ?? 'en',
             targetLang: parseOptionalLang(body.targetLang) ?? 'th',
-            originalText:
-              typeof body.originalText === 'string' ? body.originalText : '',
-            translatedText:
-              typeof body.translatedText === 'string' ? body.translatedText : '',
-            phonetic: typeof body.phonetic === 'string' ? body.phonetic : '',
+            originalText: parseOptionalString(body.originalText) ?? '',
+            translatedText: parseOptionalString(body.translatedText) ?? '',
+            phonetic: parseOptionalString(body.phonetic) ?? '',
             tone: parseOptionalTone(body.tone),
             inputMode: body.inputMode === 'text' ? 'text' : 'voice',
-            id: typeof body.id === 'string' ? body.id : undefined,
+            id: parseOptionalString(body.id),
             clientCreatedAtMs:
               typeof body.clientCreatedAtMs === 'number'
                 ? body.clientCreatedAtMs
@@ -646,12 +675,11 @@ export function createWalkieHub(
       asyncRoute(async (req, res) => {
         const member = requireMemberAuth(req, res);
         if (!member) return;
-        const ip = getTrustedClientIpFromRequest(req);
         if (
-          !enforceLimiter(
-            mutationRateLimiter,
-            `${ip}:${member.roomCode}`,
+          !enforceMutationRateLimit(
+            req,
             res,
+            member.roomCode,
             'Too many message edits. Please slow down.'
           )
         ) {
@@ -663,11 +691,9 @@ export function createWalkieHub(
             roomCode: member.roomCode,
             messageId: String(req.params.id ?? ''),
             senderSlot: member.slot,
-            originalText:
-              typeof body.originalText === 'string' ? body.originalText : '',
-            translatedText:
-              typeof body.translatedText === 'string' ? body.translatedText : '',
-            phonetic: typeof body.phonetic === 'string' ? body.phonetic : '',
+            originalText: parseOptionalString(body.originalText) ?? '',
+            translatedText: parseOptionalString(body.translatedText) ?? '',
+            phonetic: parseOptionalString(body.phonetic) ?? '',
           });
           broadcastToRoom(member.roomCode, { type: 'messageUpdated', message });
           res.json({ message });
@@ -682,12 +708,11 @@ export function createWalkieHub(
       asyncRoute(async (req, res) => {
         const member = requireMemberAuth(req, res);
         if (!member) return;
-        const ip = getTrustedClientIpFromRequest(req);
         if (
-          !enforceLimiter(
-            mutationRateLimiter,
-            `${ip}:${member.roomCode}`,
+          !enforceMutationRateLimit(
+            req,
             res,
+            member.roomCode,
             'Too many message clear requests. Please slow down.'
           )
         ) {
@@ -702,18 +727,19 @@ export function createWalkieHub(
         }
       })
     );
+  };
 
+  const registerRoomDeletionRoute = (app: Express) => {
     app.delete(
       '/api/walkie/rooms/:code',
       asyncRoute(async (req, res) => {
         const member = requireMemberAuth(req, res);
         if (!member) return;
-        const ip = getTrustedClientIpFromRequest(req);
         if (
-          !enforceLimiter(
-            mutationRateLimiter,
-            `${ip}:${member.roomCode}`,
+          !enforceMutationRateLimit(
+            req,
             res,
+            member.roomCode,
             'Too many room update requests. Please slow down.'
           )
         ) {
@@ -736,140 +762,157 @@ export function createWalkieHub(
         }
       })
     );
+  };
 
+  const registerRoutes = (app: Express) => {
+    registerRoomRoutes(app);
+    registerMemberRoutes(app);
+    registerMessageRoutes(app);
+    registerRoomDeletionRoute(app);
+  };
+
+  const runRoomCleanup = (): void => {
+    try {
+      const policy = store.getPolicy();
+      const idleTtlMs = options?.roomMaxIdleMs ?? policy.roomIdleTtlMs;
+      const maxLifetimeMs =
+        options?.roomMaxLifetimeMs ?? policy.roomMaxLifetimeMs;
+      const report = store.cleanupExpiredRooms({
+        // Explicit 0 disables room deletion while still expiring stale presence.
+        roomIdleTtlMs: idleTtlMs > 0 ? idleTtlMs : 0,
+        roomMaxLifetimeMs: maxLifetimeMs > 0 ? maxLifetimeMs : 0,
+      });
+      for (const expired of report.expiredPresence) {
+        broadcastToRoom(expired.roomCode, {
+          type: 'memberUpdated',
+          member: expired.member,
+        });
+      }
+      for (const roomCode of report.deletedRoomCodes) {
+        broadcastToRoom(roomCode, { type: 'roomDeleted', roomCode });
+        closeRoomSockets(roomCode);
+      }
+    } catch (err) {
+      console.warn('[WalkieBridge] Room session cleanup failed:', err);
+    }
   };
 
   const roomCleanupIntervalMs =
     options?.roomCleanupIntervalMs ?? DEFAULT_ROOM_CLEANUP_INTERVAL_MS;
   const cleanupTimer =
     roomCleanupIntervalMs > 0
-      ? setInterval(() => {
-          try {
-            const policy = store.getPolicy();
-            const idleTtlMs = options?.roomMaxIdleMs ?? policy.roomIdleTtlMs;
-            const maxLifetimeMs =
-              options?.roomMaxLifetimeMs ?? policy.roomMaxLifetimeMs;
-            const report = store.cleanupExpiredRooms({
-              // Explicit 0 disables room deletion while still expiring stale presence.
-              roomIdleTtlMs: idleTtlMs > 0 ? idleTtlMs : 0,
-              roomMaxLifetimeMs: maxLifetimeMs > 0 ? maxLifetimeMs : 0,
-            });
-            for (const expired of report.expiredPresence) {
-              broadcastToRoom(expired.roomCode, {
-                type: 'memberUpdated',
-                member: expired.member,
-              });
-            }
-            for (const roomCode of report.deletedRoomCodes) {
-              broadcastToRoom(roomCode, { type: 'roomDeleted', roomCode });
-              closeRoomSockets(roomCode);
-            }
-          } catch (err) {
-            console.warn('[WalkieBridge] Room session cleanup failed:', err);
-          }
-        }, roomCleanupIntervalMs)
+      ? setInterval(runRoomCleanup, roomCleanupIntervalMs)
       : null;
   cleanupTimer?.unref?.();
 
-  wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
-    let authed: ConnectedWalkieSocket | null = null;
-    let missedPongs = 0;
-    const reqUrl = safeParseUrl(req);
-    const expectedRoomCode = normalizeRoomCode(
-      String(reqUrl.searchParams.get('room') ?? '')
-    );
-
-    const completeAuth = (ctx: WalkieMemberAuthContext): boolean => {
-      if (authed) return true;
-      const snapshot = store.getRoomSnapshot(ctx.roomCode);
-      if (!snapshot) {
-        safeWsSend(ws, JSON.stringify({ type: 'error', error: 'Room not found.' }));
-        ws.close(1008, 'Room not found');
-        return false;
-      }
-      authed = {
-        ws,
+  const completeAuth = (
+    state: WalkieConnectionState,
+    ctx: WalkieMemberAuthContext
+  ): boolean => {
+    if (state.authed) return true;
+    const snapshot = store.getRoomSnapshot(ctx.roomCode);
+    if (!snapshot) {
+      safeWsSend(state.ws, JSON.stringify({ type: 'error', error: 'Room not found.' }));
+      state.ws.close(1008, 'Room not found');
+      return false;
+    }
+    const authedEntry: ConnectedWalkieSocket = {
+      ws: state.ws,
+      roomCode: ctx.roomCode,
+      slot: ctx.slot,
+      deviceId: ctx.deviceId,
+    };
+    state.authed = authedEntry;
+    addSocket(authedEntry);
+    try {
+      const member = store.upsertMember({
         roomCode: ctx.roomCode,
         slot: ctx.slot,
-        deviceId: ctx.deviceId,
-      };
-      addSocket(authed);
-      try {
-        const member = store.upsertMember({
-          roomCode: ctx.roomCode,
+        status: 'online',
+      });
+      broadcastToRoom(ctx.roomCode, { type: 'memberUpdated', member });
+    } catch {
+      // Ignore if room vanished concurrently
+    }
+    const fresh = store.getRoomSnapshot(ctx.roomCode);
+    if (fresh) {
+      safeWsSend(
+        state.ws,
+        JSON.stringify({
+          type: 'snapshot',
+          room: fresh.room,
           slot: ctx.slot,
-          status: 'online',
-        });
-        broadcastToRoom(ctx.roomCode, { type: 'memberUpdated', member });
-      } catch {
-        // Ignore if room vanished concurrently
-      }
-      const fresh = store.getRoomSnapshot(ctx.roomCode);
-      if (fresh) {
-        safeWsSend(
-          ws,
-          JSON.stringify({
-            type: 'snapshot',
-            room: fresh.room,
-            slot: ctx.slot,
-            members: fresh.members,
-            messages: fresh.messages,
-          })
-        );
-      }
-      return true;
-    };
+          members: fresh.members,
+          messages: fresh.messages,
+        })
+      );
+    }
+    return true;
+  };
 
+  const authenticateConnectionHeader = (
+    state: WalkieConnectionState,
+    req: http.IncomingMessage
+  ): boolean => {
     // Allow header-based auth immediately on connect (native iOS)
     const headerToken = extractWalkieMemberToken(req);
     if (headerToken) {
       const verified = store.verifyMemberToken(headerToken);
-      if (verified && verified.roomCode === expectedRoomCode) {
-        completeAuth(verified);
+      if (verified && verified.roomCode === state.expectedRoomCode) {
+        completeAuth(state, verified);
       } else if (verified) {
         safeWsSend(
-          ws,
+          state.ws,
           JSON.stringify({ type: 'error', error: 'Room code does not match member token.' })
         );
-        ws.close(1008, 'Room mismatch');
-        return;
+        state.ws.close(1008, 'Room mismatch');
+        return false;
       }
     }
+    return true;
+  };
 
+  const startConnectionHeartbeat = (state: WalkieConnectionState): void => {
     const authTimer = setTimeout(() => {
-      if (!authed && ws.readyState === WebSocket.OPEN) {
+      if (!state.authed && state.ws.readyState === WebSocket.OPEN) {
         safeWsSend(
-          ws,
+          state.ws,
           JSON.stringify({ type: 'error', error: 'Walkie authentication timed out.' })
         );
-        ws.close(1008, 'Authentication timeout');
+        state.ws.close(1008, 'Authentication timeout');
       }
     }, WALKIE_AUTH_TIMEOUT_MS);
     authTimer.unref?.();
+    state.authTimer = authTimer;
 
     const pingTimer = setInterval(() => {
-      if (ws.readyState !== WebSocket.OPEN) return;
-      if (missedPongs >= 2) {
-        ws.terminate();
+      if (state.ws.readyState !== WebSocket.OPEN) return;
+      if (state.missedPongs >= 2) {
+        state.ws.terminate();
         return;
       }
-      missedPongs += 1;
+      state.missedPongs += 1;
       try {
-        ws.ping();
+        state.ws.ping();
       } catch {
         // Ignore ping errors on closing socket
       }
     }, WALKIE_PING_INTERVAL_MS);
     pingTimer.unref?.();
+    state.pingTimer = pingTimer;
 
-    ws.on('pong', () => {
-      missedPongs = 0;
-      if (authed) touchMemberPresence(authed);
+    state.ws.on('pong', () => {
+      state.missedPongs = 0;
+      if (state.authed) touchMemberPresence(state.authed);
     });
+  };
 
-    ws.on('message', (raw) => {
-      missedPongs = 0;
-      if (authed) touchMemberPresence(authed);
+  const attachConnectionMessageHandlers = (
+    state: WalkieConnectionState
+  ): void => {
+    state.ws.on('message', (raw) => {
+      state.missedPongs = 0;
+      if (state.authed) touchMemberPresence(state.authed);
       let parsed: unknown;
       try {
         parsed = JSON.parse(wsRawDataToUtf8(raw));
@@ -880,7 +923,7 @@ export function createWalkieHub(
       const msg = parsed as Record<string, unknown>;
 
       if (msg.type === 'ping') {
-        safeWsSend(ws, JSON.stringify({ type: 'pong' }));
+        safeWsSend(state.ws, JSON.stringify({ type: 'pong' }));
         return;
       }
 
@@ -888,19 +931,20 @@ export function createWalkieHub(
         const token =
           typeof msg.memberToken === 'string' ? msg.memberToken.trim() : '';
         const verified = store.verifyMemberToken(token);
-        if (!verified || verified.roomCode !== expectedRoomCode) {
+        if (!verified || verified.roomCode !== state.expectedRoomCode) {
           safeWsSend(
-            ws,
+            state.ws,
             JSON.stringify({ type: 'error', error: 'Invalid Walkie member token.' })
           );
-          ws.close(1008, 'Invalid token');
+          state.ws.close(1008, 'Invalid token');
           return;
         }
-        clearTimeout(authTimer);
-        completeAuth(verified);
+        if (state.authTimer) clearTimeout(state.authTimer);
+        completeAuth(state, verified);
         return;
       }
 
+      const authed = state.authed;
       if (!authed) return;
 
       if (msg.type === 'presence') {
@@ -918,13 +962,15 @@ export function createWalkieHub(
         }
       }
     });
+  };
 
+  const attachConnectionCleanup = (state: WalkieConnectionState): void => {
     const cleanup = () => {
-      clearTimeout(authTimer);
-      clearInterval(pingTimer);
-      if (!authed) return;
-      const entry = authed;
-      authed = null;
+      if (state.authTimer) clearTimeout(state.authTimer);
+      if (state.pingTimer) clearInterval(state.pingTimer);
+      if (!state.authed) return;
+      const entry = state.authed;
+      state.authed = null;
       const stillConnected = removeSocket(entry);
       if (!stillConnected) {
         try {
@@ -940,8 +986,28 @@ export function createWalkieHub(
       }
     };
 
-    ws.on('close', cleanup);
-    ws.on('error', cleanup);
+    state.ws.on('close', cleanup);
+    state.ws.on('error', cleanup);
+  };
+
+  wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
+    const reqUrl = safeParseUrl(req);
+    const expectedRoomCode = normalizeRoomCode(
+      String(reqUrl.searchParams.get('room') ?? '')
+    );
+    const state: WalkieConnectionState = {
+      ws,
+      expectedRoomCode,
+      authed: null,
+      missedPongs: 0,
+      authTimer: null,
+      pingTimer: null,
+    };
+
+    if (!authenticateConnectionHeader(state, req)) return;
+    startConnectionHeartbeat(state);
+    attachConnectionMessageHandlers(state);
+    attachConnectionCleanup(state);
   });
 
   const handleUpgrade = (
@@ -1002,15 +1068,7 @@ export function createWalkieHub(
       clearInterval(cleanupTimer);
     }
     for (const client of wss.clients) {
-      try {
-        if (client.readyState === WebSocket.OPEN) {
-          client.close(1001, 'Server restarting');
-        } else {
-          client.terminate();
-        }
-      } catch {
-        // Ignore close race
-      }
+      closeOrTerminateSocket(client, 1001, 'Server restarting');
     }
     roomSockets.clear();
     try {

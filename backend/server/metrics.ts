@@ -81,8 +81,7 @@ export function normalizeLanguagePairLabel(raw: unknown): string {
     .split(/[^a-z]+/)
     .filter(Boolean);
   if (parts.length !== 2) return 'other';
-  const first = parts[0]!;
-  const second = parts[1]!;
+  const [first = '', second = ''] = parts;
   if (
     !KNOWN_LANGUAGE_CODES.has(first) ||
     !KNOWN_LANGUAGE_CODES.has(second) ||
@@ -143,6 +142,10 @@ function sanitizeDurationMs(value: unknown): number | null {
     return null;
   }
   return value;
+}
+
+function isPositiveFiniteAmount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0;
 }
 
 export function escapePrometheusLabelValue(value: string): string {
@@ -229,28 +232,60 @@ function buildLabels(
   return normalized;
 }
 
-class CounterFamily {
-  private readonly series = new Map<string, SeriesRecord>();
+class ScalarFamilyBase {
+  protected readonly series = new Map<string, SeriesRecord>();
   readonly name: string;
   readonly help: string;
-  private readonly labelNames: readonly string[];
+  protected readonly labelNames: readonly string[];
+  private readonly metricType: 'counter' | 'gauge';
 
+  constructor(
+    name: string,
+    help: string,
+    labelNames: readonly string[],
+    metricType: 'counter' | 'gauge',
+    initializeUnlabeled = false
+  ) {
+    this.name = name;
+    this.help = help;
+    this.labelNames = labelNames;
+    this.metricType = metricType;
+    if (initializeUnlabeled && labelNames.length === 0) {
+      this.series.set('', { labels: {}, value: 0 });
+    }
+  }
+
+  reset(): void {
+    this.series.clear();
+    if (this.labelNames.length === 0) {
+      this.series.set('', { labels: {}, value: 0 });
+    }
+  }
+
+  render(): string[] {
+    const lines = renderMetricHeader(this.name, this.help, this.metricType);
+    const sorted = sortSeriesByLabels(Array.from(this.series.values()));
+    for (const record of sorted) {
+      lines.push(
+        `${this.name}${formatPrometheusLabels(record.labels)} ${formatPrometheusNumber(record.value)}`
+      );
+    }
+    return lines;
+  }
+}
+
+class CounterFamily extends ScalarFamilyBase {
   constructor(
     name: string,
     help: string,
     labelNames: readonly string[],
     initializeUnlabeled = false
   ) {
-    this.name = name;
-    this.help = help;
-    this.labelNames = labelNames;
-    if (initializeUnlabeled && labelNames.length === 0) {
-      this.series.set('', { labels: {}, value: 0 });
-    }
+    super(name, help, labelNames, 'counter', initializeUnlabeled);
   }
 
   inc(labels: Record<string, string>, amount = 1): void {
-    if (typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) {
+    if (!isPositiveFiniteAmount(amount)) {
       return;
     }
     const normalized = buildLabels(this.labelNames, labels);
@@ -262,68 +297,22 @@ class CounterFamily {
     }
     this.series.set(key, { labels: normalized, value: amount });
   }
-
-  reset(): void {
-    this.series.clear();
-    if (this.labelNames.length === 0) {
-      this.series.set('', { labels: {}, value: 0 });
-    }
-  }
-
-  render(): string[] {
-    const lines = renderMetricHeader(this.name, this.help, 'counter');
-    const sorted = sortSeriesByLabels(Array.from(this.series.values()));
-    for (const record of sorted) {
-      lines.push(
-        `${this.name}${formatPrometheusLabels(record.labels)} ${formatPrometheusNumber(record.value)}`
-      );
-    }
-    return lines;
-  }
 }
 
-class GaugeFamily {
-  private readonly series = new Map<string, SeriesRecord>();
-  readonly name: string;
-  readonly help: string;
-  private readonly labelNames: readonly string[];
-
+class GaugeFamily extends ScalarFamilyBase {
   constructor(
     name: string,
     help: string,
     labelNames: readonly string[],
     initializeUnlabeled = false
   ) {
-    this.name = name;
-    this.help = help;
-    this.labelNames = labelNames;
-    if (initializeUnlabeled && labelNames.length === 0) {
-      this.series.set('', { labels: {}, value: 0 });
-    }
+    super(name, help, labelNames, 'gauge', initializeUnlabeled);
   }
 
   set(labels: Record<string, string>, value: number): void {
     const normalized = buildLabels(this.labelNames, labels);
     const key = canonicalSeriesKey(this.labelNames, normalized);
     this.series.set(key, { labels: normalized, value });
-  }
-
-  reset(): void {
-    this.series.clear();
-    if (this.labelNames.length === 0) {
-      this.series.set('', { labels: {}, value: 0 });
-    }
-  }
-
-  render(): string[] {
-    const lines = renderMetricHeader(this.name, this.help, 'gauge');
-    const sorted = sortSeriesByLabels(Array.from(this.series.values()));
-    for (const record of sorted) {
-      lines.push(
-        `${this.name}${formatPrometheusLabels(record.labels)} ${formatPrometheusNumber(record.value)}`
-      );
-    }
-    return lines;
   }
 }
 
@@ -364,15 +353,16 @@ class HistogramFamily {
     record.count += 1;
     record.sum += value;
     let bucketIndex = this.buckets.length;
-    for (let i = 0; i < this.buckets.length; i += 1) {
-      const upperBound = this.buckets[i]!;
+    for (const [index, upperBound] of this.buckets.entries()) {
       if (value <= upperBound) {
-        bucketIndex = i;
+        bucketIndex = index;
         break;
       }
     }
-    for (let i = bucketIndex; i < record.bucketCounts.length; i += 1) {
-      record.bucketCounts[i] = (record.bucketCounts[i] ?? 0) + 1;
+    for (const [index, count] of record.bucketCounts.entries()) {
+      if (index >= bucketIndex) {
+        record.bucketCounts[index] = count + 1;
+      }
     }
   }
 
@@ -384,14 +374,13 @@ class HistogramFamily {
     const lines = renderMetricHeader(this.name, this.help, 'histogram');
     const sorted = sortSeriesByLabels(Array.from(this.series.values()));
     for (const record of sorted) {
-      for (let i = 0; i < this.buckets.length; i += 1) {
-        const upperBound = this.buckets[i]!;
+      for (const [index, upperBound] of this.buckets.entries()) {
         const bucketLabels = {
           ...record.labels,
           le: formatPrometheusNumber(upperBound),
         };
         lines.push(
-          `${this.name}_bucket${formatPrometheusLabels(bucketLabels)} ${record.bucketCounts[i] ?? 0}`
+          `${this.name}_bucket${formatPrometheusLabels(bucketLabels)} ${record.bucketCounts[index] ?? 0}`
         );
       }
       const infLabels = { ...record.labels, le: '+Inf' };
@@ -431,6 +420,28 @@ export interface GuardrailInterventionObservation {
   reason: string;
   action?: string;
   amount?: number;
+}
+
+function parseDurationObservation<
+  T extends { provider: string; languagePair: string }
+>(
+  providerOrParams: string | T,
+  languagePair: string | undefined,
+  positionalValue: number | undefined,
+  readValue: (params: T) => number
+): { provider: string; languagePair: string; value: number } | null {
+  if (typeof providerOrParams === 'string') {
+    const provider = providerOrParams;
+    const pair = languagePair ?? '';
+    const value = positionalValue;
+    if (value === undefined) return null;
+    return { provider, languagePair: pair, value };
+  }
+  const provider = providerOrParams.provider;
+  const pair = providerOrParams.languagePair;
+  const value = readValue(providerOrParams);
+  if (value === undefined) return null;
+  return { provider, languagePair: pair, value };
 }
 
 export class MetricsRegistry {
@@ -494,19 +505,13 @@ export class MetricsRegistry {
     languagePair?: string,
     ttftMs?: number
   ): void {
-    const parsed =
-      typeof providerOrParams === 'string'
-        ? {
-            provider: providerOrParams,
-            languagePair: languagePair ?? '',
-            value: ttftMs,
-          }
-        : {
-            provider: providerOrParams.provider,
-            languagePair: providerOrParams.languagePair,
-            value: providerOrParams.ttftMs,
-          };
-    if (parsed.value === undefined) return;
+    const parsed = parseDurationObservation<LiveTtftObservation>(
+      providerOrParams,
+      languagePair,
+      ttftMs,
+      (params) => params.ttftMs
+    );
+    if (!parsed) return;
     this.liveTtft.observe(
       {
         provider: normalizeProviderLabel(parsed.provider),
@@ -529,19 +534,13 @@ export class MetricsRegistry {
     languagePair?: string,
     durationMs?: number
   ): void {
-    const parsed =
-      typeof providerOrParams === 'string'
-        ? {
-            provider: providerOrParams,
-            languagePair: languagePair ?? '',
-            value: durationMs,
-          }
-        : {
-            provider: providerOrParams.provider,
-            languagePair: providerOrParams.languagePair,
-            value: providerOrParams.durationMs,
-          };
-    if (parsed.value === undefined) return;
+    const parsed = parseDurationObservation<TurnTranslationDurationObservation>(
+      providerOrParams,
+      languagePair,
+      durationMs,
+      (params) => params.durationMs
+    );
+    if (!parsed) return;
     this.turnTranslationDuration.observe(
       {
         provider: normalizeProviderLabel(parsed.provider),
@@ -556,7 +555,7 @@ export class MetricsRegistry {
   }
 
   incSonioxReconnect(amount = 1): void {
-    if (typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) {
+    if (!isPositiveFiniteAmount(amount)) {
       return;
     }
     this.sonioxReconnect.inc({}, amount);
@@ -587,11 +586,7 @@ export class MetricsRegistry {
             action: providerOrParams.action ?? 'rejected',
             amount: providerOrParams.amount ?? 1,
           };
-    if (
-      typeof parsed.amount !== 'number' ||
-      !Number.isFinite(parsed.amount) ||
-      parsed.amount <= 0
-    ) {
+    if (!isPositiveFiniteAmount(parsed.amount)) {
       return;
     }
     this.guardrailIntervention.inc(
@@ -643,18 +638,20 @@ export function resetDefaultMetrics(): void {
   defaultMetricsRegistry.reset();
 }
 
+function normalizeMetricsToken(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : '';
+}
+
 export function resolveMetricsToken(
   env: NodeJS.ProcessEnv = process.env
 ): string {
-  const preferred = env.METRICS_TOKEN;
-  if (typeof preferred === 'string' && preferred.trim().length > 0) {
-    return preferred.trim();
+  const preferred = normalizeMetricsToken(env.METRICS_TOKEN);
+  if (preferred) {
+    return preferred;
   }
-  const fallback = env.KHUU_METRICS_TOKEN;
-  if (typeof fallback === 'string' && fallback.trim().length > 0) {
-    return fallback.trim();
-  }
-  return '';
+  return normalizeMetricsToken(env.KHUU_METRICS_TOKEN);
 }
 
 function timingSafeTokenEqual(candidate: string, configured: string): boolean {

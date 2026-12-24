@@ -20,6 +20,16 @@ BACKEND_HEALTH_URL="${KHUU_BACKEND_HEALTH_URL:-https://khuu.sml.ee/api/health}"
 BACKEND_READY_URL="${KHUU_BACKEND_READY_URL:-https://khuu.sml.ee/api/ready}"
 BACKEND_UPDATE_STATUS="not checked"
 
+readonly -a SSH_OPTIONS=(-o BatchMode=yes -o ConnectTimeout=10)
+readonly KUBECTL_ROLLOUT_TIMEOUT="240s"
+readonly BACKEND_VERIFICATION_ATTEMPTS=15
+readonly BACKEND_VERIFICATION_INTERVAL_SEC=2
+readonly BACKEND_HTTP_TIMEOUT_SEC=10
+readonly WORKFLOW_DISPATCH_WAIT_ATTEMPTS=30
+readonly RECENT_RUN_LIST_LIMIT=20
+readonly WORKFLOW_POLL_RUN_LIST_LIMIT=10
+readonly WORKFLOW_ERROR_RUN_LIST_LIMIT=5
+
 RELEASE_MODE="true"
 NO_BUMP="false"
 EXPLICIT_VERSION=""
@@ -185,6 +195,27 @@ require_gh_auth() {
   fi
 }
 
+list_recent_runs() {
+  gh run list -R "${GH_REPO}" --workflow="${WORKFLOW_FILE}" --branch "${BRANCH}" \
+    --limit "${RECENT_RUN_LIST_LIMIT}" \
+    --json databaseId,number,status,conclusion,headSha,event,createdAt
+}
+
+require_backend_deploy_commands() {
+  local required_cmd=""
+  for required_cmd in ssh docker curl; do
+    if ! command -v "${required_cmd}" >/dev/null 2>&1; then
+      echo "ERROR: Required backend deployment command '${required_cmd}' not found in PATH." >&2
+      exit 1
+    fi
+  done
+}
+
+cleanup_temp_dir() {
+  local temp_dir="$1"
+  rm -rf "${temp_dir}"
+}
+
 sha256_file() {
   local file_path="$1"
   if command -v sha256sum >/dev/null 2>&1; then
@@ -206,14 +237,8 @@ PY
 }
 
 preflight_backend_release() {
-  local required_cmd=""
   local can_i=""
-  for required_cmd in ssh docker curl; do
-    if ! command -v "${required_cmd}" >/dev/null 2>&1; then
-      echo "ERROR: Required backend deployment command '${required_cmd}' not found in PATH." >&2
-      exit 1
-    fi
-  done
+  require_backend_deploy_commands
 
   echo "==> Preflight: checking Docker daemon..."
   if ! docker info >/dev/null 2>&1; then
@@ -222,12 +247,11 @@ preflight_backend_release() {
   fi
 
   echo "==> Preflight: checking SSH and kubectl permissions on ${BACKEND_DEPLOY_HOST}..."
-  if ! can_i="$(ssh -o BatchMode=yes -o ConnectTimeout=10 "${BACKEND_DEPLOY_HOST}" \
+  if ! can_i="$(ssh "${SSH_OPTIONS[@]}" "${BACKEND_DEPLOY_HOST}" \
     "kubectl -n ${BACKEND_NAMESPACE} auth can-i patch deployment" 2>/dev/null | tr -d '\r' | tail -n 1)"; then
     echo "ERROR: SSH preflight to ${BACKEND_DEPLOY_HOST} failed." >&2
     exit 1
   fi
-  can_i="${can_i//$'\r'/}"
   if [[ "${can_i}" != "yes" ]]; then
     echo "ERROR: Preflight 'kubectl -n ${BACKEND_NAMESPACE} auth can-i patch deployment' returned '${can_i:-<empty>}' (expected 'yes')." >&2
     exit 1
@@ -235,20 +259,23 @@ preflight_backend_release() {
   echo "==> Preflight passed: ssh, docker, curl, and kubectl patch permission verified."
 }
 
-read_marketing_version() {
-  python3 - "$1" <<'PY'
+parse_marketing_version() {
+  local source_label="$1"
+  local source_path="${2:-}"
+  python3 -c '
 import re, sys
-path = sys.argv[1]
-text = open(path, encoding="utf-8").read()
-m = re.search(
-    r'^\s*MARKETING_VERSION:\s*"?([0-9]+(?:\.[0-9]+){0,2})"?',
-    text,
-    re.M,
-)
+label = sys.argv[1]
+path = sys.argv[2]
+text = open(path, encoding="utf-8").read() if path else sys.stdin.read()
+m = re.search(r"^\s*MARKETING_VERSION:\s*\"?([0-9]+(?:\.[0-9]+){0,2})\"?", text, re.M)
 if not m:
-    raise SystemExit(f"ERROR: Could not parse MARKETING_VERSION from {path}")
+    raise SystemExit(f"ERROR: Could not parse MARKETING_VERSION from {label}")
 print(m.group(1))
-PY
+' "${source_label}" "${source_path}"
+}
+
+read_marketing_version() {
+  parse_marketing_version "$1" "$1"
 }
 
 bump_version() {
@@ -377,14 +404,7 @@ fi
 
 SHORT_SHA="${MAIN_SHA:0:7}"
 
-BASE_VERSION="$(git -C "${REPO_ROOT}" show "${MAIN_SHA}:project.yml" | python3 -c '
-import re, sys
-text = sys.stdin.read()
-m = re.search(r"^\s*MARKETING_VERSION:\s*\"?([0-9]+(?:\.[0-9]+){0,2})\"?", text, re.M)
-if not m:
-    raise SystemExit("ERROR: Could not parse MARKETING_VERSION from target project.yml")
-print(m.group(1))
-')"
+BASE_VERSION="$(git -C "${REPO_ROOT}" show "${MAIN_SHA}:project.yml" | parse_marketing_version "target project.yml")"
 
 if [[ "${RELEASE_MODE}" == "true" ]]; then
   echo "==> Target: pushed ${BRANCH} @ ${SHORT_SHA} (${MAIN_SHA}), MARKETING_VERSION=${BASE_VERSION}, build_profile=${BUILD_PROFILE} (${PROFILE_ENTITLEMENTS})"
@@ -401,7 +421,7 @@ else
   require_gh_auth
 fi
 
-RUNS_JSON="$(gh run list -R "${GH_REPO}" --workflow="${WORKFLOW_FILE}" --branch "${BRANCH}" --limit 20 --json databaseId,number,status,conclusion,headSha,event,createdAt)"
+RUNS_JSON="$(list_recent_runs)"
 
 find_run() {
   local mode="$1"
@@ -424,18 +444,13 @@ elif mode == "latest_success":
         if r.get("headSha") == sha and r.get("status") == "completed" and r.get("conclusion") == "success" and event_matches(r):
             print(r["databaseId"], r["number"], r["status"])
             sys.exit(0)
-elif mode == "any_sha":
-    for r in runs:
-        if r.get("headSha") == sha and r.get("event") in ("push", "workflow_dispatch") and event_matches(r):
-            print(r["databaseId"], r["number"], r.get("status", ""), r.get("conclusion", "") or "")
-            sys.exit(0)
 elif mode == "max_id":
     print(max((int(r.get("databaseId", 0)) for r in runs), default=0))
 ' "${mode}" "${MAIN_SHA}" "${PUBLISH_RELEASE}" <<< "${RUNS_JSON}"
 }
 
 get_deployed_backend_image() {
-  ssh -o BatchMode=yes -o ConnectTimeout=10 "${BACKEND_DEPLOY_HOST}" \
+  ssh "${SSH_OPTIONS[@]}" "${BACKEND_DEPLOY_HOST}" \
     "kubectl -n ${BACKEND_NAMESPACE} get deployment ${BACKEND_DEPLOYMENT} -o json" \
     | python3 -c '
 import json, sys
@@ -571,21 +586,21 @@ build_backend_image() {
     temp_context="$(mktemp -d)"
     echo "==> Building and smoke-testing ${image_tag} from commit ${target_sha:0:7}..."
     if ! git -C "${REPO_ROOT}" archive "${target_sha}" backend | tar -x -C "${temp_context}"; then
-      rm -rf "${temp_context}"
+      cleanup_temp_dir "${temp_context}"
       echo "ERROR: Failed to export backend sources from ${target_sha}." >&2
       exit 1
     fi
     if [[ ! -f "${temp_context}/backend/scripts/ci/smoke_container.sh" ]]; then
-      rm -rf "${temp_context}"
+      cleanup_temp_dir "${temp_context}"
       echo "ERROR: Archived backend from ${target_sha:0:7} is missing scripts/ci/smoke_container.sh; refusing to push untested image." >&2
       exit 1
     fi
     if ! bash "${temp_context}/backend/scripts/ci/smoke_container.sh" "${image_tag}"; then
-      rm -rf "${temp_context}"
+      cleanup_temp_dir "${temp_context}"
       echo "ERROR: Container smoke checks failed for ${image_tag}." >&2
       exit 1
     fi
-    rm -rf "${temp_context}"
+    cleanup_temp_dir "${temp_context}"
   fi
   echo "==> Pushing ${image_tag}..."
   docker push "${image_tag}"
@@ -595,7 +610,7 @@ build_backend_image() {
 }
 
 get_deployed_backend_container_image() {
-  ssh -o BatchMode=yes -o ConnectTimeout=10 "${BACKEND_DEPLOY_HOST}" \
+  ssh "${SSH_OPTIONS[@]}" "${BACKEND_DEPLOY_HOST}" \
     "kubectl -n ${BACKEND_NAMESPACE} get deployment ${BACKEND_DEPLOYMENT} -o jsonpath='{.spec.template.spec.containers[0].image}'"
 }
 
@@ -639,12 +654,12 @@ rollback_backend_image() {
   echo "ERROR: ${reason}" >&2
   echo "Inspect: ssh ${BACKEND_DEPLOY_HOST} \"kubectl -n ${BACKEND_NAMESPACE} get pods,deploy -o wide\"" >&2
   echo "==> Rolling back deployment/${BACKEND_DEPLOYMENT} via kubectl rollout undo..." >&2
-  rollback_command="kubectl -n ${BACKEND_NAMESPACE} rollout undo deployment/${BACKEND_DEPLOYMENT} && kubectl -n ${BACKEND_NAMESPACE} rollout status deployment/${BACKEND_DEPLOYMENT} --timeout=240s"
-  if ssh -o BatchMode=yes -o ConnectTimeout=10 "${BACKEND_DEPLOY_HOST}" "${rollback_command}"; then
+  rollback_command="kubectl -n ${BACKEND_NAMESPACE} rollout undo deployment/${BACKEND_DEPLOYMENT} && kubectl -n ${BACKEND_NAMESPACE} rollout status deployment/${BACKEND_DEPLOYMENT} --timeout=${KUBECTL_ROLLOUT_TIMEOUT}"
+  if ssh "${SSH_OPTIONS[@]}" "${BACKEND_DEPLOY_HOST}" "${rollback_command}"; then
     echo "==> Rollback completed (expected previous image: ${previous_image})." >&2
   else
     echo "WARNING: automatic kubectl rollout undo failed; manually restore:" >&2
-    echo "  ssh ${BACKEND_DEPLOY_HOST} \"kubectl -n ${BACKEND_NAMESPACE} set image deployment/${BACKEND_DEPLOYMENT} ${BACKEND_CONTAINER}=${previous_image} && kubectl -n ${BACKEND_NAMESPACE} rollout status deployment/${BACKEND_DEPLOYMENT} --timeout=240s\"" >&2
+    echo "  ssh ${BACKEND_DEPLOY_HOST} \"kubectl -n ${BACKEND_NAMESPACE} set image deployment/${BACKEND_DEPLOYMENT} ${BACKEND_CONTAINER}=${previous_image} && kubectl -n ${BACKEND_NAMESPACE} rollout status deployment/${BACKEND_DEPLOYMENT} --timeout=${KUBECTL_ROLLOUT_TIMEOUT}\"" >&2
   fi
   exit 1
 }
@@ -658,36 +673,36 @@ deploy_backend_image() {
   local ready_error=""
   local verify_error="unable to verify backend rollout"
   echo "==> Deploying ${image_tag} to ${BACKEND_DEPLOY_HOST} (${BACKEND_NAMESPACE}/${BACKEND_DEPLOYMENT})..."
-  rollout_command="kubectl -n ${BACKEND_NAMESPACE} set image deployment/${BACKEND_DEPLOYMENT} ${BACKEND_CONTAINER}=${image_tag} && kubectl -n ${BACKEND_NAMESPACE} rollout status deployment/${BACKEND_DEPLOYMENT} --timeout=240s"
-  if ! ssh -o BatchMode=yes -o ConnectTimeout=10 "${BACKEND_DEPLOY_HOST}" "${rollout_command}"; then
+  rollout_command="kubectl -n ${BACKEND_NAMESPACE} set image deployment/${BACKEND_DEPLOYMENT} ${BACKEND_CONTAINER}=${image_tag} && kubectl -n ${BACKEND_NAMESPACE} rollout status deployment/${BACKEND_DEPLOYMENT} --timeout=${KUBECTL_ROLLOUT_TIMEOUT}"
+  if ! ssh "${SSH_OPTIONS[@]}" "${BACKEND_DEPLOY_HOST}" "${rollout_command}"; then
     rollback_backend_image "Backend rollout failed for ${image_tag}." "${previous_image}"
   fi
   echo "==> Verifying deployment image, backend health (${BACKEND_HEALTH_URL}), and readiness (${BACKEND_READY_URL})..."
-  for _ in $(seq 1 15); do
+  for _ in $(seq 1 "${BACKEND_VERIFICATION_ATTEMPTS}"); do
     if ! deployed_now_image="$(get_deployed_backend_container_image)"; then
       verify_error="failed to query deployment image from ${BACKEND_DEPLOY_HOST}"
-      sleep 2
+      sleep "${BACKEND_VERIFICATION_INTERVAL_SEC}"
       continue
     fi
     deployed_now_image="${deployed_now_image//$'\r'/}"
     if [[ "${deployed_now_image}" != "${image_tag}" ]]; then
       verify_error="deployment image is '${deployed_now_image}', expected '${image_tag}'"
-      sleep 2
+      sleep "${BACKEND_VERIFICATION_INTERVAL_SEC}"
       continue
     fi
-    if ! curl -fsS --max-time 10 "${BACKEND_HEALTH_URL}" >/dev/null; then
+    if ! curl -fsS --max-time "${BACKEND_HTTP_TIMEOUT_SEC}" "${BACKEND_HEALTH_URL}" >/dev/null; then
       verify_error="health endpoint ${BACKEND_HEALTH_URL} did not return HTTP 200"
-      sleep 2
+      sleep "${BACKEND_VERIFICATION_INTERVAL_SEC}"
       continue
     fi
-    if ! ready_body="$(curl -fsS --max-time 10 "${BACKEND_READY_URL}")"; then
+    if ! ready_body="$(curl -fsS --max-time "${BACKEND_HTTP_TIMEOUT_SEC}" "${BACKEND_READY_URL}")"; then
       verify_error="readiness endpoint ${BACKEND_READY_URL} did not return HTTP 200"
-      sleep 2
+      sleep "${BACKEND_VERIFICATION_INTERVAL_SEC}"
       continue
     fi
     if ! ready_error="$(validate_ready_json "${ready_body}" 2>&1)"; then
       verify_error="readiness payload check failed: ${ready_error}"
-      sleep 2
+      sleep "${BACKEND_VERIFICATION_INTERVAL_SEC}"
       continue
     fi
     echo "==> Backend deployment image, health, and readiness checks passed (${image_tag})."
@@ -699,17 +714,11 @@ deploy_backend_image() {
 release_backend_if_needed() {
   local target_sha="$1"
   local target_short="$2"
-  local required_cmd=""
   local target_image="${BACKEND_IMAGE_REPO}:sha-${target_short}"
   local deployed_image=""
   local deployed_commit=""
 
-  for required_cmd in ssh docker curl; do
-    if ! command -v "${required_cmd}" >/dev/null 2>&1; then
-      echo "ERROR: Required backend deployment command '${required_cmd}' not found in PATH." >&2
-      exit 1
-    fi
-  done
+  require_backend_deploy_commands
 
   echo "==> Checking whether backend needs updating..."
   if ! deployed_image="$(get_deployed_backend_image)"; then
@@ -773,7 +782,7 @@ else
 fi
 
 if [[ -z "${RUN_ID}" && "${REUSE_LATEST}" == "true" ]]; then
-  RUNS_JSON="$(gh run list -R "${GH_REPO}" --workflow="${WORKFLOW_FILE}" --branch "${BRANCH}" --limit 20 --json databaseId,number,status,conclusion,headSha,event,createdAt)"
+  RUNS_JSON="$(list_recent_runs)"
   SUCCESS_MATCH="$(find_run latest_success)"
   if [[ -n "${SUCCESS_MATCH}" ]]; then
     read -r RUN_ID RUN_NUMBER RUN_STATUS <<< "${SUCCESS_MATCH}"
@@ -782,14 +791,14 @@ if [[ -z "${RUN_ID}" && "${REUSE_LATEST}" == "true" ]]; then
 fi
 
 if [[ -z "${RUN_ID}" ]]; then
-  RUNS_JSON="$(gh run list -R "${GH_REPO}" --workflow="${WORKFLOW_FILE}" --branch "${BRANCH}" --limit 20 --json databaseId,number,status,conclusion,headSha,event,createdAt)"
+  RUNS_JSON="$(list_recent_runs)"
   PREV_MAX_ID="$(find_run max_id)"
   echo "==> Dispatching fresh ${WORKFLOW_FILE} build on ${BRANCH} (publish_release=${PUBLISH_RELEASE}, build_profile=${BUILD_PROFILE})..."
   gh workflow run "${WORKFLOW_FILE}" -R "${GH_REPO}" --ref "${BRANCH}" -f "publish_release=${PUBLISH_RELEASE}" -f "build_profile=${BUILD_PROFILE}"
 
   echo "==> Waiting for GitHub Actions to create the new run..."
-  for _ in $(seq 1 30); do
-    POLL_JSON="$(gh run list -R "${GH_REPO}" --workflow="${WORKFLOW_FILE}" --branch "${BRANCH}" --limit 10 --json databaseId,number,status,headSha,event)"
+  for _ in $(seq 1 "${WORKFLOW_DISPATCH_WAIT_ATTEMPTS}"); do
+    POLL_JSON="$(gh run list -R "${GH_REPO}" --workflow="${WORKFLOW_FILE}" --branch "${BRANCH}" --limit "${WORKFLOW_POLL_RUN_LIST_LIMIT}" --json databaseId,number,status,headSha,event)"
     FOUND="$(python3 -c '
 import json, sys
 prev_max, sha = int(sys.argv[1]), sys.argv[2]
@@ -803,12 +812,12 @@ for r in json.load(sys.stdin):
       read -r RUN_ID RUN_NUMBER RUN_STATUS <<< "${FOUND}"
       break
     fi
-    sleep 2
+    sleep "${BACKEND_VERIFICATION_INTERVAL_SEC}"
   done
 
   if [[ -z "${RUN_ID}" ]]; then
     echo "ERROR: Timed out waiting for workflow_dispatch run on ${SHORT_SHA} to appear." >&2
-    gh run list -R "${GH_REPO}" --workflow="${WORKFLOW_FILE}" --limit 5
+    gh run list -R "${GH_REPO}" --workflow="${WORKFLOW_FILE}" --limit "${WORKFLOW_ERROR_RUN_LIST_LIMIT}"
     exit 1
   fi
   echo "==> Created ${WORKFLOW_FILE} run #${RUN_NUMBER} (ID ${RUN_ID}, status=${RUN_STATUS})."

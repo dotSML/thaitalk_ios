@@ -105,60 +105,50 @@ test('latency histograms render sorted cumulative buckets, sums, counts, and bou
   });
 
   const output = registry.render();
+  const assertMetricLine = (pattern: RegExp): void => {
+    assert.match(output, pattern);
+  };
 
-  assert.match(
-    output,
+  assertMetricLine(
     /^khuu_live_ttft_ms_bucket\{language_pair="en-th",le="100",provider="gemini"\} 1$/m
   );
-  assert.match(
-    output,
+  assertMetricLine(
     /^khuu_live_ttft_ms_bucket\{language_pair="en-th",le="300",provider="gemini"\} 2$/m
   );
-  assert.match(
-    output,
+  assertMetricLine(
     /^khuu_live_ttft_ms_bucket\{language_pair="en-th",le="\+Inf",provider="gemini"\} 3$/m
   );
-  assert.match(
-    output,
+  assertMetricLine(
     /^khuu_live_ttft_ms_sum\{language_pair="en-th",provider="gemini"\} 800$/m
   );
-  assert.match(
-    output,
+  assertMetricLine(
     /^khuu_live_ttft_ms_count\{language_pair="en-th",provider="gemini"\} 3$/m
   );
-  assert.match(
-    output,
+  assertMetricLine(
     /^khuu_live_ttft_ms_bucket\{language_pair="et-th",le="100",provider="openrouter"\} 1$/m
   );
-  assert.match(
-    output,
+  assertMetricLine(
     /^khuu_live_ttft_ms_count\{language_pair="other",provider="other"\} 1$/m
   );
   assert.doesNotMatch(output, /evil/);
   assert.doesNotMatch(output, /xx-yy/);
 
-  assert.match(
-    output,
+  assertMetricLine(
     /^khuu_turn_translation_duration_ms_bucket\{language_pair="et-th",le="50",provider="anthropic"\} 0$/m
   );
-  assert.match(
-    output,
+  assertMetricLine(
     /^khuu_turn_translation_duration_ms_bucket\{language_pair="et-th",le="200",provider="anthropic"\} 1$/m
   );
-  assert.match(
-    output,
+  assertMetricLine(
     /^khuu_turn_translation_duration_ms_bucket\{language_pair="et-th",le="\+Inf",provider="anthropic"\} 1$/m
   );
-  assert.match(
-    output,
+  assertMetricLine(
     /^khuu_turn_translation_duration_ms_sum\{language_pair="et-th",provider="anthropic"\} 200$/m
   );
-  assert.match(
-    output,
+  assertMetricLine(
     /^khuu_turn_translation_duration_ms_count\{language_pair="et-th",provider="anthropic"\} 1$/m
   );
-  assert.match(
-    output,
+  assertMetricLine(
     /^khuu_turn_translation_duration_ms_count\{language_pair="et-th",provider="gemini"\} 1$/m
   );
   // Default buckets are used when custom buckets are absent.

@@ -11,21 +11,62 @@ import {
   resolveWalkiePolicyConfig,
 } from './walkieStore.ts';
 
-test('WalkieStore creates room, pairs partner, blocks 3rd device, and manages messages', () => {
-  const store = new WalkieStore(':memory:');
+type CreateRoomInput = Parameters<WalkieStore['createRoom']>[0];
+type CreateMessageInput = Parameters<WalkieStore['createMessage']>[0];
+
+function withMemoryStore(
+  run: (store: WalkieStore) => void,
+  options?: ConstructorParameters<typeof WalkieStore>[1]
+): void {
+  const store = new WalkieStore(':memory:', options);
   try {
+    run(store);
+  } finally {
+    store.close();
+  }
+}
+
+function makeRoomInput(
+  overrides: Partial<CreateRoomInput> = {}
+): CreateRoomInput {
+  return {
+    deviceId: 'dev_creator001',
+    displayName: 'Alex',
+    lang: 'en',
+    ...overrides,
+  };
+}
+
+function makeMessageInput(
+  roomCode: string,
+  overrides: Partial<CreateMessageInput> = {}
+): CreateMessageInput {
+  return {
+    roomCode,
+    senderSlot: 'creator',
+    senderDeviceId: 'dev_creator001',
+    senderName: 'Alex',
+    sourceLang: 'en',
+    targetLang: 'th',
+    originalText: 'hello',
+    translatedText: 'สวัสดี',
+    ...overrides,
+  };
+}
+
+test('WalkieStore creates room, pairs partner, blocks 3rd device, and manages messages', () => {
+  withMemoryStore((store) => {
     assert.equal(store.ping(), true);
 
-    const created = store.createRoom({
-      deviceId: 'dev_creator001',
-      displayName: 'Alex',
-      roomName: 'Our Room',
-      lang: 'en',
-      uiLocale: 'en',
-      gender: 'male',
-      tone: 'couple',
-      partnerLanguage: 'en',
-    });
+    const created = store.createRoom(
+      makeRoomInput({
+        roomName: 'Our Room',
+        uiLocale: 'en',
+        gender: 'male',
+        tone: 'couple',
+        partnerLanguage: 'en',
+      })
+    );
 
     assert.equal(created.slot, 'creator');
     assert.equal(created.room.memberCount, 1);
@@ -69,18 +110,14 @@ test('WalkieStore creates room, pairs partner, blocks 3rd device, and manages me
     assert.equal(resumed.slot, 'creator');
 
     // Create message and verify author-only correction
-    const { message, room } = store.createMessage({
-      roomCode: created.room.roomCode,
-      senderSlot: 'creator',
-      senderDeviceId: 'dev_creator001',
-      senderName: 'Alex',
-      sourceLang: 'en',
-      targetLang: 'th',
-      originalText: 'I miss you',
-      translatedText: 'คิดถึงนะ',
-      phonetic: 'khit thueng na',
-      inputMode: 'voice',
-    });
+    const { message, room } = store.createMessage(
+      makeMessageInput(created.room.roomCode, {
+        originalText: 'I miss you',
+        translatedText: 'คิดถึงนะ',
+        phonetic: 'khit thueng na',
+        inputMode: 'voice',
+      })
+    );
     assert.equal(room.lastMessagePreview, 'คิดถึงนะ');
     assert.equal(message.senderSlot, 'creator');
 
@@ -109,14 +146,11 @@ test('WalkieStore creates room, pairs partner, blocks 3rd device, and manages me
     store.clearMessages(created.room.roomCode);
     const afterClear = store.getRoomSnapshot(created.room.roomCode);
     assert.equal(afterClear?.messages.length, 0);
-  } finally {
-    store.close();
-  }
+  });
 });
 
 test('joinRoom resumes an existing paired partner idempotently without rotating the token', () => {
-  const store = new WalkieStore(':memory:');
-  try {
+  withMemoryStore((store) => {
     const created = store.createRoom({
       deviceId: 'dev_creatorrt1',
       displayName: 'Alex',
@@ -173,14 +207,11 @@ test('joinRoom resumes an existing paired partner idempotently without rotating 
     });
     assert.equal(resumedCreator.slot, 'creator');
     assert.equal(resumedCreator.memberToken, created.memberToken);
-  } finally {
-    store.close();
-  }
+  });
 });
 
 test('room/member snapshots keep compatibility pushEnabled=false and ignore legacy push inputs', () => {
-  const store = new WalkieStore(':memory:');
-  try {
+  withMemoryStore((store) => {
     const created = store.createRoom({
       deviceId: 'dev_creator_push01',
       displayName: 'Alex',
@@ -203,21 +234,14 @@ test('room/member snapshots keep compatibility pushEnabled=false and ignore lega
     assert.equal('pushEndpoint' in member, false);
     assert.equal('pushP256dh' in member, false);
     assert.equal('pushAuth' in member, false);
-  } finally {
-    store.close();
-  }
+  });
 });
 
 test('message ordering/pruning uses server time, same-sender duplicate IDs replay idempotently, cross-room collisions return 409, and history stays bounded', () => {
-  const store = new WalkieStore(':memory:', {
-    policy: { maxMessagesPerRoom: 200 },
-  });
-  try {
-    const created = store.createRoom({
-      deviceId: 'dev_creator_time01',
-      displayName: 'Alex',
-      lang: 'en',
-    });
+  withMemoryStore((store) => {
+    const created = store.createRoom(
+      makeRoomInput({ deviceId: 'dev_creator_time01' })
+    );
     const now = Date.now();
     const first = store.createMessage({
       roomCode: created.room.roomCode,
@@ -278,11 +302,9 @@ test('message ordering/pruning uses server time, same-sender duplicate IDs repla
       ['msg_server_order_1', 'msg_server_order_2']
     );
 
-    const otherRoom = store.createRoom({
-      deviceId: 'dev_creator_time02',
-      displayName: 'Sam',
-      lang: 'en',
-    });
+    const otherRoom = store.createRoom(
+      makeRoomInput({ deviceId: 'dev_creator_time02', displayName: 'Sam' })
+    );
     assert.throws(
       () =>
         store.createMessage({
@@ -299,11 +321,9 @@ test('message ordering/pruning uses server time, same-sender duplicate IDs repla
       (err: unknown) => err instanceof WalkieStoreError && err.status === 409
     );
 
-    const pruneRoom = store.createRoom({
-      deviceId: 'dev_creator_prune01',
-      displayName: 'Prune',
-      lang: 'en',
-    });
+    const pruneRoom = store.createRoom(
+      makeRoomInput({ deviceId: 'dev_creator_prune01', displayName: 'Prune' })
+    );
     for (let index = 0; index < 205; index += 1) {
       store.createMessage({
         roomCode: pruneRoom.room.roomCode,
@@ -329,14 +349,13 @@ test('message ordering/pruning uses server time, same-sender duplicate IDs repla
       prunedSnapshot?.messages.some((message) => message.id === 'msg_prune_204'),
       true
     );
-  } finally {
-    store.close();
-  }
+  }, {
+    policy: { maxMessagesPerRoom: 200 },
+  });
 });
 
 test('WalkieStore idempotent replay scopes duplicate IDs to room, sender slot, and device, rejecting other senders with 409', () => {
-  const store = new WalkieStore(':memory:');
-  try {
+  withMemoryStore((store) => {
     const created = store.createRoom({
       deviceId: 'dev_replay0001',
       displayName: 'Alex',
@@ -350,30 +369,22 @@ test('WalkieStore idempotent replay scopes duplicate IDs to room, sender slot, a
       lang: 'th',
     });
 
-    const first = store.createMessage({
-      roomCode,
-      senderSlot: 'creator',
-      senderDeviceId: 'dev_replay0001',
-      senderName: 'Alex',
-      sourceLang: 'en',
-      targetLang: 'th',
-      originalText: 'hello',
-      translatedText: 'สวัสดี',
-      id: 'msg_replay_scope_1',
-    });
+    const first = store.createMessage(
+      makeMessageInput(roomCode, {
+        senderDeviceId: 'dev_replay0001',
+        id: 'msg_replay_scope_1',
+      })
+    );
     assert.equal(first.replayed, false);
 
-    const replay = store.createMessage({
-      roomCode,
-      senderSlot: 'creator',
-      senderDeviceId: 'dev_replay0001',
-      senderName: 'Alex',
-      sourceLang: 'en',
-      targetLang: 'th',
-      originalText: 'hello retry',
-      translatedText: 'สวัสดี retry',
-      id: 'msg_replay_scope_1',
-    });
+    const replay = store.createMessage(
+      makeMessageInput(roomCode, {
+        senderDeviceId: 'dev_replay0001',
+        originalText: 'hello retry',
+        translatedText: 'สวัสดี retry',
+        id: 'msg_replay_scope_1',
+      })
+    );
     assert.equal(replay.replayed, true);
     assert.equal(replay.message.id, 'msg_replay_scope_1');
     assert.equal(replay.message.originalText, 'hello');
@@ -419,9 +430,7 @@ test('WalkieStore idempotent replay scopes duplicate IDs to room, sender slot, a
     );
 
     assert.equal(store.getRoomSnapshot(roomCode)?.messages.length, 1);
-  } finally {
-    store.close();
-  }
+  });
 });
 
 test('WalkieStore applies ordered user_version migrations and reopens cleanly', () => {
@@ -457,8 +466,7 @@ test('WalkieStore applies ordered user_version migrations and reopens cleanly', 
 });
 
 test('deleteRoom requires creator auth and deleteAbandonedRooms cleans idle rooms', () => {
-  const store = new WalkieStore(':memory:');
-  try {
+  withMemoryStore((store) => {
     const created = store.createRoom({
       deviceId: 'dev_creator_del01',
       displayName: 'Alex',
@@ -483,9 +491,7 @@ test('deleteRoom requires creator auth and deleteAbandonedRooms cleans idle room
     const deletedCodes = store.deleteAbandonedRooms(1000, Date.now() + 2000);
     assert.ok(deletedCodes.includes(abandoned.room.roomCode));
     assert.equal(store.getRoomSnapshot(abandoned.room.roomCode), null);
-  } finally {
-    store.close();
-  }
+  });
 });
 
 test('resolveWalkiePolicyConfig applies safe defaults, clamps bounds, and ignores invalid env values', () => {
@@ -547,11 +553,7 @@ test('resolveWalkiePolicyConfig applies safe defaults, clamps bounds, and ignore
 
 test('default policy never deletes rooms while explicit positive TTLs still evict', () => {
   let clock = 50_000_000;
-  const store = new WalkieStore(':memory:', {
-    env: {},
-    now: () => clock,
-  });
-  try {
+  withMemoryStore((store) => {
     const created = store.createRoom({
       deviceId: 'dev_defaultkeep1',
       displayName: 'Owner',
@@ -561,22 +563,15 @@ test('default policy never deletes rooms while explicit positive TTLs still evic
     const report = store.cleanupExpiredRooms();
     assert.deepEqual(report.deletedRoomCodes, []);
     assert.ok(store.getRoomSnapshot(created.room.roomCode));
-  } finally {
-    store.close();
-  }
+  }, {
+    env: {},
+    now: () => clock,
+  });
 });
 
 test('cleanupExpiredRooms enforces idle TTL, honors fresh heartbeat, and applies hard max lifetime', () => {
   let clock = 10_000_000;
-  const store = new WalkieStore(':memory:', {
-    policy: {
-      roomIdleTtlMs: 1_000,
-      roomMaxLifetimeMs: 5_000,
-      participantHeartbeatTimeoutMs: 500,
-    },
-    now: () => clock,
-  });
-  try {
+  withMemoryStore((store) => {
     const idleRoom = store.createRoom({
       deviceId: 'dev_idle000001',
       displayName: 'Idle',
@@ -617,22 +612,19 @@ test('cleanupExpiredRooms enforces idle TTL, honors fresh heartbeat, and applies
       lifetimeCleanup.deletedRoomCodes.includes(activeRoom.room.roomCode)
     );
     assert.equal(store.getRoomSnapshot(activeRoom.room.roomCode), null);
-  } finally {
-    store.close();
-  }
+  }, {
+    policy: {
+      roomIdleTtlMs: 1_000,
+      roomMaxLifetimeMs: 5_000,
+      participantHeartbeatTimeoutMs: 500,
+    },
+    now: () => clock,
+  });
 });
 
 test('idle cleanup preserves rooms with a fresh heartbeat even past idle TTL', () => {
   let clock = 20_000_000;
-  const store = new WalkieStore(':memory:', {
-    policy: {
-      roomIdleTtlMs: 1_000,
-      roomMaxLifetimeMs: 100_000,
-      participantHeartbeatTimeoutMs: 5_000,
-    },
-    now: () => clock,
-  });
-  try {
+  withMemoryStore((store) => {
     const created = store.createRoom({
       deviceId: 'dev_hbkeep0001',
       displayName: 'Heartbeat',
@@ -648,22 +640,19 @@ test('idle cleanup preserves rooms with a fresh heartbeat even past idle TTL', (
     const afterHeartbeat = store.cleanupExpiredRooms();
     assert.ok(afterHeartbeat.deletedRoomCodes.includes(roomCode));
     assert.equal(store.getRoomSnapshot(roomCode), null);
-  } finally {
-    store.close();
-  }
+  }, {
+    policy: {
+      roomIdleTtlMs: 1_000,
+      roomMaxLifetimeMs: 100_000,
+      participantHeartbeatTimeoutMs: 5_000,
+    },
+    now: () => clock,
+  });
 });
 
 test('getRoomSnapshot is read-only and does not expire stale presence until periodic cleanup runs', () => {
   let clock = 60_000_000;
-  const store = new WalkieStore(':memory:', {
-    policy: {
-      roomIdleTtlMs: 0,
-      roomMaxLifetimeMs: 0,
-      participantHeartbeatTimeoutMs: 1_000,
-    },
-    now: () => clock,
-  });
-  try {
+  withMemoryStore((store) => {
     const created = store.createRoom({
       deviceId: 'dev_readonly01',
       displayName: 'Owner',
@@ -693,22 +682,19 @@ test('getRoomSnapshot is read-only and does not expire stale presence until peri
       store.getRoomSnapshot(roomCode)?.members.creator?.status,
       'offline'
     );
-  } finally {
-    store.close();
-  }
-});
-
-test('participant heartbeat expiry marks stale presence offline and touch refreshes it', () => {
-  let clock = 30_000_000;
-  const store = new WalkieStore(':memory:', {
+  }, {
     policy: {
-      roomIdleTtlMs: 100_000,
-      roomMaxLifetimeMs: 1_000_000,
+      roomIdleTtlMs: 0,
+      roomMaxLifetimeMs: 0,
       participantHeartbeatTimeoutMs: 1_000,
     },
     now: () => clock,
   });
-  try {
+});
+
+test('participant heartbeat expiry marks stale presence offline and touch refreshes it', () => {
+  let clock = 30_000_000;
+  withMemoryStore((store) => {
     const created = store.createRoom({
       deviceId: 'dev_presence01',
       displayName: 'Alex',
@@ -757,14 +743,55 @@ test('participant heartbeat expiry marks stale presence offline and touch refres
       store.getRoomSnapshot(roomCode)?.members.partner?.status,
       'speaking'
     );
-  } finally {
-    store.close();
-  }
+  }, {
+    policy: {
+      roomIdleTtlMs: 100_000,
+      roomMaxLifetimeMs: 1_000_000,
+      participantHeartbeatTimeoutMs: 1_000,
+    },
+    now: () => clock,
+  });
 });
 
 test('message retention is bounded by configured WalkieStore policy', () => {
   let clock = 40_000_000;
-  const store = new WalkieStore(':memory:', {
+  withMemoryStore((store) => {
+    const created = store.createRoom(
+      makeRoomInput({ deviceId: 'dev_retention1', displayName: 'Retention' })
+    );
+    const roomCode = created.room.roomCode;
+    for (let index = 0; index < 5; index += 1) {
+      store.createMessage(
+        makeMessageInput(roomCode, {
+          senderDeviceId: 'dev_retention1',
+          senderName: 'Retention',
+          originalText: `original ${index}`,
+          translatedText: `translated ${index}`,
+          id: `msg_policy_${index}`,
+        })
+      );
+    }
+    const snapshot = store.getRoomSnapshot(roomCode);
+    assert.deepEqual(
+      snapshot?.messages.map((message) => message.id),
+      ['msg_policy_2', 'msg_policy_3', 'msg_policy_4']
+    );
+
+    store.createMessage(
+      makeMessageInput(roomCode, {
+        senderDeviceId: 'dev_retention1',
+        senderName: 'Retention',
+        originalText: 'original 5',
+        translatedText: 'translated 5',
+        id: 'msg_policy_5',
+      })
+    );
+    const afterNewMessage = store.getRoomSnapshot(roomCode);
+    assert.deepEqual(
+      afterNewMessage?.messages.map((message) => message.id),
+      ['msg_policy_3', 'msg_policy_4', 'msg_policy_5']
+    );
+  }, {
     policy: {
       roomIdleTtlMs: 1_000_000,
       roomMaxLifetimeMs: 2_000_000,
@@ -776,62 +803,10 @@ test('message retention is bounded by configured WalkieStore policy', () => {
       return clock;
     },
   });
-  try {
-    const created = store.createRoom({
-      deviceId: 'dev_retention1',
-      displayName: 'Retention',
-      lang: 'en',
-    });
-    const roomCode = created.room.roomCode;
-    for (let index = 0; index < 5; index += 1) {
-      store.createMessage({
-        roomCode,
-        senderSlot: 'creator',
-        senderDeviceId: 'dev_retention1',
-        senderName: 'Retention',
-        sourceLang: 'en',
-        targetLang: 'th',
-        originalText: `original ${index}`,
-        translatedText: `translated ${index}`,
-        id: `msg_policy_${index}`,
-      });
-    }
-    const snapshot = store.getRoomSnapshot(roomCode);
-    assert.deepEqual(
-      snapshot?.messages.map((message) => message.id),
-      ['msg_policy_2', 'msg_policy_3', 'msg_policy_4']
-    );
-
-    store.createMessage({
-      roomCode,
-      senderSlot: 'creator',
-      senderDeviceId: 'dev_retention1',
-      senderName: 'Retention',
-      sourceLang: 'en',
-      targetLang: 'th',
-      originalText: 'original 5',
-      translatedText: 'translated 5',
-      id: 'msg_policy_5',
-    });
-    const afterNewMessage = store.getRoomSnapshot(roomCode);
-    assert.deepEqual(
-      afterNewMessage?.messages.map((message) => message.id),
-      ['msg_policy_3', 'msg_policy_4', 'msg_policy_5']
-    );
-  } finally {
-    store.close();
-  }
 });
 
 test('member token rotation and revocation invalidate old tokens while preserving join and creator rules', () => {
-  const store = new WalkieStore(':memory:', {
-    policy: {
-      roomIdleTtlMs: 1_000_000,
-      roomMaxLifetimeMs: 2_000_000,
-      participantHeartbeatTimeoutMs: 100_000,
-    },
-  });
-  try {
+  withMemoryStore((store) => {
     const created = store.createRoom({
       deviceId: 'dev_tokens0001',
       displayName: 'Alex',
@@ -924,9 +899,13 @@ test('member token rotation and revocation invalidate old tokens while preservin
       () => store.rotateMemberToken(secondRoom.room.roomCode, 'partner'),
       (err: unknown) => err instanceof WalkieStoreError && err.status === 404
     );
-  } finally {
-    store.close();
-  }
+  }, {
+    policy: {
+      roomIdleTtlMs: 1_000_000,
+      roomMaxLifetimeMs: 2_000_000,
+      participantHeartbeatTimeoutMs: 100_000,
+    },
+  });
 });
 
 test('WalkieStore.countRooms reports persisted room count for metrics', () => {
@@ -1216,16 +1195,7 @@ test('WalkieStore rolls back a failing migration and leaves user_version unchang
 
 test('updateRoomMeta sanitizes name/tone/partnerLanguage and rejects missing rooms', () => {
   let clock = 10_000;
-  const store = new WalkieStore(':memory:', {
-    policy: {
-      roomIdleTtlMs: 0,
-      roomMaxLifetimeMs: 0,
-      maxMessagesPerRoom: 100,
-      participantHeartbeatTimeoutMs: 100_000,
-    },
-    now: () => clock,
-  });
-  try {
+  withMemoryStore((store) => {
     const created = store.createRoom({
       deviceId: 'dev_meta000001',
       displayName: 'Alex',
@@ -1278,14 +1248,7 @@ test('updateRoomMeta sanitizes name/tone/partnerLanguage and rejects missing roo
     assert.equal(longName.name, 'n'.repeat(60));
     assert.equal(longName.tone, 'polite');
     assert.equal(longName.partnerLanguage, 'en');
-  } finally {
-    store.close();
-  }
-});
-
-test('upsertMember preserves untouched fields and handles partial voiceAutoPlay/status updates', () => {
-  let clock = 50_000;
-  const store = new WalkieStore(':memory:', {
+  }, {
     policy: {
       roomIdleTtlMs: 0,
       roomMaxLifetimeMs: 0,
@@ -1294,7 +1257,11 @@ test('upsertMember preserves untouched fields and handles partial voiceAutoPlay/
     },
     now: () => clock,
   });
-  try {
+});
+
+test('upsertMember preserves untouched fields and handles partial voiceAutoPlay/status updates', () => {
+  let clock = 50_000;
+  withMemoryStore((store) => {
     const created = store.createRoom({
       deviceId: 'dev_upsert0001',
       displayName: 'Alex',
@@ -1381,14 +1348,7 @@ test('upsertMember preserves untouched fields and handles partial voiceAutoPlay/
       () => store.upsertMember({ roomCode, slot: 'partner' }),
       (err: unknown) => err instanceof WalkieStoreError && err.status === 404
     );
-  } finally {
-    store.close();
-  }
-});
-
-test('createMessage enforces required text, clamps client clocks and display fields, and generates fallback IDs', () => {
-  let clock = 100_000_000;
-  const store = new WalkieStore(':memory:', {
+  }, {
     policy: {
       roomIdleTtlMs: 0,
       roomMaxLifetimeMs: 0,
@@ -1397,7 +1357,11 @@ test('createMessage enforces required text, clamps client clocks and display fie
     },
     now: () => clock,
   });
-  try {
+});
+
+test('createMessage enforces required text, clamps client clocks and display fields, and generates fallback IDs', () => {
+  let clock = 100_000_000;
+  withMemoryStore((store) => {
     assert.throws(
       () =>
         store.createMessage({
@@ -1541,14 +1505,7 @@ test('createMessage enforces required text, clamps client clocks and display fie
     assert.equal(clampedName.message.senderName.length, 60);
     assert.equal(clampedName.message.inputMode, 'text');
     assert.equal(clampedName.message.tone, 'casual');
-  } finally {
-    store.close();
-  }
-});
-
-test('correctMessage and clearMessages reject missing rooms/messages and reset preview metadata', () => {
-  let clock = 30_000;
-  const store = new WalkieStore(':memory:', {
+  }, {
     policy: {
       roomIdleTtlMs: 0,
       roomMaxLifetimeMs: 0,
@@ -1557,7 +1514,11 @@ test('correctMessage and clearMessages reject missing rooms/messages and reset p
     },
     now: () => clock,
   });
-  try {
+});
+
+test('correctMessage and clearMessages reject missing rooms/messages and reset preview metadata', () => {
+  let clock = 30_000;
+  withMemoryStore((store) => {
     const created = store.createRoom({
       deviceId: 'dev_correct001',
       displayName: 'Alex',
@@ -1649,23 +1610,20 @@ test('correctMessage and clearMessages reject missing rooms/messages and reset p
     assert.equal(snapshot?.room.lastMessagePreview, '');
     assert.equal(snapshot?.room.lastMessageSenderUid, '');
     assert.equal(snapshot?.room.updatedAtMs, 50_000);
-  } finally {
-    store.close();
-  }
-});
-
-test('expireStalePresence applies direct nowMs and timeout option overrides with fallback', () => {
-  let clock = 5_000;
-  const store = new WalkieStore(':memory:', {
+  }, {
     policy: {
       roomIdleTtlMs: 0,
       roomMaxLifetimeMs: 0,
       maxMessagesPerRoom: 100,
-      participantHeartbeatTimeoutMs: 1_000,
+      participantHeartbeatTimeoutMs: 100_000,
     },
     now: () => clock,
   });
-  try {
+});
+
+test('expireStalePresence applies direct nowMs and timeout option overrides with fallback', () => {
+  let clock = 5_000;
+  withMemoryStore((store) => {
     const created = store.createRoom({
       deviceId: 'dev_expire0001',
       displayName: 'Alex',
@@ -1732,23 +1690,20 @@ test('expireStalePresence applies direct nowMs and timeout option overrides with
     });
     assert.equal(nanNow.length, 1);
     assert.equal(nanNow[0]?.member.updatedAtMs, 8_500);
-  } finally {
-    store.close();
-  }
-});
-
-test('cleanupExpiredRooms honors option overrides and filters expired presence for deleted rooms', () => {
-  let clock = 1_000_000;
-  const store = new WalkieStore(':memory:', {
+  }, {
     policy: {
       roomIdleTtlMs: 0,
       roomMaxLifetimeMs: 0,
       maxMessagesPerRoom: 100,
-      participantHeartbeatTimeoutMs: 100_000,
+      participantHeartbeatTimeoutMs: 1_000,
     },
     now: () => clock,
   });
-  try {
+});
+
+test('cleanupExpiredRooms honors option overrides and filters expired presence for deleted rooms', () => {
+  let clock = 1_000_000;
+  withMemoryStore((store) => {
     const idleRoom = store.createRoom({
       deviceId: 'dev_cleanup001',
       displayName: 'Idle',
@@ -1815,9 +1770,15 @@ test('cleanupExpiredRooms honors option overrides and filters expired presence f
     });
     assert.deepEqual(nanNowReport.deletedRoomCodes, []);
     assertDequeuedPresence(nanNowReport.expiredPresence, nanNowRoom.room.roomCode);
-  } finally {
-    store.close();
-  }
+  }, {
+    policy: {
+      roomIdleTtlMs: 0,
+      roomMaxLifetimeMs: 0,
+      maxMessagesPerRoom: 100,
+      participantHeartbeatTimeoutMs: 100_000,
+    },
+    now: () => clock,
+  });
 });
 
 function assertDequeuedPresence(
@@ -1831,16 +1792,7 @@ function assertDequeuedPresence(
 
 test('deleteAbandonedRooms rejects invalid args and uses strict cutoff comparison', () => {
   let clock = 50_000;
-  const store = new WalkieStore(':memory:', {
-    policy: {
-      roomIdleTtlMs: 0,
-      roomMaxLifetimeMs: 0,
-      maxMessagesPerRoom: 100,
-      participantHeartbeatTimeoutMs: 100_000,
-    },
-    now: () => clock,
-  });
-  try {
+  withMemoryStore((store) => {
     const created = store.createRoom({
       deviceId: 'dev_abandon001',
       displayName: 'Abandoned',
@@ -1874,7 +1826,13 @@ test('deleteAbandonedRooms rejects invalid args and uses strict cutoff compariso
     assert.ok(store.getRoomSnapshot(roomCode));
     assert.deepEqual(store.deleteAbandonedRooms(1_000, 51_001), [roomCode]);
     assert.equal(store.getRoomSnapshot(roomCode), null);
-  } finally {
-    store.close();
-  }
+  }, {
+    policy: {
+      roomIdleTtlMs: 0,
+      roomMaxLifetimeMs: 0,
+      maxMessagesPerRoom: 100,
+      participantHeartbeatTimeoutMs: 100_000,
+    },
+    now: () => clock,
+  });
 });

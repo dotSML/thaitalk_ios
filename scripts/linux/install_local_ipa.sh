@@ -66,14 +66,23 @@ fi
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
+download_release_assets() {
+  local tag="${1:-}"
+  if [[ -n "${tag}" ]]; then
+    gh release download "${tag}" -R "${GH_REPO}" --pattern "Khuu.ipa" --dir "${TMP_DIR}" --clobber
+    gh release download "${tag}" -R "${GH_REPO}" --pattern "source.json" --dir "${TMP_DIR}" --clobber 2>/dev/null || true
+  else
+    gh release download -R "${GH_REPO}" --pattern "Khuu.ipa" --dir "${TMP_DIR}" --clobber
+    gh release download -R "${GH_REPO}" --pattern "source.json" --dir "${TMP_DIR}" --clobber 2>/dev/null || true
+  fi
+}
+
 if [[ -n "${TAG}" ]]; then
   echo "==> Downloading Khuu.ipa & source.json from release tag '${TAG}' (${GH_REPO})..."
-  gh release download "${TAG}" -R "${GH_REPO}" --pattern "Khuu.ipa" --dir "${TMP_DIR}" --clobber
-  gh release download "${TAG}" -R "${GH_REPO}" --pattern "source.json" --dir "${TMP_DIR}" --clobber 2>/dev/null || true
+  download_release_assets "${TAG}"
 else
   echo "==> Downloading latest Khuu.ipa & source.json release (${GH_REPO})..."
-  gh release download -R "${GH_REPO}" --pattern "Khuu.ipa" --dir "${TMP_DIR}" --clobber
-  gh release download -R "${GH_REPO}" --pattern "source.json" --dir "${TMP_DIR}" --clobber 2>/dev/null || true
+  download_release_assets
 fi
 
 TMP_IPA="${TMP_DIR}/Khuu.ipa"

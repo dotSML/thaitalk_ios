@@ -10,6 +10,8 @@ import shutil
 import struct
 import tempfile
 import unittest
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from check_contracts import (
@@ -55,21 +57,25 @@ def _copy_minimal_repo(tmp: str) -> Path:
     return copy_root
 
 
+@contextmanager
+def _minimal_repo() -> Iterator[Path]:
+    with tempfile.TemporaryDirectory() as tmp:
+        yield _copy_minimal_repo(tmp)
+
+
 class CheckContractsTests(unittest.TestCase):
     def test_repo_contracts_pass(self) -> None:
         errors = validate_repo(REPO_ROOT)
         self.assertEqual(errors, [])
 
     def test_detects_missing_fixture(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            copy_root = _copy_minimal_repo(tmp)
+        with _minimal_repo() as copy_root:
             (copy_root / "contracts" / "fixtures" / "v1" / "http_tts.json").unlink()
             errors = validate_repo(copy_root)
             self.assertTrue(any("http_tts.json" in err for err in errors))
 
     def test_detects_non_empty_entitlements(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            copy_root = _copy_minimal_repo(tmp)
+        with _minimal_repo() as copy_root:
             ent_file = copy_root / "Khuu" / "App" / "Khuu.entitlements"
             ent_file.write_text(
                 '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -90,8 +96,7 @@ class CheckContractsTests(unittest.TestCase):
             )
 
     def test_requires_signed_app_group_and_carplay_entitlements(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            copy_root = _copy_minimal_repo(tmp)
+        with _minimal_repo() as copy_root:
             ent_file = copy_root / "Khuu" / "App" / "Khuu.entitlements"
             ent_file.write_text(
                 '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -122,8 +127,7 @@ class CheckContractsTests(unittest.TestCase):
             )
 
     def test_detects_missing_carplay_scene_manifest(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            copy_root = _copy_minimal_repo(tmp)
+        with _minimal_repo() as copy_root:
             plist_path = copy_root / "Khuu" / "App" / "Info.plist"
             info = plistlib.loads(plist_path.read_bytes())
             info["UIApplicationSceneManifest"] = {"UIApplicationSupportsMultipleScenes": False}
@@ -134,8 +138,7 @@ class CheckContractsTests(unittest.TestCase):
             )
 
     def test_widget_entitlements_require_app_group_only(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            copy_root = _copy_minimal_repo(tmp)
+        with _minimal_repo() as copy_root:
             ent_file = copy_root / "KhuuWidgets" / "KhuuWidgets.entitlements"
             ent_file.write_text(
                 '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -179,8 +182,7 @@ class CheckContractsTests(unittest.TestCase):
             self.assertEqual(validate_repo(copy_root), [])
 
     def test_detects_missing_or_invalid_sideload_entitlements(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            copy_root = _copy_minimal_repo(tmp)
+        with _minimal_repo() as copy_root:
             app_sideload = copy_root / "Khuu" / "App" / "Khuu.Sideload.entitlements"
             app_sideload.write_text(
                 '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -200,8 +202,7 @@ class CheckContractsTests(unittest.TestCase):
                 any("Khuu.Sideload.entitlements" in err for err in errors)
             )
 
-        with tempfile.TemporaryDirectory() as tmp:
-            copy_root = _copy_minimal_repo(tmp)
+        with _minimal_repo() as copy_root:
             widget_sideload = (
                 copy_root / "KhuuWidgets" / "KhuuWidgets.Sideload.entitlements"
             )
@@ -225,8 +226,7 @@ class CheckContractsTests(unittest.TestCase):
             )
 
     def test_detects_missing_or_malformed_privacy_manifest(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            copy_root = _copy_minimal_repo(tmp)
+        with _minimal_repo() as copy_root:
             privacy_path = copy_root / "Khuu" / "App" / "PrivacyInfo.xcprivacy"
             privacy_path.write_text("not a plist", encoding="utf-8")
             errors = validate_repo(copy_root)
@@ -240,8 +240,7 @@ class CheckContractsTests(unittest.TestCase):
                 any("PrivacyInfo.xcprivacy" in err for err in errors)
             )
 
-        with tempfile.TemporaryDirectory() as tmp:
-            copy_root = _copy_minimal_repo(tmp)
+        with _minimal_repo() as copy_root:
             widget_privacy = copy_root / "KhuuWidgets" / "PrivacyInfo.xcprivacy"
             widget_privacy.unlink()
             errors = validate_repo(copy_root)
@@ -253,8 +252,7 @@ class CheckContractsTests(unittest.TestCase):
             )
 
     def test_detects_invalid_privacy_manifest_declarations(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            copy_root = _copy_minimal_repo(tmp)
+        with _minimal_repo() as copy_root:
             privacy_path = copy_root / "Khuu" / "App" / "PrivacyInfo.xcprivacy"
             privacy = plistlib.loads(privacy_path.read_bytes())
             privacy["NSPrivacyTracking"] = True
@@ -268,8 +266,7 @@ class CheckContractsTests(unittest.TestCase):
             self.assertTrue(any("NSPrivacyTrackingDomains" in err for err in errors))
             self.assertTrue(any("invalid purpose" in err for err in errors))
 
-        with tempfile.TemporaryDirectory() as tmp:
-            copy_root = _copy_minimal_repo(tmp)
+        with _minimal_repo() as copy_root:
             widget_privacy = copy_root / "KhuuWidgets" / "PrivacyInfo.xcprivacy"
             privacy = plistlib.loads(widget_privacy.read_bytes())
             privacy["NSPrivacyAccessedAPITypes"] = [
@@ -289,8 +286,7 @@ class CheckContractsTests(unittest.TestCase):
             )
 
     def test_detects_missing_required_privacy_api_reasons(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            copy_root = _copy_minimal_repo(tmp)
+        with _minimal_repo() as copy_root:
             privacy_path = copy_root / "Khuu" / "App" / "PrivacyInfo.xcprivacy"
             privacy = plistlib.loads(privacy_path.read_bytes())
             privacy["NSPrivacyAccessedAPITypes"] = [
@@ -320,8 +316,7 @@ class CheckContractsTests(unittest.TestCase):
             )
 
     def test_detects_missing_encryption_compliance_key(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            copy_root = _copy_minimal_repo(tmp)
+        with _minimal_repo() as copy_root:
             plist_path = copy_root / "Khuu" / "App" / "Info.plist"
             info = plistlib.loads(plist_path.read_bytes())
             del info["ITSAppUsesNonExemptEncryption"]
@@ -339,8 +334,7 @@ class CheckContractsTests(unittest.TestCase):
             )
 
     def test_detects_missing_udp_bonjour_service(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            copy_root = _copy_minimal_repo(tmp)
+        with _minimal_repo() as copy_root:
             plist_path = copy_root / "Khuu" / "App" / "Info.plist"
             info = plistlib.loads(plist_path.read_bytes())
             info["NSBonjourServices"] = ["_khuu-walkie._tcp"]
@@ -349,8 +343,7 @@ class CheckContractsTests(unittest.TestCase):
             self.assertTrue(any("_khuu-walkie._udp" in err for err in errors))
 
     def test_detects_missing_speech_recognition_privacy_key(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            copy_root = _copy_minimal_repo(tmp)
+        with _minimal_repo() as copy_root:
             plist_path = copy_root / "Khuu" / "App" / "Info.plist"
             info = plistlib.loads(plist_path.read_bytes())
             del info["NSSpeechRecognitionUsageDescription"]
@@ -359,8 +352,7 @@ class CheckContractsTests(unittest.TestCase):
             self.assertTrue(any("NSSpeechRecognitionUsageDescription" in err for err in errors))
 
     def test_detects_missing_url_scheme_and_font_file(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            copy_root = _copy_minimal_repo(tmp)
+        with _minimal_repo() as copy_root:
             plist_path = copy_root / "Khuu" / "App" / "Info.plist"
             info = plistlib.loads(plist_path.read_bytes())
             info["CFBundleURLTypes"] = []
@@ -371,8 +363,7 @@ class CheckContractsTests(unittest.TestCase):
             self.assertTrue(any("NotoSansThai-Bold.ttf" in err for err in errors))
 
     def test_detects_missing_colorset(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            copy_root = _copy_minimal_repo(tmp)
+        with _minimal_repo() as copy_root:
             (
                 copy_root
                 / "Khuu"
@@ -448,8 +439,7 @@ class CheckContractsTests(unittest.TestCase):
         )
 
     def test_repo_scan_detects_swift_default_arg_visibility_leak(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            copy_root = _copy_minimal_repo(tmp)
+        with _minimal_repo() as copy_root:
             probe = copy_root / "Khuu" / "Protocol" / "DefaultArgLeakProbe.swift"
             probe.write_text(
                 "internal enum ProbeConfig {\n"
@@ -469,8 +459,7 @@ class CheckContractsTests(unittest.TestCase):
             )
 
     def test_detects_project_and_backend_version_drift(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            copy_root = _copy_minimal_repo(tmp)
+        with _minimal_repo() as copy_root:
             project_path = copy_root / "project.yml"
             text = project_path.read_text(encoding="utf-8")
             updated, count = re.subn(
@@ -492,8 +481,7 @@ class CheckContractsTests(unittest.TestCase):
             )
 
     def test_detects_backend_package_lock_version_drift(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            copy_root = _copy_minimal_repo(tmp)
+        with _minimal_repo() as copy_root:
             lock_path = copy_root / "backend" / "package-lock.json"
             lock = json.loads(lock_path.read_text(encoding="utf-8"))
             lock["version"] = "0.0.0-top"
@@ -511,8 +499,7 @@ class CheckContractsTests(unittest.TestCase):
             )
 
     def test_detects_missing_project_yml_privacy_resource_entries(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            copy_root = _copy_minimal_repo(tmp)
+        with _minimal_repo() as copy_root:
             project_path = copy_root / "project.yml"
             original = project_path.read_text(encoding="utf-8")
             broken = original.replace(
@@ -532,8 +519,7 @@ class CheckContractsTests(unittest.TestCase):
                 errors,
             )
 
-        with tempfile.TemporaryDirectory() as tmp:
-            copy_root = _copy_minimal_repo(tmp)
+        with _minimal_repo() as copy_root:
             project_path = copy_root / "project.yml"
             original = project_path.read_text(encoding="utf-8")
             broken = original.replace(
@@ -554,8 +540,7 @@ class CheckContractsTests(unittest.TestCase):
             )
 
     def test_repo_scan_detects_widget_swift_default_arg_visibility_leak(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            copy_root = _copy_minimal_repo(tmp)
+        with _minimal_repo() as copy_root:
             probe = copy_root / "KhuuWidgets" / "WidgetDefaultArgLeakProbe.swift"
             probe.write_text(
                 "internal enum WidgetProbeConfig {\n"
@@ -575,8 +560,7 @@ class CheckContractsTests(unittest.TestCase):
             )
 
     def test_detects_zero_drift_contract_regressions(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            copy_root = _copy_minimal_repo(tmp)
+        with _minimal_repo() as copy_root:
             caps_path = copy_root / "contracts" / "fixtures" / "v1" / "http_live_capabilities.json"
             caps = json.loads(caps_path.read_text(encoding="utf-8"))
             caps["providers"].pop("apple", None)
@@ -1108,8 +1092,7 @@ class CheckContractsTests(unittest.TestCase):
             )
 
     def test_widget_info_plist_and_font_failure_branches(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            copy_root = _copy_minimal_repo(tmp)
+        with _minimal_repo() as copy_root:
             widget_info = copy_root / "KhuuWidgets" / "Info.plist"
             original_bytes = widget_info.read_bytes()
 
@@ -1177,8 +1160,7 @@ class CheckContractsTests(unittest.TestCase):
             self.assertIn("GoneFont.ttf", joined)
 
     def test_asset_catalog_and_entitlement_failure_branches(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            copy_root = _copy_minimal_repo(tmp)
+        with _minimal_repo() as copy_root:
             colorset = (
                 copy_root
                 / "Khuu"
