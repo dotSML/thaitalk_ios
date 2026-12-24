@@ -461,9 +461,7 @@ public struct PartnerPaneView: View {
             onPersistSettings: onPersistSettings,
             onPersistMemory: onPersistMemory,
             onClose: {
-                withAnimation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.88)) {
-                    paneState.showProfileCard = false
-                }
+                closeProfileCard()
             },
             supportsToneAndMemory: supportsToneAndMemory
         )
@@ -496,9 +494,7 @@ public struct PartnerPaneView: View {
                 Color.black.opacity(0.24)
                     .ignoresSafeArea(edges: safeEdges)
                     .onTapGesture {
-                        withAnimation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.88)) {
-                            paneState.showProfileCard = false
-                        }
+                        closeProfileCard()
                     }
                     .accessibilityHidden(true)
                 profileCardOverlay
@@ -585,22 +581,13 @@ public struct PartnerPaneView: View {
                 }
             }
             .onChange(of: turns.count) { _, _ in
-                guard let id = paneState.editingTurnId else { return }
-                if !turns.contains(where: { $0.id == id }) {
-                    cancelFix()
-                }
+                cancelFixIfEditedTurnMissing()
             }
             .onChange(of: turns.first?.id) { _, _ in
-                guard let id = paneState.editingTurnId else { return }
-                if !turns.contains(where: { $0.id == id }) {
-                    cancelFix()
-                }
+                cancelFixIfEditedTurnMissing()
             }
             .onChange(of: turns.last?.id) { _, _ in
-                guard let id = paneState.editingTurnId else { return }
-                if !turns.contains(where: { $0.id == id }) {
-                    cancelFix()
-                }
+                cancelFixIfEditedTurnMissing()
             }
             .onAppear {
                 if let turn = displayedTurn { onEnsurePhonetic(turn) }
@@ -625,11 +612,28 @@ public struct PartnerPaneView: View {
         paneState.editingTurnId = turn.id
     }
 
+    private func closeProfileCard() {
+        withAnimation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.88)) {
+            paneState.showProfileCard = false
+        }
+    }
+
+    private func cancelFixIfEditedTurnMissing() {
+        guard let id = paneState.editingTurnId else { return }
+        if !turns.contains(where: { $0.id == id }) {
+            cancelFix()
+        }
+    }
+
     private func cancelFix() {
         let wasAutoPaused = paneState.autoPausedForFix
         paneState.cancelFix()
         paneState.autoPausedForFix = false
         isFixFocused = false
+        restoreLiveMuteIfAutoPaused(wasAutoPaused)
+    }
+
+    private func restoreLiveMuteIfAutoPaused(_ wasAutoPaused: Bool) {
         if wasAutoPaused && isAutoLiveActive && isMicMuted {
             onToggleLiveMute()
         }
@@ -648,9 +652,7 @@ public struct PartnerPaneView: View {
                 paneState.cancelFix()
                 paneState.autoPausedForFix = false
                 isFixFocused = false
-                if wasAutoPaused && isAutoLiveActive && isMicMuted {
-                    onToggleLiveMute()
-                }
+                restoreLiveMuteIfAutoPaused(wasAutoPaused)
             }
         }
     }

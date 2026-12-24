@@ -107,36 +107,7 @@ public struct FaceToFaceScreen: View {
                 .id(bottomLang)
             }
             .overlay(alignment: .top) {
-                if vm.sessionConnection.shouldShowVoiceIsolationWarning {
-                    HStack(alignment: .top, spacing: 10) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.footnote.weight(.bold))
-                            .accessibilityHidden(true)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Voice Isolation is on")
-                                .font(.footnote.weight(.bold))
-                            Text(SessionConnectionStore.tabletopVoiceIsolationWarningMessage)
-                                .font(.caption)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        Spacer(minLength: 4)
-                        Button {
-                            vm.dismissVoiceIsolationWarning()
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.title3)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Dismiss Voice Isolation warning")
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-                    .background(KhuuTheme.warningFill(colorScheme), in: RoundedRectangle(cornerRadius: 14))
-                    .padding(.horizontal, 12)
-                    .padding(.top, 8)
-                    .accessibilityElement(children: .combine)
-                }
+                voiceIsolationWarningOverlay
             }
             .overlay(alignment: .center) {
                 if Self.shouldShowReconnectingBanner(liveState: vm.sessionConnection.liveState, isStreamStalled: vm.sessionConnection.isStreamStalled) {
@@ -152,35 +123,14 @@ public struct FaceToFaceScreen: View {
                 }
             }
             .overlay(alignment: useHorizontalSplit ? Alignment.bottomLeading : Alignment.bottom) {
-                if vm.sessionConnection.devSettings.enabled && vm.sessionConnection.devSettings.showHud {
-                    if useHorizontalSplit {
-                        // Keep the HUD inside the leading pane so it never covers the center spine.
-                        LiveDiagnosticsHudView(
-                            vm: vm,
-                            onOpenDevSettings: onOpenDevSettings
-                        )
-                        .frame(maxWidth: max(0, paneWidth - 16))
-                        .padding(.leading, 8)
-                        .padding(.bottom, 72)
-                    } else {
-                        LiveDiagnosticsHudView(
-                            vm: vm,
-                            onOpenDevSettings: onOpenDevSettings
-                        )
-                        .frame(maxWidth: 720)
-                        .padding(.horizontal, 14)
-                        .padding(.bottom, 76)
-                    }
-                }
+                diagnosticsHudOverlay(useHorizontalSplit: useHorizontalSplit, paneWidth: paneWidth)
             }
         }
         .background(KhuuTheme.canvasBackground(colorScheme))
         .onChange(of: vm.settings.partnerLanguage) { oldValue, _ in
             let oldLang: LanguageCode = oldValue == .et ? .et : .en
             var state = paneStates[oldLang]
-            let shouldUnmute = state.autoPausedForFix && vm.sessionConnection.isAutoLiveActive && vm.sessionConnection.isMicMuted
-            state.autoPausedForFix = false
-            state.cancelFix()
+            let shouldUnmute = cancelAutoPausedFix(in: &state)
             state.showComposer = false
             state.showProfileCard = false
             paneStates[oldLang] = state
@@ -204,15 +154,78 @@ public struct FaceToFaceScreen: View {
         for lang in [LanguageCode.th, vm.partnerLangCode] {
             var state = paneStates[lang]
             guard state.hasActiveFix else { continue }
-            if state.autoPausedForFix && vm.sessionConnection.isAutoLiveActive && vm.sessionConnection.isMicMuted {
+            if cancelAutoPausedFix(in: &state) {
                 shouldUnmute = true
             }
-            state.autoPausedForFix = false
-            state.cancelFix()
             paneStates[lang] = state
         }
         if shouldUnmute {
             vm.toggleMute()
+        }
+    }
+
+    private func cancelAutoPausedFix(in state: inout FaceToFacePaneState) -> Bool {
+        let shouldUnmute = state.autoPausedForFix && vm.sessionConnection.isAutoLiveActive && vm.sessionConnection.isMicMuted
+        state.autoPausedForFix = false
+        state.cancelFix()
+        return shouldUnmute
+    }
+
+    @ViewBuilder
+    private var voiceIsolationWarningOverlay: some View {
+        if vm.sessionConnection.shouldShowVoiceIsolationWarning {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.footnote.weight(.bold))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Voice Isolation is on")
+                        .font(.footnote.weight(.bold))
+                    Text(SessionConnectionStore.tabletopVoiceIsolationWarningMessage)
+                        .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 4)
+                Button {
+                    vm.dismissVoiceIsolationWarning()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.title3)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss Voice Isolation warning")
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(KhuuTheme.warningFill(colorScheme), in: RoundedRectangle(cornerRadius: 14))
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+            .accessibilityElement(children: .combine)
+        }
+    }
+
+    @ViewBuilder
+    private func diagnosticsHudOverlay(useHorizontalSplit: Bool, paneWidth: CGFloat) -> some View {
+        if vm.sessionConnection.devSettings.enabled && vm.sessionConnection.devSettings.showHud {
+            if useHorizontalSplit {
+                // Keep the HUD inside the leading pane so it never covers the center spine.
+                LiveDiagnosticsHudView(
+                    vm: vm,
+                    onOpenDevSettings: onOpenDevSettings
+                )
+                .frame(maxWidth: max(0, paneWidth - 16))
+                .padding(.leading, 8)
+                .padding(.bottom, 72)
+            } else {
+                LiveDiagnosticsHudView(
+                    vm: vm,
+                    onOpenDevSettings: onOpenDevSettings
+                )
+                .frame(maxWidth: 720)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 76)
+            }
         }
     }
 

@@ -187,8 +187,8 @@ public struct PartnerStatusActionsView: View {
     }
 
     /// Lightweight single-row header used while Auto Live or manual translation is active.
-    /// No history stepper or turn action chips render in this mode, so running the 5-tier
-    /// `ViewThatFits` on every streaming token is pure layout churn (830 UIKit update-cycle stalls).
+    /// No history stepper or turn action chips render in this mode, so skipping the 5-tier
+    /// `ViewThatFits` avoids repeated layout probing on every streaming token.
     private var livePrimaryHeaderRow: some View {
         HStack(spacing: 8) {
             profileButton(showsName: true)
@@ -241,10 +241,14 @@ public struct PartnerStatusActionsView: View {
         }
     }
 
+    private var isAwaitingConnection: Bool {
+        liveState == .connecting || liveState == .reconnecting
+    }
+
     private var showsPrimaryStatusOnly: Bool {
         isAutoLiveActive
             || isManualBusyElsewhere
-            || (isManualActiveForThisPane && (liveState == .speaking || isManualTranslating || liveState == .connecting || liveState == .reconnecting))
+            || (isManualActiveForThisPane && (liveState == .speaking || isManualTranslating || isAwaitingConnection))
     }
 
     @ViewBuilder
@@ -421,136 +425,143 @@ public struct PartnerStatusActionsView: View {
         .accessibilityHint(copy.a11yOpenProfileHint)
     }
 
-    @ViewBuilder
-    private func rightStatusOrActions(_ tier: HeaderTier) -> some View {
-        if isManualActiveForThisPane && liveState == .speaking {
-            VoiceDetectedReader(meter: audioMeter, fallback: isVoiceDetected) { detected in
-                HStack(spacing: 6) {
-                    if detected {
-                        PulsingDot(color: Tw.emerald500, size: 7)
-                    } else {
-                        Circle().fill(Tw.rose500).frame(width: 7, height: 7).accessibilityHidden(true)
-                    }
-                    Text("\(formatElapsed(recordingElapsedSeconds)) · \(detected ? copy.voiceLocked : copy.listeningTimer)")
-                        .font(.caption.monospacedDigit().weight(.bold))
-                        .foregroundStyle(detected ? KhuuTheme.successText(colorScheme) : KhuuTheme.dangerText(colorScheme))
-                        .thaiText(for: lang, lineSpacing: 2, relativeTo: .caption)
-                        .atomicLabel()
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background((detected ? Tw.emerald500 : Tw.rose500).opacity(0.12), in: Capsule())
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("\(formatElapsed(recordingElapsedSeconds)) · \(detected ? copy.voiceLocked : copy.listeningTimer)")
-                .accessibilityAddTraits(.updatesFrequently)
-            }
-        } else if isManualActiveForThisPane && isManualTranslating {
+    private var manualSpeakingStatus: some View {
+        VoiceDetectedReader(meter: audioMeter, fallback: isVoiceDetected) { detected in
             HStack(spacing: 6) {
-                ProgressView().controlSize(.mini)
-                Text(copy.translating)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                if detected {
+                    PulsingDot(color: Tw.emerald500, size: 7)
+                } else {
+                    Circle().fill(Tw.rose500).frame(width: 7, height: 7).accessibilityHidden(true)
+                }
+                Text("\(formatElapsed(recordingElapsedSeconds)) · \(detected ? copy.voiceLocked : copy.listeningTimer)")
+                    .font(.caption.monospacedDigit().weight(.bold))
+                    .foregroundStyle(detected ? KhuuTheme.successText(colorScheme) : KhuuTheme.dangerText(colorScheme))
                     .thaiText(for: lang, lineSpacing: 2, relativeTo: .caption)
                     .atomicLabel()
             }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background((detected ? Tw.emerald500 : Tw.rose500).opacity(0.12), in: Capsule())
             .accessibilityElement(children: .combine)
-            .accessibilityLabel(copy.translating)
+            .accessibilityLabel("\(formatElapsed(recordingElapsedSeconds)) · \(detected ? copy.voiceLocked : copy.listeningTimer)")
             .accessibilityAddTraits(.updatesFrequently)
-        } else if isManualActiveForThisPane && (liveState == .connecting || liveState == .reconnecting) {
-            HStack(spacing: 6) {
-                ProgressView().controlSize(.mini).tint(KhuuTheme.warningText(colorScheme))
-                Text(liveState == .reconnecting ? copy.reconnecting : copy.connecting)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(KhuuTheme.warningText(colorScheme))
-                    .thaiText(for: lang, lineSpacing: 2, relativeTo: .caption)
-                    .atomicLabel()
+        }
+    }
+
+    private var manualTranslatingStatus: some View {
+        HStack(spacing: 6) {
+            ProgressView().controlSize(.mini)
+            Text(copy.translating)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                .thaiText(for: lang, lineSpacing: 2, relativeTo: .caption)
+                .atomicLabel()
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(copy.translating)
+        .accessibilityAddTraits(.updatesFrequently)
+    }
+
+    private var manualConnectingStatus: some View {
+        HStack(spacing: 6) {
+            ProgressView().controlSize(.mini).tint(KhuuTheme.warningText(colorScheme))
+            Text(liveState == .reconnecting ? copy.reconnecting : copy.connecting)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(KhuuTheme.warningText(colorScheme))
+                .thaiText(for: lang, lineSpacing: 2, relativeTo: .caption)
+                .atomicLabel()
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(liveState == .reconnecting ? copy.reconnecting : copy.connecting)
+        .accessibilityAddTraits(.updatesFrequently)
+    }
+
+    private var busyElsewhereStatus: some View {
+        HStack(spacing: 6) {
+            PulsingDot(color: Tw.rose500, size: 7)
+            Text(copy.partnerSpeaking(partnerName))
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                .thaiText(for: lang, lineSpacing: 2, relativeTo: .caption)
+                .truncatingLabel(minimumScale: 0.9)
+                .frame(maxWidth: 160, alignment: .trailing)
+        }
+    }
+
+    private var autoLiveStatus: some View {
+        autoLiveChip
+    }
+
+    private func turnActionRow(_ tier: HeaderTier) -> some View {
+        HStack(spacing: tier.actionSpacing) {
+            if isStepperShown {
+                historyStepper(tier)
             }
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel(liveState == .reconnecting ? copy.reconnecting : copy.connecting)
-            .accessibilityAddTraits(.updatesFrequently)
-        } else if isManualBusyElsewhere {
-            HStack(spacing: 6) {
-                PulsingDot(color: Tw.rose500, size: 7)
-                Text(copy.partnerSpeaking(partnerName))
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                    .thaiText(for: lang, lineSpacing: 2, relativeTo: .caption)
-                    .truncatingLabel(minimumScale: 0.9)
-                    .frame(maxWidth: 160, alignment: .trailing)
-            }
-        } else if isAutoLiveActive {
-            autoLiveChip
-        } else {
-            HStack(spacing: tier.actionSpacing) {
-                if isStepperShown {
-                    historyStepper(tier)
+
+            if let turn = displayedTurn, livePreview == nil, editingTurnId != turn.id {
+                let hasContent = !turn.translatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let canFix = !PaneTurnText.isTargetSide(of: turn, for: lang) && !TurnTextFormatting.isSpokenPlaceholder(turn.originalText)
+
+                if hasContent {
+                    let isReplaying = replayingTurnId == turn.id
+                    let listenActive = isReplaying && !replayingSlow
+                    let slowActive = isReplaying && replayingSlow
+                    let targetListenAria = PaneCopy.make(pane: turn.targetLang, partner: partnerLanguage).listenAria
+
+                    actionChip(
+                        active: listenActive,
+                        prominent: true,
+                        showsLabel: tier.showsListenLabel,
+                        label: copy.listen,
+                        ariaLabel: targetListenAria,
+                        symbol: listenActive ? "speaker.wave.3.fill" : "speaker.wave.2.fill",
+                        isBusy: listenActive,
+                        hint: copy.a11yReplayHint
+                    ) {
+                        onReplay(turn, false)
+                    }
+
+                    actionChip(
+                        active: slowActive,
+                        prominent: false,
+                        showsLabel: tier.showsSlowLabel,
+                        label: copy.slow,
+                        ariaLabel: KhuuAccessibility.slowReplayLabel(copy: copy, targetLang: turn.targetLang),
+                        symbol: "tortoise.fill",
+                        isBusy: slowActive,
+                        hint: copy.a11yReplaySlowHint
+                    ) {
+                        onReplay(turn, true)
+                    }
                 }
 
-                if let turn = displayedTurn, livePreview == nil, editingTurnId != turn.id {
-                    let hasContent = !turn.translatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    let canFix = !PaneTurnText.isTargetSide(of: turn, for: lang) && !TurnTextFormatting.isSpokenPlaceholder(turn.originalText)
-
-                    if hasContent {
-                        let isReplaying = replayingTurnId == turn.id
-                        let listenActive = isReplaying && !replayingSlow
-                        let slowActive = isReplaying && replayingSlow
-                        let targetListenAria = PaneCopy.make(pane: turn.targetLang, partner: partnerLanguage).listenAria
-
-                        actionChip(
-                            active: listenActive,
-                            prominent: true,
-                            showsLabel: tier.showsListenLabel,
-                            label: copy.listen,
-                            ariaLabel: targetListenAria,
-                            symbol: listenActive ? "speaker.wave.3.fill" : "speaker.wave.2.fill",
-                            isBusy: listenActive,
-                            hint: copy.a11yReplayHint
-                        ) {
-                            onReplay(turn, false)
-                        }
-
-                        actionChip(
-                            active: slowActive,
-                            prominent: false,
-                            showsLabel: tier.showsSlowLabel,
-                            label: copy.slow,
-                            ariaLabel: KhuuAccessibility.slowReplayLabel(copy: copy, targetLang: turn.targetLang),
-                            symbol: "tortoise.fill",
-                            isBusy: slowActive,
-                            hint: copy.a11yReplaySlowHint
-                        ) {
-                            onReplay(turn, true)
-                        }
+                if canFix {
+                    actionChip(
+                        active: false,
+                        prominent: false,
+                        showsLabel: tier.showsFixLabel,
+                        label: copy.fixWord,
+                        ariaLabel: copy.fixAria,
+                        symbol: "pencil",
+                        isBusy: false,
+                        hint: copy.a11yFixHint
+                    ) {
+                        onBeginFix(turn)
                     }
+                }
 
-                    if canFix {
-                        actionChip(
-                            active: false,
-                            prominent: false,
-                            showsLabel: tier.showsFixLabel,
-                            label: copy.fixWord,
-                            ariaLabel: copy.fixAria,
-                            symbol: "pencil",
-                            isBusy: false,
-                            hint: copy.a11yFixHint
-                        ) {
-                            onBeginFix(turn)
-                        }
-                    }
-
-                    if let onCheckMeaning, !turn.translatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        actionChip(
-                            active: false,
-                            prominent: false,
-                            showsLabel: tier.showsListenLabel,
-                            label: copy.checkMeaningLabel,
-                            ariaLabel: copy.checkMeaningAria,
-                            symbol: "arrow.left.arrow.right",
-                            isBusy: isCheckingMeaning,
-                            hint: copy.a11yCheckMeaningHint
-                        ) {
-                            onCheckMeaning()
-                        }
+                if let onCheckMeaning, !turn.translatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    actionChip(
+                        active: false,
+                        prominent: false,
+                        showsLabel: tier.showsListenLabel,
+                        label: copy.checkMeaningLabel,
+                        ariaLabel: copy.checkMeaningAria,
+                        symbol: "arrow.left.arrow.right",
+                        isBusy: isCheckingMeaning,
+                        hint: copy.a11yCheckMeaningHint
+                    ) {
+                        onCheckMeaning()
                     }
                 }
             }
@@ -558,8 +569,25 @@ public struct PartnerStatusActionsView: View {
     }
 
     @ViewBuilder
+    private func rightStatusOrActions(_ tier: HeaderTier) -> some View {
+        if isManualActiveForThisPane && liveState == .speaking {
+            manualSpeakingStatus
+        } else if isManualActiveForThisPane && isManualTranslating {
+            manualTranslatingStatus
+        } else if isManualActiveForThisPane && isAwaitingConnection {
+            manualConnectingStatus
+        } else if isManualBusyElsewhere {
+            busyElsewhereStatus
+        } else if isAutoLiveActive {
+            autoLiveStatus
+        } else {
+            turnActionRow(tier)
+        }
+    }
+
+    @ViewBuilder
     private var autoLiveChip: some View {
-        if liveState == .connecting || liveState == .reconnecting {
+        if isAwaitingConnection {
             HStack(spacing: 5) {
                 ProgressView().controlSize(.mini).tint(KhuuTheme.warningText(colorScheme))
                     .accessibilityHidden(true)
@@ -680,7 +708,7 @@ public struct PartnerStatusActionsView: View {
                 active ? accentText : (prominent ? KhuuTheme.primaryText(colorScheme) : KhuuTheme.secondaryText(colorScheme))
             )
             .padding(.horizontal, showsLabel ? 10 : 0)
-            .frame(minWidth: showsLabel ? 44 : 44, minHeight: 44)
+            .frame(minWidth: 44, minHeight: 44)
             .background(KhuuTheme.surfaceBackground(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)

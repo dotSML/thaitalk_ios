@@ -21,7 +21,7 @@ public struct HealthBannerView: View {
     }
 
     public var body: some View {
-        let tone: KhuuAlertBanner.Tone = event.severity == "error" ? .error : (event.severity == "info" ? .info : .warning)
+        let tone = Self.tone(for: event.severity)
         var actions: [KhuuAlertBanner.Action] = []
         if shouldShowSwitchToPtt, let onSwitchToPtt {
             actions.append(
@@ -36,13 +36,24 @@ public struct HealthBannerView: View {
 
         return KhuuAlertBanner(
             tone: tone,
-            icon: event.severity == "info" ? "info.circle.fill" : "exclamationmark.triangle.fill",
+            icon: Self.iconName(for: event.severity),
             message: displayMessage,
             actions: actions,
             dismissAria: copy.dismissHealthAria,
             onDismiss: onDismiss
         )
         .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+    }
+
+    private static func tone(for severity: String) -> KhuuAlertBanner.Tone {
+        if severity == "error" { return .error }
+        if severity == "info" { return .info }
+        return .warning
+    }
+
+    private static func iconName(for severity: String) -> String {
+        if severity == "info" { return "info.circle.fill" }
+        return "exclamationmark.triangle.fill"
     }
 
     private var shouldShowSwitchToPtt: Bool {

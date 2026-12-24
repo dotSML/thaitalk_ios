@@ -99,6 +99,25 @@ public struct PartnerTurnStageView: View {
         self.onReplay = onReplay
     }
 
+    private static let thaiLongLengthThreshold = 95
+    private static let thaiMediumLengthThreshold = 50
+    private static let latinLongLengthThreshold = 125
+    private static let latinMediumLengthThreshold = 70
+    private static let longTextRegularFontSize: CGFloat = 24
+    private static let longTextCompactFontSize: CGFloat = 18
+    private static let mediumTextRegularFontSize: CGFloat = 30
+    private static let mediumTextCompactFontSize: CGFloat = 20
+    private static let defaultTextRegularFontSize: CGFloat = 36
+    private static let defaultTextCompactFontSize: CGFloat = 24
+
+    private struct LiveStageText {
+        let isIncoming: Bool
+        let committed: String
+        let provisional: String
+        let primaryText: String
+        let secondaryText: String
+    }
+
     private var accentText: Color { KhuuTheme.accentText(for: lang, colorScheme) }
     private var accentFill: Color { KhuuTheme.accentFill(for: lang, colorScheme) }
 
@@ -170,27 +189,58 @@ public struct PartnerTurnStageView: View {
 
     // MARK: - Live Preview
 
-    @ViewBuilder
-    private func liveStageContent(_ live: LiveTurnSnapshot) -> some View {
+    private func liveStageText(for live: LiveTurnSnapshot) -> LiveStageText {
         let isIncoming = live.targetLang == lang
         let committedIn = live.input.trimmingCharacters(in: .whitespacesAndNewlines)
         let provIn = (live.provisionalInput ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let combinedIn: String = {
-            if committedIn.isEmpty { return provIn }
-            if provIn.isEmpty { return committedIn }
-            return live.sourceLang == .th ? committedIn + provIn : committedIn + " " + provIn
-        }()
+        let combinedIn: String
+        if committedIn.isEmpty {
+            combinedIn = provIn
+        } else if provIn.isEmpty {
+            combinedIn = committedIn
+        } else if live.sourceLang == .th {
+            combinedIn = committedIn + provIn
+        } else {
+            combinedIn = committedIn + " " + provIn
+        }
         // Flicker-free captions: finalized tokens stay byte-for-byte immutable in
         // `committedText`; only the debounced speculative `volatileTailText` changes.
         let liveOutCommitted = live.committedText.trimmingCharacters(in: .whitespacesAndNewlines)
         let liveOutVolatile = live.volatileTailText.trimmingCharacters(in: .whitespacesAndNewlines)
         let liveOutCombined = (live.committedText + live.volatileTailText)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let committed = isIncoming ? liveOutCommitted : committedIn
-        let provisional = isIncoming ? liveOutVolatile : provIn
-        let primaryText = isIncoming ? liveOutCombined : combinedIn
-        let rawSecondary = isIncoming ? combinedIn : liveOutCombined
+        let committed: String
+        let provisional: String
+        let primaryText: String
+        let rawSecondary: String
+        if isIncoming {
+            committed = liveOutCommitted
+            provisional = liveOutVolatile
+            primaryText = liveOutCombined
+            rawSecondary = combinedIn
+        } else {
+            committed = committedIn
+            provisional = provIn
+            primaryText = combinedIn
+            rawSecondary = liveOutCombined
+        }
         let secondaryText = rawSecondary == primaryText ? "" : rawSecondary
+        return LiveStageText(
+            isIncoming: isIncoming,
+            committed: committed,
+            provisional: provisional,
+            primaryText: primaryText,
+            secondaryText: secondaryText
+        )
+    }
+
+    @ViewBuilder
+    private func liveStageContent(_ live: LiveTurnSnapshot) -> some View {
+        let stage = liveStageText(for: live)
+        let isIncoming = stage.isIncoming
+        let committed = stage.committed
+        let provisional = stage.provisional
+        let secondaryText = stage.secondaryText
         let fullLen = max(maxLiveLen, committed.count + provisional.count)
         let size = displaySize(forLength: fullLen)
         let dotColor = isIncoming ? Tw.emerald500 : (lang == .th ? Tw.teal500 : Tw.blue500)
@@ -254,22 +304,10 @@ public struct PartnerTurnStageView: View {
         let size = displaySize(forLength: primaryText.count)
         let canFix = !isIncoming && !TurnTextFormatting.isSpokenPlaceholder(turn.originalText)
 
-        if let prev = previousTurnSubtitle,
-           !TurnTextFormatting.isSpokenPlaceholder(prev),
-           (containerHeight >= 820 || isHorizontalSplit) {
-            Text(prev)
-                .font(.caption)
-                .foregroundStyle(KhuuTheme.secondaryText(colorScheme).opacity(0.85))
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-                .truncationMode(.tail)
-                .thaiTextIfNeeded(prev, lineSpacing: 2, relativeTo: .caption)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 12)
-        }
+        subtitleView
 
         if editingTurnId == turn.id {
-            fixEditorCard(turn)
+            fixEditorCard()
         } else {
             UncertainTextView(
                 text: primaryText,
@@ -302,53 +340,11 @@ public struct PartnerTurnStageView: View {
             .selectableText(!isRotated)
             .padding(.horizontal, 4)
 
-            if isRotated, !primaryText.isEmpty {
-                Button {
-                    UIPasteboard.general.string = primaryText
-                } label: {
-                    Label(copy.copyTurnLabel, systemImage: "doc.on.doc")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(accentText)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: 44)
-                        .background(KhuuTheme.elevatedSurface(colorScheme), in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(copy.copyTurnAria)
-            }
+            copyButton(primaryText: primaryText)
 
-            if canFix, let spans = turn.uncertainSpans, !spans.isEmpty {
-                Button {
-                    onBeginFix(turn)
-                } label: {
-                    Text(copy.noisyAudioTapToEdit)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(colorScheme == .dark ? Tw.amber200 : Tw.amber800)
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(colorScheme == .dark ? Tw.amber950.opacity(0.6) : Tw.amber50, in: Capsule())
-                        .overlay(Capsule().stroke(colorScheme == .dark ? Tw.amber800 : Tw.amber200, lineWidth: 1))
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(copy.noisyAudioTapToEdit)
-                .accessibilityHint(copy.fixAria)
-            }
+            noisySpanFixButton(turn: turn, canFix: canFix)
 
-            if !resolved.phonetic.isEmpty {
-                Text(resolved.phonetic)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(KhuuTheme.phoneticText(colorScheme))
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .thaiTextIfNeeded(resolved.phonetic, lineSpacing: 2, relativeTo: .subheadline)
-                    .selectableText(!isRotated)
-            }
+            phoneticText(resolved.phonetic)
 
             if !secondaryText.isEmpty, !TurnTextFormatting.isSpokenPlaceholder(secondaryText) {
                 Text(secondaryText)
@@ -360,64 +356,148 @@ public struct PartnerTurnStageView: View {
                     .selectableText(!isRotated)
             }
 
-            if let back = turn.backTranslation?.trimmingCharacters(in: .whitespacesAndNewlines), !back.isEmpty {
-                Text("↩ \(back)")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(colorScheme == .dark ? Tw.emerald200 : Tw.emerald800)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .thaiTextIfNeeded(back, lineSpacing: 2, relativeTo: .caption)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        Tw.emerald500.opacity(0.13),
-                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .stroke(Tw.emerald500.opacity(0.28), lineWidth: 1)
-                    )
-                    .accessibilityElement(children: .combine)
-                    .accessibilityLabel("\(copy.backTranslationCheckAria): \(back)")
-                    .padding(.horizontal, 4)
-            }
+            backTranslationCard(turn)
 
-            if isIncoming, !turn.alternatives.isEmpty {
-                FlowLayout(spacing: 8) {
-                    ForEach(turn.alternatives, id: \.self) { alt in
-                        Button {
-                            onSpeakAlternative(alt, turn.targetLang)
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "speaker.wave.1.fill")
-                                    .font(.caption2)
-                                Text(alt)
-                                    .font(.caption.weight(.medium))
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .thaiTextIfNeeded(alt, lineSpacing: 2, relativeTo: .caption)
-                            }
-                            .foregroundStyle(KhuuTheme.primaryText(colorScheme))
-                            .padding(.horizontal, 10)
-                            .frame(minHeight: 44)
-                            .background(KhuuTheme.surfaceBackground(colorScheme).opacity(0.85), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .stroke(KhuuTheme.subtleBorder(colorScheme), lineWidth: 1)
-                            )
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(copy.listenAltAria(alt))
-                        .accessibilityHint(copy.a11yReplayHint)
-                    }
-                }
-                .padding(.top, 4)
-            }
+            alternativesFlow(turn, isIncoming: isIncoming)
         }
     }
 
-    private func fixEditorCard(_ turn: ConversationTurn) -> some View {
+    @ViewBuilder
+    private var subtitleView: some View {
+        if let prev = previousTurnSubtitle,
+           !TurnTextFormatting.isSpokenPlaceholder(prev),
+           (containerHeight >= 820 || isHorizontalSplit) {
+            Text(prev)
+                .font(.caption)
+                .foregroundStyle(KhuuTheme.secondaryText(colorScheme).opacity(0.85))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .truncationMode(.tail)
+                .thaiTextIfNeeded(prev, lineSpacing: 2, relativeTo: .caption)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 12)
+        }
+    }
+
+    @ViewBuilder
+    private func copyButton(primaryText: String) -> some View {
+        if isRotated, !primaryText.isEmpty {
+            Button {
+                UIPasteboard.general.string = primaryText
+            } label: {
+                Label(copy.copyTurnLabel, systemImage: "doc.on.doc")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(accentText)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 44)
+                    .background(KhuuTheme.elevatedSurface(colorScheme), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(copy.copyTurnAria)
+        }
+    }
+
+    @ViewBuilder
+    private func noisySpanFixButton(turn: ConversationTurn, canFix: Bool) -> some View {
+        if canFix, let spans = turn.uncertainSpans, !spans.isEmpty {
+            Button {
+                onBeginFix(turn)
+            } label: {
+                Text(copy.noisyAudioTapToEdit)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(colorScheme == .dark ? Tw.amber200 : Tw.amber800)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(colorScheme == .dark ? Tw.amber950.opacity(0.6) : Tw.amber50, in: Capsule())
+                    .overlay(Capsule().stroke(colorScheme == .dark ? Tw.amber800 : Tw.amber200, lineWidth: 1))
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(copy.noisyAudioTapToEdit)
+            .accessibilityHint(copy.fixAria)
+        }
+    }
+
+    @ViewBuilder
+    private func phoneticText(_ phonetic: String) -> some View {
+        if !phonetic.isEmpty {
+            Text(phonetic)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(KhuuTheme.phoneticText(colorScheme))
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .thaiTextIfNeeded(phonetic, lineSpacing: 2, relativeTo: .subheadline)
+                .selectableText(!isRotated)
+        }
+    }
+
+    @ViewBuilder
+    private func backTranslationCard(_ turn: ConversationTurn) -> some View {
+        if let back = turn.backTranslation?.trimmingCharacters(in: .whitespacesAndNewlines), !back.isEmpty {
+            Text("↩ \(back)")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(colorScheme == .dark ? Tw.emerald200 : Tw.emerald800)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .thaiTextIfNeeded(back, lineSpacing: 2, relativeTo: .caption)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    Tw.emerald500.opacity(0.13),
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(Tw.emerald500.opacity(0.28), lineWidth: 1)
+                )
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("\(copy.backTranslationCheckAria): \(back)")
+                .padding(.horizontal, 4)
+        }
+    }
+
+    @ViewBuilder
+    private func alternativesFlow(_ turn: ConversationTurn, isIncoming: Bool) -> some View {
+        if isIncoming, !turn.alternatives.isEmpty {
+            FlowLayout(spacing: 8) {
+                ForEach(turn.alternatives, id: \.self) { alt in
+                    Button {
+                        onSpeakAlternative(alt, turn.targetLang)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "speaker.wave.1.fill")
+                                .font(.caption2)
+                            Text(alt)
+                                .font(.caption.weight(.medium))
+                                .fixedSize(horizontal: false, vertical: true)
+                                .thaiTextIfNeeded(alt, lineSpacing: 2, relativeTo: .caption)
+                        }
+                        .foregroundStyle(KhuuTheme.primaryText(colorScheme))
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 44)
+                        .background(KhuuTheme.surfaceBackground(colorScheme).opacity(0.85), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(KhuuTheme.subtleBorder(colorScheme), lineWidth: 1)
+                        )
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(copy.listenAltAria(alt))
+                    .accessibilityHint(copy.a11yReplayHint)
+                }
+            }
+            .padding(.top, 4)
+        }
+    }
+
+    private func fixEditorCard() -> some View {
         let saveDisabled = isSavingFix || editDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         return VStack(spacing: 10) {
             TextField(copy.fixPlaceholder, text: $editDraft, axis: .vertical)
@@ -531,13 +611,21 @@ public struct PartnerTurnStageView: View {
     private func displaySize(forLength len: Int) -> CGFloat {
         let isRegular = hSizeClass == .regular
         if lang == .th {
-            if len > 95 { return isRegular ? 24 : 18 }
-            if len > 50 { return isRegular ? 30 : 20 }
-            return isRegular ? 36 : 24
+            if len > Self.thaiLongLengthThreshold {
+                return isRegular ? Self.longTextRegularFontSize : Self.longTextCompactFontSize
+            }
+            if len > Self.thaiMediumLengthThreshold {
+                return isRegular ? Self.mediumTextRegularFontSize : Self.mediumTextCompactFontSize
+            }
+            return isRegular ? Self.defaultTextRegularFontSize : Self.defaultTextCompactFontSize
         } else {
-            if len > 125 { return isRegular ? 24 : 18 }
-            if len > 70 { return isRegular ? 30 : 20 }
-            return isRegular ? 36 : 24
+            if len > Self.latinLongLengthThreshold {
+                return isRegular ? Self.longTextRegularFontSize : Self.longTextCompactFontSize
+            }
+            if len > Self.latinMediumLengthThreshold {
+                return isRegular ? Self.mediumTextRegularFontSize : Self.mediumTextCompactFontSize
+            }
+            return isRegular ? Self.defaultTextRegularFontSize : Self.defaultTextCompactFontSize
         }
     }
 }

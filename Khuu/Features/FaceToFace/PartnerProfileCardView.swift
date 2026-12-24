@@ -93,36 +93,7 @@ public struct PartnerProfileCardView: View {
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                // Header
-                HStack {
-                    HStack(spacing: 8) {
-                        Circle()
-                            .fill(accentFill)
-                            .frame(width: 10, height: 10)
-                            .accessibilityHidden(true)
-                        Text(copy.langFull)
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(KhuuTheme.primaryText(colorScheme))
-                            .thaiText(for: lang, lineSpacing: 3, relativeTo: .subheadline)
-                    }
-                    Spacer()
-                    Button {
-                        flushPendingNamePersist()
-                        commitGlossaryDraft(forcePersist: true)
-                        onClose()
-                    } label: {
-                        Text(copy.done)
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                            .padding(.horizontal, 14)
-                            .frame(minHeight: 44)
-                            .background(accentFill, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(copy.done)
-                }
+                headerSection
 
                 if !supportsToneAndMemory {
                     Text(copy.toneAndMemoryUnsupportedNotice)
@@ -132,310 +103,21 @@ public struct PartnerProfileCardView: View {
                         .thaiText(for: lang, lineSpacing: 2, relativeTo: .caption2)
                 }
 
-                // Name (debounced persistence so typing never spams UserDefaults/WebSocket)
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(copy.nameLabel)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                        .thaiText(for: lang, lineSpacing: 2, relativeTo: .caption2)
-                    TextField(copy.namePlaceholder, text: $speakerName)
-                        .font(.subheadline.weight(.medium))
-                        .accessibilityLabel(copy.nameLabel)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 9)
-                        .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .onChange(of: speakerName) { _, _ in
-                            scheduleDebouncedNamePersist()
-                        }
-                }
+                nameSection
 
-                // Gender + Swap Genders
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text(copy.genderLabel)
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                            .thaiText(for: lang, lineSpacing: 2, relativeTo: .caption2)
-                        Spacer()
-                        Button(copy.swapGenders, action: onSwapGenders)
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(accentText)
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                            .buttonStyle(.plain)
-                    }
+                genderSection
 
-                    Picker(copy.genderLabel, selection: $speakerGender) {
-                        ForEach(SpeakerGender.allCases) { g in
-                            Text(g.shortLabel(for: lang)).tag(g)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .onChange(of: speakerGender) { _, _ in onPersistSettings() }
-                }
-
-                // Structured Thai register/particle profile (persisted in LocalPersistence)
                 if lang == .th {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(copy.thaiSpeechProfileTitle)
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                            .thaiText(for: lang, lineSpacing: 2, relativeTo: .caption2)
-                        relationshipPresetSection
-                            .disabled(!supportsToneAndMemory)
-                            .opacity(supportsToneAndMemory ? 1.0 : 0.55)
-                        Picker(copy.registerLabel, selection: $partnerProfile.register) {
-                            Text(copy.registerPolite).tag(ThaiSpeechRegister.polite)
-                            Text(copy.registerCasual).tag(ThaiSpeechRegister.casual)
-                            Text(copy.registerFormal).tag(ThaiSpeechRegister.formal)
-                        }
-                        .pickerStyle(.segmented)
-                        .disabled(!supportsToneAndMemory)
-                        .opacity(supportsToneAndMemory ? 1.0 : 0.55)
-                        .onChange(of: partnerProfile.register) { _, _ in onPersistSettings() }
-
-                        Picker(copy.politeParticleLabel, selection: $partnerProfile.politeParticle) {
-                            Text(ThaiPoliteParticle.khrap.thaiParticle).tag(ThaiPoliteParticle.khrap)
-                            Text(ThaiPoliteParticle.kha.thaiParticle).tag(ThaiPoliteParticle.kha)
-                            Text(copy.politeParticleNone).tag(ThaiPoliteParticle.none)
-                        }
-                        .pickerStyle(.segmented)
-                        .disabled(!supportsToneAndMemory)
-                        .opacity(supportsToneAndMemory ? 1.0 : 0.55)
-                        .onChange(of: partnerProfile.politeParticle) { _, _ in onPersistSettings() }
-
-                        TextField(copy.customGlossaryPlaceholder, text: $customGlossaryDraft)
-                            .font(.caption)
-                            .accessibilityLabel(copy.customGlossaryPlaceholder)
-                            .focused($isGlossaryFocused)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .disabled(!supportsToneAndMemory)
-                            .opacity(supportsToneAndMemory ? 1.0 : 0.55)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
-                            .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .onSubmit { commitGlossaryDraft(forcePersist: true) }
-                    }
+                    thaiProfileSection
                 }
 
-                // Partner Language (for non-Thai pane)
                 if lang != .th {
-                    Picker(copy.langFull, selection: Binding(
-                        get: { partnerLanguage },
-                        set: { onChangePartnerLanguage($0) }
-                    )) {
-                        Text(languageName(.en)).tag(PartnerLanguage.en)
-                        Text(languageName(.et)).tag(PartnerLanguage.et)
-                    }
-                    .pickerStyle(.segmented)
+                    partnerLanguagePicker
                 }
 
-                // Quick Toggles Row: Move/Swap Sides, Voice On/Text Only, Appearance
-                FlowLayout(spacing: 8, alignment: .leading) {
-                    Button(action: onSwapSides) {
-                        Label(
-                            isHorizontalSplit
-                                ? copy.swapSidesHorizontal
-                                : (!isBottomPane ? copy.moveToBottom : copy.swapSides),
-                            systemImage: isHorizontalSplit ? "arrow.left.arrow.right" : "arrow.up.arrow.down"
-                        )
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(KhuuTheme.primaryText(colorScheme))
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: 44)
-                        .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityHint(copy.a11ySwapSidesHint)
+                quickTogglesSection
 
-                    Button {
-                        if let onToggleVoiceOutput {
-                            onToggleVoiceOutput()
-                        } else {
-                            autoPlayAudio.toggle()
-                            onPersistSettings()
-                        }
-                    } label: {
-                        Label(
-                            autoPlayAudio ? copy.voiceOn : copy.textOnly,
-                            systemImage: autoPlayAudio ? "speaker.wave.2.fill" : "speaker.slash.fill"
-                        )
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(autoPlayAudio ? accentText : KhuuTheme.secondaryText(colorScheme))
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: 44)
-                        .background(
-                            autoPlayAudio ? accentFill.opacity(0.14) : KhuuTheme.elevatedSurface(colorScheme),
-                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(autoPlayAudio ? copy.voiceOn : copy.textOnly)
-                    .accessibilityAddTraits(autoPlayAudio ? .isSelected : [])
-
-                    Button {
-                        let next: AppearancePref = colorScheme == .dark ? .light : .dark
-                        appearance = next
-                        onPersistSettings()
-                    } label: {
-                        Label(
-                            colorScheme == .dark ? copy.light : copy.dark,
-                            systemImage: colorScheme == .dark ? "sun.max.fill" : "moon.fill"
-                        )
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(KhuuTheme.primaryText(colorScheme))
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: 44)
-                        .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(colorScheme == .dark ? copy.themeToLightAria : copy.themeToDarkAria)
-
-                    Button {
-                        flushPendingNamePersist()
-                        commitGlossaryDraft(forcePersist: true)
-                        onClose()
-                        onOpenLiveSettings()
-                    } label: {
-                        Label(copy.liveSettings.shortcutLabel, systemImage: "slider.horizontal.3")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(accentText)
-                            .padding(.horizontal, 10)
-                            .frame(minHeight: 44)
-                            .background(accentFill.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(copy.liveSettings.shortcutLabel)
-                    .accessibilityHint(copy.a11yOpenSettingsHint)
-                }
-
-                // Learned Memory
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text(copy.learnedTitle)
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(KhuuTheme.primaryText(colorScheme))
-                            .thaiText(for: lang, lineSpacing: 2, relativeTo: .caption)
-                        Spacer()
-                        Button(copy.saveProfile) {
-                            flushPendingNamePersist()
-                            commitGlossaryDraft(forcePersist: true)
-                        }
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(accentText)
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                            .buttonStyle(.plain)
-                        let total = speakerMemory.vocabulary.count + speakerMemory.corrections.count
-                        if total > 0 {
-                            Text(copy.learnedCount(total))
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                            Button {
-                                if confirmResetMemory {
-                                    resetConfirmTask?.cancel()
-                                    resetConfirmTask = nil
-                                    speakerMemory = SpeakerMemory()
-                                    onPersistMemory()
-                                    confirmResetMemory = false
-                                } else {
-                                    confirmResetMemory = true
-                                    resetConfirmTask?.cancel()
-                                    resetConfirmTask = Task {
-                                        try? await Task.sleep(for: .seconds(3))
-                                        guard !Task.isCancelled else { return }
-                                        confirmResetMemory = false
-                                    }
-                                }
-                            } label: {
-                                Text(confirmResetMemory ? copy.resetMemoryConfirm : copy.resetMemory)
-                                    .font(.caption2.weight(.bold))
-                                    .foregroundStyle(KhuuTheme.dangerText(colorScheme))
-                                    .frame(minHeight: 44)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-
-                    HStack(spacing: 8) {
-                        TextField(copy.addWordPlaceholder, text: $newWordDraft)
-                            .font(.caption)
-                            .accessibilityLabel(copy.addWordPlaceholder)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
-                            .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                        let canAdd = !newWordDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        Button {
-                            let clean = newWordDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !clean.isEmpty else { return }
-                            if !speakerMemory.vocabulary.contains(clean) {
-                                speakerMemory.vocabulary.append(clean)
-                                onPersistMemory()
-                            }
-                            newWordDraft = ""
-                        } label: {
-                            Text(copy.addWordBtn)
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 12)
-                                .frame(minHeight: 44)
-                                .background(accentFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                .opacity(canAdd ? 1.0 : 0.45)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!canAdd)
-                    }
-
-                    if speakerMemory.vocabulary.isEmpty && speakerMemory.corrections.isEmpty {
-                        Text(copy.learnedEmpty)
-                            .font(.caption2)
-                            .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                    } else {
-                        FlowLayout(spacing: 6, alignment: .leading) {
-                            ForEach(speakerMemory.vocabulary, id: \.self) { word in
-                                HStack(spacing: 4) {
-                                    Text(word)
-                                        .font(.caption2.weight(.medium))
-                                    Button {
-                                        speakerMemory.vocabulary.removeAll { $0 == word }
-                                        onPersistMemory()
-                                    } label: {
-                                        Image(systemName: "xmark")
-                                            .font(.caption2.weight(.bold))
-                                            .frame(minWidth: 44, minHeight: 44)
-                                            .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .accessibilityLabel(copy.removeItemAria(word))
-                                }
-                                .padding(.leading, 8)
-                                .background(KhuuTheme.elevatedSurface(colorScheme), in: Capsule())
-                            }
-                            ForEach(speakerMemory.corrections) { corr in
-                                HStack(spacing: 4) {
-                                    Text("\(corr.heard) → \(corr.meant)")
-                                        .font(.caption2.weight(.medium))
-                                    Button {
-                                        speakerMemory.corrections.removeAll { $0.id == corr.id }
-                                        onPersistMemory()
-                                    } label: {
-                                        Image(systemName: "xmark")
-                                            .font(.caption2.weight(.bold))
-                                            .frame(minWidth: 44, minHeight: 44)
-                                            .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .accessibilityLabel(copy.removeItemAria(corr.meant))
-                                }
-                                .padding(.leading, 8)
-                                .background(KhuuTheme.elevatedSurface(colorScheme), in: Capsule())
-                            }
-                        }
-                    }
-                }
+                memorySection
             }
             .padding(14)
         }
@@ -466,6 +148,366 @@ public struct PartnerProfileCardView: View {
             flushPendingNamePersist()
             commitGlossaryDraft(forcePersist: false)
         }
+    }
+
+    private static let quickToggleCornerRadius: CGFloat = 10
+    private static let quickToggleHorizontalPadding: CGFloat = 10
+    private static let quickToggleMinHeight: CGFloat = 44
+
+    private func quickToggleLabel(
+        _ title: String,
+        systemImage: String,
+        foreground: Color,
+        fill: Color
+    ) -> some View {
+        Label(title, systemImage: systemImage)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(foreground)
+            .padding(.horizontal, Self.quickToggleHorizontalPadding)
+            .frame(minHeight: Self.quickToggleMinHeight)
+            .background(fill, in: RoundedRectangle(cornerRadius: Self.quickToggleCornerRadius, style: .continuous))
+    }
+
+    @ViewBuilder
+    private var headerSection: some View {
+        HStack {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(accentFill)
+                    .frame(width: 10, height: 10)
+                    .accessibilityHidden(true)
+                Text(copy.langFull)
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(KhuuTheme.primaryText(colorScheme))
+                    .thaiText(for: lang, lineSpacing: 3, relativeTo: .subheadline)
+            }
+            Spacer()
+            Button {
+                flushPendingNamePersist()
+                commitGlossaryDraft(forcePersist: true)
+                onClose()
+            } label: {
+                Text(copy.done)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: 44)
+                    .background(accentFill, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(copy.done)
+        }
+    }
+
+    @ViewBuilder
+    private var nameSection: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(copy.nameLabel)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                .thaiText(for: lang, lineSpacing: 2, relativeTo: .caption2)
+            TextField(copy.namePlaceholder, text: $speakerName)
+                .font(.subheadline.weight(.medium))
+                .accessibilityLabel(copy.nameLabel)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .onChange(of: speakerName) { _, _ in
+                    scheduleDebouncedNamePersist()
+                }
+        }
+    }
+
+    @ViewBuilder
+    private var genderSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(copy.genderLabel)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                    .thaiText(for: lang, lineSpacing: 2, relativeTo: .caption2)
+                Spacer()
+                Button(copy.swapGenders, action: onSwapGenders)
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(accentText)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+            }
+
+            Picker(copy.genderLabel, selection: $speakerGender) {
+                ForEach(SpeakerGender.allCases) { g in
+                    Text(g.shortLabel(for: lang)).tag(g)
+                }
+            }
+            .pickerStyle(.segmented)
+            .onChange(of: speakerGender) { _, _ in onPersistSettings() }
+        }
+    }
+
+    @ViewBuilder
+    private var thaiProfileSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(copy.thaiSpeechProfileTitle)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                .thaiText(for: lang, lineSpacing: 2, relativeTo: .caption2)
+            relationshipPresetSection
+                .disabled(!supportsToneAndMemory)
+                .opacity(supportsToneAndMemory ? 1.0 : 0.55)
+            Picker(copy.registerLabel, selection: $partnerProfile.register) {
+                Text(copy.registerPolite).tag(ThaiSpeechRegister.polite)
+                Text(copy.registerCasual).tag(ThaiSpeechRegister.casual)
+                Text(copy.registerFormal).tag(ThaiSpeechRegister.formal)
+            }
+            .pickerStyle(.segmented)
+            .disabled(!supportsToneAndMemory)
+            .opacity(supportsToneAndMemory ? 1.0 : 0.55)
+            .onChange(of: partnerProfile.register) { _, _ in onPersistSettings() }
+
+            Picker(copy.politeParticleLabel, selection: $partnerProfile.politeParticle) {
+                Text(ThaiPoliteParticle.khrap.thaiParticle).tag(ThaiPoliteParticle.khrap)
+                Text(ThaiPoliteParticle.kha.thaiParticle).tag(ThaiPoliteParticle.kha)
+                Text(copy.politeParticleNone).tag(ThaiPoliteParticle.none)
+            }
+            .pickerStyle(.segmented)
+            .disabled(!supportsToneAndMemory)
+            .opacity(supportsToneAndMemory ? 1.0 : 0.55)
+            .onChange(of: partnerProfile.politeParticle) { _, _ in onPersistSettings() }
+
+            glossaryField
+        }
+    }
+
+    @ViewBuilder
+    private var glossaryField: some View {
+        TextField(copy.customGlossaryPlaceholder, text: $customGlossaryDraft)
+            .font(.caption)
+            .accessibilityLabel(copy.customGlossaryPlaceholder)
+            .focused($isGlossaryFocused)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .disabled(!supportsToneAndMemory)
+            .opacity(supportsToneAndMemory ? 1.0 : 0.55)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .onSubmit { commitGlossaryDraft(forcePersist: true) }
+    }
+
+    @ViewBuilder
+    private var partnerLanguagePicker: some View {
+        Picker(copy.langFull, selection: Binding(
+            get: { partnerLanguage },
+            set: { onChangePartnerLanguage($0) }
+        )) {
+            Text(languageName(.en)).tag(PartnerLanguage.en)
+            Text(languageName(.et)).tag(PartnerLanguage.et)
+        }
+        .pickerStyle(.segmented)
+    }
+
+    @ViewBuilder
+    private var quickTogglesSection: some View {
+        FlowLayout(spacing: 8, alignment: .leading) {
+            Button(action: onSwapSides) {
+                quickToggleLabel(
+                    isHorizontalSplit
+                        ? copy.swapSidesHorizontal
+                        : (!isBottomPane ? copy.moveToBottom : copy.swapSides),
+                    systemImage: isHorizontalSplit ? "arrow.left.arrow.right" : "arrow.up.arrow.down",
+                    foreground: KhuuTheme.primaryText(colorScheme),
+                    fill: KhuuTheme.elevatedSurface(colorScheme)
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint(copy.a11ySwapSidesHint)
+
+            Button {
+                if let onToggleVoiceOutput {
+                    onToggleVoiceOutput()
+                } else {
+                    autoPlayAudio.toggle()
+                    onPersistSettings()
+                }
+            } label: {
+                quickToggleLabel(
+                    autoPlayAudio ? copy.voiceOn : copy.textOnly,
+                    systemImage: autoPlayAudio ? "speaker.wave.2.fill" : "speaker.slash.fill",
+                    foreground: autoPlayAudio ? accentText : KhuuTheme.secondaryText(colorScheme),
+                    fill: autoPlayAudio ? accentFill.opacity(0.14) : KhuuTheme.elevatedSurface(colorScheme)
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(autoPlayAudio ? copy.voiceOn : copy.textOnly)
+            .accessibilityAddTraits(autoPlayAudio ? .isSelected : [])
+
+            Button {
+                let next: AppearancePref = colorScheme == .dark ? .light : .dark
+                appearance = next
+                onPersistSettings()
+            } label: {
+                quickToggleLabel(
+                    colorScheme == .dark ? copy.light : copy.dark,
+                    systemImage: colorScheme == .dark ? "sun.max.fill" : "moon.fill",
+                    foreground: KhuuTheme.primaryText(colorScheme),
+                    fill: KhuuTheme.elevatedSurface(colorScheme)
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(colorScheme == .dark ? copy.themeToLightAria : copy.themeToDarkAria)
+
+            Button {
+                flushPendingNamePersist()
+                commitGlossaryDraft(forcePersist: true)
+                onClose()
+                onOpenLiveSettings()
+            } label: {
+                quickToggleLabel(
+                    copy.liveSettings.shortcutLabel,
+                    systemImage: "slider.horizontal.3",
+                    foreground: accentText,
+                    fill: accentFill.opacity(0.12)
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(copy.liveSettings.shortcutLabel)
+            .accessibilityHint(copy.a11yOpenSettingsHint)
+        }
+    }
+
+    @ViewBuilder
+    private var memorySection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(copy.learnedTitle)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(KhuuTheme.primaryText(colorScheme))
+                    .thaiText(for: lang, lineSpacing: 2, relativeTo: .caption)
+                Spacer()
+                Button(copy.saveProfile) {
+                    flushPendingNamePersist()
+                    commitGlossaryDraft(forcePersist: true)
+                }
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(accentText)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                let total = speakerMemory.vocabulary.count + speakerMemory.corrections.count
+                if total > 0 {
+                    Text(copy.learnedCount(total))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                    Button {
+                        if confirmResetMemory {
+                            resetConfirmTask?.cancel()
+                            resetConfirmTask = nil
+                            speakerMemory = SpeakerMemory()
+                            onPersistMemory()
+                            confirmResetMemory = false
+                        } else {
+                            confirmResetMemory = true
+                            resetConfirmTask?.cancel()
+                            resetConfirmTask = Task {
+                                try? await Task.sleep(for: .seconds(3))
+                                guard !Task.isCancelled else { return }
+                                confirmResetMemory = false
+                            }
+                        }
+                    } label: {
+                        Text(confirmResetMemory ? copy.resetMemoryConfirm : copy.resetMemory)
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(KhuuTheme.dangerText(colorScheme))
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            HStack(spacing: 8) {
+                TextField(copy.addWordPlaceholder, text: $newWordDraft)
+                    .font(.caption)
+                    .accessibilityLabel(copy.addWordPlaceholder)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                let canAdd = !newWordDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                Button {
+                    let clean = newWordDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !clean.isEmpty else { return }
+                    if !speakerMemory.vocabulary.contains(clean) {
+                        speakerMemory.vocabulary.append(clean)
+                        onPersistMemory()
+                    }
+                    newWordDraft = ""
+                } label: {
+                    Text(copy.addWordBtn)
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .background(accentFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .opacity(canAdd ? 1.0 : 0.45)
+                }
+                .buttonStyle(.plain)
+                .disabled(!canAdd)
+            }
+
+            if speakerMemory.vocabulary.isEmpty && speakerMemory.corrections.isEmpty {
+                Text(copy.learnedEmpty)
+                    .font(.caption2)
+                    .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+            } else {
+                FlowLayout(spacing: 6, alignment: .leading) {
+                    ForEach(speakerMemory.vocabulary, id: \.self) { word in
+                        memoryChip(
+                            text: word,
+                            onRemove: {
+                                speakerMemory.vocabulary.removeAll { $0 == word }
+                                onPersistMemory()
+                            },
+                            ariaLabel: copy.removeItemAria(word)
+                        )
+                    }
+                    ForEach(speakerMemory.corrections) { corr in
+                        memoryChip(
+                            text: "\(corr.heard) → \(corr.meant)",
+                            onRemove: {
+                                speakerMemory.corrections.removeAll { $0.id == corr.id }
+                                onPersistMemory()
+                            },
+                            ariaLabel: copy.removeItemAria(corr.meant)
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private func memoryChip(
+        text: String,
+        onRemove: @escaping () -> Void,
+        ariaLabel: String
+    ) -> some View {
+        HStack(spacing: 4) {
+            Text(text)
+                .font(.caption2.weight(.medium))
+            Button(action: onRemove) {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.bold))
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(ariaLabel)
+        }
+        .padding(.leading, 8)
+        .background(KhuuTheme.elevatedSurface(colorScheme), in: Capsule())
     }
 
     @ViewBuilder
