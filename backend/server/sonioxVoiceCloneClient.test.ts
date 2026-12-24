@@ -1442,3 +1442,931 @@ test('normalizeEnrollmentAudioToWav rejects short, long, silent, and unsupported
   const truncatedRiff = normalizeEnrollmentAudioToWav(Buffer.from('RIFFxxxx', 'ascii'));
   assert.ok('error' in truncatedRiff);
 });
+
+async function waitForCondition(
+  predicate: () => boolean,
+  timeoutMs = 1_000,
+  label = 'condition'
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(`Timed out waiting for ${label}`);
+}
+
+test('createSonioxClonedVoice rejects invalid JSON, non-object payloads, and applies id/name/models fallbacks', async () => {
+  const wav = pcm16BufferToWavBuffer(Buffer.alloc(64, 0x11), 16000);
+  const invalidJsonBodies = ['not-json{', ''];
+  for (const body of invalidJsonBodies) {
+    await withMockServer(
+      (_req, res) => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(body);
+      },
+      async (baseUrl) => {
+        await assert.rejects(
+          () =>
+            createSonioxClonedVoice({
+              apiKey: 'sx_bad_json',
+              name: 'voice',
+              wavBuffer: wav,
+              baseUrl,
+            }),
+          {
+            message: 'Soniox voice clone upload returned invalid JSON.',
+          }
+        );
+      }
+    );
+  }
+
+  for (const body of ['null', '"hello"', '42', 'true']) {
+    await withMockServer(
+      (_req, res) => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(body);
+      },
+      async (baseUrl) => {
+        await assert.rejects(
+          () =>
+            createSonioxClonedVoice({
+              apiKey: 'sx_non_object',
+              name: 'voice',
+              wavBuffer: wav,
+              baseUrl,
+            }),
+          {
+            message: 'Soniox voice clone upload returned an unexpected payload.',
+          }
+        );
+      }
+    );
+  }
+
+  // Arrays pass the object check but fail the id check.
+  await withMockServer(
+    (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('[]');
+    },
+    async (baseUrl) => {
+      await assert.rejects(
+        () =>
+          createSonioxClonedVoice({
+            apiKey: 'sx_array_payload',
+            name: 'voice',
+            wavBuffer: wav,
+            baseUrl,
+          }),
+        { message: 'Soniox voice clone response is missing a valid voice id.' }
+      );
+    }
+  );
+
+  // Trimmed id, fallback sanitized name, and omitted non-array models.
+  await withMockServer(
+    (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: '  voice_trimmed  ',
+          name: '   ',
+          models: 'not-an-array',
+        })
+      );
+    },
+    async (baseUrl) => {
+      const created = await createSonioxClonedVoice({
+        apiKey: 'sx_fallback_meta',
+        name: '  My Voice  ',
+        wavBuffer: wav,
+        baseUrl,
+      });
+      assert.equal(created.id, 'voice_trimmed');
+      assert.equal(created.name, 'My Voice');
+      assert.equal('models' in created, false);
+    }
+  );
+
+  // Models normalize only valid entries and field types, keeping empty objects for non-object items.
+  await withMockServer(
+    (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'voice_models',
+          name: 123,
+          models: [
+            null,
+            'skip',
+            {
+              model: 'tts-rt-v2',
+              status: 'processing',
+              error_type: null,
+              error_message: 'x',
+              extra: 'ignored',
+            },
+            { status: 7, error_type: 9 },
+          ],
+        })
+      );
+    },
+    async (baseUrl) => {
+      const created = await createSonioxClonedVoice({
+        apiKey: 'sx_models_norm',
+        name: 'Fallback Name',
+        wavBuffer: wav,
+        baseUrl,
+      });
+      assert.equal(created.id, 'voice_models');
+      assert.equal(created.name, 'Fallback Name');
+      assert.deepEqual(created.models, [
+        {
+          model: 'tts-rt-v2',
+          status: 'processing',
+          error_type: null,
+          error_message: 'x',
+        },
+        {},
+      ]);
+    }
+  );
+});
+
+test('createSonioxClonedVoice and getSonioxVoiceStatus enforce request timeouts and external abort signals', async () => {
+  const wav = pcm16BufferToWavBuffer(Buffer.alloc(64, 0x22), 16000);
+  let requestCount = 0;
+  const openResponses: http.ServerResponse[] = [];
+  await withMockServer(
+    (_req, res) => {
+      requestCount += 1;
+      openResponses.push(res);
+    },
+    async (baseUrl) => {
+      await assert.rejects(
+        () =>
+          createSonioxClonedVoice({
+            apiKey: 'sx_timeout_create',
+            name: 'timeout',
+            wavBuffer: wav,
+            baseUrl,
+            timeoutMs: 25,
+          }),
+        /Soniox voice clone upload timed out after 25ms\.|aborted/i
+      );
+      await assert.rejects(
+        () =>
+          getSonioxVoiceStatus({
+            apiKey: 'sx_timeout_status',
+            voiceId: 'v1',
+            baseUrl,
+            timeoutMs: 25,
+          }),
+        /Soniox voice status request timed out after 25ms\.|aborted/i
+      );
+
+      const abortCreate = new AbortController();
+      const createPromise = createSonioxClonedVoice({
+        apiKey: 'sx_abort_create',
+        name: 'abort',
+        wavBuffer: wav,
+        baseUrl,
+        timeoutMs: 2_000,
+        signal: abortCreate.signal,
+      });
+      await waitForCondition(
+        () => requestCount >= 3,
+        1_000,
+        'create request started'
+      );
+      abortCreate.abort(new Error('stop-create'));
+      await assert.rejects(() => createPromise, /stop-create|aborted/i);
+
+      const abortStatus = new AbortController();
+      const statusPromise = getSonioxVoiceStatus({
+        apiKey: 'sx_abort_status',
+        voiceId: 'v2',
+        baseUrl,
+        timeoutMs: 2_000,
+        signal: abortStatus.signal,
+      });
+      await waitForCondition(
+        () => requestCount >= 4,
+        1_000,
+        'status request started'
+      );
+      abortStatus.abort(new Error('stop-status'));
+      await assert.rejects(() => statusPromise, /stop-status|aborted/i);
+
+      const preAborted = new AbortController();
+      preAborted.abort(new Error('pre-stop'));
+      await assert.rejects(
+        () =>
+          getSonioxVoiceStatus({
+            apiKey: 'sx_pre_aborted',
+            voiceId: 'v3',
+            baseUrl,
+            signal: preAborted.signal,
+          }),
+        /pre-stop|aborted/i
+      );
+    }
+  );
+  for (const res of openResponses) {
+    if (!res.writableEnded) res.end();
+  }
+});
+
+test('getSonioxVoiceStatus validates errors and applies id/name/models fallback defaults', async () => {
+  await assert.rejects(
+    () =>
+      getSonioxVoiceStatus({ apiKey: 'unused', voiceId: 'v1' }),
+    /Soniox API key is required to check voice status\./
+  );
+  await assert.rejects(
+    () => getSonioxVoiceStatus({ apiKey: 'sx_key', voiceId: '   ' }),
+    /Soniox voiceId is required to check voice status\./
+  );
+
+  for (const body of ['bad-json', '']) {
+    await withMockServer(
+      (_req, res) => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(body);
+      },
+      async (baseUrl) => {
+        await assert.rejects(
+          () =>
+            getSonioxVoiceStatus({
+              apiKey: 'sx_status_bad_json',
+              voiceId: 'v1',
+              baseUrl,
+            }),
+          {
+            message: 'Soniox voice status check returned invalid JSON.',
+          }
+        );
+      }
+    );
+  }
+
+  for (const body of ['null', '"text"', '7', 'false']) {
+    await withMockServer(
+      (_req, res) => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(body);
+      },
+      async (baseUrl) => {
+        await assert.rejects(
+          () =>
+            getSonioxVoiceStatus({
+              apiKey: 'sx_status_non_object',
+              voiceId: 'v1',
+              baseUrl,
+            }),
+          {
+            message:
+              'Soniox voice status check returned an unexpected payload.',
+          }
+        );
+      }
+    );
+  }
+
+  // Missing/blank response id and name fall back to requested id and empty name.
+  let responseIndex = 0;
+  await withMockServer(
+    (_req, res) => {
+      responseIndex += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      if (responseIndex === 1) {
+        res.end(
+          JSON.stringify({
+            id: '   ',
+            name: 99,
+          })
+        );
+        return;
+      }
+      res.end(
+        JSON.stringify({
+          id: '  returned_id  ',
+          name: '  Returned Name  ',
+          models: [{ model: 'tts-rt-v2', status: 'ready' }],
+        })
+      );
+    },
+    async (baseUrl) => {
+      const first = await getSonioxVoiceStatus({
+        apiKey: 'sx_status_fallback',
+        voiceId: 'requested-v',
+        baseUrl,
+      });
+      assert.equal(first.id, 'requested-v');
+      assert.equal(first.name, '');
+      assert.equal('models' in first, false);
+
+      const second = await getSonioxVoiceStatus({
+        apiKey: 'sx_status_explicit',
+        voiceId: 'requested-v2',
+        baseUrl,
+      });
+      assert.equal(second.id, 'returned_id');
+      assert.equal(second.name, 'Returned Name');
+      assert.deepEqual(second.models, [{ model: 'tts-rt-v2', status: 'ready' }]);
+    }
+  );
+});
+
+test('waitForSonioxVoiceReady rejects invalid arguments/timeouts without polling and handles multi-model misses and error-sleep aborts', async () => {
+  let calls = 0;
+  await withMockServer(
+    (_req, res) => {
+      calls += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'v_multi',
+          name: 'multi',
+          models: [
+            { model: 'other-model', status: 'ready' },
+            { model: 'another-model', status: 'ready' },
+          ],
+        })
+      );
+    },
+    async (baseUrl) => {
+      const preAborted = new AbortController();
+      preAborted.abort();
+      for (const params of [
+        { apiKey: '', voiceId: 'v' },
+        { apiKey: 'unused', voiceId: 'v' },
+        { apiKey: 'sx_key', voiceId: '' },
+        { apiKey: 'sx_key', voiceId: '   ' },
+        { apiKey: 'sx_key', voiceId: 'v', timeoutMs: 0 },
+        { apiKey: 'sx_key', voiceId: 'v', timeoutMs: -5 },
+        { apiKey: 'sx_key', voiceId: 'v', signal: preAborted.signal },
+      ]) {
+        const ready = await waitForSonioxVoiceReady({
+          ...params,
+          baseUrl,
+          timeoutMs: params.timeoutMs ?? 100,
+        });
+        assert.equal(ready, false);
+      }
+      assert.equal(calls, 0);
+
+      // Multi-model payload with no matching targetModel remains pending until timeout.
+      const ready = await waitForSonioxVoiceReady({
+        apiKey: 'sx_key',
+        voiceId: 'v_multi',
+        targetModel: 'tts-rt-v2',
+        baseUrl,
+        timeoutMs: 70,
+        pollIntervalMs: 10,
+      });
+      assert.equal(ready, false);
+      assert.ok(calls >= 2, `expected multiple pending polls, got ${calls}`);
+    }
+  );
+
+  let errorCalls = 0;
+  await withMockServer(
+    (_req, res) => {
+      errorCalls += 1;
+      res.writeHead(500, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error_message: 'temporary failure' }));
+    },
+    async (baseUrl) => {
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(), 25);
+      const startedAt = Date.now();
+      const ready = await waitForSonioxVoiceReady({
+        apiKey: 'sx_key',
+        voiceId: 'v_error',
+        baseUrl,
+        timeoutMs: 5_000,
+        pollIntervalMs: 1_000,
+        signal: ac.signal,
+      });
+      assert.equal(ready, false);
+      assert.ok(Date.now() - startedAt < 300, 'abort should wake error backoff sleep promptly');
+      assert.equal(errorCalls, 1);
+    }
+  );
+});
+
+test('deleteSonioxClonedVoice rejects blank arguments and returns false on timeout without throwing', async () => {
+  let calls = 0;
+  await withMockServer(
+    (_req, _res) => {
+      calls += 1;
+      // Hold the delete response so timeoutMs aborts fetch.
+    },
+    async (baseUrl) => {
+      for (const params of [
+        { apiKey: '', voiceId: 'v1' },
+        { apiKey: 'unused', voiceId: 'v1' },
+        { apiKey: 'sx_key', voiceId: '' },
+        { apiKey: 'sx_key', voiceId: '   ' },
+      ]) {
+        assert.equal(
+          await deleteSonioxClonedVoice({ ...params, baseUrl }),
+          false
+        );
+      }
+      assert.equal(calls, 0);
+      const startedAt = Date.now();
+      assert.equal(
+        await deleteSonioxClonedVoice({
+          apiKey: 'sx_key',
+          voiceId: 'v-timeout',
+          baseUrl,
+          timeoutMs: 25,
+        }),
+        false
+      );
+      assert.ok(Date.now() - startedAt < 500);
+      assert.equal(calls, 1);
+    }
+  );
+});
+
+test('normalizeEnrollmentAudioToWav rejects malformed and truncated WAV chunks with specific errors', () => {
+  const pcm = makeSinePcm16(2, 16_000, 440, 12_000);
+  const valid = buildWavWithChunks({
+    sampleRate: 16_000,
+    numChannels: 1,
+    data: pcm,
+  });
+
+  // fmt chunk declared smaller than 16 bytes.
+  const smallFmt = Buffer.from(valid);
+  smallFmt.writeUInt32LE(12, 16);
+  const smallFmtRes = normalizeEnrollmentAudioToWav(smallFmt);
+  assert.ok('error' in smallFmtRes);
+  if ('error' in smallFmtRes) {
+    assert.equal(
+      smallFmtRes.error,
+      'WAV file is missing a valid format header.'
+    );
+  }
+
+  // File truncated in the middle of the fmt payload.
+  const truncatedFmtRes = normalizeEnrollmentAudioToWav(valid.subarray(0, 30));
+  assert.ok('error' in truncatedFmtRes);
+  if ('error' in truncatedFmtRes) {
+    assert.equal(
+      truncatedFmtRes.error,
+      'WAV file is missing a valid format header.'
+    );
+  }
+
+  const noFmtRes = normalizeEnrollmentAudioToWav(
+    buildWavWithChunks({
+      sampleRate: 16_000,
+      numChannels: 1,
+      data: pcm,
+      includeFmt: false,
+    })
+  );
+  assert.ok('error' in noFmtRes);
+  if ('error' in noFmtRes) {
+    assert.equal(noFmtRes.error, 'WAV file is missing a valid format header.');
+  }
+
+  const noDataRes = normalizeEnrollmentAudioToWav(
+    buildWavWithChunks({
+      sampleRate: 16_000,
+      numChannels: 1,
+      data: pcm,
+      includeData: false,
+    })
+  );
+  assert.ok('error' in noDataRes);
+  if ('error' in noDataRes) {
+    assert.equal(noDataRes.error, 'WAV file is missing audio data.');
+  }
+
+  // Declared data size 0 yields frameCount 0.
+  const zeroData = Buffer.from(valid);
+  zeroData.writeUInt32LE(0, 40);
+  const zeroDataRes = normalizeEnrollmentAudioToWav(zeroData);
+  assert.ok('error' in zeroDataRes);
+  if ('error' in zeroDataRes) {
+    assert.equal(zeroDataRes.error, 'No audio was recorded. Please try again.');
+  }
+
+  // Declared data size smaller than available bytes uses only declared bytes.
+  const declaredTruncation = Buffer.from(valid);
+  declaredTruncation.writeUInt32LE(1000, 40);
+  const declaredRes = normalizeEnrollmentAudioToWav(declaredTruncation);
+  assert.ok('error' in declaredRes);
+  if ('error' in declaredRes) {
+    assert.equal(
+      declaredRes.error,
+      'Audio clip is too short. Please record at least 2 seconds of clear speech.'
+    );
+  }
+
+  // RIFF magic with malformed outer WAV header.
+  for (const raw of [Buffer.from('RIFF'), Buffer.from('RIFF1234AVI ', 'ascii')]) {
+    const res = normalizeEnrollmentAudioToWav(raw);
+    assert.ok('error' in res);
+    if ('error' in res) {
+      assert.equal(
+        res.error,
+        'Unsupported audio file. Please upload a valid PCM WAV recording.'
+      );
+    }
+  }
+
+  // Chunk with overflowing declared size prevents later data chunk discovery.
+  const fmtBody = Buffer.alloc(16);
+  fmtBody.writeUInt16LE(1, 0);
+  fmtBody.writeUInt16LE(1, 2);
+  fmtBody.writeUInt32LE(16_000, 4);
+  fmtBody.writeUInt32LE(32_000, 8);
+  fmtBody.writeUInt16LE(2, 12);
+  fmtBody.writeUInt16LE(16, 14);
+  const overflow = Buffer.alloc(12 + 8 + 16 + 8);
+  overflow.write('RIFF', 0, 'ascii');
+  overflow.writeUInt32LE(overflow.length - 8, 4);
+  overflow.write('WAVE', 8, 'ascii');
+  overflow.write('fmt ', 12, 'ascii');
+  overflow.writeUInt32LE(16, 16);
+  fmtBody.copy(overflow, 20);
+  overflow.write('JUNK', 36, 'ascii');
+  overflow.writeUInt32LE(0xffffffff, 40);
+  const overflowRes = normalizeEnrollmentAudioToWav(overflow);
+  assert.ok('error' in overflowRes);
+  if ('error' in overflowRes) {
+    assert.equal(overflowRes.error, 'WAV file is missing audio data.');
+  }
+
+  // fmt chunk larger than 16 bytes is accepted using the first 16 bytes.
+  const fmtExtra = Buffer.alloc(12 + 8 + 18 + 8 + pcm.length);
+  fmtExtra.write('RIFF', 0, 'ascii');
+  fmtExtra.writeUInt32LE(fmtExtra.length - 8, 4);
+  fmtExtra.write('WAVE', 8, 'ascii');
+  fmtExtra.write('fmt ', 12, 'ascii');
+  fmtExtra.writeUInt32LE(18, 16);
+  fmtBody.copy(fmtExtra, 20);
+  fmtExtra.write('data', 38, 'ascii');
+  fmtExtra.writeUInt32LE(pcm.length, 42);
+  pcm.copy(fmtExtra, 46);
+  const fmtExtraRes = normalizeEnrollmentAudioToWav(fmtExtra);
+  assert.ok(!('error' in fmtExtraRes));
+
+  // Invalid channel count and sample-rate bounds.
+  const zeroChannels = buildWavWithChunks({
+    sampleRate: 16_000,
+    numChannels: 0,
+    data: pcm,
+  });
+  const zeroChannelsRes = normalizeEnrollmentAudioToWav(zeroChannels);
+  assert.ok('error' in zeroChannelsRes);
+  if ('error' in zeroChannelsRes) {
+    assert.equal(zeroChannelsRes.error, 'WAV file has an invalid channel count.');
+  }
+  const zeroRate = buildWavWithChunks({
+    sampleRate: 0,
+    numChannels: 1,
+    data: pcm,
+  });
+  const zeroRateRes = normalizeEnrollmentAudioToWav(zeroRate);
+  assert.ok('error' in zeroRateRes);
+  if ('error' in zeroRateRes) {
+    assert.equal(zeroRateRes.error, 'WAV file has an invalid sample rate.');
+  }
+  for (const badRate of [3999, 192_001]) {
+    const rateRes = normalizeEnrollmentAudioToWav(
+      buildWavWithChunks({
+        sampleRate: badRate,
+        numChannels: 1,
+        data: pcm,
+      })
+    );
+    assert.ok('error' in rateRes);
+    if ('error' in rateRes) {
+      assert.equal(rateRes.error, 'WAV file has an unsupported sample rate.');
+    }
+  }
+});
+
+test('normalizeEnrollmentAudioToWav averages multi-channel audio with rounding, trims partial frames, and validates raw buffers', () => {
+  const sampleRate = 16_000;
+  const frameCount = sampleRate * 2;
+  const stereo = Buffer.alloc(frameCount * 4);
+  const half = frameCount / 2;
+  for (let frame = 0; frame < frameCount; frame++) {
+    if (frame < half) {
+      stereo.writeInt16LE(1000, frame * 4);
+      stereo.writeInt16LE(1001, frame * 4 + 2);
+    } else {
+      stereo.writeInt16LE(-1000, frame * 4);
+      stereo.writeInt16LE(-1001, frame * 4 + 2);
+    }
+  }
+  const withTrailingByte = Buffer.concat([stereo, Buffer.from([0x7f])]);
+  const stereoWav = buildWavWithChunks({
+    sampleRate,
+    numChannels: 2,
+    data: withTrailingByte,
+  });
+  const stereoNorm = normalizeEnrollmentAudioToWav(stereoWav);
+  assert.ok(!('error' in stereoNorm));
+  if ('error' in stereoNorm) return;
+  assert.equal(stereoNorm.durationSec, 2);
+  assert.equal(stereoNorm.wavBuffer.readUInt32LE(40), frameCount * 2);
+  assert.equal(stereoNorm.wavBuffer.readInt16LE(44), 1001);
+  assert.equal(stereoNorm.wavBuffer.readInt16LE(44 + half * 2), -1000);
+
+  // Three-channel average 3002 / 3 = 1000.666 -> 1001.
+  const tri = Buffer.alloc(frameCount * 6);
+  for (let frame = 0; frame < frameCount; frame++) {
+    tri.writeInt16LE(1000, frame * 6);
+    tri.writeInt16LE(1001, frame * 6 + 2);
+    tri.writeInt16LE(1001, frame * 6 + 4);
+  }
+  const triNorm = normalizeEnrollmentAudioToWav(
+    buildWavWithChunks({ sampleRate, numChannels: 3, data: tri })
+  );
+  assert.ok(!('error' in triNorm));
+  if ('error' in triNorm) return;
+  assert.equal(triNorm.wavBuffer.readInt16LE(44), 1001);
+  assert.equal(triNorm.wavBuffer.readUInt32LE(40), frameCount * 2);
+
+  // Empty/odd raw buffers and unsupported fallback sample rates.
+  const emptyRes = normalizeEnrollmentAudioToWav(Buffer.alloc(0));
+  assert.ok('error' in emptyRes);
+  if ('error' in emptyRes) {
+    assert.equal(emptyRes.error, 'No audio was recorded. Please try again.');
+  }
+  const oneByteRes = normalizeEnrollmentAudioToWav(
+    Buffer.from([0x11]),
+    16_000
+  );
+  assert.ok('error' in oneByteRes);
+  if ('error' in oneByteRes) {
+    assert.equal(oneByteRes.error, 'No audio was recorded. Please try again.');
+  }
+  const oneSampleRes = normalizeEnrollmentAudioToWav(
+    Buffer.from([0x11, 0x22]),
+    16_000
+  );
+  assert.ok('error' in oneSampleRes);
+  if ('error' in oneSampleRes) {
+    assert.match(oneSampleRes.error, /too short/i);
+  }
+  for (const badFallback of [3999, 192_001]) {
+    const res = normalizeEnrollmentAudioToWav(
+      makeSinePcm16(2, 16_000, 440, 12_000),
+      badFallback
+    );
+    assert.ok('error' in res);
+    if ('error' in res) {
+      assert.equal(res.error, 'Audio has an unsupported sample rate.');
+    }
+  }
+  for (const nonNumber of [
+    0,
+    -1,
+    Number.NaN,
+    Infinity,
+    undefined,
+    '16000',
+  ]) {
+    const res = normalizeEnrollmentAudioToWav(
+      makeSinePcm16(2, 16_000, 440, 12_000),
+      nonNumber as unknown as number
+    );
+    assert.ok('error' in res);
+    if ('error' in res) {
+      assert.equal(
+        res.error,
+        'Unsupported audio format. Please upload a valid PCM WAV recording.'
+      );
+    }
+  }
+
+  // Raw fallback ignores a trailing odd byte.
+  const oddRaw = Buffer.concat([
+    makeSinePcm16(2, 16_000, 440, 12_000),
+    Buffer.from([0xff]),
+  ]);
+  const oddNorm = normalizeEnrollmentAudioToWav(oddRaw, 16_000);
+  assert.ok(!('error' in oddNorm));
+});
+
+test('prepareSonioxCloneUploadWav bypasses resampling at >=16 kHz and handles invalid/empty inputs', () => {
+  const pcm16k = makeSinePcm16(0.05, 16_000, 440, 12_000);
+  for (const rate of [16_000, 16_001, 24_000, 48_000]) {
+    const wav = prepareSonioxCloneUploadWav(pcm16k, rate);
+    assert.equal(wav.readUInt32LE(24), rate);
+    assert.equal(wav.readUInt32LE(40), pcm16k.byteLength);
+    assert.deepEqual(wav.subarray(44), pcm16k);
+  }
+
+  for (const invalidRate of [0, -1, Number.NaN, Infinity]) {
+    const wav = prepareSonioxCloneUploadWav(pcm16k, invalidRate);
+    assert.equal(wav.readUInt32LE(24), 16_000);
+    assert.equal(wav.readUInt32LE(40), pcm16k.byteLength);
+    assert.deepEqual(wav.subarray(44), pcm16k);
+  }
+
+  // Just below 16 kHz still emits a 16 kHz WAV.
+  const justBelow = prepareSonioxCloneUploadWav(pcm16k, 15_999);
+  assert.equal(justBelow.readUInt32LE(24), 16_000);
+  assert.ok(justBelow.readUInt32LE(40) > 0);
+  assert.equal(justBelow.readUInt32LE(40) % 2, 0);
+
+  // Empty PCM at 8 kHz bypasses resampling and keeps the requested 8 kHz header.
+  const empty8k = prepareSonioxCloneUploadWav(Buffer.alloc(0), 8_000);
+  assert.equal(empty8k.length, 44);
+  assert.equal(empty8k.readUInt32LE(24), 8_000);
+  assert.equal(empty8k.readUInt32LE(40), 0);
+
+  // Odd trailing byte is ignored during upsampling.
+  const oddPcm = Buffer.concat([
+    makeSinePcm16(0.05, 8000, 440, 12_000),
+    Buffer.from([0x7f]),
+  ]);
+  const oddWav = prepareSonioxCloneUploadWav(oddPcm, 8_000);
+  assert.equal(oddWav.readUInt32LE(24), 16_000);
+  assert.equal(oddWav.readUInt32LE(40) % 2, 0);
+  assert.equal(oddWav.length, 44 + oddWav.readUInt32LE(40));
+});
+
+test('SonioxEphemeralVoiceManager handles maxClones 0, throwing callbacks, polled failure reasons, and delete failures', async () => {
+  const originalWarn = console.warn;
+  const warnings: string[] = [];
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(String).join(' '));
+  };
+  const createdIds: string[] = [];
+  const deletedAttempts: string[] = [];
+  let postCount = 0;
+  let getCalls = 0;
+  const pcm = Buffer.alloc(640, 0x15);
+  try {
+    await withMockServer(
+      async (req, res) => {
+        const url = req.url ?? '';
+        if (req.method === 'POST' && url === '/v1/voices') {
+          postCount += 1;
+          const raw = await readRequestBuffer(req);
+          const parts = parseMultipartFormData(req.headers['content-type'], raw);
+          const name =
+            parts.find((part) => part.name === 'name')?.body.toString('utf8') ??
+            '';
+          if (name.includes('cb-ready')) {
+            createdIds.push('v_ready');
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                id: 'v_ready',
+                name,
+                models: [{ model: 'tts-rt-v2', status: 'ready' }],
+              })
+            );
+            return;
+          }
+          createdIds.push('v_fail');
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              id: 'v_fail',
+              name,
+              models: [{ model: 'tts-rt-v2', status: 'processing' }],
+            })
+          );
+          return;
+        }
+        if (req.method === 'GET' && url.startsWith('/v1/voices/')) {
+          getCalls += 1;
+          const id = decodeURIComponent(url.slice('/v1/voices/'.length));
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              id,
+              name: id,
+              models: [
+                {
+                  model: 'tts-rt-v2',
+                  status: 'failed',
+                  error_message: 'Polled low SNR failure',
+                },
+              ],
+            })
+          );
+          return;
+        }
+        if (req.method === 'DELETE' && url.startsWith('/v1/voices/')) {
+          const id = decodeURIComponent(url.slice('/v1/voices/'.length));
+          deletedAttempts.push(id);
+          res.writeHead(500, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ message: 'delete failed' }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      },
+      async (baseUrl) => {
+        // maxClones: 0 rejects without touching the network.
+        const zeroManager = new SonioxEphemeralVoiceManager({
+          apiKey: 'sx_zero_key',
+          sessionTag: 'zero',
+          maxClones: 0,
+          baseUrl,
+          pollIntervalMs: 5,
+          pollTimeoutMs: 100,
+        });
+        assert.equal(
+          zeroManager.enrollSpeakerVoice('spk', pcm, 16_000),
+          false
+        );
+        assert.equal(postCount, 0);
+        await zeroManager.cleanupAll();
+
+        const manager = new SonioxEphemeralVoiceManager({
+          apiKey: 'sx_manager_key',
+          sessionTag: 'callbacks',
+          maxClones: 2,
+          baseUrl,
+          pollIntervalMs: 5,
+          pollTimeoutMs: 500,
+        });
+
+        // Throwing onReady is swallowed after marking the speaker ready.
+        let readyCalls = 0;
+        assert.equal(
+          manager.enrollSpeakerVoice('cb-ready', pcm, 16_000, {
+            onReady: () => {
+              readyCalls += 1;
+              throw new Error('onReady boom');
+            },
+          }),
+          true
+        );
+        await waitForCondition(
+          () => manager.getClonedVoiceId('cb-ready') === 'v_ready',
+          1_000,
+          'throwing onReady enrollment ready'
+        );
+        assert.equal(readyCalls, 1);
+        assert.equal(manager.getClonedVoiceId('cb-ready'), 'v_ready');
+
+        // Polled failed status maps to the generic failure reason; throwing
+        // onFailed is swallowed and the voice is auto-deleted.
+        let failedCalls = 0;
+        let failedReason = '';
+        assert.equal(
+          manager.enrollSpeakerVoice('cb-fail', pcm, 16_000, {
+            onFailed: (reason) => {
+              failedCalls += 1;
+              failedReason = reason;
+              throw new Error('onFailed boom');
+            },
+          }),
+          true
+        );
+        await waitForCondition(
+          () => failedCalls === 1,
+          1_000,
+          'throwing onFailed polled failure'
+        );
+        assert.equal(
+          failedReason,
+          'Soniox cloned voice did not become ready before timeout or failed processing.'
+        );
+        assert.equal(manager.getClonedVoiceId('cb-fail'), undefined);
+        assert.ok(getCalls >= 1);
+        await waitForCondition(
+          () => deletedAttempts.includes('v_fail'),
+          1_000,
+          'auto-delete polled failed voice'
+        );
+
+        // cleanupAll tolerates HTTP 500 deletes, resolves cleanly, and stays idempotent.
+        await manager.cleanupAll();
+        assert.equal(manager.getClonedVoiceId('cb-ready'), undefined);
+        await manager.cleanupAll();
+        assert.deepEqual([...deletedAttempts].sort(), ['v_fail', 'v_ready']);
+        assert.deepEqual([...createdIds].sort(), ['v_fail', 'v_ready']);
+        assert.ok(
+          warnings.some((line) => line.includes('onReady callback threw')),
+          `expected onReady warning, got ${warnings.join(' | ')}`
+        );
+        assert.ok(
+          warnings.some((line) => line.includes('onFailed callback threw')),
+          `expected onFailed warning, got ${warnings.join(' | ')}`
+        );
+      }
+    );
+  } finally {
+    console.warn = originalWarn;
+  }
+});

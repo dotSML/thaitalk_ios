@@ -4000,3 +4000,1967 @@ test('streamLiveTextTranslation load-shedding resolves openai/gpt-6-luna alias t
   assert.deepEqual(seenModels, ['openai/gpt-6-luna']);
   assert.deepEqual(deltas, ['สวัสดี']);
 });
+
+function makeMockSynthAiClient(
+  handler: (req: {
+    model: string;
+    contents?: unknown;
+    config?: Record<string, unknown>;
+  }) => Promise<{
+    candidates?: Array<{
+      content?: {
+        parts?: Array<{
+          text?: string;
+          inlineData?: { data?: string; mimeType?: string };
+        }>;
+      };
+    }>;
+  }>
+): NonNullable<SynthesizeNativeSpeechParams['aiClient']> {
+  return {
+    models: {
+      generateContent: (async (req: unknown) =>
+        handler(
+          req as {
+            model: string;
+            contents?: unknown;
+            config?: Record<string, unknown>;
+          }
+        )) as unknown as NonNullable<
+        SynthesizeNativeSpeechParams['aiClient']
+      >['models']['generateContent'],
+    },
+  };
+}
+
+function makeStreamTextAiClient(
+  factory: (
+    signal: AbortSignal | undefined
+  ) => AsyncIterable<{ text: string }>
+): NonNullable<StreamLiveTextTranslationParams['aiClient']> {
+  return {
+    models: {
+      generateContentStream: (async (req: unknown) => {
+        const typed = req as {
+          model: string;
+          contents?: unknown;
+          config?: Record<string, unknown>;
+        };
+        const signal = (
+          typed.config?.abortSignal as AbortSignal | undefined
+        );
+        return factory(signal);
+      }) as unknown as NonNullable<
+        StreamLiveTextTranslationParams['aiClient']
+      >['models']['generateContentStream'],
+    },
+  };
+}
+
+function makeGeminiRestErrorResponse(
+  status: number,
+  message: string,
+  statusLabel = 'INTERNAL'
+): Response {
+  return new Response(
+    JSON.stringify({
+      error: { code: status, status: statusLabel, message },
+    }),
+    {
+      status,
+      headers: { 'Content-Type': 'application/json' },
+    }
+  );
+}
+
+async function withTranscribeEnv(
+  run: () => Promise<void>
+): Promise<void> {
+  const prevGeminiKey = process.env.GEMINI_API_KEY;
+  const prevFallbackModel = process.env.KHUU_TRANSCRIBE_FALLBACK_MODEL;
+  const origFetch = globalThis.fetch;
+  process.env.GEMINI_API_KEY = 'test_translation_service_key';
+  delete process.env.KHUU_TRANSCRIBE_FALLBACK_MODEL;
+  try {
+    await run();
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevGeminiKey;
+    if (prevFallbackModel === undefined) {
+      delete process.env.KHUU_TRANSCRIBE_FALLBACK_MODEL;
+    } else {
+      process.env.KHUU_TRANSCRIBE_FALLBACK_MODEL = prevFallbackModel;
+    }
+  }
+}
+
+function makeTranscribeOkResponse(text: string): Response {
+  return new Response(
+    JSON.stringify({
+      candidates: [
+        {
+          content: { parts: [{ text }], role: 'model' },
+          finishReason: 'STOP',
+        },
+      ],
+    }),
+    { status: 200, headers: { 'Content-Type': 'application/json' } }
+  );
+}
+
+function makeHangingSseResponse(
+  payloadText: string,
+  onCancel: () => void
+): Response {
+  const encoder = new TextEncoder();
+  const deltaEvent = `event: content_block_delta\ndata: ${JSON.stringify({
+    type: 'content_block_delta',
+    delta: { type: 'text_delta', text: payloadText },
+  })}\n\n`;
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(encoder.encode(deltaEvent));
+    },
+    cancel() {
+      onCancel();
+    },
+  });
+  return new Response(stream, {
+    status: 200,
+    headers: { 'Content-Type': 'text/event-stream' },
+  });
+}
+
+test('generateNativeTranslation non-Gemini fallback accepts plain text, rejects malformed structured output, and preserves errors with no provider configured', async () => {
+  const prevGeminiKey = process.env.GEMINI_API_KEY;
+  const prevAnthropicKey = process.env.ANTHROPIC_API_KEY;
+  const prevOpenRouterKey = process.env.OPENROUTER_API_KEY;
+  const origFetch = globalThis.fetch;
+  process.env.GEMINI_API_KEY = 'test_cascade_key';
+  delete process.env.OPENROUTER_API_KEY;
+  let anthropicPayloadText = '  สวัสดีครับ  ';
+  let anthropicCalls = 0;
+  let geminiCalls = 0;
+  let openrouterCalls = 0;
+  globalThis.fetch = async (input) => {
+    const url =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+        ? input.toString()
+        : input.url;
+    if (url.includes('googleapis.com') || url.includes('generativelanguage.googleapis.com')) {
+      geminiCalls += 1;
+      return makeGeminiRestErrorResponse(400, 'gemini down', 'BAD_REQUEST');
+    }
+    if (url.includes('api.anthropic.com')) {
+      anthropicCalls += 1;
+      return new Response(makeAnthropicFallbackSse(anthropicPayloadText), {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    }
+    if (url.includes('openrouter.ai')) {
+      openrouterCalls += 1;
+      return new Response(makeOpenRouterFallbackSse('never'), {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    }
+    throw new Error(`Unexpected fetch URL: ${url}`);
+  };
+  try {
+    resetGeminiTextCooldownForTesting();
+    process.env.ANTHROPIC_API_KEY = 'sk-ant-test-cascade';
+    const plain = await generateNativeTranslation({
+      text: 'Hello',
+      sourceLang: 'en',
+      targetLang: 'th',
+      tone: 'couple',
+      speakerGender: 'male',
+      primaryTimeoutMs: 2000,
+    });
+    assert.equal(plain.status, 'translated');
+    assert.equal(plain.translation, 'สวัสดีครับ');
+    assert.equal(plain.phonetic, '');
+    assert.deepEqual(plain.alternatives, []);
+    assert.equal(plain.modelUsed, 'claude-haiku-5-5');
+    assert.ok(geminiCalls >= 1);
+    assert.equal(anthropicCalls, 1);
+    assert.equal(openrouterCalls, 0);
+
+    // Malformed structured output is parsed strictly and its error is replaced
+    // by the original Gemini failure at the public boundary.
+    for (const malformed of [
+      '{"status":"translated"',
+      '[]',
+      '{"status":"translated"}',
+    ]) {
+      anthropicPayloadText = malformed;
+      const callsBefore: number = anthropicCalls;
+      await assert.rejects(
+        () =>
+          generateNativeTranslation({
+            text: 'Hello',
+            sourceLang: 'en',
+            targetLang: 'th',
+            tone: 'couple',
+            speakerGender: 'male',
+            primaryTimeoutMs: 2000,
+          }),
+        /gemini down|400/
+      );
+      assert.equal(anthropicCalls, callsBefore + 1);
+    }
+
+    // No Anthropic/OpenRouter provider configured: the internal "no provider"
+    // failure is swallowed and the original Gemini error is surfaced.
+    delete process.env.ANTHROPIC_API_KEY;
+    const callsBeforeNoProvider = anthropicCalls + openrouterCalls;
+    await assert.rejects(
+      () =>
+        generateNativeTranslation({
+          text: 'Hello',
+          sourceLang: 'en',
+          targetLang: 'th',
+          tone: 'couple',
+          speakerGender: 'male',
+          primaryTimeoutMs: 2000,
+        }),
+      /gemini down|400/
+    );
+    assert.equal(anthropicCalls + openrouterCalls, callsBeforeNoProvider);
+  } finally {
+    globalThis.fetch = origFetch;
+    resetGeminiTextCooldownForTesting();
+    if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevGeminiKey;
+    if (prevAnthropicKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+    else process.env.ANTHROPIC_API_KEY = prevAnthropicKey;
+    if (prevOpenRouterKey === undefined) delete process.env.OPENROUTER_API_KEY;
+    else process.env.OPENROUTER_API_KEY = prevOpenRouterKey;
+  }
+});
+
+test('generateNativeTranslation non-Gemini fallback enforces its timeout, cancels the stream iterator, and surfaces the original Gemini error on abort', async () => {
+  const prevGeminiKey = process.env.GEMINI_API_KEY;
+  const prevAnthropicKey = process.env.ANTHROPIC_API_KEY;
+  const prevOpenRouterKey = process.env.OPENROUTER_API_KEY;
+  const origFetch = globalThis.fetch;
+  process.env.GEMINI_API_KEY = 'test_fallback_timeout_key';
+  process.env.ANTHROPIC_API_KEY = 'sk-ant-test-timeout';
+  delete process.env.OPENROUTER_API_KEY;
+  try {
+    // Timeout branch: stream yields one delta then hangs; timeout cancels reader.
+    let cancelCalled = false;
+    let anthropicCalls = 0;
+    globalThis.fetch = async (input) => {
+      const url =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+          ? input.toString()
+          : input.url;
+      if (url.includes('googleapis.com')) {
+        return makeGeminiRestErrorResponse(400, 'gemini timeout origin', 'BAD_REQUEST');
+      }
+      if (url.includes('api.anthropic.com')) {
+        anthropicCalls += 1;
+        return makeHangingSseResponse('สวัสดี', () => {
+          cancelCalled = true;
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    };
+    resetGeminiTextCooldownForTesting();
+    await assert.rejects(
+      () =>
+        generateNativeTranslation({
+          text: 'Hello',
+          sourceLang: 'en',
+          targetLang: 'th',
+          tone: 'couple',
+          speakerGender: 'male',
+          primaryTimeoutMs: 60,
+        }),
+      /gemini timeout origin|400/
+    );
+    assert.equal(anthropicCalls, 1);
+    for (let i = 0; i < 20 && !cancelCalled; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.equal(cancelCalled, true, 'fallback timeout must cancel stream iterator');
+
+    // Abort branch: abort while Anthropic fetch is pending aborts the request
+    // and still surfaces the original Gemini failure.
+    let anthropicStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      anthropicStarted = resolve;
+    });
+    let anthropicSignalAborted = false;
+    let abortFetchAnthropicCalls = 0;
+    globalThis.fetch = async (input, init) => {
+      const url =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+          ? input.toString()
+          : input.url;
+      if (url.includes('googleapis.com')) {
+        return makeGeminiRestErrorResponse(400, 'gemini abort origin', 'BAD_REQUEST');
+      }
+      if (url.includes('api.anthropic.com')) {
+        abortFetchAnthropicCalls += 1;
+        anthropicStarted();
+        return await new Promise<Response>((_resolve, reject) => {
+          const signal = init?.signal;
+          const rejectAbort = () => {
+            anthropicSignalAborted = true;
+            reject(signal?.reason ?? new Error('fallback aborted'));
+          };
+          if (signal?.aborted) {
+            rejectAbort();
+            return;
+          }
+          signal?.addEventListener('abort', rejectAbort, { once: true });
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    };
+    const ac = new AbortController();
+    const pending = generateNativeTranslation({
+      text: 'Hello',
+      sourceLang: 'en',
+      targetLang: 'th',
+      tone: 'couple',
+      speakerGender: 'male',
+      primaryTimeoutMs: 2000,
+      signal: ac.signal,
+    });
+    await started;
+    const assertion = assert.rejects(() => pending, /gemini abort origin|400/);
+    ac.abort(new Error('caller aborted fallback'));
+    await assertion;
+    assert.equal(abortFetchAnthropicCalls, 1);
+    assert.equal(anthropicSignalAborted, true);
+  } finally {
+    globalThis.fetch = origFetch;
+    resetGeminiTextCooldownForTesting();
+    if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevGeminiKey;
+    if (prevAnthropicKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+    else process.env.ANTHROPIC_API_KEY = prevAnthropicKey;
+    if (prevOpenRouterKey === undefined) delete process.env.OPENROUTER_API_KEY;
+    else process.env.OPENROUTER_API_KEY = prevOpenRouterKey;
+  }
+});
+
+test('generateNativeTranslation retries a guardrail-failing fallback model once with zero history and preserves the guardrail error', async () => {
+  const contextHistory = [
+    { speaker: 'en' as const, originalText: 'prior', translatedText: 'ก่อนหน้า' },
+  ];
+  const calls: Array<{ model: string; contents: string }> = [];
+  const badTranslation =
+    'ไม่เป็นไรนะ — This phrase carries a warm Thai nuance that softens the refusal.';
+  const res = await generateNativeTranslation({
+    text: "Never mind, it's totally fine",
+    sourceLang: 'en',
+    targetLang: 'th',
+    tone: 'couple',
+    speakerGender: 'male',
+    contextHistory,
+    aiClient: {
+      models: {
+        generateContent: async (req: unknown) => {
+          const payload = req as { model: string; contents?: unknown };
+          calls.push({ model: payload.model, contents: asString(payload.contents) });
+          if (calls.length === 1) {
+            throw new Error('HTTP 503 UNAVAILABLE');
+          }
+          if (calls.length === 2) {
+            return {
+              text: JSON.stringify({
+                status: 'translated',
+                source_lang: 'en',
+                target_lang: 'th',
+                translation: badTranslation,
+              }),
+            };
+          }
+          return {
+            text: JSON.stringify({
+              status: 'translated',
+              source_lang: 'en',
+              target_lang: 'th',
+              translation: 'ไม่เป็นไรนะครับ',
+            }),
+          };
+        },
+      },
+    },
+  });
+  assert.equal(res.translation, 'ไม่เป็นไรนะครับ');
+  assert.equal(res.modelUsed, 'gemini-4-helium');
+  assert.deepEqual(
+    calls.map((call) => call.model),
+    ['gemini-3.5-flash-lite', 'gemini-4-helium', 'gemini-4-helium']
+  );
+  assert.match(calls[1]?.contents ?? '', /<readonly_context>/);
+  assert.match(calls[2]?.contents ?? '', /Never mind/);
+  assert.doesNotMatch(calls[2]?.contents ?? '', /readonly_context/);
+
+  // If the zero-history fallback retry also violates the guardrail, fail closed
+  // with the guardrail error rather than the original primary error.
+  let retryCalls = 0;
+  await assert.rejects(
+    () =>
+      generateNativeTranslation({
+        text: "Never mind, it's totally fine",
+        sourceLang: 'en',
+        targetLang: 'th',
+        tone: 'couple',
+        speakerGender: 'male',
+        contextHistory,
+        aiClient: {
+          models: {
+            generateContent: async () => {
+              retryCalls += 1;
+              if (retryCalls === 1) {
+                throw new Error('HTTP 503 UNAVAILABLE');
+              }
+              return {
+                text: JSON.stringify({
+                  status: 'translated',
+                  source_lang: 'en',
+                  target_lang: 'th',
+                  translation: badTranslation,
+                }),
+              };
+            },
+          },
+        },
+      }),
+    (err: unknown) =>
+      err instanceof TranslationGuardrailError &&
+      (err.reason === 'length_ratio' || err.reason === 'meta_commentary')
+  );
+  assert.equal(retryCalls, 3);
+});
+
+test('generateNativeTranslation fallback timeout aborts the request and surfaces timeout error', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const calls: Array<{ model: string; signal?: AbortSignal }> = [];
+    const promise = generateNativeTranslation({
+      text: 'Hello',
+      sourceLang: 'en',
+      targetLang: 'th',
+      tone: 'couple',
+      speakerGender: 'male',
+      aiClient: {
+        models: {
+          generateContent: async (req: unknown) => {
+            const payload = req as {
+              model: string;
+              config?: { abortSignal?: AbortSignal };
+            };
+            calls.push({
+              model: payload.model,
+              signal: payload.config?.abortSignal,
+            });
+            if (calls.length === 1) {
+              throw new Error('HTTP 503 UNAVAILABLE');
+            }
+            return await new Promise<{ text?: string }>(() => {});
+          },
+        },
+      },
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1]?.signal?.aborted, false);
+    t.mock.timers.tick(8500);
+    await assert.rejects(() => promise, /timed out/i);
+    assert.equal(calls[1]?.signal?.aborted, true);
+    assert.equal(calls.length, 2);
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test('generateNativeTranslation keeps the original translation when register repair returns noop, empty, malformed, or throws', async () => {
+  const originalWarn = console.warn;
+  const warnings: string[] = [];
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(String).join(' '));
+  };
+  try {
+    type RepairScenario = {
+      label: string;
+      repair: () =>
+        | Promise<{ text?: string }>
+        | { text?: string };
+      expectWarning: boolean;
+    };
+    const scenarios: RepairScenario[] = [
+      {
+        label: 'noop',
+        repair: () => ({
+          text: JSON.stringify({
+            status: 'noop_same_language',
+            source_lang: 'en',
+            target_lang: 'th',
+            translation: '',
+          }),
+        }),
+        expectWarning: false,
+      },
+      {
+        label: 'empty',
+        repair: () => ({
+          text: JSON.stringify({
+            status: 'translated',
+            source_lang: 'en',
+            target_lang: 'th',
+            translation: '   ',
+          }),
+        }),
+        expectWarning: true,
+      },
+      {
+        label: 'malformed',
+        repair: () => ({ text: '{not-json' }),
+        expectWarning: true,
+      },
+      {
+        label: 'throw',
+        repair: async () => {
+          throw new Error('repair network failure');
+        },
+        expectWarning: true,
+      },
+    ];
+    for (const scenario of scenarios) {
+      let calls = 0;
+      const res = await generateNativeTranslation({
+        text: 'Thank you.',
+        sourceLang: 'en',
+        targetLang: 'th',
+        tone: 'polite',
+        speakerGender: 'male',
+        partnerProfile: {
+          politeParticle: 'khrap',
+          register: 'polite',
+          customGlossary: {},
+          relationshipPreset: 'service',
+        },
+        aiClient: {
+          models: {
+            generateContent: async () => {
+              calls += 1;
+              if (calls === 1) {
+                return {
+                  text: JSON.stringify({
+                    status: 'translated',
+                    source_lang: 'en',
+                    target_lang: 'th',
+                    translation: 'ขอบคุณค่ะ',
+                  }),
+                };
+              }
+              return await scenario.repair();
+            },
+          },
+        },
+      });
+      assert.equal(calls, 2, `${scenario.label}: expected one repair attempt`);
+      assert.equal(res.translation, 'ขอบคุณค่ะ', `${scenario.label}: keeps original`);
+      const hadRepairWarning = warnings.some((line) =>
+        line.includes('repair pass skipped')
+      );
+      if (scenario.expectWarning) {
+        assert.equal(hadRepairWarning, true, `${scenario.label}: expected warning`);
+      }
+    }
+  } finally {
+    console.warn = originalWarn;
+  }
+});
+
+test('Gemini text cooldown caps the consecutive error streak at 24 and resets on success', () => {
+  resetGeminiTextCooldownForTesting();
+  const quotaValues: number[] = [];
+  for (let i = 0; i < 30; i++) {
+    quotaValues.push(
+      noteGeminiTextError(new Error('HTTP 429 RESOURCE_EXHAUSTED'), 1_000 + i * 1_000)
+    );
+  }
+  assert.equal(quotaValues.length, 30);
+  assert.equal(quotaValues[0], 60_000);
+  assert.equal(quotaValues[24], 300_000);
+  assert.equal(quotaValues[29], 300_000);
+  assert.deepEqual(quotaValues.slice(24), Array(6).fill(300_000));
+
+  noteGeminiTextSuccess();
+  const overloadValues: number[] = [];
+  for (let i = 0; i < 24; i++) {
+    overloadValues.push(
+      noteGeminiTextError(new Error('HTTP 503 UNAVAILABLE'), 100_000 + i * 1_000)
+    );
+  }
+  assert.equal(overloadValues[0], 20_000);
+  assert.equal(overloadValues[23], 120_000);
+  assert.equal(
+    noteGeminiTextError(new Error('HTTP 503 UNAVAILABLE'), 500_000),
+    120_000
+  );
+});
+
+test('streamLiveTextTranslation locks abort behavior: pre-start aborts skip open, mid-stream abort after text returns partial success, and pending iteration abort rejects with cleanup', async () => {
+  // Pre-aborted signal and isAborted never call the provider.
+  let providerCalls = 0;
+  const countingClient = makeStreamTextAiClient(() => {
+    providerCalls += 1;
+    return createFakeStream(['never']);
+  });
+  const preAborted = new AbortController();
+  preAborted.abort(new Error('pre-aborted live text'));
+  await assert.rejects(
+    () =>
+      streamLiveTextTranslation({
+        systemInstruction: 'BASE',
+        turnPrompt: 'Hello',
+        fallbackProvider: null,
+        signal: preAborted.signal,
+        onTextDelta: () => {},
+        aiClient: countingClient,
+      }),
+    /Live text translation aborted\./
+  );
+  await assert.rejects(
+    () =>
+      streamLiveTextTranslation({
+        systemInstruction: 'BASE',
+        turnPrompt: 'Hello',
+        fallbackProvider: null,
+        isAborted: () => true,
+        onTextDelta: () => {},
+        aiClient: countingClient,
+      }),
+    /Live text translation aborted\./
+  );
+  assert.equal(providerCalls, 0);
+
+  // Suspected latent quirk (hands-off): abort after text was yielded but before
+  // completion still flushes pending deltas and returns a success result.
+  const ac = new AbortController();
+  const deltas: string[] = [];
+  const partialClient = makeStreamTextAiClient(() =>
+    (async function* () {
+      yield { text: 'สวัสดีครับ' };
+      ac.abort(new Error('mid-stream cancel'));
+    })()
+  );
+  const partialResult = await streamLiveTextTranslation({
+    systemInstruction: 'BASE',
+    turnPrompt: 'Hello',
+    sourceText: 'Hello',
+    targetLang: 'th',
+    fallbackProvider: null,
+    signal: ac.signal,
+    onTextDelta: (delta) => deltas.push(delta),
+    aiClient: partialClient,
+  });
+  assert.equal(partialResult.producedOutput, true);
+  assert.equal(partialResult.fullText, 'สวัสดีครับ');
+  assert.deepEqual(deltas, ['สวัสดีครับ']);
+  assert.equal(ac.signal.aborted, true);
+
+  // Abort while iterator.next() is pending rejects with the abort reason and
+  // invokes iterator.return().
+  const pendingAc = new AbortController();
+  let iteratorReturned = false;
+  let nextStarted!: () => void;
+  const nextStartedPromise = new Promise<void>((resolve) => {
+    nextStarted = resolve;
+  });
+  let iterationClientCalls = 0;
+  const hangingClient = makeStreamTextAiClient((signal) => {
+    iterationClientCalls += 1;
+    return {
+      [Symbol.asyncIterator]() {
+        return {
+          next() {
+            nextStarted();
+            return new Promise<IteratorResult<{ text: string }>>(
+              (_resolve, reject) => {
+                const abort = () => {
+                  reject(signal?.reason ?? new Error('iteration aborted'));
+                };
+                if (signal?.aborted) abort();
+                else signal?.addEventListener('abort', abort, { once: true });
+              }
+            );
+          },
+          return() {
+            iteratorReturned = true;
+            return Promise.resolve({ done: true as const, value: undefined });
+          },
+        };
+      },
+    };
+  });
+  const pendingCall = streamLiveTextTranslation({
+    systemInstruction: 'BASE',
+    turnPrompt: 'Hello',
+    fallbackProvider: null,
+    signal: pendingAc.signal,
+    onTextDelta: () => {},
+    aiClient: hangingClient,
+  });
+  await nextStartedPromise;
+  const pendingAssertion = assert.rejects(
+    () => pendingCall,
+    /abort while iterating/
+  );
+  pendingAc.abort(new Error('abort while iterating'));
+  await pendingAssertion;
+  assert.equal(iterationClientCalls, 1);
+  assert.equal(iteratorReturned, true);
+});
+
+test('streamLiveTextTranslation enforces open, first-chunk, and post-text chunk-stall timeouts with iterator cleanup', async () => {
+  // Open timeout on Anthropic opener aborts the signal handed to the opener.
+  let capturedOpenSignal: AbortSignal | undefined;
+  await assert.rejects(
+    () =>
+      streamLiveTextTranslation({
+        systemInstruction: 'BASE',
+        turnPrompt: 'Hello',
+        primaryProvider: 'anthropic',
+        primaryModel: 'claude-haiku-5-5',
+        fallbackProvider: null,
+        openTimeoutMs: 25,
+        onTextDelta: () => {},
+        anthropicStreamOpener: (req) => {
+          capturedOpenSignal = req.signal;
+          return new Promise<AsyncIterable<string>>(() => {});
+        },
+      }),
+    /Live text translation \(claude-haiku-5-5\) timed out\./
+  );
+  assert.equal(capturedOpenSignal?.aborted, true);
+
+  // Primary first-chunk stall and post-text chunk stall both reject and call
+  // iterator.return without flushing held deltas.
+  const makeHangingStream = (
+    firstChunk: string | null,
+    onReturn: () => void
+  ): AsyncIterable<{ text: string }> => ({
+    [Symbol.asyncIterator]() {
+      let step = 0;
+      return {
+        async next() {
+          step += 1;
+          if (step === 1 && firstChunk !== null) {
+            return { done: false as const, value: { text: firstChunk } };
+          }
+          return await new Promise<IteratorResult<{ text: string }>>(() => {});
+        },
+        return() {
+          onReturn();
+          return Promise.resolve({ done: true as const, value: undefined });
+        },
+      };
+    },
+  });
+  let firstChunkReturned = false;
+  const firstChunkClient = makeStreamTextAiClient(() =>
+    makeHangingStream(null, () => {
+      firstChunkReturned = true;
+    })
+  );
+  await assert.rejects(
+    () =>
+      streamLiveTextTranslation({
+        systemInstruction: 'BASE',
+        turnPrompt: 'Hello',
+        fallbackProvider: null,
+        firstChunkTimeoutMs: 30,
+        openTimeoutMs: 500,
+        onTextDelta: () => {},
+        aiClient: firstChunkClient,
+      }),
+    /Live text translation stream \(gemini-4-helium\) stalled\./
+  );
+  assert.equal(firstChunkReturned, true);
+
+  let postTextReturned = false;
+  const postTextDeltas: string[] = [];
+  const postTextClient = makeStreamTextAiClient(() =>
+    makeHangingStream('สวัสดีครับ', () => {
+      postTextReturned = true;
+    })
+  );
+  await assert.rejects(
+    () =>
+      streamLiveTextTranslation({
+        systemInstruction: 'BASE',
+        turnPrompt: 'Hello',
+        sourceText: 'Hello',
+        targetLang: 'th',
+        fallbackProvider: null,
+        firstChunkTimeoutMs: 500,
+        chunkStallTimeoutMs: 30,
+        onTextDelta: (delta) => postTextDeltas.push(delta),
+        aiClient: postTextClient,
+      }),
+    /Live text translation stream \(gemini-4-helium\) stalled\./
+  );
+  assert.deepEqual(postTextDeltas, []);
+  assert.equal(postTextReturned, true);
+});
+
+test('streamLiveTextTranslation omits optional guardrail event fields and orders cascade guardrail errors', async () => {
+  const badOutput = '"Mino" is an affectionate term often used between couples in Thai.';
+  const makePrimaryClient = () =>
+    makeMockAiClient(async () => {
+      throw new Error('primary down 503');
+    });
+
+  // Optional turnId/targetLang fields are omitted from the guardrail event when unset.
+  const events: Array<{
+    turnId?: number;
+    targetLang?: string;
+    reason: string;
+    detail?: string;
+    action: string;
+    atMs?: number;
+  }> = [];
+  await assert.rejects(
+    () =>
+      streamLiveTextTranslation({
+        systemInstruction: 'BASE',
+        turnPrompt: 'Hello',
+        fallbackProvider: null,
+        onGuardrailEvent: (event) => events.push(event),
+        onTextDelta: () => {},
+        aiClient: makeMockAiClient(async () => createFakeStream([badOutput])),
+      }),
+    (err: unknown) => err instanceof TranslationGuardrailError
+  );
+  assert.equal(events.length, 1);
+  assert.equal('turnId' in (events[0] ?? {}), false);
+  assert.equal('targetLang' in (events[0] ?? {}), false);
+  assert.equal(events[0]?.action, 'rejected');
+  assert.equal(typeof events[0]?.detail, 'string');
+
+  // Cascade: Anthropic guardrail rejection falls through to OpenRouter success.
+  const openrouterCalls: string[] = [];
+  const cascadeEvents: Array<{ reason: string; action: string }> = [];
+  const success = await streamLiveTextTranslation({
+    systemInstruction: 'BASE',
+    turnPrompt: 'Hello',
+    sourceText: 'Hello',
+    targetLang: 'th',
+    fallbackProvider: null,
+    onGuardrailEvent: (event) => cascadeEvents.push(event),
+    onTextDelta: () => {},
+    aiClient: makePrimaryClient(),
+    anthropicStreamOpener: async () =>
+      (async function* () {
+        yield badOutput;
+      })(),
+    openrouterStreamOpener: async (req) => {
+      openrouterCalls.push(req.model);
+      return (async function* () {
+        yield 'ขอบคุณครับ';
+      })();
+    },
+  });
+  assert.equal(success.usedFallback, true);
+  assert.equal(success.model, 'openai/gpt-6-luna');
+  assert.equal(success.fullText, 'ขอบคุณครับ');
+  assert.deepEqual(openrouterCalls, ['openai/gpt-6-luna']);
+  assert.equal(cascadeEvents.length, 1);
+  assert.equal(cascadeEvents[0]?.action, 'rejected');
+
+  // Cascade: saved guardrail error wins over a later raw OpenRouter failure.
+  await assert.rejects(
+    () =>
+      streamLiveTextTranslation({
+        systemInstruction: 'BASE',
+        turnPrompt: 'Hello',
+        sourceText: 'Hello',
+        targetLang: 'th',
+        fallbackProvider: null,
+        onTextDelta: () => {},
+        aiClient: makePrimaryClient(),
+        anthropicStreamOpener: async () =>
+          (async function* () {
+            yield badOutput;
+          })(),
+        openrouterStreamOpener: async () => {
+          throw new Error('OpenRouter API (503): down');
+        },
+      }),
+    (err: unknown) => err instanceof TranslationGuardrailError
+  );
+
+  // Cascade: no guardrail error and all fallbacks fail/empty -> original primary error.
+  await assert.rejects(
+    () =>
+      streamLiveTextTranslation({
+        systemInstruction: 'BASE',
+        turnPrompt: 'Hello',
+        fallbackProvider: null,
+        onTextDelta: () => {},
+        aiClient: makePrimaryClient(),
+        anthropicStreamOpener: async () => {
+          throw new Error('Anthropic API (529 overloaded_error): busy');
+        },
+        openrouterStreamOpener: async () =>
+          (async function* () {
+            yield '   ';
+          })(),
+      }),
+    /primary down 503/
+  );
+});
+
+test('streamLiveTextTranslation intersects Gemini cooldown with configured fallback provider and non-Gemini cascade', async () => {
+  const prevGeminiKey = process.env.GEMINI_API_KEY;
+  const origFetch = globalThis.fetch;
+  process.env.GEMINI_API_KEY = 'test_stream_cooldown_key';
+  resetGeminiTextCooldownForTesting();
+  let geminiFetchCalls = 0;
+  globalThis.fetch = async (input) => {
+    const url =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+        ? input.toString()
+        : input.url;
+    if (url.includes('googleapis.com')) {
+      geminiFetchCalls += 1;
+      return makeGeminiRestErrorResponse(
+        429,
+        'You exceeded your current quota',
+        'RESOURCE_EXHAUSTED'
+      );
+    }
+    throw new Error(`Unexpected fetch URL: ${url}`);
+  };
+  try {
+    const anthropicCalls: string[] = [];
+    const result = await streamLiveTextTranslation({
+      systemInstruction: 'BASE',
+      turnPrompt: 'Hello',
+      primaryProvider: 'gemini',
+      fallbackProvider: 'gemini',
+      fallbackModel: 'gemini-4-helium',
+      onTextDelta: () => {},
+      anthropicStreamOpener: async (req) => {
+        anthropicCalls.push(req.model);
+        return (async function* () {
+          yield 'สวัสดีครับ';
+        })();
+      },
+    });
+    assert.equal(geminiFetchCalls, 1);
+    assert.equal(isGeminiTextCoolingDown(), true);
+    assert.deepEqual(anthropicCalls, ['claude-haiku-5-5']);
+    assert.equal(result.usedFallback, true);
+    assert.equal(result.model, 'claude-haiku-5-5');
+    assert.equal(result.fullText, 'สวัสดีครับ');
+
+    // While cooling down, a configured Anthropic fallback runs after Gemini is
+    // skipped without touching the network.
+    const configuredFallbackResult = await streamLiveTextTranslation({
+      systemInstruction: 'BASE',
+      turnPrompt: 'Hello',
+      primaryProvider: 'gemini',
+      fallbackProvider: 'anthropic',
+      fallbackModel: 'claude-haiku-5-5',
+      onTextDelta: () => {},
+      anthropicStreamOpener: async () =>
+        (async function* () {
+          yield 'ขอบคุณครับ';
+        })(),
+    });
+    assert.equal(geminiFetchCalls, 1);
+    assert.equal(configuredFallbackResult.usedFallback, true);
+    assert.equal(configuredFallbackResult.model, 'claude-haiku-5-5');
+    assert.equal(configuredFallbackResult.fullText, 'ขอบคุณครับ');
+  } finally {
+    globalThis.fetch = origFetch;
+    resetGeminiTextCooldownForTesting();
+    if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevGeminiKey;
+  }
+});
+
+test('streamNativeSpeech and synthesizeNativeSpeech reject pre-start aborts and blank text without provider calls', async () => {
+  let streamCalls = 0;
+  const streamClient = makeMockAudioAiClient(async () => {
+    streamCalls += 1;
+    return makeFakeAudioStream([]);
+  });
+  await assert.rejects(
+    () =>
+      streamNativeSpeech({
+        text: '   ',
+        targetLang: 'en',
+        tone: 'casual',
+        onAudioChunk: () => {},
+        aiClient: streamClient,
+      }),
+    /Speech synthesis did not return audio data\./
+  );
+  assert.equal(streamCalls, 0);
+  const preAborted = new AbortController();
+  preAborted.abort(new Error('tts pre-cancel'));
+  await assert.rejects(
+    () =>
+      streamNativeSpeech({
+        text: 'Hello',
+        targetLang: 'en',
+        tone: 'casual',
+        signal: preAborted.signal,
+        onAudioChunk: () => {},
+        aiClient: streamClient,
+      }),
+    /tts pre-cancel/
+  );
+  assert.equal(streamCalls, 0);
+  await assert.rejects(
+    () =>
+      streamNativeSpeech({
+        text: 'Hello',
+        targetLang: 'en',
+        tone: 'casual',
+        isAborted: () => true,
+        onAudioChunk: () => {},
+        aiClient: streamClient,
+      }),
+    /Speech synthesis aborted\./
+  );
+  assert.equal(streamCalls, 0);
+
+  let synthCalls = 0;
+  let synthSignal: AbortSignal | undefined;
+  const synthClient = makeMockSynthAiClient(async (req) => {
+    synthCalls += 1;
+    synthSignal = (
+      req.config as { abortSignal?: AbortSignal } | undefined
+    )?.abortSignal;
+    return await new Promise(() => {});
+  });
+  await assert.rejects(
+    () =>
+      synthesizeNativeSpeech({
+        text: 'Hello',
+        targetLang: 'en',
+        tone: 'casual',
+        signal: preAborted.signal,
+        aiClient: synthClient,
+      }),
+    /tts pre-cancel/
+  );
+  assert.equal(synthCalls, 1);
+  assert.equal(synthSignal?.aborted, true);
+});
+
+test('streamNativeSpeech enforces same-model retry backoff/wait, skipRetry, model-compat, and auth matrices', async () => {
+  const sampleAudio = () =>
+    makeFakeAudioStream([
+      {
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  inlineData: {
+                    data: Buffer.alloc(4800, 0x22).toString('base64'),
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ]);
+  const emptyAudio = () =>
+    makeFakeAudioStream([{ candidates: [{ finishReason: 'STOP', content: { parts: [] } }] }]);
+
+  // Thai transient failure retries same model after ~250ms backoff.
+  const thCalls: string[] = [];
+  const thStartedAt = Date.now();
+  const thRes = await streamNativeSpeech({
+    text: 'สวัสดีครับ',
+    targetLang: 'th',
+    tone: 'polite',
+    onAudioChunk: () => {},
+    aiClient: makeMockAudioAiClient(async (req) => {
+      thCalls.push(req.model);
+      if (thCalls.length === 1) throw new Error('503 UNAVAILABLE');
+      return sampleAudio();
+    }),
+  });
+  const thElapsed = Date.now() - thStartedAt;
+  assert.equal(thRes.model, 'gemini-3.8-flash-tts');
+  assert.deepEqual(thCalls, ['gemini-3.8-flash-tts', 'gemini-3.8-flash-tts']);
+  assert.ok(thElapsed >= 180, `expected ~250ms same-model backoff, took ${thElapsed}ms`);
+
+  // Thai empty-audio retry skips the wait even with skipRetry=true.
+  const emptyRetryCalls: string[] = [];
+  const emptyStartedAt = Date.now();
+  await streamNativeSpeech({
+    text: 'สวัสดีครับ',
+    targetLang: 'th',
+    tone: 'polite',
+    skipRetry: true,
+    onAudioChunk: () => {},
+    aiClient: makeMockAudioAiClient(async (req) => {
+      emptyRetryCalls.push(req.model);
+      if (emptyRetryCalls.length === 1) return emptyAudio();
+      return sampleAudio();
+    }),
+  });
+  assert.deepEqual(emptyRetryCalls, [
+    'gemini-3.8-flash-tts',
+    'gemini-3.8-flash-tts',
+  ]);
+  assert.ok(Date.now() - emptyStartedAt < 200);
+
+  // skipRetry blocks transient EN fallback but model-compat still falls back.
+  const enSkipCalls: string[] = [];
+  await assert.rejects(
+    () =>
+      streamNativeSpeech({
+        text: 'Hello',
+        targetLang: 'en',
+        tone: 'casual',
+        skipRetry: true,
+        onAudioChunk: () => {},
+        aiClient: makeMockAudioAiClient(async (req) => {
+          enSkipCalls.push(req.model);
+          throw new Error('503 UNAVAILABLE');
+        }),
+      }),
+    /503 UNAVAILABLE/
+  );
+  assert.deepEqual(enSkipCalls, ['gemini-3.8-flash-lite-tts']);
+
+  for (const compatError of ['404 NOT_FOUND', '400 INVALID_ARGUMENT unsupported model']) {
+    const compatCalls: string[] = [];
+    const compatRes = await streamNativeSpeech({
+      text: 'Hello',
+      targetLang: 'en',
+      tone: 'casual',
+      skipRetry: true,
+      onAudioChunk: () => {},
+      aiClient: makeMockAudioAiClient(async (req) => {
+        compatCalls.push(req.model);
+        if (compatCalls.length === 1) throw new Error(compatError);
+        return sampleAudio();
+      }),
+    });
+    assert.equal(compatRes.model, 'gemini-3.8-flash-tts');
+    assert.deepEqual(compatCalls, [
+      'gemini-3.8-flash-lite-tts',
+      'gemini-3.8-flash-tts',
+    ]);
+  }
+
+  for (const authError of [
+    '401 API_KEY_INVALID',
+    '403 PERMISSION_DENIED',
+    'GEMINI_API_KEY is not configured',
+  ]) {
+    const authCalls: string[] = [];
+    await assert.rejects(
+      () =>
+        streamNativeSpeech({
+          text: 'Hello',
+          targetLang: 'en',
+          tone: 'casual',
+          onAudioChunk: () => {},
+          aiClient: makeMockAudioAiClient(async (req) => {
+            authCalls.push(req.model);
+            throw new Error(authError);
+          }),
+        }),
+      (err: unknown) =>
+        err instanceof Error && err.message.includes(authError)
+    );
+    assert.deepEqual(authCalls, ['gemini-3.8-flash-lite-tts']);
+  }
+});
+
+test('streamNativeSpeech drops oversized incomplete WAV probe buffers and cleans up when onAudioChunk throws', async () => {
+  // Incomplete RIFF header > 4096 probe cap is dropped; a later raw PCM chunk still streams.
+  const oversizedHeader = Buffer.alloc(4200, 0x41);
+  oversizedHeader.write('RIFF', 0, 'ascii');
+  oversizedHeader.writeUInt32LE(0, 4);
+  oversizedHeader.write('WAVE', 8, 'ascii');
+  oversizedHeader.write('JUNK', 12, 'ascii');
+  oversizedHeader.writeUInt32LE(10_000, 16);
+  const rawPcm = Buffer.alloc(4800, 0x5a);
+  const emitted: Buffer[] = [];
+  const res = await streamNativeSpeech({
+    text: 'Header cap',
+    targetLang: 'en',
+    tone: 'couple',
+    onAudioChunk: (chunk) => emitted.push(Buffer.from(chunk, 'base64')),
+    aiClient: makeMockAudioAiClient(async () =>
+      makeFakeAudioStream([
+        {
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: 'audio/wav',
+                      data: oversizedHeader.toString('base64'),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+        {
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: 'audio/l16;rate=24000',
+                      data: rawPcm.toString('base64'),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ])
+    ),
+  });
+  assert.equal(res.totalBytes, 4800);
+  assert.equal(emitted.length, 1);
+  assert.equal(emitted[0]?.equals(rawPcm), true);
+
+  // onAudioChunk throw aborts the stream, clears the coalesce timer, and skips fallback.
+  let returned = false;
+  let callbackCalls = 0;
+  const calls: string[] = [];
+  const throwingStream: AsyncIterable<FakeAudioChunk> = {
+    [Symbol.asyncIterator]() {
+      let step = 0;
+      return {
+        async next() {
+          step += 1;
+          if (step === 1) {
+            return {
+              done: false as const,
+              value: {
+                candidates: [
+                  {
+                    content: {
+                      parts: [
+                        {
+                          inlineData: {
+                            data: Buffer.alloc(1000, 0x01).toString('base64'),
+                          },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            };
+          }
+          if (step === 2) {
+            return {
+              done: false as const,
+              value: {
+                candidates: [
+                  {
+                    content: {
+                      parts: [
+                        {
+                          inlineData: {
+                            data: Buffer.alloc(4000, 0x02).toString('base64'),
+                          },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            };
+          }
+          return { done: true as const, value: undefined };
+        },
+        async return() {
+          returned = true;
+          return { done: true as const, value: undefined };
+        },
+      };
+    },
+  };
+  await assert.rejects(
+    () =>
+      streamNativeSpeech({
+        text: 'Sink failure',
+        targetLang: 'en',
+        tone: 'casual',
+        pcmCoalesceMaxWaitMs: 30,
+        onAudioChunk: () => {
+          callbackCalls += 1;
+          throw new Error('audio sink failed');
+        },
+        aiClient: makeMockAudioAiClient(async (req) => {
+          calls.push(req.model);
+          return throwingStream;
+        }),
+      }),
+    /audio sink failed/
+  );
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.deepEqual(calls, ['gemini-3.8-flash-lite-tts']);
+  assert.equal(callbackCalls, 1);
+  assert.equal(returned, true);
+});
+
+test('synthesizeNativeSpeech enforces explicit maxTimeoutMs 62% primary split and remaining-budget fallback cutoff', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  try {
+    const calls: string[] = [];
+    const signals: Array<AbortSignal | undefined> = [];
+    const promise = synthesizeNativeSpeech({
+      text: 'Hello there',
+      targetLang: 'en',
+      tone: 'casual',
+      maxTimeoutMs: 10_000,
+      aiClient: makeMockSynthAiClient(async (req) => {
+        calls.push(req.model);
+        const signal = (
+          req.config as { abortSignal?: AbortSignal } | undefined
+        )?.abortSignal;
+        signals.push(signal);
+        if (calls.length === 1) {
+          return await new Promise(() => {});
+        }
+        return {
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    inlineData: {
+                      data: Buffer.alloc(4800, 0x33).toString('base64'),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }),
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(calls, ['gemini-3.8-flash-lite-tts']);
+    t.mock.timers.tick(6199);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(signals[0]?.aborted, false);
+    assert.deepEqual(calls, ['gemini-3.8-flash-lite-tts']);
+    t.mock.timers.tick(1);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(signals[0]?.aborted, true);
+    assert.deepEqual(calls, ['gemini-3.8-flash-lite-tts']);
+    t.mock.timers.tick(350);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(calls, [
+      'gemini-3.8-flash-lite-tts',
+      'gemini-3.8-flash-tts',
+    ]);
+    const wav = await promise;
+    assert.ok(wav.length > 0);
+    assert.equal(signals[1]?.aborted, false);
+  } finally {
+    t.mock.timers.reset();
+  }
+
+  // Remaining budget below 1500ms aborts fallback without invoking it.
+  const cutoffCalls: string[] = [];
+  await assert.rejects(
+    () =>
+      synthesizeNativeSpeech({
+        text: 'Hello there',
+        targetLang: 'en',
+        tone: 'casual',
+        maxTimeoutMs: 1400,
+        aiClient: makeMockSynthAiClient(async (req) => {
+          cutoffCalls.push(req.model);
+          throw new Error('503 UNAVAILABLE');
+        }),
+      }),
+    /503 UNAVAILABLE/
+  );
+  assert.deepEqual(cutoffCalls, ['gemini-3.8-flash-lite-tts']);
+});
+
+test('synthesizeNativeSpeech handles model-compat, auth, empty-audio, and skipRetry matrices', async () => {
+  const audioResponse = () => ({
+    candidates: [
+      {
+        content: {
+          parts: [
+            {
+              inlineData: {
+                data: Buffer.alloc(4800, 0x44).toString('base64'),
+              },
+            },
+          ],
+        },
+      },
+    ],
+  });
+  const emptyResponse = () => ({ candidates: [] });
+
+  // EN 404 falls back even with skipRetry=true.
+  const compatModels: string[] = [];
+  const compat = await synthesizeNativeSpeech({
+    text: 'Hello',
+    targetLang: 'en',
+    tone: 'casual',
+    skipRetry: true,
+    aiClient: makeMockSynthAiClient(async (req) => {
+      compatModels.push(req.model);
+      if (compatModels.length === 1) throw new Error('404 NOT_FOUND');
+      return audioResponse();
+    }),
+  });
+  assert.ok(compat.length > 0);
+  assert.deepEqual(compatModels, [
+    'gemini-3.8-flash-lite-tts',
+    'gemini-3.8-flash-tts',
+  ]);
+
+  // EN 503 with skipRetry=true does not fall back.
+  const skipModels: string[] = [];
+  await assert.rejects(
+    () =>
+      synthesizeNativeSpeech({
+        text: 'Hello',
+        targetLang: 'en',
+        tone: 'casual',
+        skipRetry: true,
+        aiClient: makeMockSynthAiClient(async (req) => {
+          skipModels.push(req.model);
+          throw new Error('503 UNAVAILABLE');
+        }),
+      }),
+    /503 UNAVAILABLE/
+  );
+  assert.deepEqual(skipModels, ['gemini-3.8-flash-lite-tts']);
+
+  // Empty audio EN falls back, and empty audio Thai retries same model, even with skipRetry=true.
+  const emptyEnModels: string[] = [];
+  await synthesizeNativeSpeech({
+    text: 'Hello',
+    targetLang: 'en',
+    tone: 'casual',
+    skipRetry: true,
+    aiClient: makeMockSynthAiClient(async (req) => {
+      emptyEnModels.push(req.model);
+      return emptyEnModels.length === 1 ? emptyResponse() : audioResponse();
+    }),
+  });
+  assert.deepEqual(emptyEnModels, [
+    'gemini-3.8-flash-lite-tts',
+    'gemini-3.8-flash-tts',
+  ]);
+  const emptyThModels: string[] = [];
+  await synthesizeNativeSpeech({
+    text: 'สวัสดีครับ',
+    targetLang: 'th',
+    tone: 'polite',
+    skipRetry: true,
+    aiClient: makeMockSynthAiClient(async (req) => {
+      emptyThModels.push(req.model);
+      return emptyThModels.length === 1 ? emptyResponse() : audioResponse();
+    }),
+  });
+  assert.deepEqual(emptyThModels, [
+    'gemini-3.8-flash-tts',
+    'gemini-3.8-flash-tts',
+  ]);
+
+  // Thai transient failure retries the same model after the ~350ms backoff.
+  const thBackoffModels: string[] = [];
+  const thBackoffStartedAt = Date.now();
+  await synthesizeNativeSpeech({
+    text: 'สวัสดีครับ',
+    targetLang: 'th',
+    tone: 'polite',
+    aiClient: makeMockSynthAiClient(async (req) => {
+      thBackoffModels.push(req.model);
+      if (thBackoffModels.length === 1) throw new Error('503 UNAVAILABLE');
+      return audioResponse();
+    }),
+  });
+  assert.deepEqual(thBackoffModels, [
+    'gemini-3.8-flash-tts',
+    'gemini-3.8-flash-tts',
+  ]);
+  const thBackoffElapsed = Date.now() - thBackoffStartedAt;
+  assert.ok(
+    thBackoffElapsed >= 280,
+    `expected ~350ms same-model backoff, took ${thBackoffElapsed}ms`
+  );
+
+  // Auth failures never fall back for EN or Thai.
+  for (const targetLang of ['en', 'th'] as const) {
+    const authModels: string[] = [];
+    await assert.rejects(
+      () =>
+        synthesizeNativeSpeech({
+          text: targetLang === 'th' ? 'สวัสดีครับ' : 'Hello',
+          targetLang,
+          tone: 'casual',
+          aiClient: makeMockSynthAiClient(async (req) => {
+            authModels.push(req.model);
+            throw new Error('401 API_KEY_INVALID');
+          }),
+        }),
+      /401 API_KEY_INVALID/
+    );
+    assert.equal(authModels.length, 1);
+  }
+});
+
+test('transcribeVoiceAudio falls back from gemini-3.5-transcribe to helium and then flash-lite', async () => {
+  await withTranscribeEnv(async () => {
+    const originalWarn = console.warn;
+    const warnings: string[] = [];
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map(String).join(' '));
+    };
+    try {
+      const requestUrls: string[] = [];
+      let respond: (callIndex: number) => Response = () =>
+        makeTranscribeOkResponse('Hello');
+      globalThis.fetch = async (input) => {
+        const url =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+            ? input.toString()
+            : input.url;
+        requestUrls.push(url);
+        return respond(requestUrls.length);
+      };
+
+      // 1. Primary 3.5-transcribe failure falls back to helium.
+      requestUrls.length = 0;
+      respond = (callIndex) =>
+        callIndex === 1
+          ? makeGeminiRestErrorResponse(500, 'transcribe unavailable')
+          : makeTranscribeOkResponse('Hello');
+      const primaryFallback = await transcribeVoiceAudio({
+        audioBase64: 'AAAA',
+        mimeType: 'audio/wav',
+        sourceLang: 'en',
+        partnerLang: 'en',
+      });
+      assert.equal(primaryFallback, 'Hello');
+      assert.equal(requestUrls.length, 2);
+      assert.match(requestUrls[0] ?? '', /gemini-3\.5-transcribe/);
+      assert.match(requestUrls[1] ?? '', /gemini-4-helium/);
+
+      // 2. Primary failure + helium failure falls through to flash-lite.
+      requestUrls.length = 0;
+      respond = (callIndex) =>
+        callIndex <= 2
+          ? makeGeminiRestErrorResponse(500, 'model unavailable')
+          : makeTranscribeOkResponse('Hello again');
+      const doubleFallback = await transcribeVoiceAudio({
+        audioBase64: 'AAAA',
+        mimeType: 'audio/wav',
+        sourceLang: 'en',
+        partnerLang: 'en',
+      });
+      assert.equal(doubleFallback, 'Hello again');
+      assert.equal(requestUrls.length, 3);
+      assert.match(requestUrls[0] ?? '', /gemini-3\.5-transcribe/);
+      assert.match(requestUrls[1] ?? '', /gemini-4-helium/);
+      assert.match(requestUrls[2] ?? '', /gemini-3\.5-flash-lite/);
+
+      // 3. Estonian prefers helium directly; helium failure falls back to flash-lite.
+      requestUrls.length = 0;
+      respond = (callIndex) =>
+        callIndex === 1
+          ? makeGeminiRestErrorResponse(500, 'helium unavailable')
+          : makeTranscribeOkResponse('Tere');
+      const etFallback = await transcribeVoiceAudio({
+        audioBase64: 'AAAA',
+        mimeType: 'audio/wav',
+        sourceLang: 'et',
+        partnerLang: 'et',
+      });
+      assert.equal(etFallback, 'Tere');
+      assert.equal(requestUrls.length, 2);
+      assert.match(requestUrls[0] ?? '', /gemini-4-helium/);
+      assert.match(requestUrls[1] ?? '', /gemini-3\.5-flash-lite/);
+      assert.ok(
+        warnings.some((line) =>
+          line.includes('falling back to gemini-4-helium audio transcription')
+        )
+      );
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+});
+
+test('transcribeVoiceAudio self-heals empty/hallucinated primary output with helium and honors KHUU_TRANSCRIBE_FALLBACK_MODEL', async () => {
+  await withTranscribeEnv(async () => {
+    const requestUrls: string[] = [];
+    let respond: (callIndex: number) => Response = () =>
+      makeTranscribeOkResponse('Hello');
+    globalThis.fetch = async (input) => {
+      const url =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+          ? input.toString()
+          : input.url;
+      requestUrls.push(url);
+      return respond(requestUrls.length);
+    };
+
+    // Empty primary transcript self-heals with helium.
+    respond = (callIndex) =>
+      callIndex === 1
+        ? makeTranscribeOkResponse('')
+        : makeTranscribeOkResponse('สวัสดีครับ');
+    const healedEmpty = await transcribeVoiceAudio({
+      audioBase64: 'AAAA',
+      mimeType: 'audio/wav',
+      sourceLang: 'th',
+      partnerLang: 'en',
+    });
+    assert.equal(healedEmpty, 'สวัสดีครับ');
+    assert.equal(requestUrls.length, 2);
+    assert.match(requestUrls[0] ?? '', /gemini-3\.5-transcribe/);
+    assert.match(requestUrls[1] ?? '', /gemini-4-helium/);
+
+    // Foreign-script hallucination also self-heals with helium.
+    requestUrls.length = 0;
+    respond = (callIndex) =>
+      callIndex === 1
+        ? makeTranscribeOkResponse('Привет')
+        : makeTranscribeOkResponse('ขอบคุณครับ');
+    const healedHallucination = await transcribeVoiceAudio({
+      audioBase64: 'AAAA',
+      mimeType: 'audio/wav',
+      sourceLang: 'th',
+      partnerLang: 'en',
+    });
+    assert.equal(healedHallucination, 'ขอบคุณครับ');
+    assert.equal(requestUrls.length, 2);
+    assert.match(requestUrls[1] ?? '', /gemini-4-helium/);
+
+    // KHUU_TRANSCRIBE_FALLBACK_MODEL=gemini-3.5-flash-lite routes helium slots to flash-lite.
+    process.env.KHUU_TRANSCRIBE_FALLBACK_MODEL = ' gemini-3.5-flash-lite ';
+    requestUrls.length = 0;
+    respond = () => makeTranscribeOkResponse('Tere');
+    const envFallback = await transcribeVoiceAudio({
+      audioBase64: 'AAAA',
+      mimeType: 'audio/wav',
+      sourceLang: 'et',
+      partnerLang: 'et',
+    });
+    assert.equal(envFallback, 'Tere');
+    assert.equal(requestUrls.length, 1);
+    assert.match(requestUrls[0] ?? '', /gemini-3\.5-flash-lite/);
+    assert.doesNotMatch(requestUrls[0] ?? '', /gemini-4-helium/);
+
+    // Non-matching override still uses helium.
+    process.env.KHUU_TRANSCRIBE_FALLBACK_MODEL = 'gemini-4-neon';
+    requestUrls.length = 0;
+    respond = () => makeTranscribeOkResponse('Tere');
+    await transcribeVoiceAudio({
+      audioBase64: 'AAAA',
+      mimeType: 'audio/wav',
+      sourceLang: 'et',
+      partnerLang: 'et',
+    });
+    assert.equal(requestUrls.length, 1);
+    assert.match(requestUrls[0] ?? '', /gemini-4-helium/);
+  });
+});
+
+test('transcribeVoiceAudio aborts pre-start and during primary/helium attempts without extra retries', async () => {
+  await withTranscribeEnv(async () => {
+    let requestUrls: string[] = [];
+    let handler: (
+      url: string,
+      init: RequestInit | undefined
+    ) => Promise<Response> = () =>
+      Promise.resolve(makeTranscribeOkResponse('unused'));
+    globalThis.fetch = async (input, init) => {
+      const url =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+          ? input.toString()
+          : input.url;
+      requestUrls.push(url);
+      return await handler(url, init);
+    };
+    const abortablePending = (init: RequestInit | undefined): Promise<Response> =>
+      new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal;
+        const rejectAbort = () =>
+          reject(signal?.reason ?? new Error('aborted'));
+        if (signal?.aborted) rejectAbort();
+        else signal?.addEventListener('abort', rejectAbort, { once: true });
+      });
+
+    // Pre-aborted signal: only the primary fetch is invoked with an aborted signal.
+    const preAc = new AbortController();
+    preAc.abort(new Error('pre-cancel transcribe'));
+    requestUrls = [];
+    handler = (_url, init) => abortablePending(init);
+    await assert.rejects(
+      () =>
+        transcribeVoiceAudio({
+          audioBase64: 'AAAA',
+          mimeType: 'audio/wav',
+          sourceLang: 'th',
+          partnerLang: 'en',
+          signal: preAc.signal,
+        }),
+      /pre-cancel transcribe/
+    );
+    assert.equal(requestUrls.length, 1);
+    assert.match(requestUrls[0] ?? '', /gemini-3\.5-transcribe/);
+
+    // Abort while primary is pending: no helium retry.
+    const primaryAc = new AbortController();
+    let primaryStarted!: () => void;
+    const primaryStartedPromise = new Promise<void>((resolve) => {
+      primaryStarted = resolve;
+    });
+    requestUrls = [];
+    handler = (_url, init) => {
+      primaryStarted();
+      return abortablePending(init);
+    };
+    const primaryCall = transcribeVoiceAudio({
+      audioBase64: 'AAAA',
+      mimeType: 'audio/wav',
+      sourceLang: 'th',
+      partnerLang: 'en',
+      signal: primaryAc.signal,
+    });
+    await primaryStartedPromise;
+    const primaryAssertion = assert.rejects(
+      () => primaryCall,
+      /cancel primary transcribe/
+    );
+    primaryAc.abort(new Error('cancel primary transcribe'));
+    await primaryAssertion;
+    assert.equal(requestUrls.length, 1);
+    assert.match(requestUrls[0] ?? '', /gemini-3\.5-transcribe/);
+
+    // Primary fails, then abort while helium is pending: no flash-lite fallback.
+    const heliumAc = new AbortController();
+    let heliumStarted!: () => void;
+    const heliumStartedPromise = new Promise<void>((resolve) => {
+      heliumStarted = resolve;
+    });
+    requestUrls = [];
+    handler = (url, init) => {
+      if (url.includes('gemini-3.5-transcribe')) {
+        return Promise.resolve(
+          makeGeminiRestErrorResponse(500, 'primary transcribe failed')
+        );
+      }
+      heliumStarted();
+      return abortablePending(init);
+    };
+    const originalWarn = console.warn;
+    console.warn = () => {};
+    try {
+      const heliumCall = transcribeVoiceAudio({
+        audioBase64: 'AAAA',
+        mimeType: 'audio/wav',
+        sourceLang: 'en',
+        partnerLang: 'en',
+        signal: heliumAc.signal,
+      });
+      await heliumStartedPromise;
+      const heliumAssertion = assert.rejects(
+        () => heliumCall,
+        /cancel helium transcribe/
+      );
+      heliumAc.abort(new Error('cancel helium transcribe'));
+      await heliumAssertion;
+      assert.equal(requestUrls.length, 2);
+      assert.match(requestUrls[0] ?? '', /gemini-3\.5-transcribe/);
+      assert.match(requestUrls[1] ?? '', /gemini-4-helium/);
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+});
+
+test('transcribeVoiceAudio auto+English uses primary transcribe and filters memory corrections per language', async () => {
+  await withTranscribeEnv(async () => {
+    const requests: Array<{ url: string; body: string }> = [];
+    globalThis.fetch = async (input, init) => {
+      const url =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+          ? input.toString()
+          : input.url;
+      let body = '';
+      if (typeof init?.body === 'string') body = init.body;
+      else if (init?.body) body = JSON.stringify(init.body);
+      requests.push({ url, body });
+      return makeTranscribeOkResponse('Hello there');
+    };
+    const corrections = [
+      { id: 't1', heard: 'thheard1', meant: 'thmeant1', lang: 'th' as const },
+      { id: 'e1', heard: 'enheard1', meant: 'enmeant1', lang: 'en' as const },
+      { id: 'e2', heard: 'enheard2', meant: 'enmeant2', lang: 'en' as const },
+      { id: 'e3', heard: 'enheard3', meant: 'enmeant3', lang: 'en' as const },
+      { id: 'e4', heard: 'enheard4', meant: 'enmeant4', lang: 'en' as const },
+      { id: 'e5', heard: 'enheard5', meant: 'enmeant5', lang: 'en' as const },
+      { id: 'e6', heard: 'enheard6', meant: 'enmeant6', lang: 'en' as const },
+      { id: 'e7', heard: 'enheard7', meant: 'enmeant7', lang: 'en' as const },
+      { id: 'et1', heard: 'etheard1', meant: 'etmeant1', lang: 'et' as const },
+      { id: 'invalid', heard: '   ', meant: 'invalidmeant', lang: 'en' as const },
+    ];
+
+    // Explicit English source keeps only English corrections (max 6 after filtering).
+    const enResult = await transcribeVoiceAudio({
+      audioBase64: 'AAAA',
+      mimeType: 'audio/wav',
+      sourceLang: 'en',
+      partnerLang: 'en',
+      speakerMemory: { vocabulary: [], corrections },
+    });
+    assert.equal(enResult, 'Hello there');
+    const enBody = requests[0]?.body ?? '';
+    assert.match(requests[0]?.url ?? '', /gemini-3\.5-transcribe/);
+    for (let i = 1; i <= 6; i++) {
+      assert.match(enBody, new RegExp(`enheard${i}`));
+      assert.match(enBody, new RegExp(`enmeant${i}`));
+    }
+    assert.doesNotMatch(enBody, /enheard7|thheard1|etheard1|invalidmeant/);
+
+    // Auto + English includes Thai and English corrections, excludes Estonian,
+    // and uses the auto English/Thai prompt without Estonian loanword guidance.
+    requests.length = 0;
+    const autoResult = await transcribeVoiceAudio({
+      audioBase64: 'AAAA',
+      mimeType: 'audio/wav',
+      sourceLang: 'auto',
+      partnerLang: 'en',
+      speakerMemory: { vocabulary: [], corrections },
+    });
+    assert.equal(autoResult, 'Hello there');
+    const autoUrl = requests[0]?.url ?? '';
+    const autoBody = (requests[0]?.body ?? '').replace(/\\"/g, '"');
+    assert.match(autoUrl, /gemini-3\.5-transcribe/);
+    assert.match(autoBody, /English or Thai/);
+    assert.match(autoBody, /"Yes", "Yeah", "No", "OK"/);
+    assert.doesNotMatch(autoBody, /"Jah"/);
+    assert.doesNotMatch(autoBody, /ALLOW and preserve everyday English loanwords/);
+    assert.match(autoBody, /thheard1/);
+    assert.match(autoBody, /thmeant1/);
+    assert.match(autoBody, /enheard1/);
+    assert.match(autoBody, /enheard5/);
+    assert.doesNotMatch(autoBody, /enheard6|etheard1|invalidmeant/);
+  });
+});
+
+test('enrichThaiPhonetics sanitizes invalid/empty JSON payloads, aborts pre-start, and times out after 8000ms', async (t) => {
+  const badPayloads: Array<string | undefined> = [
+    '{not json',
+    JSON.stringify(['phonetic']),
+    JSON.stringify({ phonetic: '   ' }),
+    undefined,
+  ];
+  for (const text of badPayloads) {
+    const res = await enrichThaiPhonetics({
+      thaiText: 'ขอบคุณมาก',
+      partnerLanguage: 'et',
+      aiClient: {
+        models: {
+          generateContent: async () => (text === undefined ? {} : { text }),
+        },
+      },
+    });
+    assert.equal(res.phonetic, '');
+  }
+
+  const preAc = new AbortController();
+  preAc.abort(new Error('phonetic pre-abort'));
+  let preSignal: AbortSignal | undefined;
+  await assert.rejects(
+    () =>
+      enrichThaiPhonetics({
+        thaiText: 'ขอบคุณมาก',
+        partnerLanguage: 'en',
+        signal: preAc.signal,
+        aiClient: {
+          models: {
+            generateContent: async (req: unknown) => {
+              preSignal = (
+                req as { config?: { abortSignal?: AbortSignal } }
+              ).config?.abortSignal;
+              return await new Promise(() => {});
+            },
+          },
+        },
+      }),
+    /phonetic pre-abort/
+  );
+  assert.equal(preSignal?.aborted, true);
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    let timeoutSignal: AbortSignal | undefined;
+    const timeoutCall = enrichThaiPhonetics({
+      thaiText: 'ขอบคุณมาก',
+      partnerLanguage: 'en',
+      aiClient: {
+        models: {
+          generateContent: async (req: unknown) => {
+            timeoutSignal = (
+              req as { config?: { abortSignal?: AbortSignal } }
+            ).config?.abortSignal;
+            return await new Promise(() => {});
+          },
+        },
+      },
+    });
+    t.mock.timers.tick(8000);
+    await assert.rejects(() => timeoutCall, /Phonetic enrichment timed out\./);
+    assert.equal(timeoutSignal?.aborted, true);
+  } finally {
+    t.mock.timers.reset();
+  }
+});
