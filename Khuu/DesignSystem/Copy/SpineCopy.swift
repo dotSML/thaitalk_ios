@@ -35,15 +35,6 @@ public struct SpineCopy: Sendable {
     public let a11yValuePaired: String
     public let a11yValueUnpaired: String
 
-    private static func localizedBundle(for locale: Locale) -> Bundle {
-        let code = locale.identifier
-        if let path = Bundle.main.path(forResource: code, ofType: "lproj"),
-           let localized = Bundle(path: path) {
-            return localized
-        }
-        return .main
-    }
-
     private static func fallback(_ key: String, _ defaultValue: String, locale: Locale) -> String {
         KhuuCopyLookup.value(key, fallback: defaultValue, table: "Spine", locale: locale)
     }
@@ -57,43 +48,39 @@ public struct SpineCopy: Sendable {
         voiceEnabled: Bool,
         isHorizontalSplit: Bool = false
     ) -> SpineCopy {
-        let targetLocale: Locale
-        switch mainLang {
-        case .th: targetLocale = Locale(identifier: "th")
-        case .et: targetLocale = Locale(identifier: "et")
-        case .en: targetLocale = Locale(identifier: "en")
-        }
+        let targetLocale = KhuuCopyLookup.locale(for: mainLang)
+        let bundle = KhuuCopyLookup.localizedBundle(for: targetLocale)
         let toneLabel = tone.label(for: mainLang)
         return SpineCopy(
-            toolbarAria: String(localized: "spine.toolbarAria", table: "Spine", bundle: SpineCopy.localizedBundle(for: targetLocale), locale: targetLocale),
+            toolbarAria: String(localized: "spine.toolbarAria", table: "Spine", bundle: bundle, locale: targetLocale),
             tonePrimary: toneLabel,
-            toneAria: String(format: String(localized: "spine.toneAria", table: "Spine", bundle: SpineCopy.localizedBundle(for: targetLocale), locale: targetLocale), arguments: [toneLabel]),
-            clearAria: String(localized: "spine.clearAria", table: "Spine", bundle: SpineCopy.localizedBundle(for: targetLocale), locale: targetLocale),
-            autoLiveIdle: String(localized: "spine.autoLiveIdle", table: "Spine", bundle: SpineCopy.localizedBundle(for: targetLocale), locale: targetLocale),
-            autoLiveConnecting: String(localized: "spine.autoLiveConnecting", table: "Spine", bundle: SpineCopy.localizedBundle(for: targetLocale), locale: targetLocale),
-            autoLiveStop: String(localized: "spine.autoLiveStop", table: "Spine", bundle: SpineCopy.localizedBundle(for: targetLocale), locale: targetLocale),
+            toneAria: String(format: String(localized: "spine.toneAria", table: "Spine", bundle: bundle, locale: targetLocale), arguments: [toneLabel]),
+            clearAria: String(localized: "spine.clearAria", table: "Spine", bundle: bundle, locale: targetLocale),
+            autoLiveIdle: String(localized: "spine.autoLiveIdle", table: "Spine", bundle: bundle, locale: targetLocale),
+            autoLiveConnecting: String(localized: "spine.autoLiveConnecting", table: "Spine", bundle: bundle, locale: targetLocale),
+            autoLiveStop: String(localized: "spine.autoLiveStop", table: "Spine", bundle: bundle, locale: targetLocale),
             autoLiveAria: isAutoLiveActive
-                ? String(localized: "spine.autoLiveAria.active", table: "Spine", bundle: SpineCopy.localizedBundle(for: targetLocale), locale: targetLocale)
-                : String(localized: "spine.autoLiveAria.inactive", table: "Spine", bundle: SpineCopy.localizedBundle(for: targetLocale), locale: targetLocale),
-            liveSettingsAria: String(format: String(localized: "spine.liveSettingsAria", table: "Spine", bundle: SpineCopy.localizedBundle(for: targetLocale), locale: targetLocale), arguments: [engineSummary]),
+                ? String(localized: "spine.autoLiveAria.active", table: "Spine", bundle: bundle, locale: targetLocale)
+                : String(localized: "spine.autoLiveAria.inactive", table: "Spine", bundle: bundle, locale: targetLocale),
+            liveSettingsAria: String(format: String(localized: "spine.liveSettingsAria", table: "Spine", bundle: bundle, locale: targetLocale), arguments: [engineSummary]),
             muteLiveAria: isLiveMuted
-                ? String(localized: "spine.muteLiveAria.muted", table: "Spine", bundle: SpineCopy.localizedBundle(for: targetLocale), locale: targetLocale)
-                : String(localized: "spine.muteLiveAria.unmuted", table: "Spine", bundle: SpineCopy.localizedBundle(for: targetLocale), locale: targetLocale),
+                ? String(localized: "spine.muteLiveAria.muted", table: "Spine", bundle: bundle, locale: targetLocale)
+                : String(localized: "spine.muteLiveAria.unmuted", table: "Spine", bundle: bundle, locale: targetLocale),
             voiceAria: voiceEnabled
-                ? String(localized: "spine.voiceAria.enabled", table: "Spine", bundle: SpineCopy.localizedBundle(for: targetLocale), locale: targetLocale)
-                : String(localized: "spine.voiceAria.disabled", table: "Spine", bundle: SpineCopy.localizedBundle(for: targetLocale), locale: targetLocale),
-            layoutSideBySideLabel: String(localized: "spine.layoutSideBySideLabel", table: "Spine", bundle: SpineCopy.localizedBundle(for: targetLocale), locale: targetLocale),
-            layoutAcrossTableLabel: String(localized: "spine.layoutAcrossTableLabel", table: "Spine", bundle: SpineCopy.localizedBundle(for: targetLocale), locale: targetLocale),
+                ? String(localized: "spine.voiceAria.enabled", table: "Spine", bundle: bundle, locale: targetLocale)
+                : String(localized: "spine.voiceAria.disabled", table: "Spine", bundle: bundle, locale: targetLocale),
+            layoutSideBySideLabel: String(localized: "spine.layoutSideBySideLabel", table: "Spine", bundle: bundle, locale: targetLocale),
+            layoutAcrossTableLabel: String(localized: "spine.layoutAcrossTableLabel", table: "Spine", bundle: bundle, locale: targetLocale),
             keepScreenAwakeLabel: fallback("spine.keepScreenAwakeLabel", "Keep Screen Awake While Idle", locale: targetLocale),
             swapSidesAria: isHorizontalSplit
-                ? String(localized: "spine.swapSidesAria.horizontal", table: "Spine", bundle: SpineCopy.localizedBundle(for: targetLocale), locale: targetLocale)
-                : String(localized: "spine.swapSidesAria.vertical", table: "Spine", bundle: SpineCopy.localizedBundle(for: targetLocale), locale: targetLocale),
-            walkieLabel: String(localized: "spine.walkieLabel", table: "Spine", bundle: SpineCopy.localizedBundle(for: targetLocale), locale: targetLocale),
-            walkieAria: String(localized: "spine.walkieAria", table: "Spine", bundle: SpineCopy.localizedBundle(for: targetLocale), locale: targetLocale),
-            gatheringLabel: String(localized: "spine.gatheringLabel", table: "Spine", bundle: SpineCopy.localizedBundle(for: targetLocale), locale: targetLocale),
-            gatheringAria: String(localized: "spine.gatheringAria", table: "Spine", bundle: SpineCopy.localizedBundle(for: targetLocale), locale: targetLocale),
-            serverAudioLabel: String(localized: "spine.serverAudioLabel", table: "Spine", bundle: SpineCopy.localizedBundle(for: targetLocale), locale: targetLocale),
-            moreLabel: String(localized: "spine.moreLabel", table: "Spine", bundle: SpineCopy.localizedBundle(for: targetLocale), locale: targetLocale),
+                ? String(localized: "spine.swapSidesAria.horizontal", table: "Spine", bundle: bundle, locale: targetLocale)
+                : String(localized: "spine.swapSidesAria.vertical", table: "Spine", bundle: bundle, locale: targetLocale),
+            walkieLabel: String(localized: "spine.walkieLabel", table: "Spine", bundle: bundle, locale: targetLocale),
+            walkieAria: String(localized: "spine.walkieAria", table: "Spine", bundle: bundle, locale: targetLocale),
+            gatheringLabel: String(localized: "spine.gatheringLabel", table: "Spine", bundle: bundle, locale: targetLocale),
+            gatheringAria: String(localized: "spine.gatheringAria", table: "Spine", bundle: bundle, locale: targetLocale),
+            serverAudioLabel: String(localized: "spine.serverAudioLabel", table: "Spine", bundle: bundle, locale: targetLocale),
+            moreLabel: String(localized: "spine.moreLabel", table: "Spine", bundle: bundle, locale: targetLocale),
             a11yAutoLiveHint: fallback("spine.a11y.autoLiveHint", "Toggles hands-free two-way live translation.", locale: targetLocale),
             a11yMuteHint: fallback("spine.a11y.muteHint", "Mutes or unmutes the live microphone.", locale: targetLocale),
             a11yWalkieHint: fallback("spine.a11y.walkieHint", "Opens or joins a Walkie-Talkie room.", locale: targetLocale),

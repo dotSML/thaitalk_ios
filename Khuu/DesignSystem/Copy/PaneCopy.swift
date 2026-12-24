@@ -300,15 +300,6 @@ public struct PaneCopy: Sendable {
     public let a11yValuePlaying: String
     public let turnPosition: @Sendable (Int, Int) -> String
 
-    private static func localizedBundle(for locale: Locale) -> Bundle {
-        let code = locale.identifier
-        if let path = Bundle.main.path(forResource: code, ofType: "lproj"),
-           let localized = Bundle(path: path) {
-            return localized
-        }
-        return .main
-    }
-
     private static func fallback(_ key: String, _ defaultValue: String, locale: Locale) -> String {
         KhuuCopyLookup.value(key, fallback: defaultValue, table: "Pane", locale: locale)
     }
@@ -332,12 +323,7 @@ public struct PaneCopy: Sendable {
     }
 
     private static func build(pane paneLang: LanguageCode, partner partnerLang: PartnerLanguage) -> PaneCopy {
-        let locale: Locale
-        switch paneLang {
-        case .th: locale = Locale(identifier: "th")
-        case .et: locale = Locale(identifier: "et")
-        case .en: locale = Locale(identifier: "en")
-        }
+        let locale = KhuuCopyLookup.locale(for: paneLang)
         let fallbackLabelLocale: Locale
         if paneLang == .th {
             fallbackLabelLocale = partnerLang == .et
@@ -346,170 +332,171 @@ public struct PaneCopy: Sendable {
         } else {
             fallbackLabelLocale = locale
         }
+        let bundle = KhuuCopyLookup.localizedBundle(for: locale)
         return PaneCopy(
-            sectionAria: String(localized: "pane.sectionAria", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            profileAria: String(localized: "pane.profileAria", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            langFull: String(localized: "pane.langFull", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            yourTurn: String(localized: "pane.yourTurn", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            prevTurnAria: String(localized: "pane.prevTurnAria", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            nextTurnAria: String(localized: "pane.nextTurnAria", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            speakingTranslation: String(localized: "pane.speakingTranslation", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            stop: String(localized: "pane.stop", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            translating: String(localized: "pane.translating", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            connecting: String(localized: "pane.connecting", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            reconnecting: String(localized: "pane.reconnecting", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            replyNow: String(localized: "pane.replyNow", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            pausedResume: String(localized: "pane.pausedResume", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            noisyAudioTapToEdit: String(localized: "pane.noisyAudioTapToEdit", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            scenePresetLabel: String(localized: "pane.scenePresetLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            sectionAria: String(localized: "pane.sectionAria", table: "Pane", bundle: bundle, locale: locale),
+            profileAria: String(localized: "pane.profileAria", table: "Pane", bundle: bundle, locale: locale),
+            langFull: String(localized: "pane.langFull", table: "Pane", bundle: bundle, locale: locale),
+            yourTurn: String(localized: "pane.yourTurn", table: "Pane", bundle: bundle, locale: locale),
+            prevTurnAria: String(localized: "pane.prevTurnAria", table: "Pane", bundle: bundle, locale: locale),
+            nextTurnAria: String(localized: "pane.nextTurnAria", table: "Pane", bundle: bundle, locale: locale),
+            speakingTranslation: String(localized: "pane.speakingTranslation", table: "Pane", bundle: bundle, locale: locale),
+            stop: String(localized: "pane.stop", table: "Pane", bundle: bundle, locale: locale),
+            translating: String(localized: "pane.translating", table: "Pane", bundle: bundle, locale: locale),
+            connecting: String(localized: "pane.connecting", table: "Pane", bundle: bundle, locale: locale),
+            reconnecting: String(localized: "pane.reconnecting", table: "Pane", bundle: bundle, locale: locale),
+            replyNow: String(localized: "pane.replyNow", table: "Pane", bundle: bundle, locale: locale),
+            pausedResume: String(localized: "pane.pausedResume", table: "Pane", bundle: bundle, locale: locale),
+            noisyAudioTapToEdit: String(localized: "pane.noisyAudioTapToEdit", table: "Pane", bundle: bundle, locale: locale),
+            scenePresetLabel: String(localized: "pane.scenePresetLabel", table: "Pane", bundle: bundle, locale: locale),
             scenePresets: [
-                .everyday: String(localized: "pane.scenePreset.everyday", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                .dining: String(localized: "pane.scenePreset.dining", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                .travel: String(localized: "pane.scenePreset.travel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                .medical: String(localized: "pane.scenePreset.medical", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                .work: String(localized: "pane.scenePreset.work", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+                .everyday: String(localized: "pane.scenePreset.everyday", table: "Pane", bundle: bundle, locale: locale),
+                .dining: String(localized: "pane.scenePreset.dining", table: "Pane", bundle: bundle, locale: locale),
+                .travel: String(localized: "pane.scenePreset.travel", table: "Pane", bundle: bundle, locale: locale),
+                .medical: String(localized: "pane.scenePreset.medical", table: "Pane", bundle: bundle, locale: locale),
+                .work: String(localized: "pane.scenePreset.work", table: "Pane", bundle: bundle, locale: locale),
             ],
-            sessionGlossaryLabel: String(localized: "pane.sessionGlossaryLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            sessionGlossaryPlaceholder: String(localized: "pane.sessionGlossaryPlaceholder", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            sessionGlossaryLabel: String(localized: "pane.sessionGlossaryLabel", table: "Pane", bundle: bundle, locale: locale),
+            sessionGlossaryPlaceholder: String(localized: "pane.sessionGlossaryPlaceholder", table: "Pane", bundle: bundle, locale: locale),
             sessionGlossaryCount: { count in
                 let template = count == 1
-                    ? String(localized: "pane.sessionGlossaryCount.one", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale)
-                    : String(localized: "pane.sessionGlossaryCount.other", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale)
+                    ? String(localized: "pane.sessionGlossaryCount.one", table: "Pane", bundle: bundle, locale: locale)
+                    : String(localized: "pane.sessionGlossaryCount.other", table: "Pane", bundle: bundle, locale: locale)
                 return String(format: template, arguments: [count])
             },
-            pausePacingLabel: String(localized: "pane.pausePacingLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            pausePacingNormal: String(localized: "pane.pausePacingNormal", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            pausePacingRelaxed: String(localized: "pane.pausePacingRelaxed", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            switchToTapToSpeak: String(localized: "pane.switchToTapToSpeak", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            dismissHealthAria: String(localized: "pane.dismissHealthAria", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            pausePacingLabel: String(localized: "pane.pausePacingLabel", table: "Pane", bundle: bundle, locale: locale),
+            pausePacingNormal: String(localized: "pane.pausePacingNormal", table: "Pane", bundle: bundle, locale: locale),
+            pausePacingRelaxed: String(localized: "pane.pausePacingRelaxed", table: "Pane", bundle: bundle, locale: locale),
+            switchToTapToSpeak: String(localized: "pane.switchToTapToSpeak", table: "Pane", bundle: bundle, locale: locale),
+            dismissHealthAria: String(localized: "pane.dismissHealthAria", table: "Pane", bundle: bundle, locale: locale),
             healthBanners: [
-                "tap-to-unlock": String(localized: "pane.healthBanner.tap-to-unlock", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                "aec_off": String(localized: "pane.healthBanner.aec_off", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                "echo_leak": String(localized: "pane.healthBanner.echo_leak", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                "asr_stall": String(localized: "pane.healthBanner.asr_stall", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                "recovering-mic": String(localized: "pane.healthBanner.recovering-mic", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                "narrowband_bt": String(localized: "pane.healthBanner.narrowband_bt", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                "mic_clipping": String(localized: "pane.healthBanner.mic_clipping", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                "mic_low": String(localized: "pane.healthBanner.mic_low", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                "speaking_fast": String(localized: "pane.healthBanner.speaking_fast", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                "rtf_shedding": String(localized: "pane.healthBanner.rtf_shedding", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                "queue_busy": String(localized: "pane.healthBanner.queue_busy", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                "model_fallback": String(localized: "pane.healthBanner.model_fallback", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                "tts_fallback": String(localized: "pane.healthBanner.tts_fallback", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                "entity_mismatch": String(localized: "pane.healthBanner.entity_mismatch", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                "guardrail_reject": String(localized: "pane.healthBanner.guardrail_reject", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+                "tap-to-unlock": String(localized: "pane.healthBanner.tap-to-unlock", table: "Pane", bundle: bundle, locale: locale),
+                "aec_off": String(localized: "pane.healthBanner.aec_off", table: "Pane", bundle: bundle, locale: locale),
+                "echo_leak": String(localized: "pane.healthBanner.echo_leak", table: "Pane", bundle: bundle, locale: locale),
+                "asr_stall": String(localized: "pane.healthBanner.asr_stall", table: "Pane", bundle: bundle, locale: locale),
+                "recovering-mic": String(localized: "pane.healthBanner.recovering-mic", table: "Pane", bundle: bundle, locale: locale),
+                "narrowband_bt": String(localized: "pane.healthBanner.narrowband_bt", table: "Pane", bundle: bundle, locale: locale),
+                "mic_clipping": String(localized: "pane.healthBanner.mic_clipping", table: "Pane", bundle: bundle, locale: locale),
+                "mic_low": String(localized: "pane.healthBanner.mic_low", table: "Pane", bundle: bundle, locale: locale),
+                "speaking_fast": String(localized: "pane.healthBanner.speaking_fast", table: "Pane", bundle: bundle, locale: locale),
+                "rtf_shedding": String(localized: "pane.healthBanner.rtf_shedding", table: "Pane", bundle: bundle, locale: locale),
+                "queue_busy": String(localized: "pane.healthBanner.queue_busy", table: "Pane", bundle: bundle, locale: locale),
+                "model_fallback": String(localized: "pane.healthBanner.model_fallback", table: "Pane", bundle: bundle, locale: locale),
+                "tts_fallback": String(localized: "pane.healthBanner.tts_fallback", table: "Pane", bundle: bundle, locale: locale),
+                "entity_mismatch": String(localized: "pane.healthBanner.entity_mismatch", table: "Pane", bundle: bundle, locale: locale),
+                "guardrail_reject": String(localized: "pane.healthBanner.guardrail_reject", table: "Pane", bundle: bundle, locale: locale),
             ],
-            listeningTimer: String(localized: "pane.listeningTimer", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            voiceLocked: String(localized: "pane.voiceLocked", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            hearingYou: String(localized: "pane.hearingYou", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            liveLabel: String(localized: "pane.liveLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            listeningTimer: String(localized: "pane.listeningTimer", table: "Pane", bundle: bundle, locale: locale),
+            voiceLocked: String(localized: "pane.voiceLocked", table: "Pane", bundle: bundle, locale: locale),
+            hearingYou: String(localized: "pane.hearingYou", table: "Pane", bundle: bundle, locale: locale),
+            liveLabel: String(localized: "pane.liveLabel", table: "Pane", bundle: bundle, locale: locale),
             partnerSpeaking: { name in
-                let template = String(localized: "pane.partnerSpeaking", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale)
+                let template = String(localized: "pane.partnerSpeaking", table: "Pane", bundle: bundle, locale: locale)
                 return String(format: template, arguments: [name])
             },
-            autoListening: String(localized: "pane.autoListening", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            autoReadyHeadline: String(localized: "pane.autoReadyHeadline", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            autoReadySub: String(localized: "pane.autoReadySub", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            translateNow: String(localized: "pane.translateNow", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            listenAria: String(localized: "pane.listenAria", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            autoListening: String(localized: "pane.autoListening", table: "Pane", bundle: bundle, locale: locale),
+            autoReadyHeadline: String(localized: "pane.autoReadyHeadline", table: "Pane", bundle: bundle, locale: locale),
+            autoReadySub: String(localized: "pane.autoReadySub", table: "Pane", bundle: bundle, locale: locale),
+            translateNow: String(localized: "pane.translateNow", table: "Pane", bundle: bundle, locale: locale),
+            listenAria: String(localized: "pane.listenAria", table: "Pane", bundle: bundle, locale: locale),
             listenAltAria: { alt in
-                let template = String(localized: "pane.listenAltAria", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale)
+                let template = String(localized: "pane.listenAltAria", table: "Pane", bundle: bundle, locale: locale)
                 return String(format: template, arguments: [alt])
             },
-            listen: String(localized: "pane.listen", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            slowAria: String(localized: "pane.slowAria", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            slow: String(localized: "pane.slow", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            fixWord: String(localized: "pane.fixWord", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            fixAria: String(localized: "pane.fixAria", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            fixPlaceholder: String(localized: "pane.fixPlaceholder", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            saveFix: String(localized: "pane.saveFix", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            cancelFix: String(localized: "pane.cancelFix", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            learnedTitle: String(localized: "pane.learnedTitle", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            learnedEmpty: String(localized: "pane.learnedEmpty", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            listen: String(localized: "pane.listen", table: "Pane", bundle: bundle, locale: locale),
+            slowAria: String(localized: "pane.slowAria", table: "Pane", bundle: bundle, locale: locale),
+            slow: String(localized: "pane.slow", table: "Pane", bundle: bundle, locale: locale),
+            fixWord: String(localized: "pane.fixWord", table: "Pane", bundle: bundle, locale: locale),
+            fixAria: String(localized: "pane.fixAria", table: "Pane", bundle: bundle, locale: locale),
+            fixPlaceholder: String(localized: "pane.fixPlaceholder", table: "Pane", bundle: bundle, locale: locale),
+            saveFix: String(localized: "pane.saveFix", table: "Pane", bundle: bundle, locale: locale),
+            cancelFix: String(localized: "pane.cancelFix", table: "Pane", bundle: bundle, locale: locale),
+            learnedTitle: String(localized: "pane.learnedTitle", table: "Pane", bundle: bundle, locale: locale),
+            learnedEmpty: String(localized: "pane.learnedEmpty", table: "Pane", bundle: bundle, locale: locale),
             learnedCount: { count in
-                let template = String(localized: "pane.learnedCount", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale)
+                let template = String(localized: "pane.learnedCount", table: "Pane", bundle: bundle, locale: locale)
                 return String(format: template, arguments: [count])
             },
-            addWordPlaceholder: String(localized: "pane.addWordPlaceholder", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            addWordBtn: String(localized: "pane.addWordBtn", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            resetMemory: String(localized: "pane.resetMemory", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            resetMemoryConfirm: String(localized: "pane.resetMemoryConfirm", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            addWordPlaceholder: String(localized: "pane.addWordPlaceholder", table: "Pane", bundle: bundle, locale: locale),
+            addWordBtn: String(localized: "pane.addWordBtn", table: "Pane", bundle: bundle, locale: locale),
+            resetMemory: String(localized: "pane.resetMemory", table: "Pane", bundle: bundle, locale: locale),
+            resetMemoryConfirm: String(localized: "pane.resetMemoryConfirm", table: "Pane", bundle: bundle, locale: locale),
             removeItemAria: { label in
-                let template = String(localized: "pane.removeItemAria", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale)
+                let template = String(localized: "pane.removeItemAria", table: "Pane", bundle: bundle, locale: locale)
                 return String(format: template, arguments: [label])
             },
-            nameLabel: String(localized: "pane.nameLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            namePlaceholder: String(localized: "pane.namePlaceholder", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            done: String(localized: "pane.done", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            genderLabel: String(localized: "pane.genderLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            swapGenders: String(localized: "pane.swapGenders", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            nameLabel: String(localized: "pane.nameLabel", table: "Pane", bundle: bundle, locale: locale),
+            namePlaceholder: String(localized: "pane.namePlaceholder", table: "Pane", bundle: bundle, locale: locale),
+            done: String(localized: "pane.done", table: "Pane", bundle: bundle, locale: locale),
+            genderLabel: String(localized: "pane.genderLabel", table: "Pane", bundle: bundle, locale: locale),
+            swapGenders: String(localized: "pane.swapGenders", table: "Pane", bundle: bundle, locale: locale),
             liveSettings: makeLiveSettings(locale: locale),
-            moveToBottom: String(localized: "pane.moveToBottom", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            swapSides: String(localized: "pane.swapSides", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            swapSidesHorizontal: String(localized: "pane.swapSidesHorizontal", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            voiceOn: String(localized: "pane.voiceOn", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            textOnly: String(localized: "pane.textOnly", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            light: String(localized: "pane.light", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            dark: String(localized: "pane.dark", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            themeToLightAria: String(localized: "pane.themeToLightAria", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            themeToDarkAria: String(localized: "pane.themeToDarkAria", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            readyHeadline: String(localized: "pane.readyHeadline", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            moveToBottom: String(localized: "pane.moveToBottom", table: "Pane", bundle: bundle, locale: locale),
+            swapSides: String(localized: "pane.swapSides", table: "Pane", bundle: bundle, locale: locale),
+            swapSidesHorizontal: String(localized: "pane.swapSidesHorizontal", table: "Pane", bundle: bundle, locale: locale),
+            voiceOn: String(localized: "pane.voiceOn", table: "Pane", bundle: bundle, locale: locale),
+            textOnly: String(localized: "pane.textOnly", table: "Pane", bundle: bundle, locale: locale),
+            light: String(localized: "pane.light", table: "Pane", bundle: bundle, locale: locale),
+            dark: String(localized: "pane.dark", table: "Pane", bundle: bundle, locale: locale),
+            themeToLightAria: String(localized: "pane.themeToLightAria", table: "Pane", bundle: bundle, locale: locale),
+            themeToDarkAria: String(localized: "pane.themeToDarkAria", table: "Pane", bundle: bundle, locale: locale),
+            readyHeadline: String(localized: "pane.readyHeadline", table: "Pane", bundle: bundle, locale: locale),
             readySub: { swapped in
-                let template = String(localized: "pane.readySub", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale)
+                let template = String(localized: "pane.readySub", table: "Pane", bundle: bundle, locale: locale)
                 let labelLocale = swapped ? Locale(identifier: "th") : fallbackLabelLocale
-                let label = String(localized: "pane.liveLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: labelLocale)
+                let label = String(localized: "pane.liveLabel", table: "Pane", bundle: bundle, locale: labelLocale)
                 return String(format: template, arguments: [label])
             },
             seatHelper: partnerLang == .et
-                ? String(localized: "pane.seatHelper.partnerEt", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale)
-                : String(localized: "pane.seatHelper.partnerEn", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            typePlaceholder: String(localized: "pane.typePlaceholder", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            typeAria: String(localized: "pane.typeAria", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            sendAria: String(localized: "pane.sendAria", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            closeKeyboardAria: String(localized: "pane.closeKeyboardAria", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            doneTranslate: String(localized: "pane.doneTranslate", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            finishTranslate: String(localized: "pane.finishTranslate", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            yourTurnReply: String(localized: "pane.yourTurnReply", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            tapToSpeak: String(localized: "pane.tapToSpeak", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            cancelRecAria: String(localized: "pane.cancelRecAria", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            cancelTitle: String(localized: "pane.cancelTitle", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            openKeyboardAria: String(localized: "pane.openKeyboardAria", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+                ? String(localized: "pane.seatHelper.partnerEt", table: "Pane", bundle: bundle, locale: locale)
+                : String(localized: "pane.seatHelper.partnerEn", table: "Pane", bundle: bundle, locale: locale),
+            typePlaceholder: String(localized: "pane.typePlaceholder", table: "Pane", bundle: bundle, locale: locale),
+            typeAria: String(localized: "pane.typeAria", table: "Pane", bundle: bundle, locale: locale),
+            sendAria: String(localized: "pane.sendAria", table: "Pane", bundle: bundle, locale: locale),
+            closeKeyboardAria: String(localized: "pane.closeKeyboardAria", table: "Pane", bundle: bundle, locale: locale),
+            doneTranslate: String(localized: "pane.doneTranslate", table: "Pane", bundle: bundle, locale: locale),
+            finishTranslate: String(localized: "pane.finishTranslate", table: "Pane", bundle: bundle, locale: locale),
+            yourTurnReply: String(localized: "pane.yourTurnReply", table: "Pane", bundle: bundle, locale: locale),
+            tapToSpeak: String(localized: "pane.tapToSpeak", table: "Pane", bundle: bundle, locale: locale),
+            cancelRecAria: String(localized: "pane.cancelRecAria", table: "Pane", bundle: bundle, locale: locale),
+            cancelTitle: String(localized: "pane.cancelTitle", table: "Pane", bundle: bundle, locale: locale),
+            openKeyboardAria: String(localized: "pane.openKeyboardAria", table: "Pane", bundle: bundle, locale: locale),
             gathering: makeGathering(locale: locale, partnerLang: partnerLang),
-            thaiSpeechProfileTitle: String(localized: "pane.thaiSpeechProfileTitle", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            registerLabel: String(localized: "pane.registerLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            registerPolite: String(localized: "pane.registerPolite", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            registerCasual: String(localized: "pane.registerCasual", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            registerFormal: String(localized: "pane.registerFormal", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            politeParticleLabel: String(localized: "pane.politeParticleLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            politeParticleNone: String(localized: "pane.politeParticleNone", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            relationshipPresetLabel: String(localized: "pane.relationshipPresetLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            relationshipPresetUnset: String(localized: "pane.relationshipPresetUnset", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            relationshipPresetClear: String(localized: "pane.relationshipPresetClear", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            relationshipPresetAria: String(localized: "pane.relationshipPresetAria", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            thaiSpeechProfileTitle: String(localized: "pane.thaiSpeechProfileTitle", table: "Pane", bundle: bundle, locale: locale),
+            registerLabel: String(localized: "pane.registerLabel", table: "Pane", bundle: bundle, locale: locale),
+            registerPolite: String(localized: "pane.registerPolite", table: "Pane", bundle: bundle, locale: locale),
+            registerCasual: String(localized: "pane.registerCasual", table: "Pane", bundle: bundle, locale: locale),
+            registerFormal: String(localized: "pane.registerFormal", table: "Pane", bundle: bundle, locale: locale),
+            politeParticleLabel: String(localized: "pane.politeParticleLabel", table: "Pane", bundle: bundle, locale: locale),
+            politeParticleNone: String(localized: "pane.politeParticleNone", table: "Pane", bundle: bundle, locale: locale),
+            relationshipPresetLabel: String(localized: "pane.relationshipPresetLabel", table: "Pane", bundle: bundle, locale: locale),
+            relationshipPresetUnset: String(localized: "pane.relationshipPresetUnset", table: "Pane", bundle: bundle, locale: locale),
+            relationshipPresetClear: String(localized: "pane.relationshipPresetClear", table: "Pane", bundle: bundle, locale: locale),
+            relationshipPresetAria: String(localized: "pane.relationshipPresetAria", table: "Pane", bundle: bundle, locale: locale),
             relationshipPresets: [
-                .partner: String(localized: "pane.relationshipPreset.partner", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                .friend: String(localized: "pane.relationshipPreset.friend", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                .elder: String(localized: "pane.relationshipPreset.elder", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                .service: String(localized: "pane.relationshipPreset.service", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+                .partner: String(localized: "pane.relationshipPreset.partner", table: "Pane", bundle: bundle, locale: locale),
+                .friend: String(localized: "pane.relationshipPreset.friend", table: "Pane", bundle: bundle, locale: locale),
+                .elder: String(localized: "pane.relationshipPreset.elder", table: "Pane", bundle: bundle, locale: locale),
+                .service: String(localized: "pane.relationshipPreset.service", table: "Pane", bundle: bundle, locale: locale),
             ],
             relationshipPresetHints: [
-                .partner: String(localized: "pane.relationshipPresetHint.partner", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                .friend: String(localized: "pane.relationshipPresetHint.friend", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                .elder: String(localized: "pane.relationshipPresetHint.elder", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                .service: String(localized: "pane.relationshipPresetHint.service", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+                .partner: String(localized: "pane.relationshipPresetHint.partner", table: "Pane", bundle: bundle, locale: locale),
+                .friend: String(localized: "pane.relationshipPresetHint.friend", table: "Pane", bundle: bundle, locale: locale),
+                .elder: String(localized: "pane.relationshipPresetHint.elder", table: "Pane", bundle: bundle, locale: locale),
+                .service: String(localized: "pane.relationshipPresetHint.service", table: "Pane", bundle: bundle, locale: locale),
             ],
-            customGlossaryPlaceholder: String(localized: "pane.customGlossaryPlaceholder", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            saveProfile: String(localized: "pane.saveProfile", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            checkMeaningLabel: String(localized: "pane.checkMeaningLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            checkMeaningAria: String(localized: "pane.checkMeaningAria", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            backTranslationCheckAria: String(localized: "pane.backTranslationCheckAria", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            moreActionsAria: String(localized: "pane.moreActionsAria", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            copyTurnLabel: String(localized: "pane.copyTurnLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            copyTurnAria: String(localized: "pane.copyTurnAria", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            appearanceLabel: String(localized: "pane.appearanceLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            appearanceSystem: String(localized: "pane.appearanceSystem", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            offlineEnThOnlyNotice: String(localized: "pane.offlineEnThOnlyNotice", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            toneAndMemoryUnsupportedNotice: String(localized: "pane.liveSettings.toneAndMemoryUnsupportedNotice", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            customGlossaryPlaceholder: String(localized: "pane.customGlossaryPlaceholder", table: "Pane", bundle: bundle, locale: locale),
+            saveProfile: String(localized: "pane.saveProfile", table: "Pane", bundle: bundle, locale: locale),
+            checkMeaningLabel: String(localized: "pane.checkMeaningLabel", table: "Pane", bundle: bundle, locale: locale),
+            checkMeaningAria: String(localized: "pane.checkMeaningAria", table: "Pane", bundle: bundle, locale: locale),
+            backTranslationCheckAria: String(localized: "pane.backTranslationCheckAria", table: "Pane", bundle: bundle, locale: locale),
+            moreActionsAria: String(localized: "pane.moreActionsAria", table: "Pane", bundle: bundle, locale: locale),
+            copyTurnLabel: String(localized: "pane.copyTurnLabel", table: "Pane", bundle: bundle, locale: locale),
+            copyTurnAria: String(localized: "pane.copyTurnAria", table: "Pane", bundle: bundle, locale: locale),
+            appearanceLabel: String(localized: "pane.appearanceLabel", table: "Pane", bundle: bundle, locale: locale),
+            appearanceSystem: String(localized: "pane.appearanceSystem", table: "Pane", bundle: bundle, locale: locale),
+            offlineEnThOnlyNotice: String(localized: "pane.offlineEnThOnlyNotice", table: "Pane", bundle: bundle, locale: locale),
+            toneAndMemoryUnsupportedNotice: String(localized: "pane.liveSettings.toneAndMemoryUnsupportedNotice", table: "Pane", bundle: bundle, locale: locale),
             savedVoices: makeSavedVoices(locale: locale),
             a11yReplayHint: fallback("pane.a11y.replayHint", "Plays the translated audio.", locale: locale),
             a11yReplaySlowHint: fallback("pane.a11y.replaySlowHint", "Plays the translated audio slowly.", locale: locale),
@@ -546,101 +533,102 @@ public struct PaneCopy: Sendable {
     }
 
     private static func makeLiveSettings(locale: Locale) -> LiveSettingsCopy {
-        LiveSettingsCopy(
-            title: String(localized: "pane.liveSettings.title", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            subtitle: String(localized: "pane.liveSettings.subtitle", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            shortcutLabel: String(localized: "pane.liveSettings.shortcutLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            quickPresetsLabel: String(localized: "pane.liveSettings.quickPresetsLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            recommendedBadge: String(localized: "pane.liveSettings.recommendedBadge", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+        let bundle = KhuuCopyLookup.localizedBundle(for: locale)
+        return LiveSettingsCopy(
+            title: String(localized: "pane.liveSettings.title", table: "Pane", bundle: bundle, locale: locale),
+            subtitle: String(localized: "pane.liveSettings.subtitle", table: "Pane", bundle: bundle, locale: locale),
+            shortcutLabel: String(localized: "pane.liveSettings.shortcutLabel", table: "Pane", bundle: bundle, locale: locale),
+            quickPresetsLabel: String(localized: "pane.liveSettings.quickPresetsLabel", table: "Pane", bundle: bundle, locale: locale),
+            recommendedBadge: String(localized: "pane.liveSettings.recommendedBadge", table: "Pane", bundle: bundle, locale: locale),
             presets: [
-                .fast: String(localized: "pane.liveSettings.preset.fast", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                .haiku: String(localized: "pane.liveSettings.preset.haiku", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                .regular: String(localized: "pane.liveSettings.preset.regular", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                .pro: String(localized: "pane.liveSettings.preset.pro", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+                .fast: String(localized: "pane.liveSettings.preset.fast", table: "Pane", bundle: bundle, locale: locale),
+                .haiku: String(localized: "pane.liveSettings.preset.haiku", table: "Pane", bundle: bundle, locale: locale),
+                .regular: String(localized: "pane.liveSettings.preset.regular", table: "Pane", bundle: bundle, locale: locale),
+                .pro: String(localized: "pane.liveSettings.preset.pro", table: "Pane", bundle: bundle, locale: locale),
             ],
             presetSubtitles: [
-                .fast: String(localized: "pane.liveSettings.presetSubtitle.fast", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                .haiku: String(localized: "pane.liveSettings.presetSubtitle.haiku", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                .regular: String(localized: "pane.liveSettings.presetSubtitle.regular", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                .pro: String(localized: "pane.liveSettings.presetSubtitle.pro", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+                .fast: String(localized: "pane.liveSettings.presetSubtitle.fast", table: "Pane", bundle: bundle, locale: locale),
+                .haiku: String(localized: "pane.liveSettings.presetSubtitle.haiku", table: "Pane", bundle: bundle, locale: locale),
+                .regular: String(localized: "pane.liveSettings.presetSubtitle.regular", table: "Pane", bundle: bundle, locale: locale),
+                .pro: String(localized: "pane.liveSettings.presetSubtitle.pro", table: "Pane", bundle: bundle, locale: locale),
             ],
-            customBadge: String(localized: "pane.liveSettings.customBadge", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            translatorLabel: String(localized: "pane.liveSettings.translatorLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            customBadge: String(localized: "pane.liveSettings.customBadge", table: "Pane", bundle: bundle, locale: locale),
+            translatorLabel: String(localized: "pane.liveSettings.translatorLabel", table: "Pane", bundle: bundle, locale: locale),
             modelHints: [
-                .sonioxStsV6: String(localized: "pane.liveSettings.modelHint.sonioxStsV6", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                .sonioxGeminiPolish: String(localized: "pane.liveSettings.modelHint.sonioxGeminiPolish", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                .geminiLiveTranslate: String(localized: "pane.liveSettings.modelHint.geminiLiveTranslate", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                .appleOffline: String(localized: "pane.liveSettings.modelHint.appleOffline", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                .sonioxDirect: String(localized: "pane.liveSettings.modelHint.sonioxDirect", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                .gemini4Live: String(localized: "pane.liveSettings.modelHint.gemini4Live", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                .geminiLive1: String(localized: "pane.liveSettings.modelHint.geminiLive1", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                .geminiLive1Full: String(localized: "pane.liveSettings.modelHint.geminiLive1Full", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                .geminiLiveDuplex1: String(localized: "pane.liveSettings.modelHint.geminiLiveDuplex1", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                .gemini4Helium: String(localized: "pane.liveSettings.modelHint.gemini4Helium", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                .gemini4Neon: String(localized: "pane.liveSettings.modelHint.gemini4Neon", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                .claudeHaiku55: String(localized: "pane.liveSettings.modelHint.claudeHaiku55", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                .gpt6LunaFast: String(localized: "pane.liveSettings.modelHint.gpt6LunaFast", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+                .sonioxStsV6: String(localized: "pane.liveSettings.modelHint.sonioxStsV6", table: "Pane", bundle: bundle, locale: locale),
+                .sonioxGeminiPolish: String(localized: "pane.liveSettings.modelHint.sonioxGeminiPolish", table: "Pane", bundle: bundle, locale: locale),
+                .geminiLiveTranslate: String(localized: "pane.liveSettings.modelHint.geminiLiveTranslate", table: "Pane", bundle: bundle, locale: locale),
+                .appleOffline: String(localized: "pane.liveSettings.modelHint.appleOffline", table: "Pane", bundle: bundle, locale: locale),
+                .sonioxDirect: String(localized: "pane.liveSettings.modelHint.sonioxDirect", table: "Pane", bundle: bundle, locale: locale),
+                .gemini4Live: String(localized: "pane.liveSettings.modelHint.gemini4Live", table: "Pane", bundle: bundle, locale: locale),
+                .geminiLive1: String(localized: "pane.liveSettings.modelHint.geminiLive1", table: "Pane", bundle: bundle, locale: locale),
+                .geminiLive1Full: String(localized: "pane.liveSettings.modelHint.geminiLive1Full", table: "Pane", bundle: bundle, locale: locale),
+                .geminiLiveDuplex1: String(localized: "pane.liveSettings.modelHint.geminiLiveDuplex1", table: "Pane", bundle: bundle, locale: locale),
+                .gemini4Helium: String(localized: "pane.liveSettings.modelHint.gemini4Helium", table: "Pane", bundle: bundle, locale: locale),
+                .gemini4Neon: String(localized: "pane.liveSettings.modelHint.gemini4Neon", table: "Pane", bundle: bundle, locale: locale),
+                .claudeHaiku55: String(localized: "pane.liveSettings.modelHint.claudeHaiku55", table: "Pane", bundle: bundle, locale: locale),
+                .gpt6LunaFast: String(localized: "pane.liveSettings.modelHint.gpt6LunaFast", table: "Pane", bundle: bundle, locale: locale),
             ],
-            noKey: String(localized: "pane.liveSettings.noKey", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            noKey: String(localized: "pane.liveSettings.noKey", table: "Pane", bundle: bundle, locale: locale),
             noKeyAria: { label in
-                let template = String(localized: "pane.liveSettings.noKeyAria", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale)
+                let template = String(localized: "pane.liveSettings.noKeyAria", table: "Pane", bundle: bundle, locale: locale)
                 return String(format: template, arguments: [label])
             },
-            experimentalBadge: String(localized: "pane.liveSettings.experimentalBadge", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            sttLabel: String(localized: "pane.liveSettings.sttLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            experimentalBadge: String(localized: "pane.liveSettings.experimentalBadge", table: "Pane", bundle: bundle, locale: locale),
+            sttLabel: String(localized: "pane.liveSettings.sttLabel", table: "Pane", bundle: bundle, locale: locale),
             sttHints: [
-                .sonioxSttRtV6: String(localized: "pane.liveSettings.sttHint.sonioxSttRtV6", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                .geminiTranscribeLive1: String(localized: "pane.liveSettings.sttHint.geminiTranscribeLive1", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+                .sonioxSttRtV6: String(localized: "pane.liveSettings.sttHint.sonioxSttRtV6", table: "Pane", bundle: bundle, locale: locale),
+                .geminiTranscribeLive1: String(localized: "pane.liveSettings.sttHint.geminiTranscribeLive1", table: "Pane", bundle: bundle, locale: locale),
             ],
-            sttBuiltInLabel: String(localized: "pane.liveSettings.sttBuiltInLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            sttBuiltInHint: String(localized: "pane.liveSettings.sttBuiltInHint", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            sttGatheringForcedNotice: String(localized: "pane.liveSettings.sttGatheringForcedNotice", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            sttBuiltInLabel: String(localized: "pane.liveSettings.sttBuiltInLabel", table: "Pane", bundle: bundle, locale: locale),
+            sttBuiltInHint: String(localized: "pane.liveSettings.sttBuiltInHint", table: "Pane", bundle: bundle, locale: locale),
+            sttGatheringForcedNotice: String(localized: "pane.liveSettings.sttGatheringForcedNotice", table: "Pane", bundle: bundle, locale: locale),
             sttFallbackNotice: { saved, effective in
-                let template = String(localized: "pane.liveSettings.sttFallbackNotice", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale)
+                let template = String(localized: "pane.liveSettings.sttFallbackNotice", table: "Pane", bundle: bundle, locale: locale)
                 return String(format: template, arguments: [saved, effective])
             },
-            duplexBetaNotice: String(localized: "pane.liveSettings.duplexBetaNotice", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            voiceLabel: String(localized: "pane.liveSettings.voiceLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            duplexBetaNotice: String(localized: "pane.liveSettings.duplexBetaNotice", table: "Pane", bundle: bundle, locale: locale),
+            voiceLabel: String(localized: "pane.liveSettings.voiceLabel", table: "Pane", bundle: bundle, locale: locale),
             voiceHints: [
-                .gemini38Tts: String(localized: "pane.liveSettings.voiceHint.gemini38Tts", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-                .sonioxTtsRtV2: String(localized: "pane.liveSettings.voiceHint.sonioxTtsRtV2", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+                .gemini38Tts: String(localized: "pane.liveSettings.voiceHint.gemini38Tts", table: "Pane", bundle: bundle, locale: locale),
+                .sonioxTtsRtV2: String(localized: "pane.liveSettings.voiceHint.sonioxTtsRtV2", table: "Pane", bundle: bundle, locale: locale),
             ],
-            voiceBuiltInLabel: String(localized: "pane.liveSettings.voiceBuiltInLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            voiceBuiltInHint: String(localized: "pane.liveSettings.voiceBuiltInHint", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            voiceMutedNotice: String(localized: "pane.liveSettings.voiceMutedNotice", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            midSessionLockNotice: String(localized: "pane.liveSettings.midSessionLockNotice", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            simultaneousSpeechLabel: String(localized: "pane.liveSettings.simultaneousSpeechLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            simultaneousSpeechHint: String(localized: "pane.liveSettings.simultaneousSpeechHint", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            simultaneousSonioxOnlyNotice: String(localized: "pane.liveSettings.simultaneousSonioxOnlyNotice", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            simultaneousPolishNotice: String(localized: "pane.liveSettings.simultaneousPolishNotice", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            gatheringTranslatorBadge: String(localized: "pane.liveSettings.gatheringTranslatorBadge", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            voiceBuiltInLabel: String(localized: "pane.liveSettings.voiceBuiltInLabel", table: "Pane", bundle: bundle, locale: locale),
+            voiceBuiltInHint: String(localized: "pane.liveSettings.voiceBuiltInHint", table: "Pane", bundle: bundle, locale: locale),
+            voiceMutedNotice: String(localized: "pane.liveSettings.voiceMutedNotice", table: "Pane", bundle: bundle, locale: locale),
+            midSessionLockNotice: String(localized: "pane.liveSettings.midSessionLockNotice", table: "Pane", bundle: bundle, locale: locale),
+            simultaneousSpeechLabel: String(localized: "pane.liveSettings.simultaneousSpeechLabel", table: "Pane", bundle: bundle, locale: locale),
+            simultaneousSpeechHint: String(localized: "pane.liveSettings.simultaneousSpeechHint", table: "Pane", bundle: bundle, locale: locale),
+            simultaneousSonioxOnlyNotice: String(localized: "pane.liveSettings.simultaneousSonioxOnlyNotice", table: "Pane", bundle: bundle, locale: locale),
+            simultaneousPolishNotice: String(localized: "pane.liveSettings.simultaneousPolishNotice", table: "Pane", bundle: bundle, locale: locale),
+            gatheringTranslatorBadge: String(localized: "pane.liveSettings.gatheringTranslatorBadge", table: "Pane", bundle: bundle, locale: locale),
             gatheringTranslatorNotice: { effective in
-                let template = String(localized: "pane.liveSettings.gatheringTranslatorNotice", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale)
+                let template = String(localized: "pane.liveSettings.gatheringTranslatorNotice", table: "Pane", bundle: bundle, locale: locale)
                 return String(format: template, arguments: [effective])
             },
-            sonioxMissingBanner: String(localized: "pane.liveSettings.sonioxMissingBanner", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            contextSectionLabel: String(localized: "pane.liveSettings.contextSectionLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            gatheringSectionLabel: String(localized: "pane.liveSettings.gatheringSectionLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            developerModeLabel: String(localized: "pane.liveSettings.developerModeLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            openDeveloperSettings: String(localized: "pane.liveSettings.openDeveloperSettings", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            liveDiagnosticsHud: String(localized: "pane.liveSettings.liveDiagnosticsHud", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            sonioxMissingBanner: String(localized: "pane.liveSettings.sonioxMissingBanner", table: "Pane", bundle: bundle, locale: locale),
+            contextSectionLabel: String(localized: "pane.liveSettings.contextSectionLabel", table: "Pane", bundle: bundle, locale: locale),
+            gatheringSectionLabel: String(localized: "pane.liveSettings.gatheringSectionLabel", table: "Pane", bundle: bundle, locale: locale),
+            developerModeLabel: String(localized: "pane.liveSettings.developerModeLabel", table: "Pane", bundle: bundle, locale: locale),
+            openDeveloperSettings: String(localized: "pane.liveSettings.openDeveloperSettings", table: "Pane", bundle: bundle, locale: locale),
+            liveDiagnosticsHud: String(localized: "pane.liveSettings.liveDiagnosticsHud", table: "Pane", bundle: bundle, locale: locale),
             modifiedCount: { count in
-                let template = String(localized: "pane.liveSettings.modifiedCount", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale)
+                let template = String(localized: "pane.liveSettings.modifiedCount", table: "Pane", bundle: bundle, locale: locale)
                 return String(format: template, arguments: [count])
             },
-            serverDevConfigDisabledNote: String(localized: "pane.liveSettings.serverDevConfigDisabledNote", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            iosSectionLabel: String(localized: "pane.liveSettings.iosSectionLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            hapticCuesLabel: String(localized: "pane.liveSettings.hapticCuesLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            keepScreenAwakeLabel: String(localized: "pane.liveSettings.keepScreenAwakeLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            keepScreenAwakeHint: String(localized: "pane.liveSettings.keepScreenAwakeHint", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            liveActivityLabel: String(localized: "pane.liveSettings.liveActivityLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            autoCarProfileLabel: String(localized: "pane.liveSettings.autoCarProfileLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            offlineFallbackLabel: String(localized: "pane.liveSettings.offlineFallbackLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            iosSectionFooter: String(localized: "pane.liveSettings.iosSectionFooter", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            voiceAppleOfflineLabel: String(localized: "pane.liveSettings.voiceAppleOfflineLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            voiceAppleOfflineHint: String(localized: "pane.liveSettings.voiceAppleOfflineHint", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            voiceGeminiLiveTranslateLabel: String(localized: "pane.liveSettings.voiceGeminiLiveTranslateLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            voiceGeminiLiveTranslateHint: String(localized: "pane.liveSettings.voiceGeminiLiveTranslateHint", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            serverDevConfigDisabledNote: String(localized: "pane.liveSettings.serverDevConfigDisabledNote", table: "Pane", bundle: bundle, locale: locale),
+            iosSectionLabel: String(localized: "pane.liveSettings.iosSectionLabel", table: "Pane", bundle: bundle, locale: locale),
+            hapticCuesLabel: String(localized: "pane.liveSettings.hapticCuesLabel", table: "Pane", bundle: bundle, locale: locale),
+            keepScreenAwakeLabel: String(localized: "pane.liveSettings.keepScreenAwakeLabel", table: "Pane", bundle: bundle, locale: locale),
+            keepScreenAwakeHint: String(localized: "pane.liveSettings.keepScreenAwakeHint", table: "Pane", bundle: bundle, locale: locale),
+            liveActivityLabel: String(localized: "pane.liveSettings.liveActivityLabel", table: "Pane", bundle: bundle, locale: locale),
+            autoCarProfileLabel: String(localized: "pane.liveSettings.autoCarProfileLabel", table: "Pane", bundle: bundle, locale: locale),
+            offlineFallbackLabel: String(localized: "pane.liveSettings.offlineFallbackLabel", table: "Pane", bundle: bundle, locale: locale),
+            iosSectionFooter: String(localized: "pane.liveSettings.iosSectionFooter", table: "Pane", bundle: bundle, locale: locale),
+            voiceAppleOfflineLabel: String(localized: "pane.liveSettings.voiceAppleOfflineLabel", table: "Pane", bundle: bundle, locale: locale),
+            voiceAppleOfflineHint: String(localized: "pane.liveSettings.voiceAppleOfflineHint", table: "Pane", bundle: bundle, locale: locale),
+            voiceGeminiLiveTranslateLabel: String(localized: "pane.liveSettings.voiceGeminiLiveTranslateLabel", table: "Pane", bundle: bundle, locale: locale),
+            voiceGeminiLiveTranslateHint: String(localized: "pane.liveSettings.voiceGeminiLiveTranslateHint", table: "Pane", bundle: bundle, locale: locale),
             voiceAutoMatchSubtitle: fallback("pane.liveSettings.voiceAutoMatchSubtitle", "Pick the closest Soniox studio voice to match each speaker", locale: locale),
             voiceAutoMatchGeminiHint: fallback("pane.liveSettings.voiceAutoMatchGeminiHint", "Soniox preset matching only applies to Soniox voices", locale: locale),
             voiceCloningLabel: fallback("pane.liveSettings.voiceCloningLabel", "Voice cloning", locale: locale),
@@ -655,31 +643,32 @@ public struct PaneCopy: Sendable {
     }
 
     private static func makeGathering(locale: Locale, partnerLang: PartnerLanguage) -> GatheringCopy {
-        GatheringCopy(
-            title: String(localized: "pane.gathering.title", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            backToTwoPerson: String(localized: "pane.gathering.backToTwoPerson", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            backToTwoPersonAria: String(localized: "pane.gathering.backToTwoPersonAria", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            autoMatchVoices: String(localized: "pane.gathering.autoMatchVoices", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            voiceMatched: String(localized: "pane.gathering.voiceMatched", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            matchingVoice: String(localized: "pane.gathering.matchingVoice", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            distinctVoice: String(localized: "pane.gathering.distinctVoice", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+        let bundle = KhuuCopyLookup.localizedBundle(for: locale)
+        return GatheringCopy(
+            title: String(localized: "pane.gathering.title", table: "Pane", bundle: bundle, locale: locale),
+            backToTwoPerson: String(localized: "pane.gathering.backToTwoPerson", table: "Pane", bundle: bundle, locale: locale),
+            backToTwoPersonAria: String(localized: "pane.gathering.backToTwoPersonAria", table: "Pane", bundle: bundle, locale: locale),
+            autoMatchVoices: String(localized: "pane.gathering.autoMatchVoices", table: "Pane", bundle: bundle, locale: locale),
+            voiceMatched: String(localized: "pane.gathering.voiceMatched", table: "Pane", bundle: bundle, locale: locale),
+            matchingVoice: String(localized: "pane.gathering.matchingVoice", table: "Pane", bundle: bundle, locale: locale),
+            distinctVoice: String(localized: "pane.gathering.distinctVoice", table: "Pane", bundle: bundle, locale: locale),
             voiceFailed: fallback("pane.gathering.voiceFailed", "Voice failed", locale: locale),
-            ephemeralVoicesNotice: String(localized: "pane.gathering.ephemeralVoicesNotice", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            startGathering: String(localized: "pane.gathering.startGathering", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            stopGathering: String(localized: "pane.gathering.stopGathering", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            listeningForSpeakers: String(localized: "pane.gathering.listeningForSpeakers", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            renameSpeaker: String(localized: "pane.gathering.renameSpeaker", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            renamePlaceholder: String(localized: "pane.gathering.renamePlaceholder", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            speakerGender: String(localized: "pane.gathering.speakerGender", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            saveSpeaker: String(localized: "pane.gathering.saveSpeaker", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            ephemeralVoicesNotice: String(localized: "pane.gathering.ephemeralVoicesNotice", table: "Pane", bundle: bundle, locale: locale),
+            startGathering: String(localized: "pane.gathering.startGathering", table: "Pane", bundle: bundle, locale: locale),
+            stopGathering: String(localized: "pane.gathering.stopGathering", table: "Pane", bundle: bundle, locale: locale),
+            listeningForSpeakers: String(localized: "pane.gathering.listeningForSpeakers", table: "Pane", bundle: bundle, locale: locale),
+            renameSpeaker: String(localized: "pane.gathering.renameSpeaker", table: "Pane", bundle: bundle, locale: locale),
+            renamePlaceholder: String(localized: "pane.gathering.renamePlaceholder", table: "Pane", bundle: bundle, locale: locale),
+            speakerGender: String(localized: "pane.gathering.speakerGender", table: "Pane", bundle: bundle, locale: locale),
+            saveSpeaker: String(localized: "pane.gathering.saveSpeaker", table: "Pane", bundle: bundle, locale: locale),
             editSpeakerAria: { name in
-                let template = String(localized: "pane.gathering.editSpeakerAria", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale)
+                let template = String(localized: "pane.gathering.editSpeakerAria", table: "Pane", bundle: bundle, locale: locale)
                 return String(format: template, arguments: [name])
             },
-            emptyTitle: String(localized: "pane.gathering.emptyTitle", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            emptyTitle: String(localized: "pane.gathering.emptyTitle", table: "Pane", bundle: bundle, locale: locale),
             emptyHint: partnerLang == .et
-                ? String(localized: "pane.gathering.emptyHint.partnerEt", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale)
-                : String(localized: "pane.gathering.emptyHint.partnerEn", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+                ? String(localized: "pane.gathering.emptyHint.partnerEt", table: "Pane", bundle: bundle, locale: locale)
+                : String(localized: "pane.gathering.emptyHint.partnerEn", table: "Pane", bundle: bundle, locale: locale),
             emptyHintNoVoiceMatch: partnerLang == .et
                 ? fallback("pane.gathering.emptyHintNoVoiceMatch.partnerEt", "Guests speak Estonian one at a time — translated turns use default voices (auto-match and cloning are off). The Thai speaker can talk anytime hands-free.", locale: locale)
                 : fallback("pane.gathering.emptyHintNoVoiceMatch.partnerEn", "Guests speak English one at a time — translated turns use default voices (auto-match and cloning are off). The Thai speaker can talk anytime hands-free.", locale: locale),
@@ -687,18 +676,18 @@ public struct PaneCopy: Sendable {
                 ? fallback("pane.gathering.emptyHintTextOnly.partnerEt", "Guests speak Estonian one at a time — translations appear as text. The Thai speaker can talk anytime hands-free.", locale: locale)
                 : fallback("pane.gathering.emptyHintTextOnly.partnerEn", "Guests speak English one at a time — translations appear as text. The Thai speaker can talk anytime hands-free.", locale: locale),
             manualRoomSpeak: partnerLang == .et
-                ? String(localized: "pane.gathering.manualRoomSpeak.partnerEt", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale)
-                : String(localized: "pane.gathering.manualRoomSpeak.partnerEn", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+                ? String(localized: "pane.gathering.manualRoomSpeak.partnerEt", table: "Pane", bundle: bundle, locale: locale)
+                : String(localized: "pane.gathering.manualRoomSpeak.partnerEn", table: "Pane", bundle: bundle, locale: locale),
             manualThaiSpeak: partnerLang == .et
-                ? String(localized: "pane.gathering.manualThaiSpeak.partnerEt", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale)
-                : String(localized: "pane.gathering.manualThaiSpeak.partnerEn", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            backendPickerAria: String(localized: "pane.gathering.backendPickerAria", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            roomSpeakerFallback: String(localized: "pane.gathering.roomSpeakerFallback", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            thaiSpeakerFallback: String(localized: "pane.gathering.thaiSpeakerFallback", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            pauseMic: String(localized: "pane.gathering.pauseMic", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            resumeMic: String(localized: "pane.gathering.resumeMic", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            clearHistoryAria: String(localized: "pane.gathering.clearHistoryAria", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
-            scrollToLatestLabel: String(localized: "pane.gathering.scrollToLatestLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+                ? String(localized: "pane.gathering.manualThaiSpeak.partnerEt", table: "Pane", bundle: bundle, locale: locale)
+                : String(localized: "pane.gathering.manualThaiSpeak.partnerEn", table: "Pane", bundle: bundle, locale: locale),
+            backendPickerAria: String(localized: "pane.gathering.backendPickerAria", table: "Pane", bundle: bundle, locale: locale),
+            roomSpeakerFallback: String(localized: "pane.gathering.roomSpeakerFallback", table: "Pane", bundle: bundle, locale: locale),
+            thaiSpeakerFallback: String(localized: "pane.gathering.thaiSpeakerFallback", table: "Pane", bundle: bundle, locale: locale),
+            pauseMic: String(localized: "pane.gathering.pauseMic", table: "Pane", bundle: bundle, locale: locale),
+            resumeMic: String(localized: "pane.gathering.resumeMic", table: "Pane", bundle: bundle, locale: locale),
+            clearHistoryAria: String(localized: "pane.gathering.clearHistoryAria", table: "Pane", bundle: bundle, locale: locale),
+            scrollToLatestLabel: String(localized: "pane.gathering.scrollToLatestLabel", table: "Pane", bundle: bundle, locale: locale),
             voiceProfileSection: fallback("pane.gathering.voiceProfileSection", "Voice Profile", locale: locale),
             voiceStatusLabel: fallback("pane.gathering.voiceStatusLabel", "Status", locale: locale),
             geminiVoiceLabel: fallback("pane.gathering.geminiVoiceLabel", "Gemini Voice", locale: locale),
@@ -712,7 +701,8 @@ public struct PaneCopy: Sendable {
     }
 
     private static func makeSavedVoices(locale: Locale) -> SavedVoicesCopy {
-        SavedVoicesCopy(
+        let bundle = KhuuCopyLookup.localizedBundle(for: locale)
+        return SavedVoicesCopy(
             title: fallback("pane.savedVoices.title", "Saved Voices", locale: locale),
             savedBadge: fallback("pane.savedVoices.savedBadge", "Saved", locale: locale),
             savedOffBadge: fallback("pane.savedVoices.savedOffBadge", "Saved · Off", locale: locale),
