@@ -4,6 +4,70 @@ import Testing
 
 @Suite("LiveTurnBuffer and LiveSpeechGate hardening")
 struct TurnBufferAndSpeechGateHardeningTests {
+    private func gateInput(
+        pcmBase64: String,
+        silenceBase64: String,
+        samplesLength: Int = 320,
+        frameRms: Double,
+        noiseFloor: Double,
+        isProcessorSpeech: Bool = false,
+        isRejectedNoise: Bool = false,
+        playbackActive: Bool = false,
+        simultaneousMode: Bool = false,
+        nowMs: Double,
+        frameDurationMs: Double? = nil,
+        sampleRate: Double = 16_000,
+        whisperSafe: Bool = false,
+        aecConfirmedOn: Bool = true,
+        coalescePreRoll: Bool = true,
+        applyBoundaryFade: Bool = true,
+        config: LiveSpeechGateConfig? = nil,
+        fullDuplexAec: Bool = false
+    ) -> SpeechGateFrameInput {
+        SpeechGateFrameInput(
+            pcmBase64: pcmBase64,
+            silenceBase64: silenceBase64,
+            samplesLength: samplesLength,
+            frameRms: frameRms,
+            noiseFloor: noiseFloor,
+            isProcessorSpeech: isProcessorSpeech,
+            isRejectedNoise: isRejectedNoise,
+            playbackActive: playbackActive,
+            simultaneousMode: simultaneousMode,
+            nowMs: nowMs,
+            frameDurationMs: frameDurationMs,
+            sampleRate: sampleRate,
+            whisperSafe: whisperSafe,
+            aecConfirmedOn: aecConfirmedOn,
+            coalescePreRoll: coalescePreRoll,
+            applyBoundaryFade: applyBoundaryFade,
+            config: config,
+            fullDuplexAec: fullDuplexAec
+        )
+    }
+
+    private func preRollPrimedGate() -> (gate: LiveSpeechGate, silence: String, frame: String) {
+        let gate = LiveSpeechGate(
+            initialConfig: LiveSpeechGateConfig(hangoverMs: 0, preRollMs: 200, minOnsetMs: 20)
+        )
+        let silence = PCMCodec.silenceBase64(sampleCount: 320)
+        let frame = "UklGRg=="
+        for index in 0..<10 {
+            _ = gate.evaluateFrame(
+                gateInput(
+                    pcmBase64: frame,
+                    silenceBase64: silence,
+                    frameRms: 0.0004,
+                    noiseFloor: 0.001,
+                    nowMs: Double(index * 20),
+                    frameDurationMs: 20,
+                    applyBoundaryFade: false
+                )
+            )
+        }
+        return (gate, silence, frame)
+    }
+
     @Test("Turn buffer never drops provisional-only input when draining or merging")
     func provisionalInputSurvivesDrain() {
         let single = LiveTurnBuffer()
@@ -137,10 +201,9 @@ struct TurnBufferAndSpeechGateHardeningTests {
         let silence = PCMCodec.silenceBase64(sampleCount: 320)
         let speech = "UklGRg=="
         _ = gate.evaluateFrame(
-            SpeechGateFrameInput(
+            gateInput(
                 pcmBase64: speech,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.1,
                 noiseFloor: 0.002,
                 isProcessorSpeech: true,
@@ -148,10 +211,9 @@ struct TurnBufferAndSpeechGateHardeningTests {
             )
         )
         let hangoverFrame = gate.evaluateFrame(
-            SpeechGateFrameInput(
+            gateInput(
                 pcmBase64: speech,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.0002,
                 noiseFloor: 0.002,
                 nowMs: 20,
@@ -164,10 +226,9 @@ struct TurnBufferAndSpeechGateHardeningTests {
 
         // Exhaust hangover and emit the closed frame, then completing clears the flag.
         _ = gate.evaluateFrame(
-            SpeechGateFrameInput(
+            gateInput(
                 pcmBase64: speech,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.0002,
                 noiseFloor: 0.002,
                 nowMs: 40,
@@ -175,10 +236,9 @@ struct TurnBufferAndSpeechGateHardeningTests {
             )
         )
         let closed = gate.evaluateFrame(
-            SpeechGateFrameInput(
+            gateInput(
                 pcmBase64: speech,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.0002,
                 noiseFloor: 0.002,
                 nowMs: 60,
@@ -192,30 +252,11 @@ struct TurnBufferAndSpeechGateHardeningTests {
 
     @Test("Speech gate onShielded clears pending silence-skip debt")
     func speechGateShieldedClearsDebt() {
-        let gate = LiveSpeechGate(
-            initialConfig: LiveSpeechGateConfig(hangoverMs: 0, preRollMs: 200, minOnsetMs: 20)
-        )
-        let silence = PCMCodec.silenceBase64(sampleCount: 320)
-        let speech = "UklGRg=="
-        for index in 0..<10 {
-            _ = gate.evaluateFrame(
-                SpeechGateFrameInput(
-                    pcmBase64: speech,
-                    silenceBase64: silence,
-                    samplesLength: 320,
-                    frameRms: 0.0004,
-                    noiseFloor: 0.001,
-                    nowMs: Double(index * 20),
-                    frameDurationMs: 20,
-                    applyBoundaryFade: false
-                )
-            )
-        }
+        let (gate, silence, speech) = preRollPrimedGate()
         let opened = gate.evaluateFrame(
-            SpeechGateFrameInput(
+            gateInput(
                 pcmBase64: speech,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.08,
                 noiseFloor: 0.001,
                 isProcessorSpeech: true,
@@ -230,10 +271,9 @@ struct TurnBufferAndSpeechGateHardeningTests {
 
         gate.onShielded()
         let next = gate.evaluateFrame(
-            SpeechGateFrameInput(
+            gateInput(
                 pcmBase64: speech,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.0004,
                 noiseFloor: 0.001,
                 nowMs: 220,
@@ -253,10 +293,9 @@ struct TurnBufferAndSpeechGateHardeningTests {
         // 320 samples at 8 kHz is a 40 ms frame, so a 40 ms onset opens on the first frame.
         let narrowband = LiveSpeechGate(initialConfig: LiveSpeechGateConfig(hangoverMs: 0, minOnsetMs: 40))
         let wideFrame = narrowband.evaluateFrame(
-            SpeechGateFrameInput(
+            gateInput(
                 pcmBase64: frame,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.08,
                 noiseFloor: 0.001,
                 nowMs: 0,
@@ -271,14 +310,13 @@ struct TurnBufferAndSpeechGateHardeningTests {
         var opened = false
         for index in 0..<3 {
             let res = normal.evaluateFrame(
-                SpeechGateFrameInput(
+                gateInput(
                     pcmBase64: frame,
                     silenceBase64: silence,
                     samplesLength: 160,
                     frameRms: 0.08,
                     noiseFloor: 0.001,
                     nowMs: Double(index * 10),
-                    sampleRate: 16000,
                     applyBoundaryFade: false
                 )
             )
@@ -286,14 +324,13 @@ struct TurnBufferAndSpeechGateHardeningTests {
         }
         #expect(!opened)
         let fourth = normal.evaluateFrame(
-            SpeechGateFrameInput(
+            gateInput(
                 pcmBase64: frame,
                 silenceBase64: silence,
                 samplesLength: 160,
                 frameRms: 0.08,
                 noiseFloor: 0.001,
                 nowMs: 30,
-                sampleRate: 16000,
                 applyBoundaryFade: false
             )
         )
@@ -310,16 +347,14 @@ struct TurnBufferAndSpeechGateHardeningTests {
         let idleGate = LiveSpeechGate()
         for index in 0..<2 {
             let res = idleGate.evaluateFrame(
-                SpeechGateFrameInput(
+                gateInput(
                     pcmBase64: frame,
                     silenceBase64: silence,
-                    samplesLength: 320,
                     frameRms: 0.0012,
                     noiseFloor: 0.0006,
                     nowMs: Double(index * 20),
                     frameDurationMs: 20,
                     whisperSafe: true,
-                    aecConfirmedOn: true,
                     coalescePreRoll: false,
                     applyBoundaryFade: false
                 )
@@ -335,17 +370,15 @@ struct TurnBufferAndSpeechGateHardeningTests {
         let playbackGate = LiveSpeechGate()
         for index in 0..<3 {
             let res = playbackGate.evaluateFrame(
-                SpeechGateFrameInput(
+                gateInput(
                     pcmBase64: frame,
                     silenceBase64: silence,
-                    samplesLength: 320,
                     frameRms: 0.0032,
                     noiseFloor: 0.0006,
                     playbackActive: true,
                     nowMs: Double(index * 20),
                     frameDurationMs: 20,
                     whisperSafe: true,
-                    aecConfirmedOn: true,
                     coalescePreRoll: false,
                     applyBoundaryFade: false
                 )
@@ -370,10 +403,9 @@ struct TurnBufferAndSpeechGateHardeningTests {
         var opened = false
         for index in 0..<4 {
             let result = gate.evaluateFrame(
-                SpeechGateFrameInput(
+                gateInput(
                     pcmBase64: frame,
                     silenceBase64: silence,
-                    samplesLength: 320,
                     frameRms: 0.02,
                     noiseFloor: 0.002,
                     isProcessorSpeech: false,
@@ -399,10 +431,9 @@ struct TurnBufferAndSpeechGateHardeningTests {
         )
         for index in 0..<10 {
             let result = noisyGate.evaluateFrame(
-                SpeechGateFrameInput(
+                gateInput(
                     pcmBase64: frame,
                     silenceBase64: silence,
-                    samplesLength: 320,
                     frameRms: 0.003,
                     noiseFloor: 0.002,
                     isProcessorSpeech: false,
@@ -453,30 +484,11 @@ struct TurnBufferAndSpeechGateHardeningTests {
 
     @Test("Speech gate keeps pre-roll debt repayment after a boundary-fade closure")
     func speechGateBoundaryFadeDebtRepayment() {
-        let gate = LiveSpeechGate(
-            initialConfig: LiveSpeechGateConfig(hangoverMs: 0, preRollMs: 200, minOnsetMs: 20)
-        )
-        let silence = PCMCodec.silenceBase64(sampleCount: 320)
-        let frame = "UklGRg=="
-        for index in 0..<10 {
-            _ = gate.evaluateFrame(
-                SpeechGateFrameInput(
-                    pcmBase64: frame,
-                    silenceBase64: silence,
-                    samplesLength: 320,
-                    frameRms: 0.0004,
-                    noiseFloor: 0.001,
-                    nowMs: Double(index * 20),
-                    frameDurationMs: 20,
-                    applyBoundaryFade: false
-                )
-            )
-        }
+        let (gate, silence, frame) = preRollPrimedGate()
         let opened = gate.evaluateFrame(
-            SpeechGateFrameInput(
+            gateInput(
                 pcmBase64: frame,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.08,
                 noiseFloor: 0.001,
                 isProcessorSpeech: true,
@@ -490,10 +502,9 @@ struct TurnBufferAndSpeechGateHardeningTests {
         #expect(opened.framesToSend.count == 11)
 
         let closed = gate.evaluateFrame(
-            SpeechGateFrameInput(
+            gateInput(
                 pcmBase64: frame,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.0004,
                 noiseFloor: 0.001,
                 nowMs: 220,
@@ -506,10 +517,9 @@ struct TurnBufferAndSpeechGateHardeningTests {
         #expect(closed.framesToSend[0] != silence)
 
         let skipped = gate.evaluateFrame(
-            SpeechGateFrameInput(
+            gateInput(
                 pcmBase64: frame,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.0004,
                 noiseFloor: 0.001,
                 nowMs: 240,
@@ -527,10 +537,9 @@ struct TurnBufferAndSpeechGateHardeningTests {
         let silence = PCMCodec.silenceBase64(sampleCount: 320)
         let frame = "UklGRg=="
         let opened = gate.evaluateFrame(
-            SpeechGateFrameInput(
+            gateInput(
                 pcmBase64: frame,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.08,
                 noiseFloor: 0.001,
                 isProcessorSpeech: true,
@@ -544,10 +553,9 @@ struct TurnBufferAndSpeechGateHardeningTests {
         )
         #expect(opened.gateOpen)
         let duringPlayback = gate.evaluateFrame(
-            SpeechGateFrameInput(
+            gateInput(
                 pcmBase64: frame,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.0005,
                 noiseFloor: 0.001,
                 playbackActive: true,
@@ -563,17 +571,15 @@ struct TurnBufferAndSpeechGateHardeningTests {
         // Soft far-field speech during playback opens on the gentle idle threshold when AEC is active.
         let fresh = LiveSpeechGate(initialConfig: config)
         let soft = fresh.evaluateFrame(
-            SpeechGateFrameInput(
+            gateInput(
                 pcmBase64: frame,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.0012,
                 noiseFloor: 0.0006,
                 playbackActive: true,
                 nowMs: 0,
                 frameDurationMs: 20,
                 whisperSafe: true,
-                aecConfirmedOn: true,
                 coalescePreRoll: false,
                 applyBoundaryFade: false,
                 fullDuplexAec: true
@@ -584,17 +590,15 @@ struct TurnBufferAndSpeechGateHardeningTests {
         // Control without full-duplex AEC uses the stricter playback barge-in threshold (0.003).
         let control = LiveSpeechGate(initialConfig: config)
         let blocked = control.evaluateFrame(
-            SpeechGateFrameInput(
+            gateInput(
                 pcmBase64: frame,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.0012,
                 noiseFloor: 0.0006,
                 playbackActive: true,
                 nowMs: 0,
                 frameDurationMs: 20,
                 whisperSafe: true,
-                aecConfirmedOn: true,
                 coalescePreRoll: false,
                 applyBoundaryFade: false,
                 fullDuplexAec: false
