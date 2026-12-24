@@ -131,7 +131,7 @@ READY_AUTH_STATUS="$(curl -sS -o /tmp/khuu-smoke-ready-auth.json -w '%{http_code
 assert_http_status "${READY_AUTH_STATUS}" "200" "Expected /api/ready 200 with token" /tmp/khuu-smoke-ready-auth.json
 
 CAP_STATUS="$(curl -sS -o /tmp/khuu-smoke-cap.json -w '%{http_code}' -H "Authorization: Bearer ${API_TOKEN}" "${BASE_AUTH}/api/live-capabilities")"
-assert_http_status "${CAP_STATUS}" "200" "Expected /api/live-capabilities 200 with token" /tmp/khuu-smoke-cap.json
+assert_http_status "${CAP_STATUS}" "200" "Expected /api/live-capabilities 200 with token"
 grep -q '"devConfigEnabled":false' /tmp/khuu-smoke-cap.json || { echo "Expected DISABLE_CLIENT_DEV_CONFIG=1 (devConfigEnabled false)" >&2; cat /tmp/khuu-smoke-cap.json >&2; exit 1; }
 
 echo "Container smoke checks passed for ${IMAGE_TAG}"
