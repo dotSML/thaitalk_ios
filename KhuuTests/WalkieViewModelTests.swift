@@ -428,6 +428,37 @@ final class WalkieViewModelTests: XCTestCase {
         return Env(vm: vm, api: api, ws: ws, engine: engine, persistence: persistence, keychain: keychain, defaults: defaults, suiteName: suiteName, storageDirectory: storageDirectory)
     }
 
+    private func makeActiveRoomEnv() async -> Env {
+        let env = makeEnv()
+        await env.vm.createRoom()
+        env.vm.isWalkieVisible = true
+        return env
+    }
+
+    private func makeWalkieMessage(
+        id: String,
+        senderUid: String = "p1",
+        senderSlot: WalkieMemberSlot = .partner,
+        senderName: String = "May",
+        sourceLang: LanguageCode = .en,
+        targetLang: LanguageCode = .th,
+        originalText: String = "Hi",
+        translatedText: String = "สวัสดี",
+        clientCreatedAtMs: Double = 1000
+    ) -> WalkieMessage {
+        WalkieMessage(
+            id: id,
+            senderUid: senderUid,
+            senderSlot: senderSlot,
+            senderName: senderName,
+            sourceLang: sourceLang,
+            targetLang: targetLang,
+            originalText: originalText,
+            translatedText: translatedText,
+            clientCreatedAtMs: clientCreatedAtMs
+        )
+    }
+
     /// Bounded main-actor polling helper with an explicit deadline so async
     /// transitions never hang or flake on tight wall-clock spin budgets.
     @discardableResult
@@ -569,27 +600,22 @@ final class WalkieViewModelTests: XCTestCase {
         let vm = env.vm
 
         await vm.createRoom()
-        let late = WalkieMessage(
+        let late = makeWalkieMessage(
             id: "m2",
             senderUid: "u2",
-            senderSlot: .partner,
-            senderName: "May",
             sourceLang: .th,
             targetLang: .en,
             originalText: "2",
             translatedText: "two",
             clientCreatedAtMs: 2000
         )
-        let early = WalkieMessage(
+        let early = makeWalkieMessage(
             id: "m1",
             senderUid: "u1",
             senderSlot: .creator,
             senderName: "Alex",
-            sourceLang: .en,
-            targetLang: .th,
             originalText: "1",
-            translatedText: "หนึ่ง",
-            clientCreatedAtMs: 1000
+            translatedText: "หนึ่ง"
         )
         env.ws.onEvent?(.messageCreated(message: late, room: nil))
         env.ws.onEvent?(.messageCreated(message: early, room: nil))
@@ -668,16 +694,10 @@ final class WalkieViewModelTests: XCTestCase {
             gender: .male,
             status: .online
         )
-        let partnerMsg = WalkieMessage(
+        let partnerMsg = makeWalkieMessage(
             id: "m-partner",
-            senderUid: "p1",
-            senderSlot: .partner,
             senderName: "Laur",
-            sourceLang: .en,
-            targetLang: .th,
-            originalText: "Hi",
-            translatedText: "สวัสดีครับ",
-            clientCreatedAtMs: 1000
+            translatedText: "สวัสดีครับ"
         )
         await vm.replayMessage(partnerMsg, slow: false)
         // Replay must use the partner sender's gender (.male), NOT myGender (.female)!
@@ -794,17 +814,7 @@ final class WalkieViewModelTests: XCTestCase {
 
         await vm.createRoom()
         env.engine.setAutoCompletePlayback(false)
-        let msg = WalkieMessage(
-            id: "m-slow",
-            senderUid: "p1",
-            senderSlot: .partner,
-            senderName: "May",
-            sourceLang: .en,
-            targetLang: .th,
-            originalText: "Hi",
-            translatedText: "สวัสดี",
-            clientCreatedAtMs: 1000
-        )
+        let msg = makeWalkieMessage(id: "m-slow")
         await vm.replayMessage(msg, slow: true)
         XCTAssertEqual(vm.replayingMessageId, msg.id)
         XCTAssertTrue(vm.replayingSlow)
@@ -849,12 +859,9 @@ final class WalkieViewModelTests: XCTestCase {
     }
 
     func testRoomSwitchMidSendResetsSessionAndOldCleanupDoesNotClobberNewSend() async {
-        let env = makeEnv()
+        let env = await makeActiveRoomEnv()
         defer { env.cleanup() }
         let vm = env.vm
-
-        await vm.createRoom()
-        vm.isWalkieVisible = true
         env.api.setSendDelay(ms: 120, forText: "old")
         env.api.setSendDelay(ms: 180, forText: "fresh")
 
@@ -896,12 +903,9 @@ final class WalkieViewModelTests: XCTestCase {
     }
 
     func testRoomSwitchMidRecordingStopsCaptureAndNewRoomStartsClean() async {
-        let env = makeEnv()
+        let env = await makeActiveRoomEnv()
         defer { env.cleanup() }
         let vm = env.vm
-
-        await vm.createRoom()
-        vm.isWalkieVisible = true
         await vm.startVoiceRecording(speakerMemoryForCap: SpeakerMemory())
         XCTAssertTrue(vm.isRecordingVoice)
         XCTAssertNotNil(vm.recordingStartedAt)
@@ -951,12 +955,9 @@ final class WalkieViewModelTests: XCTestCase {
     }
 
     func testLeavingWalkieVisibilityCancelsPTTAndSendsOfflinePresence() async {
-        let env = makeEnv()
+        let env = await makeActiveRoomEnv()
         defer { env.cleanup() }
         let vm = env.vm
-
-        await vm.createRoom()
-        vm.isWalkieVisible = true
         await vm.startVoiceRecording(speakerMemoryForCap: SpeakerMemory())
         XCTAssertTrue(vm.isRecordingVoice)
         XCTAssertEqual(env.ws.presences.map(\.rawValue), ["speaking"])
@@ -975,12 +976,9 @@ final class WalkieViewModelTests: XCTestCase {
     }
 
     func testPTTFinishAndCancelDeactivateAudioSession() async {
-        let env = makeEnv()
+        let env = await makeActiveRoomEnv()
         defer { env.cleanup() }
         let vm = env.vm
-
-        await vm.createRoom()
-        vm.isWalkieVisible = true
 
         await vm.startVoiceRecording(speakerMemoryForCap: SpeakerMemory())
         XCTAssertTrue(vm.isRecordingVoice)
@@ -1001,23 +999,10 @@ final class WalkieViewModelTests: XCTestCase {
     }
 
     func testReplayDeactivatesAudioRouteWithoutBreakingActiveCapture() async {
-        let env = makeEnv()
+        let env = await makeActiveRoomEnv()
         defer { env.cleanup() }
         let vm = env.vm
-
-        await vm.createRoom()
-        vm.isWalkieVisible = true
-        let msg = WalkieMessage(
-            id: "m-replay",
-            senderUid: "p1",
-            senderSlot: .partner,
-            senderName: "May",
-            sourceLang: .en,
-            targetLang: .th,
-            originalText: "Hi",
-            translatedText: "สวัสดี",
-            clientCreatedAtMs: 1000
-        )
+        let msg = makeWalkieMessage(id: "m-replay")
 
         await vm.replayMessage(msg, slow: false)
         let routeDeactivated = await waitUntil { vm.audioRouteDeactivationCount > 0 }
@@ -1056,136 +1041,134 @@ final class WalkieViewModelTests: XCTestCase {
 
         settings.dualRouteOutputPolicy = .splitByLanguage
         settings.dualRouteWearer = .partner
-        XCTAssertEqual(
-            WalkieViewModel.dualRouteOutputBus(
-                for: .en,
-                effectiveProfile: .dualRouteWhisper,
-                topology: splitTopology,
-                settings: settings,
-                partnerLanguage: .en
-            ),
-            .earbudsOnly
+        assertDualRouteBus(
+            targetLang: .en,
+            effectiveProfile: .dualRouteWhisper,
+            topology: splitTopology,
+            settings: settings,
+            partnerLanguage: .en,
+            expected: .earbudsOnly
         )
-        XCTAssertEqual(
-            WalkieViewModel.dualRouteOutputBus(
-                for: .th,
-                effectiveProfile: .dualRouteWhisper,
-                topology: splitTopology,
-                settings: settings,
-                partnerLanguage: .en
-            ),
-            .speakerOnly
+        assertDualRouteBus(
+            targetLang: .th,
+            effectiveProfile: .dualRouteWhisper,
+            topology: splitTopology,
+            settings: settings,
+            partnerLanguage: .en,
+            expected: .speakerOnly
         )
-        XCTAssertEqual(
-            WalkieViewModel.dualRouteOutputBus(
-                for: .et,
-                effectiveProfile: .dualRouteWhisper,
-                topology: splitTopology,
-                settings: settings,
-                partnerLanguage: .et
-            ),
-            .earbudsOnly
+        assertDualRouteBus(
+            targetLang: .et,
+            effectiveProfile: .dualRouteWhisper,
+            topology: splitTopology,
+            settings: settings,
+            partnerLanguage: .et,
+            expected: .earbudsOnly
         )
 
         settings.dualRouteWearer = .thai
-        XCTAssertEqual(
-            WalkieViewModel.dualRouteOutputBus(
-                for: .th,
-                effectiveProfile: .dualRouteWhisper,
-                topology: splitTopology,
-                settings: settings,
-                partnerLanguage: .en
-            ),
-            .earbudsOnly
+        assertDualRouteBus(
+            targetLang: .th,
+            effectiveProfile: .dualRouteWhisper,
+            topology: splitTopology,
+            settings: settings,
+            partnerLanguage: .en,
+            expected: .earbudsOnly
         )
-        XCTAssertEqual(
-            WalkieViewModel.dualRouteOutputBus(
-                for: .en,
-                effectiveProfile: .dualRouteWhisper,
-                topology: splitTopology,
-                settings: settings,
-                partnerLanguage: .en
-            ),
-            .speakerOnly
+        assertDualRouteBus(
+            targetLang: .en,
+            effectiveProfile: .dualRouteWhisper,
+            topology: splitTopology,
+            settings: settings,
+            partnerLanguage: .en,
+            expected: .speakerOnly
         )
 
         settings.dualRouteOutputPolicy = .both
-        XCTAssertEqual(
-            WalkieViewModel.dualRouteOutputBus(
-                for: .en,
-                effectiveProfile: .dualRouteWhisper,
-                topology: splitTopology,
-                settings: settings,
-                partnerLanguage: .en
-            ),
-            .defaultBus
+        assertDualRouteBus(
+            targetLang: .en,
+            effectiveProfile: .dualRouteWhisper,
+            topology: splitTopology,
+            settings: settings,
+            partnerLanguage: .en,
+            expected: .defaultBus
         )
 
         settings.dualRouteOutputPolicy = .earbudsOnly
-        XCTAssertEqual(
-            WalkieViewModel.dualRouteOutputBus(
-                for: .en,
-                effectiveProfile: .dualRouteWhisper,
-                topology: splitTopology,
-                settings: settings,
-                partnerLanguage: .en
-            ),
-            .earbudsOnly
+        assertDualRouteBus(
+            targetLang: .en,
+            effectiveProfile: .dualRouteWhisper,
+            topology: splitTopology,
+            settings: settings,
+            partnerLanguage: .en,
+            expected: .earbudsOnly
         )
 
         settings.dualRouteOutputPolicy = .splitByLanguage
-        XCTAssertEqual(
-            WalkieViewModel.dualRouteOutputBus(
-                for: .en,
-                effectiveProfile: .tabletopSpeakerphone,
-                topology: splitTopology,
-                settings: settings,
-                partnerLanguage: .en
-            ),
-            .defaultBus
+        assertDualRouteBus(
+            targetLang: .en,
+            effectiveProfile: .tabletopSpeakerphone,
+            topology: splitTopology,
+            settings: settings,
+            partnerLanguage: .en,
+            expected: .defaultBus
         )
-        XCTAssertEqual(
-            WalkieViewModel.dualRouteOutputBus(
-                for: .en,
-                effectiveProfile: .dualRouteWhisper,
-                topology: DualRouteChannelTopology(),
-                settings: settings,
-                partnerLanguage: .en
-            ),
-            .defaultBus
+        assertDualRouteBus(
+            targetLang: .en,
+            effectiveProfile: .dualRouteWhisper,
+            topology: DualRouteChannelTopology(),
+            settings: settings,
+            partnerLanguage: .en,
+            expected: .defaultBus
         )
 
         settings.dualRouteWearer = .partner
-        XCTAssertEqual(
-            WalkieViewModel.dualRouteOutputBus(
-                for: .en,
-                effectiveProfile: .sharedAirPods,
-                topology: DualRouteChannelTopology(),
-                settings: settings,
-                partnerLanguage: .en
-            ),
-            .earbudsOnly
+        assertDualRouteBus(
+            targetLang: .en,
+            effectiveProfile: .sharedAirPods,
+            topology: DualRouteChannelTopology(),
+            settings: settings,
+            partnerLanguage: .en,
+            expected: .earbudsOnly
         )
-        XCTAssertEqual(
-            WalkieViewModel.dualRouteOutputBus(
-                for: .th,
-                effectiveProfile: .sharedAirPods,
-                topology: DualRouteChannelTopology(),
-                settings: settings,
-                partnerLanguage: .en
-            ),
-            .speakerOnly
+        assertDualRouteBus(
+            targetLang: .th,
+            effectiveProfile: .sharedAirPods,
+            topology: DualRouteChannelTopology(),
+            settings: settings,
+            partnerLanguage: .en,
+            expected: .speakerOnly
         )
         settings.dualRouteWearer = .thai
+        assertDualRouteBus(
+            targetLang: .th,
+            effectiveProfile: .sharedAirPods,
+            topology: DualRouteChannelTopology(),
+            settings: settings,
+            partnerLanguage: .en,
+            expected: .earbudsOnly
+        )
+    }
+
+    private func assertDualRouteBus(
+        targetLang: LanguageCode?,
+        effectiveProfile: KhuuAudioProfile,
+        topology: DualRouteChannelTopology,
+        settings: UserSettings,
+        partnerLanguage: PartnerLanguage,
+        expected: AudioOutputBus,
+        line: UInt = #line
+    ) {
         XCTAssertEqual(
             WalkieViewModel.dualRouteOutputBus(
-                for: .th,
-                effectiveProfile: .sharedAirPods,
-                topology: DualRouteChannelTopology(),
+                for: targetLang,
+                effectiveProfile: effectiveProfile,
+                topology: topology,
                 settings: settings,
-                partnerLanguage: .en
+                partnerLanguage: partnerLanguage
             ),
-            .earbudsOnly
+            expected,
+            line: line
         )
     }
 
@@ -1308,12 +1291,9 @@ final class WalkieViewModelTests: XCTestCase {
     // MARK: - Sprint 3 Lifecycle Hardening (Issues 5 & 6)
 
     func testRecordingCapFinishesAndUploadsWithoutCancellingOwnTask() async {
-        let env = makeEnv()
+        let env = await makeActiveRoomEnv()
         defer { env.cleanup() }
         let vm = env.vm
-
-        await vm.createRoom()
-        vm.isWalkieVisible = true
         XCTAssertEqual(vm.voiceStore.recordingCapDurationMs, 60_000)
         vm.voiceStore.recordingCapDurationMs = 50
         env.engine.setManualWavBase64("UklGRg==")
@@ -1338,12 +1318,9 @@ final class WalkieViewModelTests: XCTestCase {
     }
 
     func testManualFinishCancelsRecordingCapTask() async {
-        let env = makeEnv()
+        let env = await makeActiveRoomEnv()
         defer { env.cleanup() }
         let vm = env.vm
-
-        await vm.createRoom()
-        vm.isWalkieVisible = true
         vm.voiceStore.recordingCapDurationMs = 5_000
         env.engine.setManualWavBase64("UklGRg==")
 
@@ -1360,12 +1337,9 @@ final class WalkieViewModelTests: XCTestCase {
     }
 
     func testEngineErrorDuringRecordingCancelsPTTAndSurfacesError() async {
-        let env = makeEnv()
+        let env = await makeActiveRoomEnv()
         defer { env.cleanup() }
         let vm = env.vm
-
-        await vm.createRoom()
-        vm.isWalkieVisible = true
         await vm.startVoiceRecording(speakerMemoryForCap: SpeakerMemory())
         XCTAssertTrue(vm.isRecordingVoice)
         let errorHandler = env.engine.onEngineError
@@ -1388,12 +1362,9 @@ final class WalkieViewModelTests: XCTestCase {
     }
 
     func testFinishWithNilCapturedAudioSurfacesErrorAndResetsSending() async {
-        let env = makeEnv()
+        let env = await makeActiveRoomEnv()
         defer { env.cleanup() }
         let vm = env.vm
-
-        await vm.createRoom()
-        vm.isWalkieVisible = true
         env.engine.setManualWavBase64(nil)
         await vm.startVoiceRecording(speakerMemoryForCap: SpeakerMemory())
         XCTAssertTrue(vm.isRecordingVoice)
@@ -1462,12 +1433,9 @@ final class WalkieViewModelTests: XCTestCase {
     }
 
     func testStaleAudioCallbacksFromPriorRecordingCannotCorruptActiveRecording() async {
-        let env = makeEnv()
+        let env = await makeActiveRoomEnv()
         defer { env.cleanup() }
         let vm = env.vm
-
-        await vm.createRoom()
-        vm.isWalkieVisible = true
         await vm.startVoiceRecording(speakerMemoryForCap: SpeakerMemory())
         XCTAssertTrue(vm.isRecordingVoice)
         let staleFrameHandler = env.engine.onCaptureFrame
@@ -1508,12 +1476,9 @@ final class WalkieViewModelTests: XCTestCase {
     }
 
     func testStaleAudioErrorFromPreviousRoomCannotSurfaceInNewRoom() async {
-        let env = makeEnv()
+        let env = await makeActiveRoomEnv()
         defer { env.cleanup() }
         let vm = env.vm
-
-        await vm.createRoom()
-        vm.isWalkieVisible = true
         await vm.startVoiceRecording(speakerMemoryForCap: SpeakerMemory())
         let staleErrorHandler = env.engine.onEngineError
         XCTAssertNotNil(staleErrorHandler)
@@ -1536,24 +1501,11 @@ final class WalkieViewModelTests: XCTestCase {
     }
 
     func testStaleReplayCompletionCannotClearNewerReplayState() async {
-        let env = makeEnv()
+        let env = await makeActiveRoomEnv()
         defer { env.cleanup() }
         let vm = env.vm
-
-        await vm.createRoom()
-        vm.isWalkieVisible = true
         env.engine.setAutoCompletePlayback(false)
-        let msg = WalkieMessage(
-            id: "m-replay-stale",
-            senderUid: "p1",
-            senderSlot: .partner,
-            senderName: "May",
-            sourceLang: .en,
-            targetLang: .th,
-            originalText: "Hi",
-            translatedText: "สวัสดี",
-            clientCreatedAtMs: 1000
-        )
+        let msg = makeWalkieMessage(id: "m-replay-stale")
 
         await vm.replayMessage(msg, slow: true)
         XCTAssertEqual(vm.replayingMessageId, msg.id)
@@ -1583,31 +1535,17 @@ final class WalkieViewModelTests: XCTestCase {
     }
 
     func testStopReplayInvalidatesPendingWavCompletionBeforeNextReplay() async {
-        let env = makeEnv()
+        let env = await makeActiveRoomEnv()
         defer { env.cleanup() }
         let vm = env.vm
-
-        await vm.createRoom()
-        vm.isWalkieVisible = true
         env.engine.setAutoCompletePlayback(false)
-        let first = WalkieMessage(
+        let first = makeWalkieMessage(
             id: "m-first",
-            senderUid: "p1",
-            senderSlot: .partner,
-            senderName: "May",
-            sourceLang: .en,
-            targetLang: .th,
             originalText: "One",
-            translatedText: "หนึ่ง",
-            clientCreatedAtMs: 1000
+            translatedText: "หนึ่ง"
         )
-        let second = WalkieMessage(
+        let second = makeWalkieMessage(
             id: "m-second",
-            senderUid: "p1",
-            senderSlot: .partner,
-            senderName: "May",
-            sourceLang: .en,
-            targetLang: .th,
             originalText: "Two",
             translatedText: "สอง",
             clientCreatedAtMs: 2000
