@@ -433,19 +433,9 @@ public enum ClientLiveFrame: Sendable {
             if !b64.utf8.contains(where: { $0 == 0x22 || $0 == 0x5C || $0 < 0x20 }) {
                 return "{\"audio\":\"\(b64)\"}"
             }
-            let data = try JSONEncoder().encode(AudioPayload(audio: b64))
-            return String(decoding: data, as: UTF8.self)
-        default:
-            break
-        }
-
-        let encoder = JSONEncoder()
-        let data: Data
-        switch self {
-        case .ping, .activityStart, .activityEnd, .audioStreamEnd, .audio:
-            return ""
+            return try Self.encodeJSONPayload(AudioPayload(audio: b64))
         case .sessionInit(let enName, let thName, let mem, let ctx, let scene, let glossary, let pacing, let dev, let partnerProfile, let simultaneousSpeech):
-            data = try encoder.encode(
+            return try Self.encodeJSONPayload(
                 SessionInitPayload(
                     enSpeakerName: enName,
                     thSpeakerName: thName,
@@ -460,15 +450,15 @@ public enum ClientLiveFrame: Sendable {
                 )
             )
         case .toneUpdate(let tone):
-            data = try encoder.encode(ToneUpdatePayload(tone: tone))
+            return try Self.encodeJSONPayload(ToneUpdatePayload(tone: tone))
         case .genderUpdate(let enG, let thG):
-            data = try encoder.encode(GenderUpdatePayload(enSpeakerGender: enG, thSpeakerGender: thG))
+            return try Self.encodeJSONPayload(GenderUpdatePayload(enSpeakerGender: enG, thSpeakerGender: thG))
         case .voiceOutputUpdate(let muted):
-            data = try encoder.encode(VoiceOutputUpdatePayload(muted: muted))
+            return try Self.encodeJSONPayload(VoiceOutputUpdatePayload(muted: muted))
         case .contextSeed(let turns):
-            data = try encoder.encode(ContextSeedPayload(turns: turns))
+            return try Self.encodeJSONPayload(ContextSeedPayload(turns: turns))
         case .memoryUpdate(let mem, let glossary, let scene, let pacing, let simultaneousSpeech):
-            data = try encoder.encode(
+            return try Self.encodeJSONPayload(
                 MemoryUpdatePayload(
                     speakerMemory: mem,
                     sessionGlossary: glossary,
@@ -478,7 +468,7 @@ public enum ClientLiveFrame: Sendable {
                 )
             )
         case .ambientUpdate(let noisy, let aec, let outputIsolated):
-            data = try encoder.encode(
+            return try Self.encodeJSONPayload(
                 AmbientUpdatePayload(
                     ambientNoisy: noisy,
                     aecActive: aec,
@@ -486,16 +476,16 @@ public enum ClientLiveFrame: Sendable {
                 )
             )
         case .gatheringSpeakerUpdate(let spkId, let name, let gender):
-            data = try encoder.encode(
+            return try Self.encodeJSONPayload(
                 GatheringSpeakerUpdatePayload(speakerId: spkId, customName: name, gender: gender)
             )
         case .devConfigUpdate(let cfg):
             // Always emit explicit "devConfig": {} when clearing overrides instead of omitting the key.
-            data = try encoder.encode(DevConfigUpdatePayload(devConfig: cfg ?? ServerDevConfig()))
+            return try Self.encodeJSONPayload(DevConfigUpdatePayload(devConfig: cfg ?? ServerDevConfig()))
         case .cancelPlayback(let turnId):
-            data = try encoder.encode(CancelPlaybackPayload(turnId: turnId))
+            return try Self.encodeJSONPayload(CancelPlaybackPayload(turnId: turnId))
         case .playbackState(let state, let turnId, let rem, let tail, let startsIn):
-            data = try encoder.encode(
+            return try Self.encodeJSONPayload(
                 PlaybackStatePayload(
                     state: state,
                     turnId: turnId,
@@ -505,7 +495,7 @@ public enum ClientLiveFrame: Sendable {
                 )
             )
         case .playbackProgress(let turnId, let playedMs, let durationMs, let text, let characterIndex, let audioEnded):
-            data = try encoder.encode(
+            return try Self.encodeJSONPayload(
                 PlaybackProgressPayload(
                     turnId: turnId,
                     playedMs: playedMs,
@@ -516,8 +506,12 @@ public enum ClientLiveFrame: Sendable {
                 )
             )
         case .partnerProfile(let profile):
-            data = try encoder.encode(PartnerProfileUpdatePayload(partnerProfile: profile))
+            return try Self.encodeJSONPayload(PartnerProfileUpdatePayload(partnerProfile: profile))
         }
+    }
+
+    private static func encodeJSONPayload<T: Encodable>(_ payload: T) throws -> String {
+        let data = try JSONEncoder().encode(payload)
         return String(decoding: data, as: UTF8.self)
     }
 
@@ -683,13 +677,11 @@ public enum ServerLiveFrame: Sendable, Equatable {
     case pong
     case unknown(String)
 
-    private static func firstNonEmpty(_ candidates: String?...) -> String? {
-        for candidate in candidates {
-            if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
-                return trimmed
-            }
-        }
-        return nil
+    private static func isHexDigit(_ scalar: Unicode.Scalar) -> Bool {
+        let value = scalar.value
+        return (value >= 0x30 && value <= 0x39)
+            || (value >= 0x41 && value <= 0x46)
+            || (value >= 0x61 && value <= 0x66)
     }
 
     /// Parses the additive zero-PII `sid` session correlation token from a raw
@@ -707,11 +699,7 @@ public enum ServerLiveFrame: Sendable, Equatable {
         let scalars = trimmed.unicodeScalars
         guard !scalars.isEmpty,
               scalars.count <= 32,
-              scalars.allSatisfy({ scalar in
-                  (scalar.value >= 0x30 && scalar.value <= 0x39) ||
-                  (scalar.value >= 0x41 && scalar.value <= 0x46) ||
-                  (scalar.value >= 0x61 && scalar.value <= 0x66)
-              }) else {
+              scalars.allSatisfy({ Self.isHexDigit($0) }) else {
             return nil
         }
         return trimmed.lowercased()
@@ -722,138 +710,190 @@ public enum ServerLiveFrame: Sendable, Equatable {
         let decoder = JSONDecoder()
         switch envelope.type {
         case "ready":
-            let p = try decoder.decode(ReadyPayload.self, from: data)
-            return .ready(
-                model: p.model ?? "",
-                liveModel: p.liveModel.flatMap(Self.readyLiveModel),
-                liveTts: p.liveTts.flatMap(LiveTtsBackend.init(rawValue:)),
-                sttRegion: p.sttRegion,
-                engine: p.engine,
-                engineSubMode: p.engineSubMode,
-                appliedDevConfig: p.appliedDevConfig,
-                direction: p.direction.flatMap(LiveDirection.init(rawValue:)),
-                turnMode: p.turnMode,
-                tone: p.tone.flatMap(ToneRegister.init(rawValue:)),
-                proModel: p.proModel.flatMap(Self.readyLiveModel),
-                proTts: p.proTts.flatMap(LiveTtsBackend.init(rawValue:)),
-                liveStt: p.liveStt.flatMap(LiveSttBackend.init(rawValue:))
-            )
+            return try decodeReady(from: data, decoder: decoder)
         case "inputTranscript":
-            let p = try decoder.decode(InputTranscriptPayload.self, from: data)
-            return .inputTranscript(
-                text: p.text ?? "",
-                turnId: p.turnId ?? 0,
-                sourceLang: p.sourceLang.flatMap(LanguageCode.init(rawValue:)),
-                targetLang: p.targetLang.flatMap(LanguageCode.init(rawValue:)),
-                provisional: p.provisional ?? false,
-                avgConfidence: p.avgConfidence,
-                uncertainSpans: p.uncertainSpans,
-                speakingRateWpm: p.speakingRateWpm,
-                echoFiltered: p.echoFiltered ?? false,
-                speakerId: p.speakerId,
-                speakerLabel: p.speakerLabel,
-                speakerColorIndex: p.speakerColorIndex,
-                speakerVoiceStatus: p.speakerVoiceStatus.flatMap(GatheringSpeakerVoiceStatus.init(rawValue:)),
-                turnSeq: p.turnSeq,
-                segmentId: p.segmentId
-            )
+            return try decodeInputTranscript(from: data, decoder: decoder)
         case "outputTranscript":
-            let p = try decoder.decode(OutputTranscriptPayload.self, from: data)
-            return .outputTranscript(
-                text: p.text ?? "",
-                turnId: p.turnId ?? 0,
-                sourceLang: p.sourceLang.flatMap(LanguageCode.init(rawValue:)),
-                targetLang: p.targetLang.flatMap(LanguageCode.init(rawValue:)),
-                turnSeq: p.turnSeq,
-                segmentId: p.segmentId,
-                replaceText: p.replaceText
-            )
+            return try decodeOutputTranscript(from: data, decoder: decoder)
         case "audio":
-            let p = try decoder.decode(AudioPayload.self, from: data)
-            return .audio(
-                base64Pcm24k: p.audio ?? "",
-                turnId: p.turnId ?? 0,
-                targetLang: p.targetLang.flatMap(LanguageCode.init(rawValue:))
-            )
+            return try decodeAudio(from: data, decoder: decoder)
         case "turnProgress":
-            let p = try decoder.decode(TurnProgressPayload.self, from: data)
-            return .turnProgress(turnId: p.turnId ?? 0)
+            return try decodeTurnProgress(from: data, decoder: decoder)
         case "turnComplete":
-            let p = try decoder.decode(TurnCompletePayload.self, from: data)
-            return .turnComplete(
-                empty: p.empty ?? false,
-                turnId: p.turnId ?? 0,
-                sourceLang: p.sourceLang.flatMap(LanguageCode.init(rawValue:)),
-                targetLang: p.targetLang.flatMap(LanguageCode.init(rawValue:)),
-                echoFiltered: p.echoFiltered ?? false,
-                avgConfidence: p.avgConfidence,
-                uncertainSpans: p.uncertainSpans,
-                speakingRateWpm: p.speakingRateWpm,
-                speakerId: p.speakerId,
-                speakerLabel: p.speakerLabel,
-                speakerColorIndex: p.speakerColorIndex,
-                speakerVoiceStatus: p.speakerVoiceStatus.flatMap(GatheringSpeakerVoiceStatus.init(rawValue:)),
-                telemetry: p.telemetry,
-                turnSeq: p.turnSeq,
-                segmentId: p.segmentId
-            )
+            return try decodeTurnComplete(from: data, decoder: decoder)
         case "guardrail_event":
-            let p = try decoder.decode(GuardrailEventPayload.self, from: data)
-            return .guardrailEvent(
-                turnId: p.turnId,
-                reason: p.reason ?? "meta_commentary",
-                detail: p.detail,
-                action: p.action ?? "rejected",
-                targetLang: p.targetLang.flatMap(LanguageCode.init(rawValue:)),
-                atMs: p.atMs
-            )
+            return try decodeGuardrailEvent(from: data, decoder: decoder)
         case "bargeIn":
-            let p = try decoder.decode(BargeInPayload.self, from: data)
-            return .bargeIn(
-                turnId: p.turnId,
-                sourceLang: p.sourceLang.flatMap(LanguageCode.init(rawValue:)),
-                text: p.text
-            )
+            return try decodeBargeIn(from: data, decoder: decoder)
         case "health":
-            let p = try decoder.decode(HealthPayload.self, from: data)
-            if let code = p.code.flatMap(LiveHealthEventCode.init(rawValue:)) {
-                return .health(
-                    LiveHealthEvent(
-                        code: code,
-                        severity: p.severity ?? "info",
-                        message: p.message,
-                        detail: p.detail,
-                        atMs: p.atMs ?? (Date().timeIntervalSince1970 * 1000)
-                    )
-                )
-            }
-            return .unknown("health")
+            return try decodeHealth(from: data, decoder: decoder)
         case "devTelemetry":
-            let p = try decoder.decode(DevTelemetryPayload.self, from: data)
-            return .devTelemetry(p.telemetry ?? LiveTurnTelemetry())
+            return try decodeDevTelemetry(from: data, decoder: decoder)
         case "devConfigAck":
-            let p = try decoder.decode(DevConfigAckPayload.self, from: data)
-            return .devConfigAck(
-                pendingRestartKeys: p.pendingRestartKeys ?? [],
-                appliedDevConfig: p.appliedDevConfig
-            )
+            return try decodeDevConfigAck(from: data, decoder: decoder)
         case "gatheringSpeaker":
-            let p = try decoder.decode(GatheringSpeakerPayload.self, from: data)
-            if let speaker = p.speaker {
-                return .gatheringSpeaker(speaker)
-            }
-            return .unknown("gatheringSpeaker")
+            return try decodeGatheringSpeaker(from: data, decoder: decoder)
         case "error":
-            let p = try decoder.decode(ErrorPayload.self, from: data)
-            return .error(
-                message: firstNonEmpty(p.error, p.message) ?? "Live voice connection interrupted.",
-                fatal: p.fatal ?? false
-            )
+            return try decodeError(from: data, decoder: decoder)
         case "pong":
             return .pong
         default:
             return .unknown(envelope.type)
         }
+    }
+
+    private static func decodeReady(from data: Data, decoder: JSONDecoder) throws -> ServerLiveFrame {
+        let p = try decoder.decode(ReadyPayload.self, from: data)
+        return .ready(
+            model: p.model ?? "",
+            liveModel: p.liveModel.flatMap(Self.readyLiveModel),
+            liveTts: p.liveTts.flatMap(LiveTtsBackend.init(rawValue:)),
+            sttRegion: p.sttRegion,
+            engine: p.engine,
+            engineSubMode: p.engineSubMode,
+            appliedDevConfig: p.appliedDevConfig,
+            direction: p.direction.flatMap(LiveDirection.init(rawValue:)),
+            turnMode: p.turnMode,
+            tone: p.tone.flatMap(ToneRegister.init(rawValue:)),
+            proModel: p.proModel.flatMap(Self.readyLiveModel),
+            proTts: p.proTts.flatMap(LiveTtsBackend.init(rawValue:)),
+            liveStt: p.liveStt.flatMap(LiveSttBackend.init(rawValue:))
+        )
+    }
+
+    private static func decodeInputTranscript(from data: Data, decoder: JSONDecoder) throws -> ServerLiveFrame {
+        let p = try decoder.decode(InputTranscriptPayload.self, from: data)
+        return .inputTranscript(
+            text: p.text ?? "",
+            turnId: p.turnId ?? 0,
+            sourceLang: p.sourceLang.flatMap(LanguageCode.init(rawValue:)),
+            targetLang: p.targetLang.flatMap(LanguageCode.init(rawValue:)),
+            provisional: p.provisional ?? false,
+            avgConfidence: p.avgConfidence,
+            uncertainSpans: p.uncertainSpans,
+            speakingRateWpm: p.speakingRateWpm,
+            echoFiltered: p.echoFiltered ?? false,
+            speakerId: p.speakerId,
+            speakerLabel: p.speakerLabel,
+            speakerColorIndex: p.speakerColorIndex,
+            speakerVoiceStatus: p.speakerVoiceStatus.flatMap(GatheringSpeakerVoiceStatus.init(rawValue:)),
+            turnSeq: p.turnSeq,
+            segmentId: p.segmentId
+        )
+    }
+
+    private static func decodeOutputTranscript(from data: Data, decoder: JSONDecoder) throws -> ServerLiveFrame {
+        let p = try decoder.decode(OutputTranscriptPayload.self, from: data)
+        return .outputTranscript(
+            text: p.text ?? "",
+            turnId: p.turnId ?? 0,
+            sourceLang: p.sourceLang.flatMap(LanguageCode.init(rawValue:)),
+            targetLang: p.targetLang.flatMap(LanguageCode.init(rawValue:)),
+            turnSeq: p.turnSeq,
+            segmentId: p.segmentId,
+            replaceText: p.replaceText
+        )
+    }
+
+    private static func decodeAudio(from data: Data, decoder: JSONDecoder) throws -> ServerLiveFrame {
+        let p = try decoder.decode(AudioPayload.self, from: data)
+        return .audio(
+            base64Pcm24k: p.audio ?? "",
+            turnId: p.turnId ?? 0,
+            targetLang: p.targetLang.flatMap(LanguageCode.init(rawValue:))
+        )
+    }
+
+    private static func decodeTurnProgress(from data: Data, decoder: JSONDecoder) throws -> ServerLiveFrame {
+        let p = try decoder.decode(TurnProgressPayload.self, from: data)
+        return .turnProgress(turnId: p.turnId ?? 0)
+    }
+
+    private static func decodeTurnComplete(from data: Data, decoder: JSONDecoder) throws -> ServerLiveFrame {
+        let p = try decoder.decode(TurnCompletePayload.self, from: data)
+        return .turnComplete(
+            empty: p.empty ?? false,
+            turnId: p.turnId ?? 0,
+            sourceLang: p.sourceLang.flatMap(LanguageCode.init(rawValue:)),
+            targetLang: p.targetLang.flatMap(LanguageCode.init(rawValue:)),
+            echoFiltered: p.echoFiltered ?? false,
+            avgConfidence: p.avgConfidence,
+            uncertainSpans: p.uncertainSpans,
+            speakingRateWpm: p.speakingRateWpm,
+            speakerId: p.speakerId,
+            speakerLabel: p.speakerLabel,
+            speakerColorIndex: p.speakerColorIndex,
+            speakerVoiceStatus: p.speakerVoiceStatus.flatMap(GatheringSpeakerVoiceStatus.init(rawValue:)),
+            telemetry: p.telemetry,
+            turnSeq: p.turnSeq,
+            segmentId: p.segmentId
+        )
+    }
+
+    private static func decodeGuardrailEvent(from data: Data, decoder: JSONDecoder) throws -> ServerLiveFrame {
+        let p = try decoder.decode(GuardrailEventPayload.self, from: data)
+        return .guardrailEvent(
+            turnId: p.turnId,
+            reason: p.reason ?? "meta_commentary",
+            detail: p.detail,
+            action: p.action ?? "rejected",
+            targetLang: p.targetLang.flatMap(LanguageCode.init(rawValue:)),
+            atMs: p.atMs
+        )
+    }
+
+    private static func decodeBargeIn(from data: Data, decoder: JSONDecoder) throws -> ServerLiveFrame {
+        let p = try decoder.decode(BargeInPayload.self, from: data)
+        return .bargeIn(
+            turnId: p.turnId,
+            sourceLang: p.sourceLang.flatMap(LanguageCode.init(rawValue:)),
+            text: p.text
+        )
+    }
+
+    private static func decodeHealth(from data: Data, decoder: JSONDecoder) throws -> ServerLiveFrame {
+        let p = try decoder.decode(HealthPayload.self, from: data)
+        if let code = p.code.flatMap(LiveHealthEventCode.init(rawValue:)) {
+            return .health(
+                LiveHealthEvent(
+                    code: code,
+                    severity: p.severity ?? "info",
+                    message: p.message,
+                    detail: p.detail,
+                    atMs: p.atMs ?? (Date().timeIntervalSince1970 * 1000)
+                )
+            )
+        }
+        return .unknown("health")
+    }
+
+    private static func decodeDevTelemetry(from data: Data, decoder: JSONDecoder) throws -> ServerLiveFrame {
+        let p = try decoder.decode(DevTelemetryPayload.self, from: data)
+        return .devTelemetry(p.telemetry ?? LiveTurnTelemetry())
+    }
+
+    private static func decodeDevConfigAck(from data: Data, decoder: JSONDecoder) throws -> ServerLiveFrame {
+        let p = try decoder.decode(DevConfigAckPayload.self, from: data)
+        return .devConfigAck(
+            pendingRestartKeys: p.pendingRestartKeys ?? [],
+            appliedDevConfig: p.appliedDevConfig
+        )
+    }
+
+    private static func decodeGatheringSpeaker(from data: Data, decoder: JSONDecoder) throws -> ServerLiveFrame {
+        let p = try decoder.decode(GatheringSpeakerPayload.self, from: data)
+        if let speaker = p.speaker {
+            return .gatheringSpeaker(speaker)
+        }
+        return .unknown("gatheringSpeaker")
+    }
+
+    private static func decodeError(from data: Data, decoder: JSONDecoder) throws -> ServerLiveFrame {
+        let p = try decoder.decode(ErrorPayload.self, from: data)
+        return .error(
+            message: firstNonEmpty(p.error, p.message) ?? "Live voice connection interrupted.",
+            fatal: p.fatal ?? false
+        )
     }
 
     private struct TypeEnvelope: Decodable {
@@ -1118,9 +1158,9 @@ public struct LiveBinaryAudioFrame: Sendable, Equatable {
         frame.append(Self.version)
         frame.append(Self.pcm16FrameType)
         Self.appendUInt16LE(&frame, 0)
-        Self.appendUInt32LE(&frame, UInt32(sampleRate))
-        Self.appendUInt32LE(&frame, sequence)
-        Self.appendUInt32LE(&frame, UInt32(pcm16LE.count))
+        appendUInt32LE(&frame, UInt32(sampleRate))
+        appendUInt32LE(&frame, sequence)
+        appendUInt32LE(&frame, UInt32(pcm16LE.count))
         frame.append(pcm16LE)
         return frame
     }
@@ -1140,12 +1180,6 @@ public struct LiveBinaryAudioFrame: Sendable, Equatable {
     public static func decode(_ data: Data) throws -> LiveBinaryAudioFrame {
         let bytes = [UInt8](data)
         let actualCount = bytes.count
-        if actualCount == 0 {
-            throw LiveBinaryAudioFrameCodecError.truncatedFrame(
-                expected: headerByteCount,
-                actual: 0
-            )
-        }
         guard actualCount >= headerByteCount else {
             throw LiveBinaryAudioFrameCodecError.truncatedFrame(
                 expected: headerByteCount,
@@ -1243,17 +1277,6 @@ public struct LiveBinaryAudioFrame: Sendable, Equatable {
         withUnsafeBytes(of: &littleEndian) { data.append(contentsOf: $0) }
     }
 
-    private static func appendUInt32LE(_ data: inout Data, _ value: UInt32) {
-        var littleEndian = value.littleEndian
-        withUnsafeBytes(of: &littleEndian) { data.append(contentsOf: $0) }
-    }
-
-    private static func readUInt32LE(_ bytes: [UInt8], _ offset: Int) -> UInt32 {
-        UInt32(bytes[offset])
-            | (UInt32(bytes[offset + 1]) << 8)
-            | (UInt32(bytes[offset + 2]) << 16)
-            | (UInt32(bytes[offset + 3]) << 24)
-    }
 }
 
 // MARK: - Negotiated KPT1 raw PCM16LE 24 kHz binary TTS frames
@@ -1330,8 +1353,7 @@ public struct LiveBinaryTtsFrame: Sendable, Equatable {
     public static func hasMagicPrefix(_ data: Data) -> Bool {
         guard data.count >= 4 else { return false }
         return data.withUnsafeBytes { raw in
-            guard raw.count >= 4 else { return false }
-            return raw[0] == magicBytes[0]
+            raw[0] == magicBytes[0]
                 && raw[1] == magicBytes[1]
                 && raw[2] == magicBytes[2]
                 && raw[3] == magicBytes[3]
@@ -1349,9 +1371,9 @@ public struct LiveBinaryTtsFrame: Sendable, Equatable {
         frame.append(Self.pcm16FrameType)
         frame.append(Self.targetLangCode(for: targetLang))
         frame.append(0) // flags
-        Self.appendUInt32LE(&frame, UInt32(sampleRate))
-        Self.appendUInt32LE(&frame, UInt32(turnId))
-        Self.appendUInt32LE(&frame, UInt32(pcm16LE.count))
+        appendUInt32LE(&frame, UInt32(sampleRate))
+        appendUInt32LE(&frame, UInt32(turnId))
+        appendUInt32LE(&frame, UInt32(pcm16LE.count))
         frame.append(pcm16LE)
         return frame
     }
@@ -1359,12 +1381,6 @@ public struct LiveBinaryTtsFrame: Sendable, Equatable {
     public static func decode(_ data: Data) throws -> LiveBinaryTtsFrame {
         let bytes = [UInt8](data)
         let actualCount = bytes.count
-        if actualCount == 0 {
-            throw LiveBinaryTtsFrameCodecError.truncatedFrame(
-                expected: headerByteCount,
-                actual: 0
-            )
-        }
         guard actualCount >= headerByteCount else {
             throw LiveBinaryTtsFrameCodecError.truncatedFrame(
                 expected: headerByteCount,
@@ -1460,17 +1476,27 @@ public struct LiveBinaryTtsFrame: Sendable, Equatable {
         }
     }
 
-    private static func appendUInt32LE(_ data: inout Data, _ value: UInt32) {
-        var littleEndian = value.littleEndian
-        withUnsafeBytes(of: &littleEndian) { data.append(contentsOf: $0) }
-    }
+}
 
-    private static func readUInt32LE(_ bytes: [UInt8], _ offset: Int) -> UInt32 {
-        UInt32(bytes[offset])
-            | (UInt32(bytes[offset + 1]) << 8)
-            | (UInt32(bytes[offset + 2]) << 16)
-            | (UInt32(bytes[offset + 3]) << 24)
+fileprivate func firstNonEmpty(_ candidates: String?...) -> String? {
+    for candidate in candidates {
+        if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+            return trimmed
+        }
     }
+    return nil
+}
+
+fileprivate func appendUInt32LE(_ data: inout Data, _ value: UInt32) {
+    var littleEndian = value.littleEndian
+    withUnsafeBytes(of: &littleEndian) { data.append(contentsOf: $0) }
+}
+
+fileprivate func readUInt32LE(_ bytes: [UInt8], _ offset: Int) -> UInt32 {
+    UInt32(bytes[offset])
+        | (UInt32(bytes[offset + 1]) << 8)
+        | (UInt32(bytes[offset + 2]) << 16)
+        | (UInt32(bytes[offset + 3]) << 24)
 }
 
 private struct ReadyBinaryTtsNegotiationPayload: Decodable {
@@ -1540,15 +1566,6 @@ public enum WalkieServerEvent: Sendable, Equatable {
     case pong
     case error(String)
     case unknown(String)
-
-    private static func firstNonEmpty(_ candidates: String?...) -> String? {
-        for candidate in candidates {
-            if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
-                return trimmed
-            }
-        }
-        return nil
-    }
 
     private struct WalkieEventEnvelope: Decodable {
         let type: String

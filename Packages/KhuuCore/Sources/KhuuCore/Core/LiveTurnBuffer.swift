@@ -153,6 +153,28 @@ public struct LiveTurnSnapshot: Sendable, Equatable, Identifiable {
     }
 }
 
+fileprivate extension LiveTurnSnapshot {
+    var hasTrimmedInput: Bool {
+        !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var hasTrimmedProvisionalInput: Bool {
+        !(provisionalInput ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var hasTrimmedOutput: Bool {
+        !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var isActive: Bool {
+        hasTrimmedInput || hasTrimmedProvisionalInput || hasTrimmedOutput
+    }
+
+    var hasPendingInputOnly: Bool {
+        (hasTrimmedInput || hasTrimmedProvisionalInput) && !hasTrimmedOutput
+    }
+}
+
 /// Turn-keyed live transcript buffer matching `src/utils/liveTurnBuffer.ts`.
 public final class LiveTurnBuffer: Sendable {
     private static let maxBufferedTurns = 8
@@ -183,6 +205,24 @@ public final class LiveTurnBuffer: Sendable {
         return created
     }
 
+    private static func applyLanguages(
+        _ sourceLang: LanguageCode?,
+        _ targetLang: LanguageCode?,
+        to entry: inout LiveTurnSnapshot
+    ) {
+        if let sourceLang, let targetLang {
+            entry.sourceLang = sourceLang
+            entry.targetLang = targetLang
+        }
+    }
+
+    @discardableResult
+    private static func removeTurnAndOrder(_ turnId: Int, in state: inout State) -> LiveTurnSnapshot? {
+        let removed = state.turns.removeValue(forKey: turnId)
+        state.order.removeAll { $0 == turnId }
+        return removed
+    }
+
     @discardableResult
     public func appendInput(
         text: String,
@@ -197,10 +237,7 @@ public final class LiveTurnBuffer: Sendable {
                 entry.input += text
                 entry.provisionalInput = nil
             }
-            if let sourceLang, let targetLang {
-                entry.sourceLang = sourceLang
-                entry.targetLang = targetLang
-            }
+            Self.applyLanguages(sourceLang, targetLang, to: &entry)
             state.turns[turnId] = entry
             return entry
         }
@@ -217,10 +254,7 @@ public final class LiveTurnBuffer: Sendable {
         lock.withLock { state in
             var entry = Self.getOrCreate(in: &state, turnId: turnId, nowMs: nowMs)
             entry.provisionalInput = text.isEmpty ? nil : text
-            if let sourceLang, let targetLang {
-                entry.sourceLang = sourceLang
-                entry.targetLang = targetLang
-            }
+            Self.applyLanguages(sourceLang, targetLang, to: &entry)
             state.turns[turnId] = entry
             return entry
         }
@@ -270,10 +304,7 @@ public final class LiveTurnBuffer: Sendable {
             } else {
                 entry.volatileTailText += text
             }
-            if let sourceLang, let targetLang {
-                entry.sourceLang = sourceLang
-                entry.targetLang = targetLang
-            }
+            Self.applyLanguages(sourceLang, targetLang, to: &entry)
             state.turns[turnId] = entry
             return entry
         }
@@ -293,10 +324,7 @@ public final class LiveTurnBuffer: Sendable {
             var entry = Self.getOrCreate(in: &state, turnId: turnId, nowMs: nowMs)
             entry.committedText = text
             entry.volatileTailText = ""
-            if let sourceLang, let targetLang {
-                entry.sourceLang = sourceLang
-                entry.targetLang = targetLang
-            }
+            Self.applyLanguages(sourceLang, targetLang, to: &entry)
             state.turns[turnId] = entry
             return entry
         }
@@ -352,9 +380,7 @@ public final class LiveTurnBuffer: Sendable {
         lock.withLock { state in
             for key in state.order {
                 guard let entry = state.turns[key] else { continue }
-                if !entry.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                    !(entry.provisionalInput ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                    !entry.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if entry.isActive {
                     return true
                 }
             }
@@ -366,15 +392,11 @@ public final class LiveTurnBuffer: Sendable {
         lock.withLock { state in
             if let turnId {
                 guard let entry = state.turns[turnId] else { return false }
-                return (!entry.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                        !(entry.provisionalInput ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) &&
-                    entry.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                return entry.hasPendingInputOnly
             }
             for key in state.order {
                 guard let entry = state.turns[key] else { continue }
-                if (!entry.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                    !(entry.provisionalInput ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty),
-                   entry.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if entry.hasPendingInputOnly {
                     return true
                 }
             }
@@ -386,7 +408,7 @@ public final class LiveTurnBuffer: Sendable {
         lock.withLock { state in
             for key in state.order {
                 guard let entry = state.turns[key] else { continue }
-                if !entry.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if entry.hasTrimmedOutput {
                     return true
                 }
             }
@@ -396,29 +418,26 @@ public final class LiveTurnBuffer: Sendable {
 
     public func discardTurn(_ turnId: Int = 0) {
         lock.withLock { state in
-            state.turns.removeValue(forKey: turnId)
-            state.order.removeAll { $0 == turnId }
+            Self.removeTurnAndOrder(turnId, in: &state)
         }
     }
 
     public func expireStaleInputOnly(_ turnId: Int) -> Bool {
         lock.withLock { state in
             guard let entry = state.turns[turnId],
-                  entry.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                  !entry.hasTrimmedOutput else {
                 return false
             }
-            state.turns.removeValue(forKey: turnId)
-            state.order.removeAll { $0 == turnId }
+            Self.removeTurnAndOrder(turnId, in: &state)
             return true
         }
     }
 
     public func completeTurn(_ turnId: Int = 0) -> LiveTurnSnapshot {
         lock.withLock { state in
-            guard let entry = state.turns.removeValue(forKey: turnId) else {
+            guard let entry = Self.removeTurnAndOrder(turnId, in: &state) else {
                 return LiveTurnSnapshot(turnId: turnId)
             }
-            state.order.removeAll { $0 == turnId }
             return entry
         }
     }
@@ -479,11 +498,94 @@ public final class LiveTurnBuffer: Sendable {
         }
     }
 
+    private static func finalizeSingleTurn(
+        _ only: LiveTurnSnapshot,
+        combinedOutput: String
+    ) -> LiveTurnSnapshot {
+        var only = only
+        let combined = combinedInput(only)
+        only.input = combined.text
+        only.provisionalInput = nil
+        only.output = combinedOutput
+        if let spans = only.uncertainSpans, !spans.isEmpty {
+            only.uncertainSpans = adjustedUncertainSpans(
+                spans,
+                spanBase: combined.spanBase,
+                trimmedBase: combined.trimmedBase
+            )
+        }
+        if only.sourceLang == nil || only.targetLang == nil {
+            only.sourceLang = nil
+            only.targetLang = nil
+        }
+        return only
+    }
+
+    private static func mergeDrainedTurns(
+        _ drained: [LiveTurnSnapshot],
+        turnId: Int?,
+        combinedOutput: String
+    ) -> LiveTurnSnapshot {
+        var mergedSpans: [UncertainSpan] = []
+        var utf16Cursor = 0
+        var inputParts: [String] = []
+        for turn in drained {
+            let combined = combinedInput(turn)
+            let combinedText = combined.text
+            guard !combinedText.isEmpty else { continue }
+            if !inputParts.isEmpty { utf16Cursor += 1 }
+            let segmentStart = utf16Cursor
+            let segmentLen = combinedText.utf16.count
+            inputParts.append(combinedText)
+            if let spans = turn.uncertainSpans, !spans.isEmpty {
+                mergedSpans.append(
+                    contentsOf: adjustedUncertainSpans(
+                        spans,
+                        spanBase: combined.spanBase,
+                        trimmedBase: combined.trimmedBase,
+                        offset: segmentStart
+                    )
+                )
+            }
+            utf16Cursor += segmentLen
+        }
+        let combinedInput = inputParts.joined(separator: " ")
+
+        let confidences = drained.compactMap(\.avgConfidence).filter(\.isFinite)
+        let avgConfidence = confidences.isEmpty ? nil : (confidences.reduce(0, +) / Double(confidences.count))
+        let speakingRateWpm = drained.last(where: { $0.speakingRateWpm != nil })?.speakingRateWpm
+        // Keep speaker metadata as one coherent tuple from the newest turn that
+        // carries speaker info instead of mixing id/label/color/status across turns.
+        let speakerTurn = drained.last { turn in
+            turn.speakerId != nil ||
+                turn.speakerLabel != nil ||
+                turn.speakerColorIndex != nil ||
+                turn.speakerVoiceStatus != nil
+        }
+        let updatedAtMs = drained.map(\.updatedAtMs).max() ?? KhuuTiming.wallClockNowMs
+
+        return LiveTurnSnapshot(
+            turnId: turnId ?? drained.last?.turnId ?? 0,
+            input: combinedInput,
+            provisionalInput: nil,
+            output: combinedOutput,
+            sourceLang: nil,
+            targetLang: nil,
+            avgConfidence: avgConfidence,
+            uncertainSpans: mergedSpans.isEmpty ? nil : mergedSpans,
+            speakingRateWpm: speakingRateWpm,
+            speakerId: speakerTurn?.speakerId,
+            speakerLabel: speakerTurn?.speakerLabel,
+            speakerColorIndex: speakerTurn?.speakerColorIndex,
+            speakerVoiceStatus: speakerTurn?.speakerVoiceStatus,
+            updatedAtMs: updatedAtMs
+        )
+    }
+
     public func completeTurnOrDrain(turnId: Int?, drainWhenMissing: Bool = false) -> LiveTurnSnapshot {
         lock.withLock { state in
             if let turnId {
-                if let existing = state.turns.removeValue(forKey: turnId) {
-                    state.order.removeAll { $0 == turnId }
+                if let existing = Self.removeTurnAndOrder(turnId, in: &state) {
                     return existing
                 }
                 if !drainWhenMissing {
@@ -499,87 +601,19 @@ public final class LiveTurnBuffer: Sendable {
                 return LiveTurnSnapshot(turnId: turnId ?? 0)
             }
 
-            func trimmed(_ text: String) -> String {
-                text.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
             let combinedOutput = drained
-                .map { trimmed($0.output) }
+                .map { $0.output.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
                 .joined(separator: " ")
 
             if drained.count == 1 {
-                var only = drained[0]
-                let combined = Self.combinedInput(only)
-                only.input = combined.text
-                only.provisionalInput = nil
-                only.output = combinedOutput
-                if let spans = only.uncertainSpans, !spans.isEmpty {
-                    only.uncertainSpans = Self.adjustedUncertainSpans(
-                        spans,
-                        spanBase: combined.spanBase,
-                        trimmedBase: combined.trimmedBase
-                    )
-                }
-                if only.sourceLang == nil || only.targetLang == nil {
-                    only.sourceLang = nil
-                    only.targetLang = nil
-                }
-                return only
+                return Self.finalizeSingleTurn(drained[0], combinedOutput: combinedOutput)
             }
 
-            var mergedSpans: [UncertainSpan] = []
-            var utf16Cursor = 0
-            var inputParts: [String] = []
-            for turn in drained {
-                let combined = Self.combinedInput(turn)
-                let combinedText = combined.text
-                guard !combinedText.isEmpty else { continue }
-                if !inputParts.isEmpty { utf16Cursor += 1 }
-                let segmentStart = utf16Cursor
-                let segmentLen = combinedText.utf16.count
-                inputParts.append(combinedText)
-                if let spans = turn.uncertainSpans, !spans.isEmpty {
-                    mergedSpans.append(
-                        contentsOf: Self.adjustedUncertainSpans(
-                            spans,
-                            spanBase: combined.spanBase,
-                            trimmedBase: combined.trimmedBase,
-                            offset: segmentStart
-                        )
-                    )
-                }
-                utf16Cursor += segmentLen
-            }
-            let combinedInput = inputParts.joined(separator: " ")
-
-            let confidences = drained.compactMap(\.avgConfidence).filter(\.isFinite)
-            let avgConfidence = confidences.isEmpty ? nil : (confidences.reduce(0, +) / Double(confidences.count))
-            let speakingRateWpm = drained.last(where: { $0.speakingRateWpm != nil })?.speakingRateWpm
-            // Keep speaker metadata as one coherent tuple from the newest turn that
-            // carries speaker info instead of mixing id/label/color/status across turns.
-            let speakerTurn = drained.last { turn in
-                turn.speakerId != nil ||
-                    turn.speakerLabel != nil ||
-                    turn.speakerColorIndex != nil ||
-                    turn.speakerVoiceStatus != nil
-            }
-            let updatedAtMs = drained.map(\.updatedAtMs).max() ?? KhuuTiming.wallClockNowMs
-
-            return LiveTurnSnapshot(
-                turnId: turnId ?? drained.last?.turnId ?? 0,
-                input: combinedInput,
-                provisionalInput: nil,
-                output: combinedOutput,
-                sourceLang: nil,
-                targetLang: nil,
-                avgConfidence: avgConfidence,
-                uncertainSpans: mergedSpans.isEmpty ? nil : mergedSpans,
-                speakingRateWpm: speakingRateWpm,
-                speakerId: speakerTurn?.speakerId,
-                speakerLabel: speakerTurn?.speakerLabel,
-                speakerColorIndex: speakerTurn?.speakerColorIndex,
-                speakerVoiceStatus: speakerTurn?.speakerVoiceStatus,
-                updatedAtMs: updatedAtMs
+            return Self.mergeDrainedTurns(
+                drained,
+                turnId: turnId,
+                combinedOutput: combinedOutput
             )
         }
     }
@@ -616,11 +650,8 @@ public final class LiveTurnBuffer: Sendable {
                 entry.input = ""
                 entry.provisionalInput = nil
             }
-            if entry.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-                (entry.provisionalInput ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-                entry.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                state.turns.removeValue(forKey: targetId)
-                state.order.removeAll { $0 == targetId }
+            if !entry.isActive {
+                Self.removeTurnAndOrder(targetId, in: &state)
             } else {
                 state.turns[targetId] = entry
             }
@@ -630,15 +661,14 @@ public final class LiveTurnBuffer: Sendable {
     public func getPreview() -> LiveTurnSnapshot? {
         lock.withLock { state in
             for key in state.order {
-                if let entry = state.turns[key], !entry.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if let entry = state.turns[key], entry.hasTrimmedOutput {
                     return entry
                 }
             }
             var latestWithInput: LiveTurnSnapshot?
             for key in state.order {
                 if let entry = state.turns[key],
-                   !entry.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                   !(entry.provisionalInput ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                   entry.hasTrimmedInput || entry.hasTrimmedProvisionalInput {
                     latestWithInput = entry
                 }
             }
@@ -651,9 +681,7 @@ public final class LiveTurnBuffer: Sendable {
             var out: [LiveTurnSnapshot] = []
             for key in state.order {
                 guard let entry = state.turns[key] else { continue }
-                if !entry.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                    !(entry.provisionalInput ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                    !entry.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if entry.isActive {
                     out.append(entry)
                 }
             }
@@ -695,9 +723,11 @@ public struct AudioPreRollRingBuffer: Sendable, Equatable {
     }
 
     public mutating func append(_ chunk: [Float]) {
-        guard !chunk.isEmpty, capacitySamples > 0 else { return }
+        guard !chunk.isEmpty else { return }
+        let capacity = capacitySamples
+        guard capacity > 0 else { return }
         samples.append(contentsOf: chunk)
-        let overflow = samples.count - capacitySamples
+        let overflow = samples.count - capacity
         if overflow > 0 {
             samples.removeFirst(overflow)
         }

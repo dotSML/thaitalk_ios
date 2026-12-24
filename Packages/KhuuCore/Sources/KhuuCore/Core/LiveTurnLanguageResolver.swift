@@ -6,12 +6,16 @@ import Foundation
 public enum LiveTurnLanguageResolver {
     /// Order of precedence: manual speaker → complete distinct server hint pair →
     /// script detection of input → script detection of output → partner speaks to Thai.
+    private static func normalizedPartner(_ partner: LanguageCode) -> LanguageCode {
+        partner == .th ? .en : partner
+    }
+
     public static func resolve(
         _ snapshot: LiveTurnSnapshot,
         partnerLang: LanguageCode,
         activeManualSpeaker: LanguageCode? = nil
     ) -> LiveTurnSnapshot {
-        let partner: LanguageCode = partnerLang == .th ? .en : partnerLang
+        let partner = normalizedPartner(partnerLang)
         var out = snapshot
         let langs = resolveLanguages(
             input: snapshot.input + (snapshot.provisionalInput ?? ""),
@@ -34,49 +38,98 @@ public enum LiveTurnLanguageResolver {
         partner: LanguageCode,
         speaker: LanguageCode?
     ) -> (source: LanguageCode, target: LanguageCode) {
-        let safePartner: LanguageCode = partner == .th ? .en : partner
+        let safePartner = normalizedPartner(partner)
 
-        if let speaker {
-            if speaker == .th {
-                return (.th, safePartner)
-            }
-            return (speaker, .th)
+        if let resolved = speakerResolution(speaker: speaker, partner: safePartner) {
+            return resolved
         }
-        // Only trust complete metadata hint pairs: both source and target must
-        // be present and distinct. Non-Thai sides normalize to the partner language
-        // unless both sides are non-Thai (e.g. et↔en), in which case the explicit
-        // server pair is preserved as-is.
-        if let s = hintSource, let t = hintTarget, s != t {
-            let normSrc: LanguageCode = s == .th ? .th : safePartner
-            let normTgt: LanguageCode = t == .th ? .th : safePartner
-            if normSrc != normTgt {
-                return (normSrc, normTgt)
-            }
-            return (s, t)
+        if let resolved = completeHintPairResolution(
+            hintSource: hintSource,
+            hintTarget: hintTarget,
+            partner: safePartner
+        ) {
+            return resolved
         }
         let inputHasLetters = hasLetters(input)
         let outputHasLetters = hasLetters(output)
-        // Single-sided hints are never trusted over real script evidence; retain
-        // them only as a deterministic last resort when both texts have no letters.
-        if !inputHasLetters && !outputHasLetters {
-            if let s = hintSource, hintTarget == nil {
-                let normSrc: LanguageCode = (s == .th) ? .th : safePartner
-                return (normSrc, normSrc == .th ? safePartner : .th)
-            }
-            if let t = hintTarget, hintSource == nil {
-                let normTgt: LanguageCode = (t == .th) ? .th : safePartner
-                return (normTgt == .th ? safePartner : .th, normTgt)
-            }
+        if !inputHasLetters && !outputHasLetters,
+           let resolved = singleSidedHintResolution(
+               hintSource: hintSource,
+               hintTarget: hintTarget,
+               partner: safePartner
+           ) {
+            return resolved
         }
         if inputHasLetters {
-            let source = detectPrimaryLanguage(input, partner: safePartner)
-            return (source, source == .th ? safePartner : .th)
+            return inputLanguageResolution(input, partner: safePartner)
         }
         if outputHasLetters {
-            let target = detectPrimaryLanguage(output, partner: safePartner)
-            return (target == .th ? safePartner : .th, target)
+            return outputLanguageResolution(output, partner: safePartner)
         }
         return (safePartner, .th)
+    }
+
+    private static func speakerResolution(
+        speaker: LanguageCode?,
+        partner: LanguageCode
+    ) -> (source: LanguageCode, target: LanguageCode)? {
+        guard let speaker else { return nil }
+        if speaker == .th {
+            return (.th, partner)
+        }
+        return (speaker, .th)
+    }
+
+    // Only trust complete metadata hint pairs: both source and target must
+    // be present and distinct. Non-Thai sides normalize to the partner language
+    // unless both sides are non-Thai (e.g. et↔en), in which case the explicit
+    // server pair is preserved as-is.
+    private static func completeHintPairResolution(
+        hintSource: LanguageCode?,
+        hintTarget: LanguageCode?,
+        partner: LanguageCode
+    ) -> (source: LanguageCode, target: LanguageCode)? {
+        guard let s = hintSource, let t = hintTarget, s != t else { return nil }
+        let normSrc: LanguageCode = s == .th ? .th : partner
+        let normTgt: LanguageCode = t == .th ? .th : partner
+        if normSrc != normTgt {
+            return (normSrc, normTgt)
+        }
+        return (s, t)
+    }
+
+    // Single-sided hints are never trusted over real script evidence; retain
+    // them only as a deterministic last resort when both texts have no letters.
+    private static func singleSidedHintResolution(
+        hintSource: LanguageCode?,
+        hintTarget: LanguageCode?,
+        partner: LanguageCode
+    ) -> (source: LanguageCode, target: LanguageCode)? {
+        if let s = hintSource, hintTarget == nil {
+            let normSrc: LanguageCode = (s == .th) ? .th : partner
+            return (normSrc, normSrc == .th ? partner : .th)
+        }
+        if let t = hintTarget, hintSource == nil {
+            let normTgt: LanguageCode = (t == .th) ? .th : partner
+            return (normTgt == .th ? partner : .th, normTgt)
+        }
+        return nil
+    }
+
+    private static func inputLanguageResolution(
+        _ input: String,
+        partner: LanguageCode
+    ) -> (source: LanguageCode, target: LanguageCode) {
+        let source = detectPrimaryLanguage(input, partner: partner)
+        return (source, source == .th ? partner : .th)
+    }
+
+    private static func outputLanguageResolution(
+        _ output: String,
+        partner: LanguageCode
+    ) -> (source: LanguageCode, target: LanguageCode) {
+        let target = detectPrimaryLanguage(output, partner: partner)
+        return (target == .th ? partner : .th, target)
     }
 
     private static let thaiGrammarMarker = try! NSRegularExpression(
@@ -100,7 +153,7 @@ public enum LiveTurnLanguageResolver {
     /// Thai if Thai letters dominate (excluding Thai digits/currency/punctuation), or when Thai
     /// grammar particles frame partner-language loanwords without partner function words.
     public static func detectPrimaryLanguage(_ text: String, partner: LanguageCode) -> LanguageCode {
-        let safePartner: LanguageCode = partner == .th ? .en : partner
+        let safePartner = normalizedPartner(partner)
         var thai = 0
         var latin = 0
         for scalar in text.unicodeScalars {
@@ -116,18 +169,19 @@ public enum LiveTurnLanguageResolver {
         // When the partner language is Estonian, English loanwords (e.g.
         // "ไป The Mall กัน", "for you นะ") must not flip a Thai utterance to
         // Estonian; require Estonian-specific function words instead.
-        let hasPartnerFunctionWord: Bool
-        if safePartner == .et {
-            hasPartnerFunctionWord = regexMatches(etFunctionWord, text)
-        } else {
-            hasPartnerFunctionWord =
-                regexMatches(enFunctionWord, text) ||
-                regexMatches(lowercaseThe, text)
-        }
+        let hasPartnerFunctionWord = Self.hasPartnerFunctionWord(text, partner: safePartner)
         if thai >= 2 && regexMatches(thaiGrammarMarker, text) && !hasPartnerFunctionWord {
             return .th
         }
         return safePartner
+    }
+
+    private static func hasPartnerFunctionWord(_ text: String, partner: LanguageCode) -> Bool {
+        if partner == .et {
+            return regexMatches(etFunctionWord, text)
+        }
+        return regexMatches(enFunctionWord, text) ||
+            regexMatches(lowercaseThe, text)
     }
 
     private static func isThaiLetterScalar(_ scalar: UnicodeScalar) -> Bool {

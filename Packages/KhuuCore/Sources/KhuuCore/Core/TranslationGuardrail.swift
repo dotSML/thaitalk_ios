@@ -25,6 +25,67 @@ public struct TranslationGuardrailResult: Sendable, Equatable {
 /// Runs before rendering captions or calling TTS for every LLM-generated
 /// translation; calibrated for EN<->TH expansion and Thai script purity.
 public enum TranslationGuardrail {
+    private static let shortSourceMaxScalars = 12
+    private static let mediumSourceMaxScalars = 40
+    private static let shortThaiToEstonianRatio = 4.0
+    private static let shortThaiToEstonianHeadroom = 34
+    private static let shortDefaultRatio = 3.5
+    private static let shortDefaultHeadroom = 30
+    private static let mediumThaiMaxRatio = 2.2
+    private static let mediumThaiToEstonianMaxRatio = 3.0
+    private static let mediumDefaultMaxRatio = 2.5
+    private static let longThaiMaxRatio = 1.8
+    private static let longThaiToEstonianMaxRatio = 2.4
+    private static let longDefaultMaxRatio = 2.0
+    private static let thaiScriptPurityMinimumScalars = 25
+    private static let thaiMaxLatinShare = 0.35
+    private static let latinMaxThaiShare = 0.20
+    private static let latinMetaLengthRatio = 2.5
+    private static let latinMetaMinimumScalars = 80
+    private static let thaiMetaLengthRatio = 1.8
+    private static let thaiMetaMinimumScalars = 60
+    private static let maxTrailingGlossShare = 0.3
+    private static let thaiCompressionRatioLimit = 3.3
+    private static let defaultCompressionRatioLimit = 2.4
+    private static let minimumCompressionBytes = 80
+
+    private static let thaiBlockRange: ClosedRange<UInt32> = 0x0E00...0x0E7F
+    private static let thaiBaseConsonantRange: ClosedRange<UInt32> = 0x0E01...0x0E2E
+    private static let thaiLeadingVowelRange: ClosedRange<UInt32> = 0x0E40...0x0E44
+    private static let thaiCombiningMarkRange: ClosedRange<UInt32> = 0x0E30...0x0E3A
+    private static let thaiUpperCombiningRange: ClosedRange<UInt32> = 0x0E45...0x0E4E
+    private static let thaiMaiHanAkatScalar: UInt32 = 0x0E2F
+    private static let minimumRepeatedThaiScalars = 6
+    private static let maximumRepeatedThaiRunLength = 16
+    private static let requiredThaiRunRepeats = 3
+
+    private static let minimumRepeatingTokenCount = 12
+    private static let maximumRepeatingSpan = 8
+    private static let minimumRepeatingSpan = 4
+    private static let tokenTrimCharacterSet = CharacterSet(charactersIn: ".!?,;:\"'“”‘’()[]…")
+
+    private static let gzipHeaderTrailerOverhead = 18
+    private static let maximumLzMatchDistance = 32_768
+    private static let maximumLzMatchLength = 258
+    private static let minimumLzMatchLength = 3
+    private static let baseTokenCost = 2
+    private static let mediumMatchCostThreshold = 10
+    private static let longMatchCostThreshold = 30
+    private static let nearMatchDistanceThreshold = 256
+    private static let farMatchDistanceThreshold = 4_096
+
+    private static let sourceAsksEnglishRegex = try! NSRegularExpression(
+        pattern: #"\b(?:nuance|meaning|means|note|particle|translate|translation|thai|thailand|word|phrase|culture|cultural)\b"#,
+        options: [.caseInsensitive]
+    )
+    private static let sourceAsksThaiRegex = try! NSRegularExpression(
+        pattern: #"(?:หมายถึง|หมายความ|แปลว่า|แปลว่าอะไร|ความหมาย|คำว่า|ภาษาไทย|คำลงท้าย|หมายเหตุ)"#
+    )
+    private static let sourceAsksEstonianRegex = try! NSRegularExpression(
+        pattern: #"\b(?:tõlge|tähendab|märkus|sõna|väljend|eesti keeles|tai keeles)\b"#,
+        options: [.caseInsensitive]
+    )
+
     private static let englishMetaPatterns: [(label: String, regex: NSRegularExpression)] = [
         ("nuance", try! NSRegularExpression(pattern: #"\bnuance\b"#, options: [.caseInsensitive])),
         ("in thai", try! NSRegularExpression(pattern: #"\bin thai\b"#, options: [.caseInsensitive])),
@@ -106,83 +167,209 @@ public enum TranslationGuardrail {
 
         // 1. Piecewise length-ratio ceiling (EN->TH / TH->EN calibrated,
         // with extra Estonian headroom for agglutinative TH->ET expansion).
-        if srcLen > 0 {
-            if srcLen <= 12 {
-                let limit: Double
-                if isThaiToEstonian {
-                    limit = max(4.0 * Double(srcLen), Double(srcLen + 34))
-                } else {
-                    limit = max(3.5 * Double(srcLen), Double(srcLen + 30))
-                }
-                if Double(outLen) > limit {
-                    return TranslationGuardrailResult(ok: false, reason: .lengthRatio, detail: "short-source expansion \(outLen)>\(Int(limit))")
-                }
-            } else if srcLen <= 40 {
-                let ratio = Double(outLen) / Double(srcLen)
-                let maxRatio: Double
-                if target == "th" {
-                    maxRatio = 2.2
-                } else if isThaiToEstonian {
-                    maxRatio = 3.0
-                } else {
-                    maxRatio = 2.5
-                }
-                if ratio > maxRatio {
-                    return TranslationGuardrailResult(ok: false, reason: .lengthRatio, detail: String(format: "medium-source ratio %.2f>%.1f", ratio, maxRatio))
-                }
-            } else {
-                let ratio = Double(outLen) / Double(srcLen)
-                let maxRatio: Double
-                if target == "th" {
-                    maxRatio = 1.8
-                } else if isThaiToEstonian {
-                    maxRatio = 2.4
-                } else {
-                    maxRatio = 2.0
-                }
-                if ratio > maxRatio {
-                    return TranslationGuardrailResult(ok: false, reason: .lengthRatio, detail: String(format: "long-source ratio %.2f>%.1f", ratio, maxRatio))
-                }
-            }
+        if let violation = lengthRatioViolation(
+            srcLen: srcLen,
+            outLen: outLen,
+            target: target,
+            isThaiToEstonian: isThaiToEstonian
+        ) {
+            return violation
         }
 
         // 2. Target-script purity.
-        if target == "th" {
-            if outLen > 25 {
-                let stripped = stripSourceVerbatimLatinTokens(output: output, source: source)
-                let thaiCount = stripped.unicodeScalars.filter { $0.value >= 0x0E00 && $0.value <= 0x0E7F }.count
-                let latinCount = stripped.unicodeScalars.filter { isLatinLetter($0) }.count
-                let total = thaiCount + latinCount
-                if total > 0, Double(latinCount) / Double(total) > 0.35 {
-                    return TranslationGuardrailResult(ok: false, reason: .scriptPurity, detail: String(format: "latin share %.2f>0.35", Double(latinCount) / Double(total)))
-                }
-            }
-        } else if target == "en" || target == "et" {
-            let thaiCount = output.unicodeScalars.filter { $0.value >= 0x0E00 && $0.value <= 0x0E7F }.count
-            let latinCount = output.unicodeScalars.filter { isLatinLetter($0) }.count
-            let total = thaiCount + latinCount
-            if total > 0, Double(thaiCount) / Double(total) > 0.20 {
-                return TranslationGuardrailResult(ok: false, reason: .scriptPurity, detail: String(format: "thai share %.2f>0.20", Double(thaiCount) / Double(total)))
-            }
+        if let violation = scriptPurityViolation(
+            output: output,
+            source: source,
+            outLen: outLen,
+            target: target
+        ) {
+            return violation
         }
 
         // 2b. Target-language leakage: Finnish-only markers absent from source.
-        if target == "et",
-           let finnishLeak = firstFinnishLeakage(output: output, source: source) {
-            return TranslationGuardrailResult(
-                ok: false,
-                reason: .scriptPurity,
-                detail: "finnish leakage: \(finnishLeak)"
-            )
+        if let violation = finnishLeakageViolation(output: output, source: source, target: target) {
+            return violation
         }
 
         // 3. Bilingual meta-commentary blacklist (absent from source).
+        if let violation = metaCommentaryViolation(
+            output: output,
+            source: source,
+            srcLen: srcLen,
+            outLen: outLen,
+            target: target
+        ) {
+            return violation
+        }
+
+        // Trailing parenthetical / em-dash gloss > 30% when absent from source.
+        if let violation = parentheticalGlossViolation(source: source, output: output, outLen: outLen) {
+            return violation
+        }
+
+        // 4. Decoder-loop guard: zlib/gzip ratio and repeated token spans.
+        // Thai UTF-8 uses 3-byte scalars over a narrow range, so natural Thai has
+        // higher zlib ratios than Latin; keep the ceiling calibrated per target.
+        if let violation = compressionOrLoopViolation(output: output, target: target) {
+            return violation
+        }
+
+        return TranslationGuardrailResult(ok: true)
+    }
+
+    private static func lengthRatioViolation(
+        srcLen: Int,
+        outLen: Int,
+        target: String,
+        isThaiToEstonian: Bool
+    ) -> TranslationGuardrailResult? {
+        guard srcLen > 0 else { return nil }
+        if srcLen <= shortSourceMaxScalars {
+            let limit: Double
+            if isThaiToEstonian {
+                limit = max(
+                    shortThaiToEstonianRatio * Double(srcLen),
+                    Double(srcLen + shortThaiToEstonianHeadroom)
+                )
+            } else {
+                limit = max(
+                    shortDefaultRatio * Double(srcLen),
+                    Double(srcLen + shortDefaultHeadroom)
+                )
+            }
+            if Double(outLen) > limit {
+                return TranslationGuardrailResult(
+                    ok: false,
+                    reason: .lengthRatio,
+                    detail: "short-source expansion \(outLen)>\(Int(limit))"
+                )
+            }
+        } else if srcLen <= mediumSourceMaxScalars {
+            let ratio = Double(outLen) / Double(srcLen)
+            let maxRatio: Double
+            if target == "th" {
+                maxRatio = mediumThaiMaxRatio
+            } else if isThaiToEstonian {
+                maxRatio = mediumThaiToEstonianMaxRatio
+            } else {
+                maxRatio = mediumDefaultMaxRatio
+            }
+            if ratio > maxRatio {
+                return TranslationGuardrailResult(
+                    ok: false,
+                    reason: .lengthRatio,
+                    detail: String(format: "medium-source ratio %.2f>%.1f", ratio, maxRatio)
+                )
+            }
+        } else {
+            let ratio = Double(outLen) / Double(srcLen)
+            let maxRatio: Double
+            if target == "th" {
+                maxRatio = longThaiMaxRatio
+            } else if isThaiToEstonian {
+                maxRatio = longThaiToEstonianMaxRatio
+            } else {
+                maxRatio = longDefaultMaxRatio
+            }
+            if ratio > maxRatio {
+                return TranslationGuardrailResult(
+                    ok: false,
+                    reason: .lengthRatio,
+                    detail: String(format: "long-source ratio %.2f>%.1f", ratio, maxRatio)
+                )
+            }
+        }
+        return nil
+    }
+
+    private static func scriptPurityViolation(
+        output: String,
+        source: String,
+        outLen: Int,
+        target: String
+    ) -> TranslationGuardrailResult? {
+        if target == "th" {
+            if outLen > thaiScriptPurityMinimumScalars {
+                let stripped = stripSourceVerbatimLatinTokens(output: output, source: source)
+                let thaiCount = stripped.unicodeScalars.filter { isThaiScalar($0) }.count
+                let latinCount = stripped.unicodeScalars.filter { isLatinLetter($0) }.count
+                let total = thaiCount + latinCount
+                if total > 0, Double(latinCount) / Double(total) > thaiMaxLatinShare {
+                    return TranslationGuardrailResult(
+                        ok: false,
+                        reason: .scriptPurity,
+                        detail: String(format: "latin share %.2f>0.35", Double(latinCount) / Double(total))
+                    )
+                }
+            }
+        } else if target == "en" || target == "et" {
+            let thaiCount = output.unicodeScalars.filter { isThaiScalar($0) }.count
+            let latinCount = output.unicodeScalars.filter { isLatinLetter($0) }.count
+            let total = thaiCount + latinCount
+            if total > 0, Double(thaiCount) / Double(total) > latinMaxThaiShare {
+                return TranslationGuardrailResult(
+                    ok: false,
+                    reason: .scriptPurity,
+                    detail: String(format: "thai share %.2f>0.20", Double(thaiCount) / Double(total))
+                )
+            }
+        }
+        return nil
+    }
+
+    private static func finnishLeakageViolation(
+        output: String,
+        source: String,
+        target: String
+    ) -> TranslationGuardrailResult? {
+        guard target == "et",
+              let finnishLeak = firstFinnishLeakage(output: output, source: source) else {
+            return nil
+        }
+        return TranslationGuardrailResult(
+            ok: false,
+            reason: .scriptPurity,
+            detail: "finnish leakage: \(finnishLeak)"
+        )
+    }
+
+    private static func allowedLiteralQuestion(
+        targetMatches: Bool,
+        sourceAsksAboutLanguage: Bool,
+        metaMatchCount: Int?,
+        shortEnough: Bool,
+        isQuestionLike: Bool
+    ) -> Bool {
+        targetMatches
+            && sourceAsksAboutLanguage
+            && (metaMatchCount == nil || metaMatchCount == 1)
+            && shortEnough
+            && isQuestionLike
+    }
+
+    private static func metaCommentaryViolation(
+        output: String,
+        source: String,
+        srcLen: Int,
+        outLen: Int,
+        target: String
+    ) -> TranslationGuardrailResult? {
         let outputLower = output.lowercased()
         let sourceLower = source.lowercased()
+        let sourceAsksLanguage = sourceAsksAboutLanguage(sourceLower)
+        let hasSimpleQuestionEnding =
+            output.range(of: #"\?\s*$"#, options: [.regularExpression]) != nil
+        let shortEnoughForLatinMeta =
+            outLen <= max(Int(Double(srcLen) * latinMetaLengthRatio), latinMetaMinimumScalars)
+
         if target == "en" {
-            let isQuestionLike = output.range(of: #"\?\s*$"#, options: [.regularExpression]) != nil
-            let shortEnough = outLen <= max(Int(Double(srcLen) * 2.5), 80)
-            let allowedLiteralQuestion = sourceAsksAboutLanguage(sourceLower) && shortEnough && isQuestionLike
+            let allowedLiteralQuestion = Self.allowedLiteralQuestion(
+                targetMatches: target == "en",
+                sourceAsksAboutLanguage: sourceAsksLanguage,
+                metaMatchCount: nil,
+                shortEnough: shortEnoughForLatinMeta,
+                isQuestionLike: hasSimpleQuestionEnding
+            )
             if !allowedLiteralQuestion {
                 let nsOutput = output as NSString
                 for (label, regex) in englishMetaPatterns {
@@ -192,7 +379,11 @@ public enum TranslationGuardrail {
                     ) else { continue }
                     let matched = nsOutput.substring(with: match.range).lowercased()
                     guard !sourceLower.contains(matched) else { continue }
-                    return TranslationGuardrailResult(ok: false, reason: .metaCommentary, detail: "meta phrase: \(label)")
+                    return TranslationGuardrailResult(
+                        ok: false,
+                        reason: .metaCommentary,
+                        detail: "meta phrase: \(label)"
+                    )
                 }
             }
         }
@@ -204,70 +395,106 @@ public enum TranslationGuardrail {
             // Tightened to genuine meta/assistant leakage only: ordinary
             // Estonian sentences containing standalone "tähendab" or
             // "eesti keeles" are never flagged.
-            let isQuestionLike = output.range(
-                of: #"\?\s*$"#,
-                options: [.regularExpression]
-            ) != nil
-            let shortEnough = outLen <= max(Int(Double(srcLen) * 2.5), 80)
-            let allowedLiteralQuestion = target == "et"
-                && sourceAsksAboutLanguage(sourceLower)
-                && matchedEstonianMeta.count == 1
-                && shortEnough
-                && isQuestionLike
+            let allowedLiteralQuestion = Self.allowedLiteralQuestion(
+                targetMatches: target == "et",
+                sourceAsksAboutLanguage: sourceAsksLanguage,
+                metaMatchCount: matchedEstonianMeta.count,
+                shortEnough: shortEnoughForLatinMeta,
+                isQuestionLike: hasSimpleQuestionEnding
+            )
             if !allowedLiteralQuestion {
-                return TranslationGuardrailResult(ok: false, reason: .metaCommentary, detail: "meta phrase: \(matchedEstonianMeta[0])")
+                return TranslationGuardrailResult(
+                    ok: false,
+                    reason: .metaCommentary,
+                    detail: "meta phrase: \(matchedEstonianMeta[0])"
+                )
             }
         }
         let matchedThaiMeta = thaiMetaPhrases.filter {
             outputLower.contains($0) && !sourceLower.contains($0)
         }
         if !matchedThaiMeta.isEmpty {
-            let sourceAsksAboutLanguage = sourceAsksAboutLanguage(sourceLower)
             let isQuestionLike = output.range(
                 of: #"(?:อะไร|ไหม|มั้ย|หรือเปล่า|อย่างไร|ยังไง|\?)\s*(?:นะครับ|นะคะ|ครับ|ค่ะ|คะ|นะ|จ๊ะ|จ้ะ)?\s*$"#,
                 options: [.regularExpression]
             ) != nil
-            let shortEnough = outLen <= max(Int(Double(srcLen) * 1.8), 60)
-            let allowedLiteralQuestion = target == "th"
-                && sourceAsksAboutLanguage
-                && matchedThaiMeta.count == 1
-                && shortEnough
-                && isQuestionLike
+            let shortEnough = outLen <= max(Int(Double(srcLen) * thaiMetaLengthRatio), thaiMetaMinimumScalars)
+            let allowedLiteralQuestion = Self.allowedLiteralQuestion(
+                targetMatches: target == "th",
+                sourceAsksAboutLanguage: sourceAsksLanguage,
+                metaMatchCount: matchedThaiMeta.count,
+                shortEnough: shortEnough,
+                isQuestionLike: isQuestionLike
+            )
             if !allowedLiteralQuestion {
-                return TranslationGuardrailResult(ok: false, reason: .metaCommentary, detail: "meta phrase: \(matchedThaiMeta[0])")
+                return TranslationGuardrailResult(
+                    ok: false,
+                    reason: .metaCommentary,
+                    detail: "meta phrase: \(matchedThaiMeta[0])"
+                )
             }
         }
+        return nil
+    }
 
-        // Trailing parenthetical / em-dash gloss > 30% when absent from source.
+    private static func parentheticalGlossViolation(
+        source: String,
+        output: String,
+        outLen: Int
+    ) -> TranslationGuardrailResult? {
         if !source.contains("("),
            let match = firstMatch(in: output, pattern: #"\([^()]*\)\s*[.!?…]*$"#) {
             let trailingLen = match.unicodeScalars.count
-            if Double(trailingLen) / Double(max(1, outLen)) > 0.3 {
-                return TranslationGuardrailResult(ok: false, reason: .parentheticalGloss, detail: "trailing parenthetical \(trailingLen)/\(outLen)")
+            if Double(trailingLen) / Double(max(1, outLen)) > maxTrailingGlossShare {
+                return TranslationGuardrailResult(
+                    ok: false,
+                    reason: .parentheticalGloss,
+                    detail: "trailing parenthetical \(trailingLen)/\(outLen)"
+                )
             }
         }
         if !source.contains("—"), !source.contains("–"), !source.contains(" - "),
            let match = firstMatch(in: output, pattern: #"(?:—|–|--|\s-\s)[^—–]*?[.!?…]*$"#) {
             let trailingLen = match.unicodeScalars.count
-            if Double(trailingLen) / Double(max(1, outLen)) > 0.3 {
-                return TranslationGuardrailResult(ok: false, reason: .parentheticalGloss, detail: "dash gloss \(trailingLen)/\(outLen)")
+            if Double(trailingLen) / Double(max(1, outLen)) > maxTrailingGlossShare {
+                return TranslationGuardrailResult(
+                    ok: false,
+                    reason: .parentheticalGloss,
+                    detail: "dash gloss \(trailingLen)/\(outLen)"
+                )
             }
         }
+        return nil
+    }
 
-        // 4. Decoder-loop guard: zlib/gzip ratio and repeated token spans.
-        // Thai UTF-8 uses 3-byte scalars over a narrow range, so natural Thai has
-        // higher zlib ratios than Latin; keep the ceiling calibrated per target.
+    private static func compressionOrLoopViolation(
+        output: String,
+        target: String
+    ) -> TranslationGuardrailResult? {
         let utf8Bytes = output.utf8.count
-        let maxCompressionRatio = target == "th" ? 3.3 : 2.4
-        if utf8Bytes > 80, let compressed = deterministicCompressedByteCount(Data(output.utf8)),
-           compressed > 0, Double(utf8Bytes) / Double(compressed) > maxCompressionRatio {
-            return TranslationGuardrailResult(ok: false, reason: .repetitionLoop, detail: String(format: "compression ratio %.2f>%.1f", Double(utf8Bytes) / Double(compressed), maxCompressionRatio))
+        let maxCompressionRatio = target == "th" ? thaiCompressionRatioLimit : defaultCompressionRatioLimit
+        if utf8Bytes > minimumCompressionBytes,
+           let compressed = deterministicCompressedByteCount(Data(output.utf8)),
+           compressed > 0,
+           Double(utf8Bytes) / Double(compressed) > maxCompressionRatio {
+            return TranslationGuardrailResult(
+                ok: false,
+                reason: .repetitionLoop,
+                detail: String(
+                    format: "compression ratio %.2f>%.1f",
+                    Double(utf8Bytes) / Double(compressed),
+                    maxCompressionRatio
+                )
+            )
         }
         if hasRepeatingLoop(output) {
-            return TranslationGuardrailResult(ok: false, reason: .repetitionLoop, detail: "repeated token span")
+            return TranslationGuardrailResult(
+                ok: false,
+                reason: .repetitionLoop,
+                detail: "repeated token span"
+            )
         }
-
-        return TranslationGuardrailResult(ok: true)
+        return nil
     }
 
     public static func isRejected(
@@ -282,6 +509,24 @@ public enum TranslationGuardrail {
     /// without relying on NaturalLanguage (which is unavailable on Linux and varies by OS
     /// dictionary version). Groups non-Thai word runs and breaks Thai runs before each
     /// base consonant not already attached to a leading vowel.
+    private static func isThaiScalar(_ scalar: Unicode.Scalar) -> Bool {
+        thaiBlockRange.contains(scalar.value)
+    }
+
+    private static func isThaiBaseConsonant(_ value: UInt32) -> Bool {
+        thaiBaseConsonantRange.contains(value)
+    }
+
+    private static func isThaiLeadingVowel(_ value: UInt32) -> Bool {
+        thaiLeadingVowelRange.contains(value)
+    }
+
+    private static func isThaiCombiningOrVowelMark(_ value: UInt32) -> Bool {
+        thaiCombiningMarkRange.contains(value)
+            || thaiUpperCombiningRange.contains(value)
+            || value == thaiMaiHanAkatScalar
+    }
+
     public static func thaiWordTokens(_ text: String) -> [String] {
         var tokens: [String] = []
         var current = ""
@@ -305,13 +550,10 @@ public enum TranslationGuardrail {
                 index += 1
                 continue
             }
-            if value >= 0x0E00 && value <= 0x0E7F {
-                let isBaseConsonant = value >= 0x0E01 && value <= 0x0E2E
-                let isLeadingVowel = value >= 0x0E40 && value <= 0x0E44
-                let isCombiningOrVowelMark =
-                    (value >= 0x0E30 && value <= 0x0E3A) ||
-                    (value >= 0x0E45 && value <= 0x0E4E) ||
-                    value == 0x0E2F
+            if isThaiScalar(scalar) {
+                let isBaseConsonant = isThaiBaseConsonant(value)
+                let isLeadingVowel = isThaiLeadingVowel(value)
+                let isCombiningOrVowelMark = isThaiCombiningOrVowelMark(value)
                 if isCombiningOrVowelMark {
                     if current.isEmpty || !currentIsThai {
                         flush()
@@ -323,7 +565,7 @@ public enum TranslationGuardrail {
                 }
                 if isBaseConsonant {
                     let previous = index > 0 ? scalars[index - 1] : nil
-                    let previousIsLeadingVowel = previous.map { $0.value >= 0x0E40 && $0.value <= 0x0E44 } ?? false
+                    let previousIsLeadingVowel = previous.map { isThaiLeadingVowel($0.value) } ?? false
                     if !previousIsLeadingVowel && !current.isEmpty {
                         flush()
                     }
@@ -335,7 +577,7 @@ public enum TranslationGuardrail {
                 if isLeadingVowel {
                     if currentIsThai && !current.isEmpty {
                         let last = current.unicodeScalars.last?.value ?? 0
-                        let lastIsLeadingVowel = last >= 0x0E40 && last <= 0x0E44
+                        let lastIsLeadingVowel = isThaiLeadingVowel(last)
                         if !lastIsLeadingVowel { flush() }
                     }
                     currentIsThai = true
@@ -374,7 +616,7 @@ public enum TranslationGuardrail {
     }
 
     private static func scriptLanguage(of text: String) -> LanguageCode? {
-        let thai = text.unicodeScalars.filter { $0.value >= 0x0E00 && $0.value <= 0x0E7F }.count
+        let thai = text.unicodeScalars.filter { isThaiScalar($0) }.count
         let latin = text.unicodeScalars.filter { isLatinLetter($0) }.count
         if thai == 0 && latin == 0 { return nil }
         return thai >= latin ? .th : .en
@@ -424,25 +666,24 @@ public enum TranslationGuardrail {
         return labels
     }
 
+    private static func regexMatches(_ regex: NSRegularExpression, _ text: String) -> Bool {
+        regex.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) != nil
+    }
+
     private static func sourceAsksAboutLanguage(_ sourceLower: String) -> Bool {
-        sourceLower.range(
-            of: #"\b(?:nuance|meaning|means|note|particle|translate|translation|thai|thailand|word|phrase|culture|cultural)\b"#,
-            options: [.regularExpression, .caseInsensitive]
-        ) != nil || sourceLower.range(of: #"(?:หมายถึง|หมายความ|แปลว่า|แปลว่าอะไร|ความหมาย|คำว่า|ภาษาไทย|คำลงท้าย|หมายเหตุ)"#, options: [.regularExpression]) != nil || sourceLower.range(
-            of: #"\b(?:tõlge|tähendab|märkus|sõna|väljend|eesti keeles|tai keeles)\b"#,
-            options: [.regularExpression, .caseInsensitive]
-        ) != nil
+        regexMatches(sourceAsksEnglishRegex, sourceLower)
+            || regexMatches(sourceAsksThaiRegex, sourceLower)
+            || regexMatches(sourceAsksEstonianRegex, sourceLower)
     }
 
     private static func stripSourceVerbatimLatinTokens(output: String, source: String) -> String {
         guard !source.isEmpty,
-              let regex = try? NSRegularExpression(pattern: #"\p{Script=Latin}+"#),
-              let sourceRegex = try? NSRegularExpression(pattern: #"\p{Script=Latin}+"#) else {
+              let regex = try? NSRegularExpression(pattern: #"\p{Script=Latin}+"#) else {
             return output
         }
         let sourceNS = source as NSString
         let sourceTokens = Set(
-            sourceRegex.matches(in: source, range: NSRange(location: 0, length: sourceNS.length))
+            regex.matches(in: source, range: NSRange(location: 0, length: sourceNS.length))
                 .map { sourceNS.substring(with: $0.range).lowercased() }
         )
         guard !sourceTokens.isEmpty else { return output }
@@ -483,19 +724,19 @@ public enum TranslationGuardrail {
         let tokens = output
             .split(whereSeparator: { $0.isWhitespace })
             .map { token -> String in
-                String(token).lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".!?,;:\"'“”‘’()[]…"))
+                String(token).lowercased().trimmingCharacters(in: tokenTrimCharacterSet)
             }
             .filter { !$0.isEmpty }
-        guard tokens.count >= 12 else { return false }
-        let maxSpan = min(8, tokens.count / 3)
-        guard maxSpan >= 4 else { return false }
-        for span in 4...maxSpan {
+        guard tokens.count >= minimumRepeatingTokenCount else { return false }
+        let maxSpan = min(maximumRepeatingSpan, tokens.count / 3)
+        guard maxSpan >= minimumRepeatingSpan else { return false }
+        for span in minimumRepeatingSpan...maxSpan {
             for start in 0...(tokens.count - span * 3) {
                 var repeats = 1
                 while start + (repeats + 1) * span <= tokens.count {
                     let next = tokens[(start + repeats * span)..<(start + (repeats + 1) * span)]
                     let base = tokens[start..<(start + span)]
-                    if Array(next) == Array(base) { repeats += 1 } else { break }
+                    if next.elementsEqual(base) { repeats += 1 } else { break }
                 }
                 if repeats >= 3 { return true }
             }
@@ -508,21 +749,18 @@ public enum TranslationGuardrail {
     /// `\u` escapes inside character classes, so scan Thai scalar runs directly.
     private static func hasRepeatedThaiRun(_ output: String) -> Bool {
         let scalars = Array(output.unicodeScalars)
-        func isThai(_ scalar: Unicode.Scalar) -> Bool {
-            scalar.value >= 0x0E00 && scalar.value <= 0x0E7F
-        }
-        guard scalars.count >= 6 else { return false }
+        guard scalars.count >= minimumRepeatedThaiScalars else { return false }
         for start in 0..<scalars.count {
-            guard isThai(scalars[start]) else { continue }
-            let maxLength = min(16, scalars.count - start)
+            guard isThaiScalar(scalars[start]) else { continue }
+            let maxLength = min(maximumRepeatedThaiRunLength, scalars.count - start)
             guard maxLength >= 2 else { continue }
             for length in 2...maxLength {
                 let groupEnd = start + length
                 let group = scalars[start..<groupEnd]
-                guard group.allSatisfy(isThai) else { break }
+                guard group.allSatisfy(isThaiScalar) else { break }
                 var cursor = groupEnd
                 var repeats = 1
-                while repeats < 3 {
+                while repeats < requiredThaiRunRepeats {
                     var probe = cursor
                     while probe < scalars.count, scalars[probe].properties.isWhitespace {
                         probe += 1
@@ -533,7 +771,7 @@ public enum TranslationGuardrail {
                     repeats += 1
                     cursor = probeEnd
                 }
-                if repeats >= 3 { return true }
+                if repeats >= requiredThaiRunRepeats { return true }
             }
         }
         return false
@@ -547,7 +785,7 @@ public enum TranslationGuardrail {
         guard !data.isEmpty else { return nil }
         let bytes = [UInt8](data)
         let count = bytes.count
-        var compressed = 18 // gzip header + trailer overhead
+        var compressed = gzipHeaderTrailerOverhead // gzip header + trailer overhead
         var hashTable: [Int: Int] = [:]
         var index = 0
 
@@ -561,25 +799,24 @@ public enum TranslationGuardrail {
             var matchDistance = 0
             if let currentKey = key(at: index),
                let previous = hashTable[currentKey],
-               index - previous <= 32_768,
-               previous < index {
-                let maxLength = min(258, count - index)
+               index - previous <= maximumLzMatchDistance {
+                let maxLength = min(maximumLzMatchLength, count - index)
                 var length = 0
                 while length < maxLength && bytes[previous + length] == bytes[index + length] {
                     length += 1
                 }
-                if length >= 3 {
+                if length >= minimumLzMatchLength {
                     matchLength = length
                     matchDistance = index - previous
                 }
             }
-            if matchLength >= 3 {
+            if matchLength >= minimumLzMatchLength {
                 // Literal/match token overhead approximating deflate fixed-Huffman bytes.
-                var tokenCost = 2
-                if matchLength > 10 { tokenCost += 1 }
-                if matchLength > 30 { tokenCost += 1 }
-                if matchDistance > 256 { tokenCost += 1 }
-                if matchDistance > 4_096 { tokenCost += 1 }
+                var tokenCost = baseTokenCost
+                if matchLength > mediumMatchCostThreshold { tokenCost += 1 }
+                if matchLength > longMatchCostThreshold { tokenCost += 1 }
+                if matchDistance > nearMatchDistanceThreshold { tokenCost += 1 }
+                if matchDistance > farMatchDistanceThreshold { tokenCost += 1 }
                 compressed += tokenCost
                 let end = index + matchLength
                 var update = index

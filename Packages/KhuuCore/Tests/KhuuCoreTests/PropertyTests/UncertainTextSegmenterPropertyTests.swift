@@ -191,6 +191,7 @@ struct UncertainTextSegmenterPropertyTests {
             }
             var previousSpanEnd = 0
             var highlightedText = ""
+            let units = Array(text.utf16)
             for segment in segments {
                 guard let span = segment.span else { continue }
                 if span.text != segment.text {
@@ -205,7 +206,6 @@ struct UncertainTextSegmenterPropertyTests {
                     problems.append("overlapping spans: previous end \(previousSpanEnd), next start \(span.start)")
                     break
                 }
-                let units = Array(text.utf16)
                 let sliced = String(decoding: units[span.start..<span.end], as: UTF16.self)
                 if sliced != span.text {
                     problems.append("span offsets slice \(PropGen.preview(sliced)) != span text \(PropGen.preview(span.text))")
@@ -214,7 +214,7 @@ struct UncertainTextSegmenterPropertyTests {
                 previousSpanEnd = span.end
                 highlightedText += span.text
             }
-            let expectedHighlighted = spans.filter { $0.confidence < 0.75 }.map(\.text).joined()
+            let expectedHighlighted = spans.filter { $0.confidence < UncertainTextSegmenter.defaultConfidenceThreshold }.map(\.text).joined()
             if highlightedText != expectedHighlighted {
                 problems.append("highlighted text order/selection mismatch")
             }

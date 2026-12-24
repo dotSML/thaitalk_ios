@@ -23,6 +23,12 @@ struct WireSerializationPropertyTests {
         return try JSONSerialization.jsonObject(with: data)
     }
 
+    private static func sortedKeyEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return encoder
+    }
+
     private static func verifyEquatable<T: Codable & Equatable>(
         _ value: T,
         label: String,
@@ -30,8 +36,7 @@ struct WireSerializationPropertyTests {
         step: Int
     ) -> String? {
         do {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.sortedKeys]
+            let encoder = sortedKeyEncoder()
             let data = try encoder.encode(value)
             let decoded = try JSONDecoder().decode(T.self, from: data)
             if decoded != value {
@@ -62,8 +67,7 @@ struct WireSerializationPropertyTests {
         step: Int
     ) -> String? {
         do {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.sortedKeys]
+            let encoder = sortedKeyEncoder()
             let data = try encoder.encode(value)
             let decoded = try JSONDecoder().decode(T.self, from: data)
             let data2 = try encoder.encode(decoded)
@@ -111,7 +115,8 @@ struct WireSerializationPropertyTests {
         return PartnerProfile(
             politeParticle: rng.pick(ThaiPoliteParticle.allCases),
             register: rng.pick(ThaiSpeechRegister.allCases),
-            customGlossary: glossary
+            customGlossary: glossary,
+            relationshipPreset: rng.bool() ? rng.pick(RelationshipPreset.allCases) : nil
         )
     }
 
@@ -260,6 +265,8 @@ struct WireSerializationPropertyTests {
         telemetry.sttBackend = PropGen.randomOptionalString(&rng, maxTokens: 2)
         telemetry.sttRegion = PropGen.randomOptionalString(&rng, maxTokens: 2)
         telemetry.sttLagMs = rng.bool() ? rng.double(in: 0...2000) : nil
+        telemetry.sttProcLagMs = rng.bool() ? rng.double(in: 0...2000) : nil
+        telemetry.sttFinalLagMs = rng.bool() ? rng.double(in: 0...2000) : nil
         telemetry.turnDurationMs = rng.bool() ? rng.double(in: 0...5000) : nil
         telemetry.rawAvgConfidence = rng.bool() ? rng.double(in: 0...1) : nil
         telemetry.calibratedConfidence = rng.bool() ? rng.double(in: 0...1) : nil
@@ -278,6 +285,7 @@ struct WireSerializationPropertyTests {
         telemetry.firstAudioLatencyMs = rng.bool() ? rng.double(in: 0...1500) : nil
         telemetry.engine = PropGen.randomOptionalString(&rng, maxTokens: 2)
         telemetry.engineSubMode = PropGen.randomOptionalString(&rng, maxTokens: 2)
+        telemetry.simultaneousActive = rng.bool() ? rng.bool() : nil
         telemetry.timestamp = rng.bool() ? PropGen.randomTimestamp(&rng) : nil
         return telemetry
     }
@@ -291,6 +299,7 @@ struct WireSerializationPropertyTests {
         config.echoGuardEnabled = rng.bool() ? rng.bool() : nil
         config.bargeInEnabled = rng.bool() ? rng.bool() : nil
         config.emitTurnTelemetry = rng.bool() ? rng.bool() : nil
+        config.simultaneousMinStartChars = rng.bool() ? rng.int(in: 0...100) : nil
         return config
     }
 
@@ -1140,6 +1149,7 @@ struct WireSerializationPropertyTests {
             let glossary = PropGen.randomText(&rng, maxTokens: 3)
             let dev: ServerDevConfig? = rng.chance(1, outOf: 3) ? Self.randomServerDevConfig(&rng) : nil
             let profile: PartnerProfile? = rng.chance(1, outOf: 3) ? Self.randomPartnerProfile(&rng) : nil
+            let simultaneousSpeech = rng.bool()
             let frame = ClientLiveFrame.sessionInit(
                 enSpeakerName: stringA,
                 thSpeakerName: stringB,
@@ -1149,7 +1159,8 @@ struct WireSerializationPropertyTests {
                 sessionGlossary: glossary,
                 pausePacing: pacing,
                 devConfig: dev,
-                partnerProfile: profile
+                partnerProfile: profile,
+                simultaneousSpeech: simultaneousSpeech
             )
             var expected: [String: Any] = [
                 "type": "sessionInit",
@@ -1160,6 +1171,7 @@ struct WireSerializationPropertyTests {
                 "scenePreset": scene.rawValue,
                 "sessionGlossary": glossary,
                 "pausePacing": pacing.rawValue,
+                "simultaneousSpeech": simultaneousSpeech,
             ]
             if let dev, !dev.isEmpty { expected["devConfig"] = try! Self.jsonObject(dev) }
             if let profile { expected["partnerProfile"] = try! Self.jsonObject(profile) }
@@ -1197,25 +1209,34 @@ struct WireSerializationPropertyTests {
             let glossary: String? = rng.bool() ? PropGen.randomText(&rng, maxTokens: 2) : nil
             let scene: LiveScenePreset? = rng.bool() ? rng.pick(LiveScenePreset.allCases) : nil
             let pacing: LivePausePacing? = rng.bool() ? rng.pick(LivePausePacing.allCases) : nil
+            let simultaneousSpeech = rng.bool()
             let frame = ClientLiveFrame.memoryUpdate(
                 speakerMemory: memory,
                 sessionGlossary: glossary,
                 scenePreset: scene,
-                pausePacing: pacing
+                pausePacing: pacing,
+                simultaneousSpeech: simultaneousSpeech
             )
             var expected: [String: Any] = ["type": "memoryUpdate"]
             if let memory { expected["speakerMemory"] = try! Self.jsonObject(memory) }
             if let glossary { expected["sessionGlossary"] = glossary }
             if let scene { expected["scenePreset"] = scene.rawValue }
             if let pacing { expected["pausePacing"] = pacing.rawValue }
+            expected["simultaneousSpeech"] = simultaneousSpeech
             return (frame, expected)
         case 11:
             let noisy: Bool? = rng.bool() ? rng.bool() : nil
             let aec: Bool? = rng.bool() ? rng.bool() : nil
-            let frame = ClientLiveFrame.ambientUpdate(ambientNoisy: noisy, aecActive: aec)
+            let outputIsolated = rng.bool()
+            let frame = ClientLiveFrame.ambientUpdate(
+                ambientNoisy: noisy,
+                aecActive: aec,
+                outputIsolated: outputIsolated
+            )
             var expected: [String: Any] = ["type": "ambientUpdate"]
             if let noisy { expected["ambientNoisy"] = noisy }
             if let aec { expected["aecActive"] = aec }
+            expected["outputIsolated"] = outputIsolated
             return (frame, expected)
         case 12:
             let custom: String? = rng.bool() ? PropGen.randomText(&rng, maxTokens: 2) : nil
@@ -1345,6 +1366,18 @@ struct WireSerializationPropertyTests {
         }
     }
 
+    private static func randomLangField(
+        _ key: String,
+        candidates: [String] = ["en", "th", "et", "xx"],
+        in payload: inout [String: Any],
+        rng: inout SeededPRNG
+    ) -> LanguageCode? {
+        guard rng.chance(3, outOf: 4) else { return nil }
+        let raw = rng.pick(candidates)
+        payload[key] = raw
+        return LanguageCode(rawValue: raw)
+    }
+
     private static func makeServerReady(_ rng: inout SeededPRNG) throws -> (data: Data, expected: ServerLiveFrame) {
         var payload: [String: Any] = ["type": "ready"]
         let model: String? = rng.chance(3, outOf: 4) ? PropGen.randomText(&rng, maxTokens: 3) : nil
@@ -1365,19 +1398,52 @@ struct WireSerializationPropertyTests {
         if let subMode { payload["engineSubMode"] = subMode }
         let config: ServerDevConfig? = rng.chance(1, outOf: 2) ? Self.randomServerDevConfig(&rng) : nil
         if let config { payload["appliedDevConfig"] = try Self.jsonObject(config) }
+        let rawDirection: String? = rng.chance(2, outOf: 3)
+            ? rng.pick(["auto", "en-to-th", "th-to-en", "et-to-th", "th-to-et", "bogus"])
+            : nil
+        if let rawDirection { payload["direction"] = rawDirection }
+        let rawTurnMode: String? = rng.chance(2, outOf: 3)
+            ? rng.pick(["auto", "manual", "bogus"])
+            : nil
+        if let rawTurnMode { payload["turnMode"] = rawTurnMode }
+        let rawTone: String? = rng.chance(2, outOf: 3)
+            ? rng.pick(ToneRegister.allCases.map(\.rawValue) + ["bogus"])
+            : nil
+        if let rawTone { payload["tone"] = rawTone }
+        let rawProModel: String? = rng.chance(2, outOf: 3)
+            ? rng.pick(LiveModelId.allCases.map(\.rawValue) + ["bogus-model"])
+            : nil
+        if let rawProModel { payload["proModel"] = rawProModel }
+        let rawProTts: String? = rng.chance(2, outOf: 3)
+            ? rng.pick(LiveTtsBackend.allCases.map(\.rawValue) + ["bogus-tts"])
+            : nil
+        if let rawProTts { payload["proTts"] = rawProTts }
+        let rawLiveStt: String? = rng.chance(2, outOf: 3)
+            ? rng.pick(LiveSttBackend.allCases.map(\.rawValue) + ["bogus-stt"])
+            : nil
+        if let rawLiveStt { payload["liveStt"] = rawLiveStt }
         let data = try JSONSerialization.data(withJSONObject: payload)
+        func expectedReadyModel(_ raw: String?) -> LiveModelId? {
+            raw.flatMap { value in
+                value == LiveModelId.gemini4Live.rawValue
+                    ? .geminiLive1
+                    : LiveModelId(rawValue: value)
+            }
+        }
         let expected: ServerLiveFrame = .ready(
             model: model ?? "",
-            liveModel: liveRaw.flatMap { raw in
-                raw == LiveModelId.gemini4Live.rawValue
-                    ? .geminiLive1
-                    : LiveModelId(rawValue: raw)
-            },
+            liveModel: expectedReadyModel(liveRaw),
             liveTts: ttsRaw.flatMap(LiveTtsBackend.init(rawValue:)),
             sttRegion: region,
             engine: engine,
             engineSubMode: subMode,
-            appliedDevConfig: config
+            appliedDevConfig: config,
+            direction: rawDirection.flatMap(LiveDirection.init(rawValue:)),
+            turnMode: rawTurnMode,
+            tone: rawTone.flatMap(ToneRegister.init(rawValue:)),
+            proModel: expectedReadyModel(rawProModel),
+            proTts: rawProTts.flatMap(LiveTtsBackend.init(rawValue:)),
+            liveStt: rawLiveStt.flatMap(LiveSttBackend.init(rawValue:))
         )
         return (data, expected)
     }
@@ -1390,14 +1456,18 @@ struct WireSerializationPropertyTests {
         if let text { payload["text"] = text }
         let turnId: Int? = rng.chance(3, outOf: 4) ? rng.int(in: -2...10_000) : nil
         if let turnId { payload["turnId"] = turnId }
-        func langField(_ key: String) -> LanguageCode? {
-            guard rng.chance(3, outOf: 4) else { return nil }
-            let raw = rng.pick(["en", "th", "et", "xx", ""])
-            payload[key] = raw
-            return LanguageCode(rawValue: raw)
-        }
-        let sourceLang = langField("sourceLang")
-        let targetLang = langField("targetLang")
+        let sourceLang = Self.randomLangField(
+            "sourceLang",
+            candidates: ["en", "th", "et", "xx", ""],
+            in: &payload,
+            rng: &rng
+        )
+        let targetLang = Self.randomLangField(
+            "targetLang",
+            candidates: ["en", "th", "et", "xx", ""],
+            in: &payload,
+            rng: &rng
+        )
         let provisional: Bool? = rng.chance(2, outOf: 3) ? rng.bool() : nil
         if let provisional { payload["provisional"] = provisional }
         let avgConfidence: Double? = rng.chance(2, outOf: 3) ? rng.double(in: 0...1) : nil
@@ -1455,14 +1525,8 @@ struct WireSerializationPropertyTests {
         if let text { payload["text"] = text }
         let turnId: Int? = rng.chance(3, outOf: 4) ? rng.int(in: 0...10_000) : nil
         if let turnId { payload["turnId"] = turnId }
-        func langField(_ key: String) -> LanguageCode? {
-            guard rng.chance(3, outOf: 4) else { return nil }
-            let raw = rng.pick(["en", "th", "et", "xx"])
-            payload[key] = raw
-            return LanguageCode(rawValue: raw)
-        }
-        let sourceLang = langField("sourceLang")
-        let targetLang = langField("targetLang")
+        let sourceLang = Self.randomLangField("sourceLang", in: &payload, rng: &rng)
+        let targetLang = Self.randomLangField("targetLang", in: &payload, rng: &rng)
         let turnSeq: Int? = rng.chance(1, outOf: 2) ? rng.int(in: 0...5000) : nil
         if let turnSeq { payload["turn_seq"] = turnSeq }
         let segmentId: String? = rng.chance(1, outOf: 2) ? PropGen.randomText(&rng, maxTokens: 2) : nil

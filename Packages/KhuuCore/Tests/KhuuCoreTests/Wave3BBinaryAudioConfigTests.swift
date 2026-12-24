@@ -33,7 +33,7 @@ struct Wave3BBinaryAudioConfigTests {
         )
         #expect(explicitTrue.binaryAudioEnabled == true)
 
-        // Malformed boolean values fall back to the default through decode failure or true.
+        // Malformed boolean values fail decoding, so `try?` returns nil.
         let malformed = try? JSONDecoder().decode(
             ClientDevConfig.self,
             from: Data(#"{"binaryAudioEnabled":"no"}"#.utf8)

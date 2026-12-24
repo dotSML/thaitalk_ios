@@ -234,6 +234,13 @@ public enum LiveModelId: String, CaseIterable, Codable, Sendable, Identifiable {
     }
 }
 
+fileprivate extension LiveModelId {
+    /// Migrates the legacy persisted `.gemini4Live` id to its canonical replacement.
+    var canonicalized: LiveModelId {
+        self == .gemini4Live ? .geminiLive1 : self
+    }
+}
+
 public enum LiveTtsBackend: String, CaseIterable, Codable, Sendable, Identifiable {
     case gemini38Tts = "gemini-3.8-tts"
     case sonioxTtsRtV2 = "soniox-tts-rt-v2"
@@ -1041,68 +1048,143 @@ public struct UserSettings: Codable, Sendable, Equatable {
         case useSavedThVoice
     }
 
+    private static func decodeLossy<T: Decodable>(
+        _ type: T.Type,
+        forKey key: CodingKeys,
+        from container: KeyedDecodingContainer<CodingKeys>
+    ) -> T? {
+        try? container.decode(T.self, forKey: key)
+    }
+
+    private static func decodeOptionalLossy<T: Decodable>(
+        _ type: T.Type,
+        forKey key: CodingKeys,
+        from container: KeyedDecodingContainer<CodingKeys>
+    ) -> T? {
+        try? container.decodeIfPresent(T.self, forKey: key)
+    }
+
+    private static func decodeEnum<T: RawRepresentable>(
+        _ type: T.Type,
+        forKey key: CodingKeys,
+        from container: KeyedDecodingContainer<CodingKeys>,
+        default defaultValue: T
+    ) -> T where T.RawValue == String {
+        decodeLossy(String.self, forKey: key, from: container)
+            .flatMap(T.init(rawValue:)) ?? defaultValue
+    }
+
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        partnerLanguage = (try? c.decode(String.self, forKey: .partnerLanguage))
-            .flatMap(PartnerLanguage.init(rawValue:)) ?? .en
-        enSpeakerName = (try? c.decode(String.self, forKey: .enSpeakerName)) ?? "You"
-        thSpeakerName = (try? c.decode(String.self, forKey: .thSpeakerName)) ?? "Partner"
-        enSpeakerGender = (try? c.decode(String.self, forKey: .enSpeakerGender))
-            .flatMap(SpeakerGender.init(rawValue:)) ?? .male
-        thSpeakerGender = (try? c.decode(String.self, forKey: .thSpeakerGender))
-            .flatMap(SpeakerGender.init(rawValue:)) ?? .female
-        defaultTone = (try? c.decode(String.self, forKey: .defaultTone))
-            .flatMap(ToneRegister.init(rawValue:)) ?? .couple
-        autoPlayAudio = (try? c.decode(Bool.self, forKey: .autoPlayAudio)) ?? true
-        showPhonetics = (try? c.decode(Bool.self, forKey: .showPhonetics)) ?? true
-        if let rawAppearance = (try? c.decode(String.self, forKey: .appearance)),
+        partnerLanguage = Self.decodeEnum(
+            PartnerLanguage.self,
+            forKey: .partnerLanguage,
+            from: c,
+            default: .en
+        )
+        enSpeakerName = Self.decodeLossy(String.self, forKey: .enSpeakerName, from: c) ?? "You"
+        thSpeakerName = Self.decodeLossy(String.self, forKey: .thSpeakerName, from: c) ?? "Partner"
+        enSpeakerGender = Self.decodeEnum(
+            SpeakerGender.self,
+            forKey: .enSpeakerGender,
+            from: c,
+            default: .male
+        )
+        thSpeakerGender = Self.decodeEnum(
+            SpeakerGender.self,
+            forKey: .thSpeakerGender,
+            from: c,
+            default: .female
+        )
+        defaultTone = Self.decodeEnum(
+            ToneRegister.self,
+            forKey: .defaultTone,
+            from: c,
+            default: .couple
+        )
+        autoPlayAudio = Self.decodeLossy(Bool.self, forKey: .autoPlayAudio, from: c) ?? true
+        showPhonetics = Self.decodeLossy(Bool.self, forKey: .showPhonetics, from: c) ?? true
+        if let rawAppearance = Self.decodeLossy(String.self, forKey: .appearance, from: c),
            let app = AppearancePref(rawValue: rawAppearance) {
             appearance = app
-        } else if let legacyDark = try? c.decode(Bool.self, forKey: .darkMode) {
+        } else if let legacyDark = Self.decodeLossy(Bool.self, forKey: .darkMode, from: c) {
             appearance = legacyDark ? .dark : .system
         } else {
             appearance = .system
         }
-        let decodedModel = (try? c.decode(String.self, forKey: .liveModel))
-            .flatMap(LiveModelId.init(rawValue:)) ?? .sonioxGeminiPolish
-        liveModel = decodedModel == .gemini4Live ? .geminiLive1 : decodedModel
-        liveTts = (try? c.decode(String.self, forKey: .liveTts))
-            .flatMap(LiveTtsBackend.init(rawValue:)) ?? .sonioxTtsRtV2
-        liveStt = (try? c.decode(String.self, forKey: .liveStt))
-            .flatMap(LiveSttBackend.init(rawValue:)) ?? .sonioxSttRtV6
-        scenePreset = (try? c.decode(String.self, forKey: .scenePreset))
-            .flatMap(LiveScenePreset.init(rawValue:)) ?? .everyday
-        sessionGlossary = (try? c.decode(String.self, forKey: .sessionGlossary)) ?? ""
-        pausePacing = (try? c.decode(String.self, forKey: .pausePacing))
-            .flatMap(LivePausePacing.init(rawValue:)) ?? .normal
-        simultaneousSpeech = (try? c.decode(Bool.self, forKey: .simultaneousSpeech)) ?? false
-        gatheringMode = (try? c.decode(Bool.self, forKey: .gatheringMode)) ?? false
+        let decodedModel = Self.decodeEnum(
+            LiveModelId.self,
+            forKey: .liveModel,
+            from: c,
+            default: .sonioxGeminiPolish
+        )
+        liveModel = decodedModel.canonicalized
+        liveTts = Self.decodeEnum(
+            LiveTtsBackend.self,
+            forKey: .liveTts,
+            from: c,
+            default: .sonioxTtsRtV2
+        )
+        liveStt = Self.decodeEnum(
+            LiveSttBackend.self,
+            forKey: .liveStt,
+            from: c,
+            default: .sonioxSttRtV6
+        )
+        scenePreset = Self.decodeEnum(
+            LiveScenePreset.self,
+            forKey: .scenePreset,
+            from: c,
+            default: .everyday
+        )
+        sessionGlossary = Self.decodeLossy(String.self, forKey: .sessionGlossary, from: c) ?? ""
+        pausePacing = Self.decodeEnum(
+            LivePausePacing.self,
+            forKey: .pausePacing,
+            from: c,
+            default: .normal
+        )
+        simultaneousSpeech = Self.decodeLossy(Bool.self, forKey: .simultaneousSpeech, from: c) ?? false
+        gatheringMode = Self.decodeLossy(Bool.self, forKey: .gatheringMode, from: c) ?? false
         // Migration: prefer the new voiceAutoMatch key; otherwise inherit the
         // legacy gatheringAutoClone value (the old "Auto-match voices" toggle);
         // otherwise default ON.
-        if let voiceAutoMatchValue = try? c.decode(Bool.self, forKey: .voiceAutoMatch) {
+        if let voiceAutoMatchValue = Self.decodeLossy(Bool.self, forKey: .voiceAutoMatch, from: c) {
             voiceAutoMatch = voiceAutoMatchValue
-        } else if let legacyAutoClone = try? c.decode(Bool.self, forKey: .gatheringAutoClone) {
+        } else if let legacyAutoClone = Self.decodeLossy(Bool.self, forKey: .gatheringAutoClone, from: c) {
             voiceAutoMatch = legacyAutoClone
         } else {
             voiceAutoMatch = true
         }
         // Voice cloning is opt-in: never inherit legacy gatheringAutoClone.
-        voiceCloningEnabled = (try? c.decode(Bool.self, forKey: .voiceCloningEnabled)) ?? false
-        dualRouteOutputPolicy = (try? c.decode(String.self, forKey: .dualRouteOutputPolicy))
-            .flatMap(DualRouteOutputPolicy.init(rawValue:)) ?? .splitByLanguage
-        dualRouteWearer = (try? c.decode(String.self, forKey: .dualRouteWearer))
-            .flatMap(DualRouteEarbudWearer.init(rawValue:)) ?? .partner
-        hapticsEnabled = (try? c.decode(Bool.self, forKey: .hapticsEnabled)) ?? true
-        offlineFallbackEnabled = (try? c.decode(Bool.self, forKey: .offlineFallbackEnabled)) ?? true
-        autoCarAudioProfile = (try? c.decode(Bool.self, forKey: .autoCarAudioProfile)) ?? true
-        carPlayLiveActivityEnabled = (try? c.decode(Bool.self, forKey: .carPlayLiveActivityEnabled)) ?? true
-        keepScreenAwake = (try? c.decode(Bool.self, forKey: .keepScreenAwake)) ?? false
-        partnerProfile = (try? c.decode(PartnerProfile.self, forKey: .partnerProfile)) ?? PartnerProfile()
-        savedEnVoiceId = try? c.decodeIfPresent(String.self, forKey: .savedEnVoiceId)
-        savedThVoiceId = try? c.decodeIfPresent(String.self, forKey: .savedThVoiceId)
-        useSavedEnVoice = (try? c.decode(Bool.self, forKey: .useSavedEnVoice)) ?? true
-        useSavedThVoice = (try? c.decode(Bool.self, forKey: .useSavedThVoice)) ?? true
+        voiceCloningEnabled = Self.decodeLossy(Bool.self, forKey: .voiceCloningEnabled, from: c) ?? false
+        dualRouteOutputPolicy = Self.decodeEnum(
+            DualRouteOutputPolicy.self,
+            forKey: .dualRouteOutputPolicy,
+            from: c,
+            default: .splitByLanguage
+        )
+        dualRouteWearer = Self.decodeEnum(
+            DualRouteEarbudWearer.self,
+            forKey: .dualRouteWearer,
+            from: c,
+            default: .partner
+        )
+        hapticsEnabled = Self.decodeLossy(Bool.self, forKey: .hapticsEnabled, from: c) ?? true
+        offlineFallbackEnabled = Self.decodeLossy(Bool.self, forKey: .offlineFallbackEnabled, from: c) ?? true
+        autoCarAudioProfile = Self.decodeLossy(Bool.self, forKey: .autoCarAudioProfile, from: c) ?? true
+        carPlayLiveActivityEnabled = Self.decodeLossy(
+            Bool.self,
+            forKey: .carPlayLiveActivityEnabled,
+            from: c
+        ) ?? true
+        keepScreenAwake = Self.decodeLossy(Bool.self, forKey: .keepScreenAwake, from: c) ?? false
+        partnerProfile = Self.decodeLossy(PartnerProfile.self, forKey: .partnerProfile, from: c)
+            ?? PartnerProfile()
+        savedEnVoiceId = Self.decodeOptionalLossy(String.self, forKey: .savedEnVoiceId, from: c)
+        savedThVoiceId = Self.decodeOptionalLossy(String.self, forKey: .savedThVoiceId, from: c)
+        useSavedEnVoice = Self.decodeLossy(Bool.self, forKey: .useSavedEnVoice, from: c) ?? true
+        useSavedThVoice = Self.decodeLossy(Bool.self, forKey: .useSavedThVoice, from: c) ?? true
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -1117,7 +1199,7 @@ public struct UserSettings: Codable, Sendable, Equatable {
         try c.encode(showPhonetics, forKey: .showPhonetics)
         try c.encode(appearance, forKey: .appearance)
         try c.encode(appearance == .dark, forKey: .darkMode)
-        try c.encode(liveModel == .gemini4Live ? LiveModelId.geminiLive1 : liveModel, forKey: .liveModel)
+        try c.encode(liveModel.canonicalized, forKey: .liveModel)
         try c.encode(liveTts, forKey: .liveTts)
         try c.encode(liveStt, forKey: .liveStt)
         try c.encode(scenePreset, forKey: .scenePreset)
@@ -1202,6 +1284,34 @@ public struct UserSettings: Codable, Sendable, Equatable {
 }
 
 public struct ClientDevConfig: Codable, Sendable, Equatable {
+    private static let defaultEchoCancellation = true
+    private static let defaultVoiceProcessingAGC = true
+    private static let defaultNeuralVadEnabled = true
+    private static let defaultAmbientSoundAnalysisEnabled = true
+    private static let defaultHighPassCutoffHz = 65.0
+    private static let defaultWhisperSafeMode = "auto"
+    private static let defaultSpeechGateIdleRmsMin = 0.0010
+    private static let defaultSpeechGateIdleFloorMult = 1.35
+    private static let defaultSpeechGatePlaybackRmsMin = 0.0030
+    private static let defaultSpeechGateHangoverMs = 1900.0
+    private static let defaultSpeechGatePlaybackHangoverMs = 700.0
+    private static let defaultSpeechGatePreRollMs = 400.0
+    private static let defaultSpeechGateMinOnsetMs = 40.0
+    private static let defaultIdleSilencePauseMs = 8_000.0
+    private static let defaultDuplexMode = "auto"
+    private static let defaultEchoDecayMinMs = 360.0
+    private static let defaultEchoDecayMaxMs = 920.0
+    private static let defaultEchoPostPlaybackGateMs = 360.0
+    private static let defaultUncertainConfidenceThreshold = 0.75
+    private static let defaultOutputBusGain = 1.1
+    private static let defaultTtsOnsetRampMs = 20.0
+    private static let defaultBargeInFadeOutMs = 25.0
+    private static let defaultPlaybackFirstBurstCushionMs = 110.0
+    private static let defaultSimultaneousSpeakerDuckGain = 0.62
+    private static let minimumSimultaneousSpeakerDuckGain = 0.35
+    private static let maximumSimultaneousSpeakerDuckGain = 1.0
+    private static let defaultBinaryAudioEnabled = true
+
     public var echoCancellation: Bool = true
     public var voiceProcessingAGC: Bool = true
     public var neuralVadEnabled: Bool = true
@@ -1258,37 +1368,173 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
         case binaryAudioEnabled
     }
 
+    private static func decodeValue<T: Decodable>(
+        _ type: T.Type,
+        forKey key: CodingKeys,
+        from container: KeyedDecodingContainer<CodingKeys>,
+        default defaultValue: T
+    ) throws -> T {
+        try container.decodeIfPresent(T.self, forKey: key) ?? defaultValue
+    }
+
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        echoCancellation = try c.decodeIfPresent(Bool.self, forKey: .echoCancellation) ?? true
-        voiceProcessingAGC = try c.decodeIfPresent(Bool.self, forKey: .voiceProcessingAGC) ?? true
-        neuralVadEnabled = try c.decodeIfPresent(Bool.self, forKey: .neuralVadEnabled) ?? true
-        ambientSoundAnalysisEnabled = try c.decodeIfPresent(Bool.self, forKey: .ambientSoundAnalysisEnabled) ?? true
-        highPassCutoffHz = try c.decodeIfPresent(Double.self, forKey: .highPassCutoffHz) ?? 65
-        whisperSafeMode = try c.decodeIfPresent(String.self, forKey: .whisperSafeMode) ?? "auto"
-        speechGateIdleRmsMin = try c.decodeIfPresent(Double.self, forKey: .speechGateIdleRmsMin) ?? 0.0010
-        speechGateIdleFloorMult = try c.decodeIfPresent(Double.self, forKey: .speechGateIdleFloorMult) ?? 1.35
-        speechGatePlaybackRmsMin = try c.decodeIfPresent(Double.self, forKey: .speechGatePlaybackRmsMin) ?? 0.0030
-        speechGateHangoverMs = try c.decodeIfPresent(Double.self, forKey: .speechGateHangoverMs) ?? 1900
-        speechGatePlaybackHangoverMs = try c.decodeIfPresent(Double.self, forKey: .speechGatePlaybackHangoverMs) ?? 700
-        speechGatePreRollMs = try c.decodeIfPresent(Double.self, forKey: .speechGatePreRollMs) ?? 400
-        speechGateMinOnsetMs = try c.decodeIfPresent(Double.self, forKey: .speechGateMinOnsetMs) ?? 40
-        idleSilencePauseMs = try c.decodeIfPresent(Double.self, forKey: .idleSilencePauseMs) ?? 8_000
-        duplexMode = try c.decodeIfPresent(String.self, forKey: .duplexMode) ?? "auto"
-        echoDecayMinMs = try c.decodeIfPresent(Double.self, forKey: .echoDecayMinMs) ?? 360
-        echoDecayMaxMs = try c.decodeIfPresent(Double.self, forKey: .echoDecayMaxMs) ?? 920
-        echoPostPlaybackGateMs = try c.decodeIfPresent(Double.self, forKey: .echoPostPlaybackGateMs) ?? 360
-        uncertainConfidenceThreshold = try c.decodeIfPresent(Double.self, forKey: .uncertainConfidenceThreshold) ?? 0.75
-        outputBusGain = try c.decodeIfPresent(Double.self, forKey: .outputBusGain) ?? 1.1
-        ttsOnsetRampMs = try c.decodeIfPresent(Double.self, forKey: .ttsOnsetRampMs) ?? 20
-        bargeInFadeOutMs = try c.decodeIfPresent(Double.self, forKey: .bargeInFadeOutMs) ?? 25
-        playbackFirstBurstCushionMs = try c.decodeIfPresent(Double.self, forKey: .playbackFirstBurstCushionMs) ?? 110
-        let rawSimultaneousSpeakerDuckGain =
-            try c.decodeIfPresent(Double.self, forKey: .simultaneousSpeakerDuckGain) ?? 0.62
+        echoCancellation = try Self.decodeValue(
+            Bool.self,
+            forKey: .echoCancellation,
+            from: c,
+            default: Self.defaultEchoCancellation
+        )
+        voiceProcessingAGC = try Self.decodeValue(
+            Bool.self,
+            forKey: .voiceProcessingAGC,
+            from: c,
+            default: Self.defaultVoiceProcessingAGC
+        )
+        neuralVadEnabled = try Self.decodeValue(
+            Bool.self,
+            forKey: .neuralVadEnabled,
+            from: c,
+            default: Self.defaultNeuralVadEnabled
+        )
+        ambientSoundAnalysisEnabled = try Self.decodeValue(
+            Bool.self,
+            forKey: .ambientSoundAnalysisEnabled,
+            from: c,
+            default: Self.defaultAmbientSoundAnalysisEnabled
+        )
+        highPassCutoffHz = try Self.decodeValue(
+            Double.self,
+            forKey: .highPassCutoffHz,
+            from: c,
+            default: Self.defaultHighPassCutoffHz
+        )
+        whisperSafeMode = try Self.decodeValue(
+            String.self,
+            forKey: .whisperSafeMode,
+            from: c,
+            default: Self.defaultWhisperSafeMode
+        )
+        speechGateIdleRmsMin = try Self.decodeValue(
+            Double.self,
+            forKey: .speechGateIdleRmsMin,
+            from: c,
+            default: Self.defaultSpeechGateIdleRmsMin
+        )
+        speechGateIdleFloorMult = try Self.decodeValue(
+            Double.self,
+            forKey: .speechGateIdleFloorMult,
+            from: c,
+            default: Self.defaultSpeechGateIdleFloorMult
+        )
+        speechGatePlaybackRmsMin = try Self.decodeValue(
+            Double.self,
+            forKey: .speechGatePlaybackRmsMin,
+            from: c,
+            default: Self.defaultSpeechGatePlaybackRmsMin
+        )
+        speechGateHangoverMs = try Self.decodeValue(
+            Double.self,
+            forKey: .speechGateHangoverMs,
+            from: c,
+            default: Self.defaultSpeechGateHangoverMs
+        )
+        speechGatePlaybackHangoverMs = try Self.decodeValue(
+            Double.self,
+            forKey: .speechGatePlaybackHangoverMs,
+            from: c,
+            default: Self.defaultSpeechGatePlaybackHangoverMs
+        )
+        speechGatePreRollMs = try Self.decodeValue(
+            Double.self,
+            forKey: .speechGatePreRollMs,
+            from: c,
+            default: Self.defaultSpeechGatePreRollMs
+        )
+        speechGateMinOnsetMs = try Self.decodeValue(
+            Double.self,
+            forKey: .speechGateMinOnsetMs,
+            from: c,
+            default: Self.defaultSpeechGateMinOnsetMs
+        )
+        idleSilencePauseMs = try Self.decodeValue(
+            Double.self,
+            forKey: .idleSilencePauseMs,
+            from: c,
+            default: Self.defaultIdleSilencePauseMs
+        )
+        duplexMode = try Self.decodeValue(
+            String.self,
+            forKey: .duplexMode,
+            from: c,
+            default: Self.defaultDuplexMode
+        )
+        echoDecayMinMs = try Self.decodeValue(
+            Double.self,
+            forKey: .echoDecayMinMs,
+            from: c,
+            default: Self.defaultEchoDecayMinMs
+        )
+        echoDecayMaxMs = try Self.decodeValue(
+            Double.self,
+            forKey: .echoDecayMaxMs,
+            from: c,
+            default: Self.defaultEchoDecayMaxMs
+        )
+        echoPostPlaybackGateMs = try Self.decodeValue(
+            Double.self,
+            forKey: .echoPostPlaybackGateMs,
+            from: c,
+            default: Self.defaultEchoPostPlaybackGateMs
+        )
+        uncertainConfidenceThreshold = try Self.decodeValue(
+            Double.self,
+            forKey: .uncertainConfidenceThreshold,
+            from: c,
+            default: Self.defaultUncertainConfidenceThreshold
+        )
+        outputBusGain = try Self.decodeValue(
+            Double.self,
+            forKey: .outputBusGain,
+            from: c,
+            default: Self.defaultOutputBusGain
+        )
+        ttsOnsetRampMs = try Self.decodeValue(
+            Double.self,
+            forKey: .ttsOnsetRampMs,
+            from: c,
+            default: Self.defaultTtsOnsetRampMs
+        )
+        bargeInFadeOutMs = try Self.decodeValue(
+            Double.self,
+            forKey: .bargeInFadeOutMs,
+            from: c,
+            default: Self.defaultBargeInFadeOutMs
+        )
+        playbackFirstBurstCushionMs = try Self.decodeValue(
+            Double.self,
+            forKey: .playbackFirstBurstCushionMs,
+            from: c,
+            default: Self.defaultPlaybackFirstBurstCushionMs
+        )
+        let rawSimultaneousSpeakerDuckGain = try Self.decodeValue(
+            Double.self,
+            forKey: .simultaneousSpeakerDuckGain,
+            from: c,
+            default: Self.defaultSimultaneousSpeakerDuckGain
+        )
         simultaneousSpeakerDuckGain = rawSimultaneousSpeakerDuckGain.isFinite
-            ? min(1.0, max(0.35, rawSimultaneousSpeakerDuckGain))
-            : 0.62
-        binaryAudioEnabled = try c.decodeIfPresent(Bool.self, forKey: .binaryAudioEnabled) ?? true
+            ? min(
+                Self.maximumSimultaneousSpeakerDuckGain,
+                max(Self.minimumSimultaneousSpeakerDuckGain, rawSimultaneousSpeakerDuckGain)
+            )
+            : Self.defaultSimultaneousSpeakerDuckGain
+        binaryAudioEnabled = try Self.decodeValue(
+            Bool.self,
+            forKey: .binaryAudioEnabled,
+            from: c,
+            default: Self.defaultBinaryAudioEnabled
+        )
     }
 }
 
@@ -1310,14 +1556,7 @@ public struct ServerDevConfig: Codable, Sendable, Equatable {
     public init() {}
 
     public var isEmpty: Bool {
-        maxEndpointDelayMs == nil &&
-        sonioxRegion == nil &&
-        geminiThinkingLevel == nil &&
-        geminiLiveTranslateModel == nil &&
-        echoGuardEnabled == nil &&
-        bargeInEnabled == nil &&
-        emitTurnTelemetry == nil &&
-        simultaneousMinStartChars == nil
+        self == ServerDevConfig()
     }
 }
 
@@ -1517,26 +1756,16 @@ public struct LiveCapabilities: Codable, Sendable, Equatable {
         let available: Bool?
     }
 
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        providers = try c.decodeIfPresent(LiveCapabilitiesProviders.self, forKey: .providers) ?? LiveCapabilitiesProviders()
-
-        let rawModels = try c.decodeIfPresent([RawModel].self, forKey: .models) ?? []
+    private static func parseModels(_ rawModels: [RawModel]) -> [LiveCapabilitiesModel] {
         var parsedModels: [LiveCapabilitiesModel] = []
         for raw in rawModels {
             guard let rawModelId = LiveModelId(rawValue: raw.id) else { continue }
-            let modelId: LiveModelId = rawModelId == .gemini4Live ? .geminiLive1 : rawModelId
+            let modelId = rawModelId.canonicalized
             let provider: LiveModelProvider
             if let rawProv = raw.provider, let p = LiveModelProvider(rawValue: rawProv) {
                 provider = p
             } else {
-                switch modelId {
-                case .sonioxStsV6, .sonioxGeminiPolish, .sonioxDirect: provider = .soniox
-                case .claudeHaiku55: provider = .anthropic
-                case .gpt6LunaFast: provider = .openrouter
-                case .geminiLiveTranslate, .geminiLive1, .geminiLive1Full, .geminiLiveDuplex1, .gemini4Live, .gemini4Helium, .gemini4Neon: provider = .gemini
-                case .appleOffline: provider = .apple
-                }
+                provider = modelId.providerForDisplay
             }
             let pipeline: LivePipelineKind
             if let rawPipe = raw.pipeline, let p = LivePipelineKind(rawValue: rawPipe) {
@@ -1566,18 +1795,23 @@ public struct LiveCapabilities: Codable, Sendable, Equatable {
                 )
             )
         }
-        models = parsedModels
+        return parsedModels
+    }
 
-        let rawDefaultModel = try c.decodeIfPresent(String.self, forKey: .defaultModel)
-        let canonicalDefaultModel = rawDefaultModel.flatMap(LiveModelId.init(rawValue:)).map {
-            $0 == .gemini4Live ? .geminiLive1 : $0
-        }
-        defaultModel = canonicalDefaultModel
+    private static func resolveDefaultModel(
+        rawDefaultModel: String?,
+        parsedModels: [LiveCapabilitiesModel]
+    ) -> LiveModelId {
+        let canonicalDefaultModel = rawDefaultModel
+            .flatMap(LiveModelId.init(rawValue:))?
+            .canonicalized
+        return canonicalDefaultModel
             ?? parsedModels.first(where: { $0.available })?.id
             ?? parsedModels.first?.id
             ?? .sonioxGeminiPolish
+    }
 
-        let rawTtsBackends = try c.decodeIfPresent([RawTtsBackend].self, forKey: .ttsBackends) ?? []
+    private static func parseTtsBackends(_ rawTtsBackends: [RawTtsBackend]) -> [LiveCapabilitiesTtsBackend] {
         var parsedTts: [LiveCapabilitiesTtsBackend] = []
         for raw in rawTtsBackends {
             guard let ttsId = LiveTtsBackend(rawValue: raw.id) else { continue }
@@ -1589,15 +1823,23 @@ public struct LiveCapabilities: Codable, Sendable, Equatable {
                 )
             )
         }
-        ttsBackends = parsedTts
+        return parsedTts
+    }
 
-        let rawDefaultTts = try c.decodeIfPresent(String.self, forKey: .defaultTts)
-        defaultTts = rawDefaultTts.flatMap(LiveTtsBackend.init(rawValue:))
+    private static func resolveDefaultTts(
+        rawDefaultTts: String?,
+        parsedTts: [LiveCapabilitiesTtsBackend]
+    ) -> LiveTtsBackend {
+        rawDefaultTts.flatMap(LiveTtsBackend.init(rawValue:))
             ?? parsedTts.first(where: { $0.available })?.id
             ?? parsedTts.first?.id
             ?? .sonioxTtsRtV2
+    }
 
-        let rawSttBackends = try c.decodeIfPresent([RawSttBackend].self, forKey: .sttBackends) ?? []
+    private static func parseSttBackends(
+        _ rawSttBackends: [RawSttBackend],
+        providers: LiveCapabilitiesProviders
+    ) -> [LiveCapabilitiesSttBackend] {
         var parsedStt: [LiveCapabilitiesSttBackend] = []
         for raw in rawSttBackends {
             guard let sttId = LiveSttBackend(rawValue: raw.id) else { continue }
@@ -1623,24 +1865,55 @@ public struct LiveCapabilities: Codable, Sendable, Equatable {
                 )
             ]
         }
-        sttBackends = parsedStt
-        let rawDefaultStt = try c.decodeIfPresent(String.self, forKey: .defaultStt)
-        defaultStt = rawDefaultStt.flatMap(LiveSttBackend.init(rawValue:))
+        return parsedStt
+    }
+
+    private static func resolveDefaultStt(
+        rawDefaultStt: String?,
+        parsedStt: [LiveCapabilitiesSttBackend]
+    ) -> LiveSttBackend {
+        rawDefaultStt.flatMap(LiveSttBackend.init(rawValue:))
             ?? parsedStt.first(where: { $0.available })?.id
             ?? parsedStt.first?.id
             ?? .sonioxSttRtV6
+    }
+
+    private static func parseProModels(_ rawProModels: [RawProModel]?) -> [LiveCapabilitiesProModel]? {
+        guard let rawProModels else { return nil }
+        return rawProModels.compactMap { raw in
+            guard let id = LiveModelId(rawValue: raw.id) else { return nil }
+            return LiveCapabilitiesProModel(id: id, provider: raw.provider ?? "", available: raw.available ?? false)
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        providers = try c.decodeIfPresent(LiveCapabilitiesProviders.self, forKey: .providers) ?? LiveCapabilitiesProviders()
+
+        let rawModels = try c.decodeIfPresent([RawModel].self, forKey: .models) ?? []
+        let parsedModels = Self.parseModels(rawModels)
+        models = parsedModels
+
+        let rawDefaultModel = try c.decodeIfPresent(String.self, forKey: .defaultModel)
+        defaultModel = Self.resolveDefaultModel(rawDefaultModel: rawDefaultModel, parsedModels: parsedModels)
+
+        let rawTtsBackends = try c.decodeIfPresent([RawTtsBackend].self, forKey: .ttsBackends) ?? []
+        let parsedTts = Self.parseTtsBackends(rawTtsBackends)
+        ttsBackends = parsedTts
+
+        let rawDefaultTts = try c.decodeIfPresent(String.self, forKey: .defaultTts)
+        defaultTts = Self.resolveDefaultTts(rawDefaultTts: rawDefaultTts, parsedTts: parsedTts)
+
+        let rawSttBackends = try c.decodeIfPresent([RawSttBackend].self, forKey: .sttBackends) ?? []
+        let parsedStt = Self.parseSttBackends(rawSttBackends, providers: providers)
+        sttBackends = parsedStt
+        let rawDefaultStt = try c.decodeIfPresent(String.self, forKey: .defaultStt)
+        defaultStt = Self.resolveDefaultStt(rawDefaultStt: rawDefaultStt, parsedStt: parsedStt)
 
         let rawDefaultPro = try c.decodeIfPresent(String.self, forKey: .defaultProModel)
         defaultProModel = rawDefaultPro.flatMap(LiveModelId.init(rawValue:))
 
-        if let rawPro = try c.decodeIfPresent([RawProModel].self, forKey: .proModels) {
-            proModels = rawPro.compactMap { raw in
-                guard let id = LiveModelId(rawValue: raw.id) else { return nil }
-                return LiveCapabilitiesProModel(id: id, provider: raw.provider ?? "", available: raw.available ?? false)
-            }
-        } else {
-            proModels = nil
-        }
+        proModels = Self.parseProModels(try c.decodeIfPresent([RawProModel].self, forKey: .proModels))
 
         devConfigEnabled = try c.decodeIfPresent(Bool.self, forKey: .devConfigEnabled)
     }

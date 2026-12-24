@@ -104,7 +104,7 @@ struct LiveTurnBufferPropertyTests {
         mismatch(Optional(actual), expected: Optional(expected))
     }
 
-    private static func activeSnapshots(_ buffer: LiveTurnBuffer, model: ShadowLiveTurnBuffer) -> [LiveTurnSnapshot] {
+    private static func activeSnapshots(_ buffer: LiveTurnBuffer) -> [LiveTurnSnapshot] {
         buffer.getActiveTurns()
     }
 
@@ -118,7 +118,7 @@ struct LiveTurnBufferPropertyTests {
         let languages = LanguageCode.allCases
         let statuses: [GatheringSpeakerVoiceStatus] = [.preset, .cloning, .cloned, .failed]
 
-        func allIDs() -> [Int] { Array(-1...13) }
+        let allIDs = Array(-1...13)
 
         var trace: [String] = []
         for step in 0..<1_500 {
@@ -316,21 +316,17 @@ struct LiveTurnBufferPropertyTests {
                 let drain = rng.bool()
                 let completed = buffer.completeTurnOrDrain(turnId: requested, drainWhenMissing: drain)
                 trace[trace.count - 1] += ":req=\(String(describing: requested)):drain=\(drain):modelOrder=\(model.order)"
-                let drainedAll: Bool
                 if let requested, model.turns[requested] != nil {
                     let expected = model.turns.removeValue(forKey: requested)!
                     model.order.removeAll { $0 == requested }
-                    drainedAll = false
                     if let diff = Self.mismatch(completed, expected: expected) {
                         problems.append("completeTurnOrDrain(existing) return: \(diff)")
                     }
                 } else if let requested, !drain {
-                    drainedAll = false
                     if completed.turnId != requested || !completed.input.isEmpty || !completed.output.isEmpty {
                         problems.append("completeTurnOrDrain(missing) not empty")
                     }
                 } else {
-                    drainedAll = true
                     let drained = model.allOrdered
                     func expectedCombinedInput(_ entry: ShadowTurn) -> String {
                         let trimmedInput = entry.trimmedInput
@@ -376,7 +372,6 @@ struct LiveTurnBufferPropertyTests {
                         }
                     }
                 }
-                _ = drainedAll
 
             case 11:
                 let target: Int? = rng.bool() ? turnId : nil
@@ -444,13 +439,13 @@ struct LiveTurnBufferPropertyTests {
             }
 
             // Query invariants after every step.
-            for id in allIDs() {
+            for id in allIDs {
                 if let diff = Self.mismatch(buffer.getTurn(id), expected: model.turns[id]) {
                     problems.append("getTurn(\(id)): \(diff)")
                     break
                 }
             }
-            let active = Self.activeSnapshots(buffer, model: model)
+            let active = Self.activeSnapshots(buffer)
             let expectedActive = model.activeTurnIds
             if active.map(\.turnId) != expectedActive {
                 problems.append("activeTurns=\(active.map(\.turnId)) expected=\(expectedActive)")
