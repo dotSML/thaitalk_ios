@@ -5,6 +5,8 @@ import os
 
 // MARK: - Reload Gate
 
+private let minimumTrailingFlushDelayMs: Double = 120
+
 /// Pure, testable rate limiter for CarPlay widget timeline reloads.
 /// Completely ignores VAD `.listening ↔ .speaking` flicker and `isPlayingAudio` flips,
 /// and throttles streaming partial updates behind `minPartialReloadIntervalMs`.
@@ -82,6 +84,8 @@ public struct CarPlayWidgetReloadGate: Sendable {
     private var lastSentKey: NormalizedWidgetKey?
     private var lastSentAtMs: Double?
 
+    private static let significantCharacterDelta = 20
+
     public init(minPartialReloadIntervalMs: Double = 2_000) {
         self.minPartialReloadIntervalMs = max(100, minPartialReloadIntervalMs)
     }
@@ -95,35 +99,7 @@ public struct CarPlayWidgetReloadGate: Sendable {
     /// `.listening` bucket in `NormalizedStatus`, so they never trigger structural reloads;
     /// `.muted`, `.connecting`, `.reconnecting`, etc. remain significant.
     func isNonCarSignificantChange(to payload: KhuuSharedWidgetPayload) -> Bool {
-        let next = NormalizedWidgetKey(payload)
-        guard let previous = lastSentKey else { return true }
-        if previous.isSessionActive != next.isSessionActive { return true }
-        if previous.status != next.status {
-            return true
-        }
-        if !next.isStreamingPartial && (
-            previous.isStreamingPartial
-                || previous.turnSequence != next.turnSequence
-                || previous.originalText != next.originalText
-                || previous.translatedText != next.translatedText
-                || previous.phoneticText != next.phoneticText
-        ) {
-            return true
-        }
-        if previous.sourceLangRaw != next.sourceLangRaw
-            || previous.targetLangRaw != next.targetLangRaw
-            || previous.partnerLangRaw != next.partnerLangRaw
-            || previous.toneRaw != next.toneRaw
-            || previous.isVoiceOutputEnabled != next.isVoiceOutputEnabled
-            || previous.isGathering != next.isGathering
-            || previous.isCarAudio != next.isCarAudio {
-            return true
-        }
-        if previous.previousTurnTranslated != next.previousTurnTranslated
-            || previous.previousTurnOriginal != next.previousTurnOriginal {
-            return true
-        }
-        return false
+        isStructuralChange(to: payload)
     }
 
     /// Non-mutating structural-change probe used by the controller to decide whether a
@@ -143,8 +119,7 @@ public struct CarPlayWidgetReloadGate: Sendable {
         let next = NormalizedWidgetKey(payload)
 
         guard let previous = lastSentKey else {
-            lastSentKey = next
-            lastSentAtMs = nowMs
+            recordSent(next, nowMs: nowMs)
             return .sendNow
         }
 
@@ -153,15 +128,13 @@ public struct CarPlayWidgetReloadGate: Sendable {
         }
 
         if immediate || Self.isStructuralChange(from: previous, to: next) {
-            lastSentKey = next
-            lastSentAtMs = nowMs
+            recordSent(next, nowMs: nowMs)
             return .sendNow
         }
 
         let firstTranslatedAppearance = previous.translatedText.isEmpty && !next.translatedText.isEmpty
         if firstTranslatedAppearance {
-            lastSentKey = next
-            lastSentAtMs = nowMs
+            recordSent(next, nowMs: nowMs)
             return .sendNow
         }
 
@@ -170,13 +143,17 @@ public struct CarPlayWidgetReloadGate: Sendable {
             + abs(next.translatedText.count - previous.translatedText.count)
 
         if elapsed >= minPartialReloadIntervalMs,
-           allowTrailingFlush || charDelta >= 20 {
-            lastSentKey = next
-            lastSentAtMs = nowMs
+           allowTrailingFlush || charDelta >= Self.significantCharacterDelta {
+            recordSent(next, nowMs: nowMs)
             return .sendNow
         }
 
-        return .deferTrailing(delayMs: max(120, minPartialReloadIntervalMs - elapsed))
+        return .deferTrailing(delayMs: max(minimumTrailingFlushDelayMs, minPartialReloadIntervalMs - elapsed))
+    }
+
+    private mutating func recordSent(_ key: NormalizedWidgetKey, nowMs: Double) {
+        lastSentKey = key
+        lastSentAtMs = nowMs
     }
 
     private static func isStructuralChange(
@@ -244,7 +221,6 @@ public final class CarPlayWidgetSyncController {
     private var pendingTrailingPayload: KhuuSharedWidgetPayload?
     private var heartbeatTask: Task<Void, Never>?
     private var lastWrittenPayload: KhuuSharedWidgetPayload?
-    private var lastDeliveredContentKey: KhuuSharedWidgetPayload?
     private var lastEndedPayload: KhuuSharedWidgetPayload?
     private var lastReloadAtMs: Double = 0
 
@@ -364,7 +340,6 @@ public final class CarPlayWidgetSyncController {
 
         let priorPayload = lastWrittenPayload
         lastWrittenPayload = nil
-        lastDeliveredContentKey = nil
         cachedStoreAvailable = nil
         guard resolvedStoreAvailable() else {
             lastEndedPayload = nil
@@ -391,7 +366,6 @@ public final class CarPlayWidgetSyncController {
 
         guard resolvedStoreAvailable() else {
             lastWrittenPayload = nil
-            lastDeliveredContentKey = nil
             lastEndedPayload = nil
             return
         }
@@ -400,7 +374,6 @@ public final class CarPlayWidgetSyncController {
         endedPayload.updatedAt = Date()
         lastWrittenPayload = nil
         lastEndedPayload = endedPayload
-        lastDeliveredContentKey = nil
 
         if writeHandler(endedPayload) {
             reloadHandler()
@@ -468,7 +441,6 @@ public final class CarPlayWidgetSyncController {
         let shouldReload = alwaysReload || finalizedFloorSatisfied
 
         lastWrittenPayload = payload
-        lastDeliveredContentKey = Self.contentKey(for: payload)
         lastEndedPayload = nil
         if shouldReload {
             lastReloadAtMs = nowMs
@@ -516,7 +488,7 @@ public final class CarPlayWidgetSyncController {
     private func scheduleTrailingFlush(payload: KhuuSharedWidgetPayload, delayMs: Double) {
         pendingTrailingPayload = payload
         trailingTask?.cancel()
-        let delayMilliseconds = Int64(max(120, delayMs.rounded()))
+        let delayMilliseconds = Int64(max(minimumTrailingFlushDelayMs, delayMs.rounded()))
         trailingTask = Task { @MainActor [weak self] in
             do {
                 try await Task.sleep(for: .milliseconds(delayMilliseconds))
@@ -596,12 +568,6 @@ public final class CarPlayWidgetSyncController {
         return isMuted ? Self.mutedHeartbeatIntervalSeconds : Self.activeHeartbeatIntervalSeconds
     }
 
-    private static func contentKey(for payload: KhuuSharedWidgetPayload) -> KhuuSharedWidgetPayload {
-        var key = payload
-        key.updatedAt = Date(timeIntervalSince1970: 0)
-        return key
-    }
-
     private func heartbeatTick() {
         guard let payload = lastWrittenPayload, payload.isSessionActive else {
             heartbeatTask?.cancel()
@@ -618,7 +584,6 @@ public final class CarPlayWidgetSyncController {
         var refreshed = payload
         refreshed.updatedAt = Date()
         lastWrittenPayload = refreshed
-        lastDeliveredContentKey = Self.contentKey(for: refreshed)
         lastReloadAtMs = nowMs
         dispatchWrite(refreshed, shouldReload: true)
     }
@@ -680,10 +645,18 @@ public final class CarPlayWidgetSyncController {
         previousTurn: ConversationTurn?
     ) -> KhuuLiveActivityAttributes.ContentState {
         let original = previousTurn.map {
-            CarPlaySurfaceSnapshot.sanitize($0.originalText, maxLength: 200, maxUTF8Bytes: 200)
+            CarPlaySurfaceSnapshot.sanitize(
+                $0.originalText,
+                maxLength: Self.previousTurnLimit,
+                maxUTF8Bytes: Self.previousTurnLimit
+            )
         } ?? ""
         let translated = previousTurn.map {
-            CarPlaySurfaceSnapshot.sanitize($0.translatedText, maxLength: 200, maxUTF8Bytes: 200)
+            CarPlaySurfaceSnapshot.sanitize(
+                $0.translatedText,
+                maxLength: Self.previousTurnLimit,
+                maxUTF8Bytes: Self.previousTurnLimit
+            )
         } ?? ""
         let sourceRaw = previousTurn?.sourceLang.rawValue ?? LanguageCode.en.rawValue
         let targetRaw = previousTurn?.targetLang.rawValue ?? LanguageCode.th.rawValue

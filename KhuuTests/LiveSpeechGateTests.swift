@@ -10,6 +10,48 @@ final class LiveSpeechGateTests: XCTestCase {
         return PCMCodec.encodeFloat32ToInt16Base64WithMetrics(pcm).base64
     }
 
+    private func makeFrameInput(
+        pcmBase64: String,
+        silenceBase64: String,
+        samplesLength: Int = 320,
+        frameRms: Double,
+        noiseFloor: Double,
+        isProcessorSpeech: Bool = false,
+        isRejectedNoise: Bool = false,
+        playbackActive: Bool = false,
+        simultaneousMode: Bool = false,
+        nowMs: Double,
+        frameDurationMs: Double? = nil,
+        sampleRate: Double = 16_000,
+        whisperSafe: Bool = false,
+        aecConfirmedOn: Bool = true,
+        coalescePreRoll: Bool = true,
+        applyBoundaryFade: Bool = true,
+        config: LiveSpeechGateConfig? = nil,
+        fullDuplexAec: Bool = false
+    ) -> SpeechGateFrameInput {
+        SpeechGateFrameInput(
+            pcmBase64: pcmBase64,
+            silenceBase64: silenceBase64,
+            samplesLength: samplesLength,
+            frameRms: frameRms,
+            noiseFloor: noiseFloor,
+            isProcessorSpeech: isProcessorSpeech,
+            isRejectedNoise: isRejectedNoise,
+            playbackActive: playbackActive,
+            simultaneousMode: simultaneousMode,
+            nowMs: nowMs,
+            frameDurationMs: frameDurationMs,
+            sampleRate: sampleRate,
+            whisperSafe: whisperSafe,
+            aecConfirmedOn: aecConfirmedOn,
+            coalescePreRoll: coalescePreRoll,
+            applyBoundaryFade: applyBoundaryFade,
+            config: config,
+            fullDuplexAec: fullDuplexAec
+        )
+    }
+
     func testIdleBuffersPreRollAndFlushesCoalescedOnSpeechOnset() {
         let gate = LiveSpeechGate()
         let silence = PCMCodec.silenceBase64(sampleCount: 320)
@@ -18,10 +60,9 @@ final class LiveSpeechGateTests: XCTestCase {
         // 4 quiet frames (80 ms) stay closed and emit silence
         for idx in 0..<4 {
             let res = gate.evaluateFrame(
-                SpeechGateFrameInput(
+                makeFrameInput(
                     pcmBase64: frame,
                     silenceBase64: silence,
-                    samplesLength: 320,
                     frameRms: 0.0005,
                     noiseFloor: 0.002,
                     nowMs: Double(idx * 20)
@@ -33,10 +74,9 @@ final class LiveSpeechGateTests: XCTestCase {
 
         // 40ms sustained speech onset is required: first loud frame (20ms) stays closed.
         let onset1 = gate.evaluateFrame(
-            SpeechGateFrameInput(
+            makeFrameInput(
                 pcmBase64: frame,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.08,
                 noiseFloor: 0.002,
                 nowMs: 100
@@ -46,10 +86,9 @@ final class LiveSpeechGateTests: XCTestCase {
 
         // 2nd loud frame (40ms) opens gate and flushes coalesced pre-roll (400ms window).
         let onset2 = gate.evaluateFrame(
-            SpeechGateFrameInput(
+            makeFrameInput(
                 pcmBase64: frame,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.08,
                 noiseFloor: 0.002,
                 nowMs: 120,
@@ -78,10 +117,9 @@ final class LiveSpeechGateTests: XCTestCase {
         // 10 x 20ms idle frames (200ms pre-roll window): send silence while buffering raw audio.
         for idx in 0..<10 {
             let idle = gate.evaluateFrame(
-                SpeechGateFrameInput(
+                makeFrameInput(
                     pcmBase64: frame,
                     silenceBase64: silence,
-                    samplesLength: 320,
                     frameRms: 0.0005,
                     noiseFloor: 0.001,
                     nowMs: Double(idx * 20),
@@ -95,10 +133,9 @@ final class LiveSpeechGateTests: XCTestCase {
 
         // Onset flushes 10 pre-roll frames + current frame (11 frames = 220ms for a 20ms tick).
         let onset = gate.evaluateFrame(
-            SpeechGateFrameInput(
+            makeFrameInput(
                 pcmBase64: frame,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.08,
                 noiseFloor: 0.001,
                 isProcessorSpeech: true,
@@ -115,10 +152,9 @@ final class LiveSpeechGateTests: XCTestCase {
         // then normal silence resumes on the 11th frame.
         for idx in 0..<10 {
             let repay = gate.evaluateFrame(
-                SpeechGateFrameInput(
+                makeFrameInput(
                     pcmBase64: frame,
                     silenceBase64: silence,
-                    samplesLength: 320,
                     frameRms: 0.0005,
                     noiseFloor: 0.001,
                     nowMs: 220 + Double(idx * 20),
@@ -130,10 +166,9 @@ final class LiveSpeechGateTests: XCTestCase {
             XCTAssertEqual(repay.framesToSend, [], "Expected skipped silence frame \(idx)")
         }
         let resumed = gate.evaluateFrame(
-            SpeechGateFrameInput(
+            makeFrameInput(
                 pcmBase64: frame,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.0005,
                 noiseFloor: 0.001,
                 nowMs: 420,
@@ -151,10 +186,9 @@ final class LiveSpeechGateTests: XCTestCase {
 
         // Neural VAD speech hint opens immediately on idle when not rejected noise
         let vadOpen = gate.evaluateFrame(
-            SpeechGateFrameInput(
+            makeFrameInput(
                 pcmBase64: frame,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.001,
                 noiseFloor: 0.002,
                 isProcessorSpeech: true,
@@ -168,10 +202,9 @@ final class LiveSpeechGateTests: XCTestCase {
         // speech hints) but low-level rejected noise below threshold still stays closed.
         gate.reset()
         let rejectedSpeech = gate.evaluateFrame(
-            SpeechGateFrameInput(
+            makeFrameInput(
                 pcmBase64: frame,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.1,
                 noiseFloor: 0.002,
                 isProcessorSpeech: true,
@@ -183,10 +216,9 @@ final class LiveSpeechGateTests: XCTestCase {
 
         gate.onShielded()
         let rejectedLowLevel = gate.evaluateFrame(
-            SpeechGateFrameInput(
+            makeFrameInput(
                 pcmBase64: frame,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.001,
                 noiseFloor: 0.002,
                 isProcessorSpeech: false,
@@ -205,10 +237,9 @@ final class LiveSpeechGateTests: XCTestCase {
 
         // Open gate with processor speech hint
         let open = gate.evaluateFrame(
-            SpeechGateFrameInput(
+            makeFrameInput(
                 pcmBase64: frame,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.05,
                 noiseFloor: 0.002,
                 isProcessorSpeech: true,
@@ -219,10 +250,9 @@ final class LiveSpeechGateTests: XCTestCase {
 
         // 20ms quiet -> still in hangover (20ms remaining)
         let h1 = gate.evaluateFrame(
-            SpeechGateFrameInput(
+            makeFrameInput(
                 pcmBase64: frame,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.0002,
                 noiseFloor: 0.002,
                 nowMs: 20,
@@ -233,10 +263,9 @@ final class LiveSpeechGateTests: XCTestCase {
 
         // Next 20ms quiet -> hangover expires, emits faded closing frame (not silence, not raw)
         let closed = gate.evaluateFrame(
-            SpeechGateFrameInput(
+            makeFrameInput(
                 pcmBase64: frame,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.0002,
                 noiseFloor: 0.002,
                 nowMs: 40,
@@ -250,10 +279,9 @@ final class LiveSpeechGateTests: XCTestCase {
 
         // Quick speech resume on the very next frame must NOT re-emit the already-sent boundary frame from pre-roll
         let resumed = gate.evaluateFrame(
-            SpeechGateFrameInput(
+            makeFrameInput(
                 pcmBase64: resumeFrame,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.08,
                 noiseFloor: 0.002,
                 isProcessorSpeech: true,
@@ -274,10 +302,9 @@ final class LiveSpeechGateTests: XCTestCase {
         // Populate pre-roll with 4 quiet frames
         for i in 0..<4 {
             _ = gate.evaluateFrame(
-                SpeechGateFrameInput(
+                makeFrameInput(
                     pcmBase64: quietFrame,
                     silenceBase64: silence,
-                    samplesLength: 320,
                     frameRms: 0.0004,
                     noiseFloor: 0.002,
                     nowMs: Double(i * 20)
@@ -292,10 +319,9 @@ final class LiveSpeechGateTests: XCTestCase {
 
         // Immediate speech opening must send ONLY the new speech frame (pre-roll was wiped)
         let opened = gate.evaluateFrame(
-            SpeechGateFrameInput(
+            makeFrameInput(
                 pcmBase64: speechFrame,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.1,
                 noiseFloor: 0.002,
                 isProcessorSpeech: true,
@@ -321,10 +347,9 @@ final class LiveSpeechGateTests: XCTestCase {
         var strongRejectedOpen = false
         for i in 0..<4 {
             let res = gate.evaluateFrame(
-                SpeechGateFrameInput(
+                makeFrameInput(
                     pcmBase64: frame,
                     silenceBase64: silence,
-                    samplesLength: 320,
                     frameRms: 0.2,
                     noiseFloor: 0.003,
                     isProcessorSpeech: false,
@@ -345,10 +370,9 @@ final class LiveSpeechGateTests: XCTestCase {
         var moderateOpened = false
         for i in 0..<5 {
             let res = gate.evaluateFrame(
-                SpeechGateFrameInput(
+                makeFrameInput(
                     pcmBase64: frame,
                     silenceBase64: silence,
-                    samplesLength: 320,
                     frameRms: 0.007,
                     noiseFloor: 0.003,
                     isProcessorSpeech: false,
@@ -367,10 +391,9 @@ final class LiveSpeechGateTests: XCTestCase {
         gate.onShielded()
         for i in 0..<5 {
             let res = gate.evaluateFrame(
-                SpeechGateFrameInput(
+                makeFrameInput(
                     pcmBase64: frame,
                     silenceBase64: silence,
-                    samplesLength: 320,
                     frameRms: 0.004,
                     noiseFloor: 0.003,
                     isProcessorSpeech: false,
@@ -383,10 +406,9 @@ final class LiveSpeechGateTests: XCTestCase {
 
         // Open gate in idle
         _ = gate.evaluateFrame(
-            SpeechGateFrameInput(
+            makeFrameInput(
                 pcmBase64: frame,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.08,
                 noiseFloor: 0.003,
                 isProcessorSpeech: true,
@@ -397,10 +419,9 @@ final class LiveSpeechGateTests: XCTestCase {
 
         // Playback starts while user is quiet -> gate closes immediately (not loud barge-in)
         let quietDuringPlayback = gate.evaluateFrame(
-            SpeechGateFrameInput(
+            makeFrameInput(
                 pcmBase64: frame,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.001,
                 noiseFloor: 0.003,
                 playbackActive: true,
@@ -414,10 +435,9 @@ final class LiveSpeechGateTests: XCTestCase {
         var bargeRes = quietDuringPlayback
         for i in 0..<3 {
             bargeRes = gate.evaluateFrame(
-                SpeechGateFrameInput(
+                makeFrameInput(
                     pcmBase64: frame,
                     silenceBase64: silence,
-                    samplesLength: 320,
                     frameRms: 0.15,
                     noiseFloor: 0.003,
                     playbackActive: true,
@@ -461,10 +481,9 @@ final class LiveSpeechGateTests: XCTestCase {
 
         // Open the gate with genuine idle speech, then switch to playback.
         let opened = gate.evaluateFrame(
-            SpeechGateFrameInput(
+            makeFrameInput(
                 pcmBase64: speech,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.08,
                 noiseFloor: 0.004,
                 isProcessorSpeech: true,
@@ -474,10 +493,9 @@ final class LiveSpeechGateTests: XCTestCase {
         XCTAssertTrue(opened.gateOpen)
 
         let quietStart = gate.evaluateFrame(
-            SpeechGateFrameInput(
+            makeFrameInput(
                 pcmBase64: quietBleed,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.001,
                 noiseFloor: 0.004,
                 isProcessorSpeech: true,
@@ -492,10 +510,9 @@ final class LiveSpeechGateTests: XCTestCase {
         // the neural SoundAnalysis VAD labels it speech, and must reset soft-onset accumulation.
         for i in 1...80 {
             let res = gate.evaluateFrame(
-                SpeechGateFrameInput(
+                makeFrameInput(
                     pcmBase64: quietBleed,
                     silenceBase64: silence,
-                    samplesLength: 320,
                     frameRms: 0.001,
                     noiseFloor: 0.004,
                     isProcessorSpeech: true,
@@ -511,10 +528,9 @@ final class LiveSpeechGateTests: XCTestCase {
         var barge = quietStart
         for i in 0..<4 {
             barge = gate.evaluateFrame(
-                SpeechGateFrameInput(
+                makeFrameInput(
                     pcmBase64: speech,
                     silenceBase64: silence,
-                    samplesLength: 320,
                     frameRms: 0.12,
                     noiseFloor: 0.004,
                     playbackActive: true,
@@ -534,10 +550,9 @@ final class LiveSpeechGateTests: XCTestCase {
         func run(simultaneousMode: Bool) -> (opened: Bool, afterPlaybackStart: Bool) {
             let gate = LiveSpeechGate(initialConfig: config)
             let opened = gate.evaluateFrame(
-                SpeechGateFrameInput(
+                makeFrameInput(
                     pcmBase64: openFrame,
                     silenceBase64: silence,
-                    samplesLength: 320,
                     frameRms: 0.08,
                     noiseFloor: 0.001,
                     isProcessorSpeech: true,
@@ -550,10 +565,9 @@ final class LiveSpeechGateTests: XCTestCase {
                 )
             )
             let afterPlaybackStart = gate.evaluateFrame(
-                SpeechGateFrameInput(
+                makeFrameInput(
                     pcmBase64: quietFrame,
                     silenceBase64: silence,
-                    samplesLength: 320,
                     frameRms: 0.0005,
                     noiseFloor: 0.001,
                     playbackActive: true,
@@ -590,10 +604,9 @@ final class LiveSpeechGateTests: XCTestCase {
 
         let gate = LiveSpeechGate(initialConfig: config)
         let opened = gate.evaluateFrame(
-            SpeechGateFrameInput(
+            makeFrameInput(
                 pcmBase64: speech,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.08,
                 noiseFloor: 0.001,
                 isProcessorSpeech: true,
@@ -606,10 +619,9 @@ final class LiveSpeechGateTests: XCTestCase {
         )
         XCTAssertTrue(opened.gateOpen)
         let afterPlaybackStart = gate.evaluateFrame(
-            SpeechGateFrameInput(
+            makeFrameInput(
                 pcmBase64: quiet,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.0005,
                 noiseFloor: 0.001,
                 playbackActive: true,
@@ -628,10 +640,9 @@ final class LiveSpeechGateTests: XCTestCase {
         // Soft far-field speech opens on the gentle idle threshold when AEC is confirmed.
         let softGate = LiveSpeechGate(initialConfig: config)
         let soft = softGate.evaluateFrame(
-            SpeechGateFrameInput(
+            makeFrameInput(
                 pcmBase64: speech,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.0012,
                 noiseFloor: 0.0006,
                 playbackActive: true,
@@ -661,10 +672,9 @@ final class LiveSpeechGateTests: XCTestCase {
         // legacy non-whisperSafe idle threshold = max(0.0055, 0.004 * 1.65) = 0.0066.
         let whisperGate = LiveSpeechGate(initialConfig: config)
         let opened = whisperGate.evaluateFrame(
-            SpeechGateFrameInput(
+            makeFrameInput(
                 pcmBase64: softVoice,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.0060,
                 noiseFloor: 0.004,
                 nowMs: 0,
@@ -682,10 +692,9 @@ final class LiveSpeechGateTests: XCTestCase {
 
         let legacyGate = LiveSpeechGate(initialConfig: config)
         let blocked = legacyGate.evaluateFrame(
-            SpeechGateFrameInput(
+            makeFrameInput(
                 pcmBase64: softVoice,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.0060,
                 noiseFloor: 0.004,
                 nowMs: 0,
@@ -706,10 +715,9 @@ final class LiveSpeechGateTests: XCTestCase {
         var last = opened
         for i in 1...12 {
             last = whisperGate.evaluateFrame(
-                SpeechGateFrameInput(
+                makeFrameInput(
                     pcmBase64: softVoice,
                     silenceBase64: silence,
-                    samplesLength: 320,
                     frameRms: 0.0060,
                     noiseFloor: 0.004,
                     playbackActive: true,
@@ -728,10 +736,9 @@ final class LiveSpeechGateTests: XCTestCase {
         // A fresh gate receiving soft speech at playback start with AEC confirmed also opens promptly.
         let freshGate = LiveSpeechGate(initialConfig: config)
         let freshOpen = freshGate.evaluateFrame(
-            SpeechGateFrameInput(
+            makeFrameInput(
                 pcmBase64: softVoice,
                 silenceBase64: silence,
-                samplesLength: 320,
                 frameRms: 0.0060,
                 noiseFloor: 0.004,
                 playbackActive: true,

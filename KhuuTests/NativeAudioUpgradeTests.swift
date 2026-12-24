@@ -198,7 +198,7 @@ final class NativeAudioUpgradeTests: XCTestCase {
         XCTAssertTrue(snap.isRejectedNoise)
         XCTAssertTrue(snap.isAmbientNoisy)
 
-        // Quiet environment must sustain >= 4s before clearing ambientNoisy
+        // Quiet environment must sustain >= 2.5s before clearing ambientNoisy
         let stillNoisy = tracker.ingest(speechConfidence: 0.05, noiseConfidence: 0.05, noiseFloor: 0.003, nowMs: 8000)
         XCTAssertTrue(stillNoisy.isAmbientNoisy)
 
@@ -287,7 +287,7 @@ final class NativeAudioUpgradeTests: XCTestCase {
     }
 
 
-    func testNewClientAudioAndCaptionDefaultsMatchZeroDriftContract() throws {
+    func testNewClientAudioAndCaptionDefaultsMatchZeroDriftContract() {
         let cfg = ClientDevConfig()
         XCTAssertEqual(cfg.speechGatePreRollMs, 400)
         XCTAssertEqual(cfg.speechGateMinOnsetMs, 40)
@@ -297,10 +297,10 @@ final class NativeAudioUpgradeTests: XCTestCase {
 
         let capture = AudioCaptureConfig()
         XCTAssertEqual(capture.echoPostPlaybackGateMs, 360)
-        let score = AdaptiveEchoShield()
+        let shield = AdaptiveEchoShield()
         XCTAssertEqual(AdaptiveEchoShield.decayMinDefaultMs, 360)
         XCTAssertEqual(AdaptiveEchoShield.postPlaybackGateDefaultMs, 360)
-        XCTAssertFalse(score.evaluate(EchoShieldInput(
+        XCTAssertFalse(shield.evaluate(EchoShieldInput(
             nowMs: 1000,
             turnMode: "manual",
             voiceOutputMuted: false,

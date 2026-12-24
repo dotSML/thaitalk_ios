@@ -191,8 +191,6 @@ private final class RawFakeWebSocket: LiveWebSocketProviding, @unchecked Sendabl
 private final class RawFakeAudioEngine: LiveAudioEngineProviding, @unchecked Sendable {
     private struct State {
         var startCaptureCount: Int = 0
-        var stopCaptureCount: Int = 0
-        var isMuted: Bool = false
     }
 
     private let lock = OSAllocatedUnfairLock(uncheckedState: State())
@@ -207,7 +205,7 @@ private final class RawFakeAudioEngine: LiveAudioEngineProviding, @unchecked Sen
     var startCaptureCount: Int { lock.withLockUnchecked { $0.startCaptureCount } }
 
     func updateConfig(_ config: AudioCaptureConfig) {}
-    func setMuted(_ muted: Bool) { lock.withLockUnchecked { $0.isMuted = muted } }
+    func setMuted(_: Bool) {}
     func setModelResponding(_ responding: Bool) {}
     func setForcedHold(ms: Double) {}
     func notifyTurnCompleted() {}
@@ -219,9 +217,7 @@ private final class RawFakeAudioEngine: LiveAudioEngineProviding, @unchecked Sen
     func startCapture(clearManualBuffer: Bool) {
         lock.withLockUnchecked { $0.startCaptureCount += 1 }
     }
-    func stopCapture() {
-        lock.withLockUnchecked { $0.stopCaptureCount += 1 }
-    }
+    func stopCapture() {}
     func stopAll() {}
     func startMicModeProbe() async throws {}
     func stopMicModeProbe() {}
@@ -286,9 +282,13 @@ final class RawCapturePipelineTests: XCTestCase {
         )
     }
 
-    private func makeRawEvent(_ chunks: [Data], shouldUpdateUI: Bool = false) -> CaptureFrameEvent {
+    private func makeEvent(
+        framesBase64: [String] = [],
+        framesPCM16: [Data] = [],
+        shouldUpdateUI: Bool = false
+    ) -> CaptureFrameEvent {
         CaptureFrameEvent(
-            framesBase64: [],
+            framesBase64: framesBase64,
             sampleRate: 16_000,
             frameRms: 0.1,
             noiseFloor: 0.003,
@@ -303,27 +303,7 @@ final class RawCapturePipelineTests: XCTestCase {
             rejectedNoiseConfidence: 0.05,
             isAmbientNoisy: false,
             shouldUpdateUI: shouldUpdateUI,
-            framesPCM16: chunks
-        )
-    }
-
-    private func makeLegacyEvent(_ frames: [String], shouldUpdateUI: Bool = false) -> CaptureFrameEvent {
-        CaptureFrameEvent(
-            framesBase64: frames,
-            sampleRate: 16_000,
-            frameRms: 0.1,
-            noiseFloor: 0.003,
-            gateOpen: true,
-            shielded: false,
-            shieldReason: .open,
-            peak: 0.3,
-            clippedSamples: 0,
-            clippingRatio: 0,
-            levelNormalized: 0.4,
-            speechConfidence: 0.9,
-            rejectedNoiseConfidence: 0.05,
-            isAmbientNoisy: false,
-            shouldUpdateUI: shouldUpdateUI
+            framesPCM16: framesPCM16
         )
     }
 
@@ -344,6 +324,23 @@ final class RawCapturePipelineTests: XCTestCase {
         }
     }
 
+    private func audioBase64Frames(in frames: [ClientLiveFrame]) -> [String] {
+        frames.compactMap { frame -> String? in
+            if case .audio(let base64) = frame { return base64 }
+            return nil
+        }
+    }
+
+    private func waitUntil(
+        timeoutSeconds: Double = 2.0,
+        _ condition: @MainActor () -> Bool
+    ) async {
+        let deadline = ProcessInfo.processInfo.systemUptime + timeoutSeconds
+        while !condition() && ProcessInfo.processInfo.systemUptime < deadline {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
     func testConversationViewModelRoutesRawPCM16FramesThroughSendAudioPCM16WithZeroBase64() async {
         let env = makeEnv()
         defer { env.cleanup() }
@@ -355,14 +352,14 @@ final class RawCapturePipelineTests: XCTestCase {
         let chunkA = Data(repeating: 0x11, count: 640)
         let chunkB = Data(repeating: 0x22, count: 640)
         // Pre-ready: raw frames are buffered (no WS send yet, no Base64 encode).
-        env.engine.onCaptureFrame?(makeRawEvent([chunkA]))
-        env.engine.onCaptureFrame?(makeRawEvent([chunkB]))
+        env.engine.onCaptureFrame?(makeEvent(framesPCM16: [chunkA]))
+        env.engine.onCaptureFrame?(makeEvent(framesPCM16: [chunkB]))
         XCTAssertTrue(env.ws.sentPCM16.isEmpty)
         XCTAssertEqual(audioFrameCount(in: env.ws.sentFrames), 0)
 
         // Ready drains coalesced raw PCM16 straight into sendAudioPCM16.
         env.ws.onFrame?(readyFrame())
-        try? await Task.sleep(for: .milliseconds(40))
+        await waitUntil { env.ws.sentPCM16.count == 1 }
 
         XCTAssertTrue(env.ws.sentFrames.contains { frame in
             if case .activityStart = frame { return true }
@@ -374,7 +371,7 @@ final class RawCapturePipelineTests: XCTestCase {
 
         // Post-ready: live raw frame is forwarded immediately with zero Base64 frames.
         let liveChunk = Data(repeating: 0x33, count: 320)
-        env.engine.onCaptureFrame?(makeRawEvent([liveChunk]))
+        env.engine.onCaptureFrame?(makeEvent(framesPCM16: [liveChunk]))
         XCTAssertEqual(env.ws.sentPCM16.count, 2)
         XCTAssertEqual(env.ws.sentPCM16[1], liveChunk)
         XCTAssertEqual(audioFrameCount(in: env.ws.sentFrames), 0)
@@ -390,26 +387,20 @@ final class RawCapturePipelineTests: XCTestCase {
         let chunkB = Data(repeating: 0x55, count: 320)
 
         // Pre-ready legacy Base64 buffering drains through send(.audio(base64Pcm:)).
-        env.engine.onCaptureFrame?(makeLegacyEvent([chunkA.base64EncodedString()]))
-        env.engine.onCaptureFrame?(makeLegacyEvent([chunkB.base64EncodedString()]))
+        env.engine.onCaptureFrame?(makeEvent(framesBase64: [chunkA.base64EncodedString()]))
+        env.engine.onCaptureFrame?(makeEvent(framesBase64: [chunkB.base64EncodedString()]))
         env.ws.onFrame?(readyFrame())
-        try? await Task.sleep(for: .milliseconds(40))
+        await waitUntil { audioBase64Frames(in: env.ws.sentFrames).count == 1 }
 
         XCTAssertTrue(env.ws.sentPCM16.isEmpty, "Legacy Base64 events must not use the raw PCM16 path")
-        let audioFrames = env.ws.sentFrames.compactMap { frame -> String? in
-            if case .audio(let b64) = frame { return b64 }
-            return nil
-        }
+        let audioFrames = audioBase64Frames(in: env.ws.sentFrames)
         XCTAssertEqual(audioFrames.count, 1)
         XCTAssertEqual(Data(base64Encoded: audioFrames[0]), chunkA + chunkB)
 
         // Post-ready legacy frame also forwards directly as a Base64 .audio frame.
         let liveChunk = Data(repeating: 0x66, count: 160)
-        env.engine.onCaptureFrame?(makeLegacyEvent([liveChunk.base64EncodedString()]))
-        let audioAfter = env.ws.sentFrames.compactMap { frame -> String? in
-            if case .audio(let b64) = frame { return b64 }
-            return nil
-        }
+        env.engine.onCaptureFrame?(makeEvent(framesBase64: [liveChunk.base64EncodedString()]))
+        let audioAfter = audioBase64Frames(in: env.ws.sentFrames)
         XCTAssertEqual(audioAfter.count, 2)
         XCTAssertEqual(Data(base64Encoded: audioAfter[1]), liveChunk)
         XCTAssertTrue(env.ws.sentPCM16.isEmpty)

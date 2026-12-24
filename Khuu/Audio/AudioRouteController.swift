@@ -10,6 +10,20 @@ public enum AudioCaptureIntent: String, Sendable {
 
 /// Hardware output channel layout used to split speaker and earbud buses under DualRoute.
 public struct DualRouteChannelTopology: Sendable, Equatable {
+    private struct OutputChannelResolution {
+        let port: AVAudioSession.Port
+        var channels: Int
+        let hasReportedChannelCount: Bool
+    }
+
+    private static let stereoCapablePorts: Set<AVAudioSession.Port> = [
+        .builtInSpeaker, .headphones, .bluetoothA2DP, .bluetoothLE, .carAudio, .airPlay, .usbAudio,
+    ]
+    private static let earbudPorts: Set<AVAudioSession.Port> = [
+        .headphones, .bluetoothHFP, .bluetoothA2DP, .bluetoothLE,
+    ]
+    private static let speakerPorts: Set<AVAudioSession.Port> = [.builtInSpeaker, .builtInReceiver]
+
     public let primarySpeakerChannels: [Int]
     public let secondaryEarbudChannels: [Int]
     public let totalOutputChannels: Int
@@ -35,63 +49,64 @@ public struct DualRouteChannelTopology: Sendable, Equatable {
         totalOutputChannels: Int
     ) -> [(AVAudioSession.Port, Int)] {
         guard !outputs.isEmpty else { return [] }
-        let stereoCapablePorts: Set<AVAudioSession.Port> = [
-            .builtInSpeaker, .headphones, .bluetoothA2DP, .bluetoothLE, .carAudio, .airPlay, .usbAudio,
-        ]
 
-        var resolved = outputs.map { port, reported -> (AVAudioSession.Port, Int, Bool) in
+        var resolved = outputs.map { port, reported -> OutputChannelResolution in
             if let reported, reported > 0 {
-                return (port, reported, true)
+                return OutputChannelResolution(
+                    port: port,
+                    channels: reported,
+                    hasReportedChannelCount: true
+                )
             }
-            return (port, 1, false)
+            return OutputChannelResolution(port: port, channels: 1, hasReportedChannelCount: false)
         }
 
-        let currentTotal = resolved.reduce(0) { $0 + $1.1 }
+        let currentTotal = resolved.reduce(0) { $0 + $1.channels }
         if totalOutputChannels > currentTotal {
             var remaining = totalOutputChannels - currentTotal
 
             // First pass: upgrade unknown stereo-capable ports up to 2 channels
             for idx in resolved.indices where remaining > 0 {
-                if !resolved[idx].2 && stereoCapablePorts.contains(resolved[idx].0) && resolved[idx].1 < 2 {
-                    let add = min(remaining, 2 - resolved[idx].1)
-                    resolved[idx].1 += add
+                if !resolved[idx].hasReportedChannelCount
+                    && Self.stereoCapablePorts.contains(resolved[idx].port)
+                    && resolved[idx].channels < 2 {
+                    let add = min(remaining, 2 - resolved[idx].channels)
+                    resolved[idx].channels += add
                     remaining -= add
                 }
             }
 
             // Second pass: if a single output port exists with unknown channel count, assign any remainder
-            if remaining > 0 && resolved.count == 1 && !resolved[0].2 {
-                resolved[0].1 += remaining
+            if remaining > 0 && resolved.count == 1 && !resolved[0].hasReportedChannelCount {
+                resolved[0].channels += remaining
                 remaining = 0
             }
 
             // Third pass: assign any remaining channels to unknown ports in order
             if remaining > 0 {
-                for idx in resolved.indices where remaining > 0 && !resolved[idx].2 {
-                    resolved[idx].1 += 1
+                for idx in resolved.indices where remaining > 0 && !resolved[idx].hasReportedChannelCount {
+                    resolved[idx].channels += 1
                     remaining -= 1
                 }
             }
         }
 
-        return resolved.map { ($0.0, $0.1) }
+        return resolved.map { ($0.port, $0.channels) }
     }
 
     public static func compute(outputs: [(AVAudioSession.Port, Int)]) -> DualRouteChannelTopology {
         var speakerChannels: [Int] = []
         var earbudChannels: [Int] = []
         var cursor = 0
-        let earbudPorts: Set<AVAudioSession.Port> = [.headphones, .bluetoothHFP, .bluetoothA2DP, .bluetoothLE]
-        let speakerPorts: Set<AVAudioSession.Port> = [.builtInSpeaker, .builtInReceiver]
 
         for (port, count) in outputs {
             let safeCount = max(0, count)
             guard safeCount > 0 else { continue }
             let indices = Array(cursor..<(cursor + safeCount))
             cursor += safeCount
-            if speakerPorts.contains(port) {
+            if Self.speakerPorts.contains(port) {
                 speakerChannels.append(contentsOf: indices)
-            } else if earbudPorts.contains(port) {
+            } else if Self.earbudPorts.contains(port) {
                 earbudChannels.append(contentsOf: indices)
             }
         }

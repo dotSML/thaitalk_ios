@@ -38,9 +38,10 @@ public struct AudioCaptureHealthSnapshot: Sendable, Equatable {
 /// graph, and playback control state so telemetry policy can evolve independently.
 final class AudioTelemetryPublisher: @unchecked Sendable {
     static let uiMeterMinIntervalMs: Double = 50.0 // ~20 Hz
+    private static let defaultNoiseFloor = 0.0025
 
     private struct State {
-        var meter = LiveAudioMeterState(noiseFloor: 0.0025)
+        var meter = LiveAudioMeterState(noiseFloor: AudioTelemetryPublisher.defaultNoiseFloor)
         var throttle: LiveAudioMeterThrottle
         var ambientCallback: (@Sendable (Bool) -> Void)? = nil
         var capFramesIn: Int = 0
@@ -83,19 +84,22 @@ final class AudioTelemetryPublisher: @unchecked Sendable {
         lock.withLockUnchecked { $0.meter.noiseFloor }
     }
 
+    private static func resetMeterWindow(_ meter: inout LiveAudioMeterState) {
+        meter.totalSamplesWindow = 0
+        meter.clippedSamplesWindow = 0
+    }
+
     func resetMeterWindowForNewCapture() {
         lock.withLockUnchecked { state in
-            state.meter.totalSamplesWindow = 0
-            state.meter.clippedSamplesWindow = 0
+            Self.resetMeterWindow(&state.meter)
         }
     }
 
     /// Resets the adaptive noise floor and meter windows for a brand-new session.
     func resetMeterForNewSession() {
         lock.withLockUnchecked { state in
-            state.meter.noiseFloor = 0.0025
-            state.meter.totalSamplesWindow = 0
-            state.meter.clippedSamplesWindow = 0
+            state.meter.noiseFloor = Self.defaultNoiseFloor
+            Self.resetMeterWindow(&state.meter)
         }
     }
 
@@ -145,27 +149,34 @@ final class AudioTelemetryPublisher: @unchecked Sendable {
         }
     }
 
+    private static func captureHealthSnapshotLocked(
+        _ state: inout State,
+        reset: Bool
+    ) -> AudioCaptureHealthSnapshot {
+        let snapshot = AudioCaptureHealthSnapshot(
+            capFramesIn: state.capFramesIn,
+            capFramesSent: state.capFramesSent,
+            capGateClosed: state.capGateClosed,
+            capShielded: state.capShielded,
+            capRejectedNoise: state.capRejectedNoise,
+            capIdlePaused: state.capIdlePaused,
+            capFifoDrops: state.capFifoDrops
+        )
+        if reset {
+            state.capFramesIn = 0
+            state.capFramesSent = 0
+            state.capGateClosed = 0
+            state.capShielded = 0
+            state.capRejectedNoise = 0
+            state.capIdlePaused = 0
+            state.capFifoDrops = 0
+        }
+        return snapshot
+    }
+
     func captureHealthSnapshot(reset: Bool = false) -> AudioCaptureHealthSnapshot {
         lock.withLockUnchecked { state in
-            let snapshot = AudioCaptureHealthSnapshot(
-                capFramesIn: state.capFramesIn,
-                capFramesSent: state.capFramesSent,
-                capGateClosed: state.capGateClosed,
-                capShielded: state.capShielded,
-                capRejectedNoise: state.capRejectedNoise,
-                capIdlePaused: state.capIdlePaused,
-                capFifoDrops: state.capFifoDrops
-            )
-            if reset {
-                state.capFramesIn = 0
-                state.capFramesSent = 0
-                state.capGateClosed = 0
-                state.capShielded = 0
-                state.capRejectedNoise = 0
-                state.capIdlePaused = 0
-                state.capFifoDrops = 0
-            }
-            return snapshot
+            Self.captureHealthSnapshotLocked(&state, reset: reset)
         }
     }
 

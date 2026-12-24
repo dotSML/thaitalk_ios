@@ -2,18 +2,53 @@ import KhuuCore
 import XCTest
 
 final class AdaptiveEchoShieldTests: XCTestCase {
+    private func makeInput(
+        nowMs: Double,
+        turnMode: String = "auto",
+        voiceOutputMuted: Bool = false,
+        modelResponding: Bool = false,
+        modelRespondingAtMs: Double = 0,
+        activeLiveSourcesCount: Int = 0,
+        isExternalPlaybackActive: Bool = false,
+        playbackEndedAtMs: Double = 0,
+        forcedHoldUntilMs: Double = 0,
+        frameRms: Double = 0.002,
+        noiseFloor: Double = 0.004,
+        frameDurationMs: Double = 20,
+        fullDuplex: Bool = false,
+        externalPlaybackEndedAtMs: Double = 0,
+        outputIsolated: Bool = false,
+        aecConfirmedOn: Bool = false
+    ) -> EchoShieldInput {
+        EchoShieldInput(
+            nowMs: nowMs,
+            turnMode: turnMode,
+            voiceOutputMuted: voiceOutputMuted,
+            modelResponding: modelResponding,
+            modelRespondingAtMs: modelRespondingAtMs,
+            activeLiveSourcesCount: activeLiveSourcesCount,
+            isExternalPlaybackActive: isExternalPlaybackActive,
+            playbackEndedAtMs: playbackEndedAtMs,
+            forcedHoldUntilMs: forcedHoldUntilMs,
+            frameRms: frameRms,
+            noiseFloor: noiseFloor,
+            frameDurationMs: frameDurationMs,
+            fullDuplex: fullDuplex,
+            externalPlaybackEndedAtMs: externalPlaybackEndedAtMs,
+            outputIsolated: outputIsolated,
+            aecConfirmedOn: aecConfirmedOn
+        )
+    }
     func testManualModeBypassesShield() {
         let shield = AdaptiveEchoShield()
         let decision = shield.evaluate(
-            EchoShieldInput(
+            makeInput(
                 nowMs: 1000,
                 turnMode: "manual",
-                voiceOutputMuted: false,
                 modelResponding: true,
                 modelRespondingAtMs: 900,
                 activeLiveSourcesCount: 2,
                 isExternalPlaybackActive: true,
-                playbackEndedAtMs: 0,
                 forcedHoldUntilMs: 2000,
                 frameRms: 0.1,
                 noiseFloor: 0.005
@@ -28,16 +63,11 @@ final class AdaptiveEchoShieldTests: XCTestCase {
         let endedAt: Double = 1000
 
         let active = shield.evaluate(
-            EchoShieldInput(
+            makeInput(
                 nowMs: 950,
-                turnMode: "auto",
-                voiceOutputMuted: false,
                 modelResponding: true,
                 modelRespondingAtMs: 800,
                 activeLiveSourcesCount: 1,
-                isExternalPlaybackActive: false,
-                playbackEndedAtMs: 0,
-                forcedHoldUntilMs: 0,
                 frameRms: 0.05,
                 noiseFloor: 0.005
             )
@@ -46,16 +76,9 @@ final class AdaptiveEchoShieldTests: XCTestCase {
         XCTAssertEqual(active.reason, .activePlayback)
 
         let early = shield.evaluate(
-            EchoShieldInput(
+            makeInput(
                 nowMs: endedAt + 200,
-                turnMode: "auto",
-                voiceOutputMuted: false,
-                modelResponding: false,
-                modelRespondingAtMs: 0,
-                activeLiveSourcesCount: 0,
-                isExternalPlaybackActive: false,
                 playbackEndedAtMs: endedAt,
-                forcedHoldUntilMs: 0,
                 frameRms: 0.001,
                 noiseFloor: 0.005
             )
@@ -65,38 +88,22 @@ final class AdaptiveEchoShieldTests: XCTestCase {
 
         for step in 0..<2 {
             let settling = shield.evaluate(
-                EchoShieldInput(
+                makeInput(
                     nowMs: endedAt + 380 + Double(step * 20),
-                    turnMode: "auto",
-                    voiceOutputMuted: false,
-                    modelResponding: false,
-                    modelRespondingAtMs: 0,
-                    activeLiveSourcesCount: 0,
-                    isExternalPlaybackActive: false,
                     playbackEndedAtMs: endedAt,
-                    forcedHoldUntilMs: 0,
                     frameRms: 0.003,
-                    noiseFloor: 0.005,
-                    frameDurationMs: 20
+                    noiseFloor: 0.005
                 )
             )
             XCTAssertTrue(settling.shielded)
         }
 
         let reopened = shield.evaluate(
-            EchoShieldInput(
+            makeInput(
                 nowMs: endedAt + 420,
-                turnMode: "auto",
-                voiceOutputMuted: false,
-                modelResponding: false,
-                modelRespondingAtMs: 0,
-                activeLiveSourcesCount: 0,
-                isExternalPlaybackActive: false,
                 playbackEndedAtMs: endedAt,
-                forcedHoldUntilMs: 0,
                 frameRms: 0.003,
-                noiseFloor: 0.005,
-                frameDurationMs: 20
+                noiseFloor: 0.005
             )
         )
         XCTAssertFalse(reopened.shielded)
@@ -109,38 +116,18 @@ final class AdaptiveEchoShieldTests: XCTestCase {
         XCTAssertEqual(AdaptiveEchoShield.postPlaybackGateDefaultMs, 360)
         let shield = AdaptiveEchoShield()
         let earlyAfter360 = shield.evaluate(
-            EchoShieldInput(
+            makeInput(
                 nowMs: 1360,
-                turnMode: "auto",
-                voiceOutputMuted: false,
-                modelResponding: false,
-                modelRespondingAtMs: 0,
-                activeLiveSourcesCount: 0,
-                isExternalPlaybackActive: false,
-                playbackEndedAtMs: 1000,
-                forcedHoldUntilMs: 0,
-                frameRms: 0.002,
-                noiseFloor: 0.004,
-                frameDurationMs: 20
+                playbackEndedAtMs: 1000
             )
         )
         XCTAssertTrue(earlyAfter360.shielded)
         XCTAssertEqual(earlyAfter360.reason, .decayTail)
         shield.disarmPostPlaybackGate()
         let afterDisarm = shield.evaluate(
-            EchoShieldInput(
+            makeInput(
                 nowMs: 1380,
-                turnMode: "auto",
-                voiceOutputMuted: false,
-                modelResponding: false,
-                modelRespondingAtMs: 0,
-                activeLiveSourcesCount: 0,
-                isExternalPlaybackActive: false,
-                playbackEndedAtMs: 1000,
-                forcedHoldUntilMs: 0,
-                frameRms: 0.002,
-                noiseFloor: 0.004,
-                frameDurationMs: 20
+                playbackEndedAtMs: 1000
             )
         )
         XCTAssertFalse(afterDisarm.shielded)
@@ -150,19 +137,10 @@ final class AdaptiveEchoShieldTests: XCTestCase {
         let shield = AdaptiveEchoShield()
         // Replay ended at 2000ms while live playbackEndedAtMs is older (500ms)
         let decision = shield.evaluate(
-            EchoShieldInput(
+            makeInput(
                 nowMs: 2150,
-                turnMode: "auto",
-                voiceOutputMuted: false,
-                modelResponding: false,
-                modelRespondingAtMs: 0,
-                activeLiveSourcesCount: 0,
-                isExternalPlaybackActive: false,
                 playbackEndedAtMs: 500,
-                forcedHoldUntilMs: 0,
                 frameRms: 0.001,
-                noiseFloor: 0.004,
-                fullDuplex: false,
                 externalPlaybackEndedAtMs: 2000
             )
         )
@@ -174,18 +152,10 @@ final class AdaptiveEchoShieldTests: XCTestCase {
         let shield = AdaptiveEchoShield()
 
         let within4s = shield.evaluate(
-            EchoShieldInput(
+            makeInput(
                 nowMs: 4999,
-                turnMode: "auto",
-                voiceOutputMuted: false,
                 modelResponding: true,
-                modelRespondingAtMs: 1000,
-                activeLiveSourcesCount: 0,
-                isExternalPlaybackActive: false,
-                playbackEndedAtMs: 0,
-                forcedHoldUntilMs: 0,
-                frameRms: 0.002,
-                noiseFloor: 0.004
+                modelRespondingAtMs: 1000
             )
         )
         XCTAssertTrue(within4s.shielded)
@@ -193,18 +163,10 @@ final class AdaptiveEchoShieldTests: XCTestCase {
 
         // At >= 4000ms timeout, shield reopens
         let after4s = shield.evaluate(
-            EchoShieldInput(
+            makeInput(
                 nowMs: 5000,
-                turnMode: "auto",
-                voiceOutputMuted: false,
                 modelResponding: true,
-                modelRespondingAtMs: 1000,
-                activeLiveSourcesCount: 0,
-                isExternalPlaybackActive: false,
-                playbackEndedAtMs: 0,
-                forcedHoldUntilMs: 0,
-                frameRms: 0.002,
-                noiseFloor: 0.004
+                modelRespondingAtMs: 1000
             )
         )
         XCTAssertFalse(after4s.shielded)
@@ -212,18 +174,11 @@ final class AdaptiveEchoShieldTests: XCTestCase {
 
         // When voiceOutputMuted is true, modelResponding does NOT shield
         let mutedVoice = shield.evaluate(
-            EchoShieldInput(
+            makeInput(
                 nowMs: 1500,
-                turnMode: "auto",
                 voiceOutputMuted: true,
                 modelResponding: true,
-                modelRespondingAtMs: 1000,
-                activeLiveSourcesCount: 0,
-                isExternalPlaybackActive: false,
-                playbackEndedAtMs: 0,
-                forcedHoldUntilMs: 0,
-                frameRms: 0.002,
-                noiseFloor: 0.004
+                modelRespondingAtMs: 1000
             )
         )
         XCTAssertFalse(mutedVoice.shielded)
@@ -234,16 +189,12 @@ final class AdaptiveEchoShieldTests: XCTestCase {
 
         // Full-duplex ignores activeLiveSourcesCount and modelResponding
         let fdLive = shield.evaluate(
-            EchoShieldInput(
+            makeInput(
                 nowMs: 1000,
-                turnMode: "auto",
-                voiceOutputMuted: false,
                 modelResponding: true,
                 modelRespondingAtMs: 900,
                 activeLiveSourcesCount: 2,
-                isExternalPlaybackActive: false,
                 playbackEndedAtMs: 950,
-                forcedHoldUntilMs: 0,
                 frameRms: 0.05,
                 noiseFloor: 0.005,
                 fullDuplex: true
@@ -253,15 +204,8 @@ final class AdaptiveEchoShieldTests: XCTestCase {
 
         // Forced hold still shields
         let forced = shield.evaluate(
-            EchoShieldInput(
+            makeInput(
                 nowMs: 1000,
-                turnMode: "auto",
-                voiceOutputMuted: false,
-                modelResponding: false,
-                modelRespondingAtMs: 0,
-                activeLiveSourcesCount: 0,
-                isExternalPlaybackActive: false,
-                playbackEndedAtMs: 0,
                 forcedHoldUntilMs: 1200,
                 frameRms: 0.001,
                 noiseFloor: 0.005,
@@ -273,16 +217,9 @@ final class AdaptiveEchoShieldTests: XCTestCase {
 
         // Noisy room stays shielded past decayMinMs until decayMaxMs elapses
         let noisyMid = shield.evaluate(
-            EchoShieldInput(
+            makeInput(
                 nowMs: 2500, // 500ms after endedAt=2000 (between 300 and 700)
-                turnMode: "auto",
-                voiceOutputMuted: false,
-                modelResponding: false,
-                modelRespondingAtMs: 0,
-                activeLiveSourcesCount: 0,
-                isExternalPlaybackActive: false,
                 playbackEndedAtMs: 2000,
-                forcedHoldUntilMs: 0,
                 frameRms: 0.09,
                 noiseFloor: 0.005
             )
@@ -290,16 +227,9 @@ final class AdaptiveEchoShieldTests: XCTestCase {
         XCTAssertTrue(noisyMid.shielded)
 
         let noisyMax = shield.evaluate(
-            EchoShieldInput(
+            makeInput(
                 nowMs: 2700, // >= decayMaxMs (700)
-                turnMode: "auto",
-                voiceOutputMuted: false,
-                modelResponding: false,
-                modelRespondingAtMs: 0,
-                activeLiveSourcesCount: 0,
-                isExternalPlaybackActive: false,
                 playbackEndedAtMs: 2000,
-                forcedHoldUntilMs: 0,
                 frameRms: 0.09,
                 noiseFloor: 0.005
             )

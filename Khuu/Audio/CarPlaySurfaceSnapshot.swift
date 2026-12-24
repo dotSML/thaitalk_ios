@@ -21,6 +21,16 @@ public struct CarPlaySurfaceSnapshot: Sendable, Equatable, Hashable {
     public let isStreamingPartial: Bool
     public let turnSequence: Int
 
+    private struct SanitizeBudget: Sendable {
+        let maxLength: Int
+        let maxUTF8Bytes: Int
+    }
+
+    private static let inputTextBudget = SanitizeBudget(maxLength: 140, maxUTF8Bytes: 600)
+    private static let outputTextBudget = SanitizeBudget(maxLength: 180, maxUTF8Bytes: 900)
+    private static let phoneticTextBudget = SanitizeBudget(maxLength: 140, maxUTF8Bytes: 420)
+    private static let speakerNameBudget = SanitizeBudget(maxLength: 32, maxUTF8Bytes: 96)
+
     public init(
         status: LiveStreamState,
         isMuted: Bool,
@@ -123,71 +133,139 @@ public struct CarPlaySurfaceSnapshot: Sendable, Equatable, Hashable {
         let effectiveStatus: LiveStreamState = isMicMuted ? .muted : liveState
 
         if let active = resolvedActive {
-            let cleanIn = sanitize(active.input + (active.provisionalInput ?? ""), maxLength: 140, maxUTF8Bytes: 600)
-            let cleanOut = sanitize(active.output, maxLength: 180, maxUTF8Bytes: 900)
-            let src = active.sourceLang ?? partnerCode
-            let tgt = active.targetLang ?? (src == .th ? partnerCode : .th)
-            let speaker = resolveSpeakerName(
-                sourceLang: src,
-                speakerLabel: active.speakerLabel,
-                settings: settings
-            )
-            return CarPlaySurfaceSnapshot(
-                status: effectiveStatus,
-                isMuted: isMicMuted,
-                isPlayingAudio: isPlayingLiveAudio,
-                sourceLang: src,
-                targetLang: tgt,
-                partnerLang: settings.partnerLanguage,
-                speakerName: speaker,
-                originalText: cleanIn,
-                translatedText: cleanOut,
-                phoneticText: "",
-                tone: settings.defaultTone,
-                isGathering: settings.gatheringMode,
+            return makeActiveTurnSnapshot(
+                active,
+                partnerCode: partnerCode,
+                effectiveStatus: effectiveStatus,
+                isMicMuted: isMicMuted,
+                isPlayingLiveAudio: isPlayingLiveAudio,
+                settings: settings,
+                baseTurnCount: baseTurnCount,
                 isCarAudio: isCarAudio,
-                carPortName: carPortName,
-                isVoiceOutputEnabled: settings.autoPlayAudio,
-                isStreamingPartial: true,
-                turnSequence: baseTurnCount + 1
+                carPortName: carPortName
             )
         }
 
         if let latest = turns.last {
-            let speaker = resolveSpeakerName(
-                sourceLang: latest.sourceLang,
-                speakerLabel: latest.speakerLabel,
-                settings: settings
-            )
-            return CarPlaySurfaceSnapshot(
-                status: effectiveStatus,
-                isMuted: isMicMuted,
-                isPlayingAudio: isPlayingLiveAudio,
-                sourceLang: latest.sourceLang,
-                targetLang: latest.targetLang,
-                partnerLang: settings.partnerLanguage,
-                speakerName: speaker,
-                originalText: sanitize(latest.originalText, maxLength: 140, maxUTF8Bytes: 600),
-                translatedText: sanitize(latest.translatedText, maxLength: 180, maxUTF8Bytes: 900),
-                phoneticText: settings.showPhonetics ? sanitize(latest.phonetic, maxLength: 140, maxUTF8Bytes: 420) : "",
-                tone: settings.defaultTone,
-                isGathering: settings.gatheringMode,
+            return makeLatestTurnSnapshot(
+                latest,
+                effectiveStatus: effectiveStatus,
+                isMicMuted: isMicMuted,
+                isPlayingLiveAudio: isPlayingLiveAudio,
+                settings: settings,
+                baseTurnCount: baseTurnCount,
                 isCarAudio: isCarAudio,
-                carPortName: carPortName,
-                isVoiceOutputEnabled: settings.autoPlayAudio,
-                isStreamingPartial: false,
-                turnSequence: baseTurnCount
+                carPortName: carPortName
             )
         }
 
+        return makeEmptySnapshot(
+            partnerCode: partnerCode,
+            effectiveStatus: effectiveStatus,
+            isMicMuted: isMicMuted,
+            isPlayingLiveAudio: isPlayingLiveAudio,
+            settings: settings,
+            isCarAudio: isCarAudio,
+            carPortName: carPortName
+        )
+    }
+
+    private static func makeActiveTurnSnapshot(
+        _ active: LiveTurnSnapshot,
+        partnerCode: LanguageCode,
+        effectiveStatus: LiveStreamState,
+        isMicMuted: Bool,
+        isPlayingLiveAudio: Bool,
+        settings: UserSettings,
+        baseTurnCount: Int,
+        isCarAudio: Bool,
+        carPortName: String?
+    ) -> CarPlaySurfaceSnapshot {
+        let cleanIn = sanitize(active.input + (active.provisionalInput ?? ""), budget: Self.inputTextBudget)
+        let cleanOut = sanitize(active.output, budget: Self.outputTextBudget)
+        let src = active.sourceLang ?? partnerCode
+        let tgt = active.targetLang ?? (src == .th ? partnerCode : .th)
+        let speaker = resolveSpeakerName(
+            sourceLang: src,
+            speakerLabel: active.speakerLabel,
+            settings: settings
+        )
         return CarPlaySurfaceSnapshot(
+            status: effectiveStatus,
+            isMuted: isMicMuted,
+            isPlayingAudio: isPlayingLiveAudio,
+            sourceLang: src,
+            targetLang: tgt,
+            partnerLang: settings.partnerLanguage,
+            speakerName: speaker,
+            originalText: cleanIn,
+            translatedText: cleanOut,
+            phoneticText: "",
+            tone: settings.defaultTone,
+            isGathering: settings.gatheringMode,
+            isCarAudio: isCarAudio,
+            carPortName: carPortName,
+            isVoiceOutputEnabled: settings.autoPlayAudio,
+            isStreamingPartial: true,
+            turnSequence: baseTurnCount + 1
+        )
+    }
+
+    private static func makeLatestTurnSnapshot(
+        _ latest: ConversationTurn,
+        effectiveStatus: LiveStreamState,
+        isMicMuted: Bool,
+        isPlayingLiveAudio: Bool,
+        settings: UserSettings,
+        baseTurnCount: Int,
+        isCarAudio: Bool,
+        carPortName: String?
+    ) -> CarPlaySurfaceSnapshot {
+        let speaker = resolveSpeakerName(
+            sourceLang: latest.sourceLang,
+            speakerLabel: latest.speakerLabel,
+            settings: settings
+        )
+        return CarPlaySurfaceSnapshot(
+            status: effectiveStatus,
+            isMuted: isMicMuted,
+            isPlayingAudio: isPlayingLiveAudio,
+            sourceLang: latest.sourceLang,
+            targetLang: latest.targetLang,
+            partnerLang: settings.partnerLanguage,
+            speakerName: speaker,
+            originalText: sanitize(latest.originalText, budget: Self.inputTextBudget),
+            translatedText: sanitize(latest.translatedText, budget: Self.outputTextBudget),
+            phoneticText: settings.showPhonetics
+                ? sanitize(latest.phonetic, budget: Self.phoneticTextBudget)
+                : "",
+            tone: settings.defaultTone,
+            isGathering: settings.gatheringMode,
+            isCarAudio: isCarAudio,
+            carPortName: carPortName,
+            isVoiceOutputEnabled: settings.autoPlayAudio,
+            isStreamingPartial: false,
+            turnSequence: baseTurnCount
+        )
+    }
+
+    private static func makeEmptySnapshot(
+        partnerCode: LanguageCode,
+        effectiveStatus: LiveStreamState,
+        isMicMuted: Bool,
+        isPlayingLiveAudio: Bool,
+        settings: UserSettings,
+        isCarAudio: Bool,
+        carPortName: String?
+    ) -> CarPlaySurfaceSnapshot {
+        CarPlaySurfaceSnapshot(
             status: effectiveStatus,
             isMuted: isMicMuted,
             isPlayingAudio: isPlayingLiveAudio,
             sourceLang: partnerCode,
             targetLang: .th,
             partnerLang: settings.partnerLanguage,
-            speakerName: sanitize(settings.enSpeakerName, maxLength: 32, maxUTF8Bytes: 96),
+            speakerName: sanitize(settings.enSpeakerName, budget: Self.speakerNameBudget),
             originalText: "",
             translatedText: "",
             phoneticText: "",
@@ -243,15 +321,19 @@ public struct CarPlaySurfaceSnapshot: Sendable, Equatable, Hashable {
         return result
     }
 
+    private static func sanitize(_ text: String, budget: SanitizeBudget) -> String {
+        sanitize(text, maxLength: budget.maxLength, maxUTF8Bytes: budget.maxUTF8Bytes)
+    }
+
     private static func resolveSpeakerName(
         sourceLang: LanguageCode,
         speakerLabel: String?,
         settings: UserSettings
     ) -> String {
         if let label = speakerLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
-            return sanitize(label, maxLength: 32, maxUTF8Bytes: 96)
+            return sanitize(label, budget: Self.speakerNameBudget)
         }
         let fallback = sourceLang == .th ? settings.thSpeakerName : settings.enSpeakerName
-        return sanitize(fallback, maxLength: 32, maxUTF8Bytes: 96)
+        return sanitize(fallback, budget: Self.speakerNameBudget)
     }
 }

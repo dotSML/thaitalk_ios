@@ -125,6 +125,13 @@ struct AudioCaptureRingBuffer: Sendable {
 final class AudioCapturePipeline: @unchecked Sendable {
     private static let logger = Logger(subsystem: "ee.personal.khuu", category: "AudioCapturePipeline")
     private static let maxDspInFlight = 12
+    private static let defaultCaptureSampleRate: Double = 16_000
+    private static let fallbackCaptureSampleRate: Int = 16_000
+    private static let micModeProbeTapFrames: AVAudioFrameCount = 1024
+    private static let silenceBase64CacheLimit = 8
+    private static let minimumConversionFrameCapacity = 64
+    private static let conversionFrameHeadroom = 32
+    private static let defaultFrameDurationMs: Double = 20
 
     private struct TapBufferPoolFormatKey: Hashable {
         let sampleRate: Double
@@ -154,7 +161,10 @@ final class AudioCapturePipeline: @unchecked Sendable {
     // Owned exclusively by dspQueue
     private var captureConverter: AVAudioConverter?
     private var captureTargetFormat: AVAudioFormat?
-    private var captureHighPassFilter = ButterworthHighPassFilter(cutoffHz: 65, sampleRate: 16_000)
+    private var captureHighPassFilter = ButterworthHighPassFilter(
+        cutoffHz: 65,
+        sampleRate: AudioCapturePipeline.defaultCaptureSampleRate
+    )
     private var activeDspGeneration: UInt64 = 0
     private var silenceBase64Cache: [Int: String] = [:]
     private var captureScratchSamples: [Float] = []
@@ -197,7 +207,7 @@ final class AudioCapturePipeline: @unchecked Sendable {
     func installMicModeProbeTap(on inputNode: AVAudioInputNode) throws {
         // Installed from non-MainActor AudioCapturePipeline so Swift 6 does not assert MainActor on CoreAudio's IO thread.
         try KhuuObjCException.perform {
-            inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { _, _ in }
+            inputNode.installTap(onBus: 0, bufferSize: Self.micModeProbeTapFrames, format: nil) { _, _ in }
         }
     }
 
@@ -415,26 +425,35 @@ final class AudioCapturePipeline: @unchecked Sendable {
         config: AudioCaptureConfig,
         frameDurationMs: Double = 20
     ) -> Bool {
-        let safeFrameMs = (frameDurationMs.isFinite && frameDurationMs > 0) ? frameDurationMs : 20
+        let safeFrameMs = (frameDurationMs.isFinite && frameDurationMs > 0)
+            ? frameDurationMs
+            : Self.defaultFrameDurationMs
         if gateOpen || modelOrPlaybackActive {
             continuousClosedGateSilenceMs = 0
             isIdleSilencePaused = false
         }
-        let idlePauseEligible = config.turnMode == "auto"
-            && config.isSonioxIdlePauseEligible
-            && config.idleSilencePauseMs > 0
         if !gateOpen && !modelOrPlaybackActive {
-            if idlePauseEligible {
-                continuousClosedGateSilenceMs += safeFrameMs
-                if continuousClosedGateSilenceMs >= config.idleSilencePauseMs {
-                    isIdleSilencePaused = true
-                }
-            } else {
-                continuousClosedGateSilenceMs = 0
-                isIdleSilencePaused = false
-            }
+            accumulateClosedGateSilence(frameDurationMs: safeFrameMs, config: config)
         }
         return isIdleSilencePaused
+    }
+
+    private func isIdlePauseEligible(_ config: AudioCaptureConfig) -> Bool {
+        config.turnMode == "auto"
+            && config.isSonioxIdlePauseEligible
+            && config.idleSilencePauseMs > 0
+    }
+
+    private func accumulateClosedGateSilence(frameDurationMs: Double, config: AudioCaptureConfig) {
+        if isIdlePauseEligible(config) {
+            continuousClosedGateSilenceMs += frameDurationMs
+            if continuousClosedGateSilenceMs >= config.idleSilencePauseMs {
+                isIdleSilencePaused = true
+            }
+        } else {
+            continuousClosedGateSilenceMs = 0
+            isIdleSilencePaused = false
+        }
     }
 
     /// Pre-gate phase of the per-frame idle-silence pause update. Uses the gate phase from before
@@ -464,25 +483,16 @@ final class AudioCapturePipeline: @unchecked Sendable {
         config: AudioCaptureConfig,
         frameDurationMs: Double = 20
     ) -> Bool {
-        let safeFrameMs = (frameDurationMs.isFinite && frameDurationMs > 0) ? frameDurationMs : 20
+        let safeFrameMs = (frameDurationMs.isFinite && frameDurationMs > 0)
+            ? frameDurationMs
+            : Self.defaultFrameDurationMs
         if gateOpen || modelOrPlaybackActive {
             continuousClosedGateSilenceMs = 0
             isIdleSilencePaused = false
             return isIdleSilencePaused
         }
         if previousGateOpen {
-            let idlePauseEligible = config.turnMode == "auto"
-                && config.isSonioxIdlePauseEligible
-                && config.idleSilencePauseMs > 0
-            if idlePauseEligible {
-                continuousClosedGateSilenceMs += safeFrameMs
-                if continuousClosedGateSilenceMs >= config.idleSilencePauseMs {
-                    isIdleSilencePaused = true
-                }
-            } else {
-                continuousClosedGateSilenceMs = 0
-                isIdleSilencePaused = false
-            }
+            accumulateClosedGateSilence(frameDurationMs: safeFrameMs, config: config)
         }
         return isIdleSilencePaused
     }
@@ -492,38 +502,46 @@ final class AudioCapturePipeline: @unchecked Sendable {
             return cached
         }
         let generated = PCMCodec.silenceBase64(sampleCount: sampleCount)
-        if silenceBase64Cache.count > 8 {
+        if silenceBase64Cache.count > Self.silenceBase64CacheLimit {
             silenceBase64Cache.removeAll(keepingCapacity: true)
         }
         silenceBase64Cache[sampleCount] = generated
         return generated
     }
 
-    private func processCopiedInputBufferOnDspQueue(_ inputBuffer: AVAudioPCMBuffer, generation: UInt64) {
-        guard generation == activeDspGeneration,
-              let targetFormat = captureTargetFormat else {
-            return
-        }
-        let converter: AVAudioConverter
+    /// Resolves the active converter, rebuilding it once when the delivered input format changes.
+    private func resolveCaptureConverter(
+        for inputBuffer: AVAudioPCMBuffer,
+        targetFormat: AVAudioFormat
+    ) -> AVAudioConverter? {
         if let existing = captureConverter, AudioFormatSupport.formatsMatch(inputBuffer.format, existing.inputFormat) {
-            converter = existing
-        } else if let rebuilt = Self.makeAudioConverter(from: inputBuffer.format, to: targetFormat) {
-            // Rebuild lazily when Bluetooth SCO / route changes alter the hardware rate mid-call.
-            captureConverter = rebuilt
-            converter = rebuilt
-            Self.logger.info("Capture converter rebuilt for input format \(inputBuffer.format.sampleRate, privacy: .public) Hz / \(inputBuffer.format.channelCount, privacy: .public) ch")
-        } else {
-            return
+            return existing
         }
-
-        let stillActive = stateStore.withLockUnchecked { state in
-            !state.isMuted && state.isCapturing && state.captureGeneration == generation
+        guard let rebuilt = Self.makeAudioConverter(from: inputBuffer.format, to: targetFormat) else {
+            return nil
         }
-        guard stillActive else { return }
+        // Rebuild lazily when Bluetooth SCO / route changes alter the hardware rate mid-call.
+        captureConverter = rebuilt
+        Self.logger.info("Capture converter rebuilt for input format \(inputBuffer.format.sampleRate, privacy: .public) Hz / \(inputBuffer.format.channelCount, privacy: .public) ch")
+        return rebuilt
+    }
 
+    /// Converts one copied tap buffer into the configured DSP target format.
+    private func convertCaptureBuffer(
+        _ inputBuffer: AVAudioPCMBuffer,
+        targetFormat: AVAudioFormat,
+        converter: AVAudioConverter
+    ) -> (buffer: AVAudioPCMBuffer, channelData: UnsafeMutablePointer<Float>)? {
         let ratio = targetFormat.sampleRate / max(1.0, inputBuffer.format.sampleRate)
-        let capacity = AVAudioFrameCount(max(64, Int(ceil(Double(inputBuffer.frameLength) * ratio)) + 32))
-        guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else { return }
+        let capacity = AVAudioFrameCount(
+            max(
+                Self.minimumConversionFrameCapacity,
+                Int(ceil(Double(inputBuffer.frameLength) * ratio)) + Self.conversionFrameHeadroom
+            )
+        )
+        guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else {
+            return nil
+        }
 
         let supplied = OSAllocatedUnfairLock(initialState: false)
         let inputBox = AudioBufferTransferBox(inputBuffer)
@@ -543,32 +561,71 @@ final class AudioCapturePipeline: @unchecked Sendable {
         }
 
         guard status != .error, convertError == nil, outputBuffer.frameLength > 0,
-              let channelPtr = outputBuffer.floatChannelData?[0] else { return }
+              let channelPtr = outputBuffer.floatChannelData?[0] else {
+            return nil
+        }
+        return (outputBuffer, channelPtr)
+    }
 
+    /// Runs the high-pass filter off the state lock, then commits samples into the bounded capture FIFO.
+    private func enqueueFilteredCaptureSamples(
+        from outputBuffer: AVAudioPCMBuffer,
+        channelData: UnsafeMutablePointer<Float>,
+        generation: UInt64
+    ) -> (shouldProceed: Bool, soundAnalysisOn: Bool, fifoDroppedSamples: Int) {
         let count = Int(outputBuffer.frameLength)
         captureScratchSamples.removeAll(keepingCapacity: true)
-        captureScratchSamples.append(contentsOf: UnsafeBufferPointer(start: channelPtr, count: count))
+        captureScratchSamples.append(contentsOf: UnsafeBufferPointer(start: channelData, count: count))
         // High-pass filtering runs on dspQueue outside stateLock; only the small append is locked.
         captureHighPassFilter.processInPlace(&captureScratchSamples)
-        let (shouldProceed, soundAnalysisOn, fifoDroppedSamples) = stateStore.withLockUnchecked { state -> (Bool, Bool, Int) in
+        return stateStore.withLockUnchecked { state -> (Bool, Bool, Int) in
             guard !state.isMuted, state.isCapturing, state.captureGeneration == generation else {
                 return (false, false, 0)
             }
             // Cap the FIFO at 1 second of samples so a transient DSP stall can never
             // introduce permanent capture latency; drop the oldest excess frames.
-            let sampleRate = state.captureSampleRate > 0 ? state.captureSampleRate : 16_000
+            let sampleRate = state.captureSampleRate > 0
+                ? state.captureSampleRate
+                : Self.fallbackCaptureSampleRate
             let droppedBefore = state.pendingCaptureSamples.captureFifoDroppedSamples
             state.pendingCaptureSamples.append(captureScratchSamples, maxBuffered: max(1, sampleRate))
             let droppedDelta = state.pendingCaptureSamples.captureFifoDroppedSamples - droppedBefore
             return (true, state.config.ambientSoundAnalysisEnabled, droppedDelta)
         }
+    }
+
+    private func processCopiedInputBufferOnDspQueue(_ inputBuffer: AVAudioPCMBuffer, generation: UInt64) {
+        guard generation == activeDspGeneration,
+              let targetFormat = captureTargetFormat else {
+            return
+        }
+        guard let converter = resolveCaptureConverter(for: inputBuffer, targetFormat: targetFormat) else {
+            return
+        }
+
+        let stillActive = stateStore.withLockUnchecked { state in
+            !state.isMuted && state.isCapturing && state.captureGeneration == generation
+        }
+        guard stillActive else { return }
+
+        guard let converted = convertCaptureBuffer(
+            inputBuffer,
+            targetFormat: targetFormat,
+            converter: converter
+        ) else { return }
+
+        let (shouldProceed, soundAnalysisOn, fifoDroppedSamples) = enqueueFilteredCaptureSamples(
+            from: converted.buffer,
+            channelData: converted.channelData,
+            generation: generation
+        )
         guard shouldProceed else { return }
         if fifoDroppedSamples > 0 {
             telemetry.recordCaptureFifoDrops(fifoDroppedSamples)
         }
 
         if soundAnalysisOn {
-            telemetry.submitAmbientBuffer(outputBuffer)
+            telemetry.submitAmbientBuffer(converted.buffer)
         }
 
         host?.processQueuedCaptureFramesOnDspQueue(generation: generation)

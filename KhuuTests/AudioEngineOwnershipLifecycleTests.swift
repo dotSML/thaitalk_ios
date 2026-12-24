@@ -35,6 +35,25 @@ private final class QueueGate: @unchecked Sendable {
 }
 
 final class AudioEngineOwnershipLifecycleTests: XCTestCase {
+    private func makeEngine(
+        queueSuffix: String,
+        nowMs: (@Sendable () -> Double)? = nil
+    ) -> (engine: LiveAudioEngine, audioQueue: DispatchQueue) {
+        let audioQueue = DispatchQueue(label: "ee.personal.khuu.tests.audio.\(queueSuffix)")
+        let dspQueue = DispatchQueue(label: "ee.personal.khuu.tests.dsp.\(queueSuffix)")
+        let engine: LiveAudioEngine
+        if let nowMs {
+            engine = LiveAudioEngine(
+                audioQueue: audioQueue,
+                dspQueue: dspQueue,
+                modelRespondingNowMs: nowMs
+            )
+        } else {
+            engine = LiveAudioEngine(audioQueue: audioQueue, dspQueue: dspQueue)
+        }
+        return (engine: engine, audioQueue: audioQueue)
+    }
+
     func testReleaseOwnershipClearsStateChangeListenerAtomicallyAndRebindingWorks() {
         let engine = LiveAudioEngine()
         let fired = TestCounter()
@@ -71,9 +90,9 @@ final class AudioEngineOwnershipLifecycleTests: XCTestCase {
     }
 
     func testOwnershipHandoffReplacesListenerAndStaleReleaseIsIgnored() {
-        let audioQueue = DispatchQueue(label: "ee.personal.khuu.tests.audio.handoff")
-        let dspQueue = DispatchQueue(label: "ee.personal.khuu.tests.dsp.handoff")
-        let engine = LiveAudioEngine(audioQueue: audioQueue, dspQueue: dspQueue)
+        let fixture = makeEngine(queueSuffix: "handoff")
+        let engine = fixture.engine
+        let audioQueue = fixture.audioQueue
         let oldFired = TestCounter()
         let newFired = TestCounter()
 
@@ -104,9 +123,9 @@ final class AudioEngineOwnershipLifecycleTests: XCTestCase {
     }
 
     func testQueuedReleaseStopIsSkippedWhenNewerLeaseAcquired() {
-        let audioQueue = DispatchQueue(label: "ee.personal.khuu.tests.audio.release.race")
-        let dspQueue = DispatchQueue(label: "ee.personal.khuu.tests.dsp.release.race")
-        let engine = LiveAudioEngine(audioQueue: audioQueue, dspQueue: dspQueue)
+        let fixture = makeEngine(queueSuffix: "release.race")
+        let engine = fixture.engine
+        let audioQueue = fixture.audioQueue
         let gate = QueueGate()
 
         // Hold audioQueue so the queued release stop cannot run until after a newer lease exists.
@@ -140,9 +159,9 @@ final class AudioEngineOwnershipLifecycleTests: XCTestCase {
     }
 
     func testLastOwnerReleaseStopsCaptureAndClearsModelResponding() {
-        let audioQueue = DispatchQueue(label: "ee.personal.khuu.tests.audio.lastowner")
-        let dspQueue = DispatchQueue(label: "ee.personal.khuu.tests.dsp.lastowner")
-        let engine = LiveAudioEngine(audioQueue: audioQueue, dspQueue: dspQueue)
+        let fixture = makeEngine(queueSuffix: "lastowner")
+        let engine = fixture.engine
+        let audioQueue = fixture.audioQueue
 
         let lease = engine.acquireOwnership(.walkie, callbacks: AudioEngineCallbacks())
         engine.setModelResponding(true)
@@ -202,13 +221,9 @@ final class AudioEngineOwnershipLifecycleTests: XCTestCase {
 
     func testModelRespondingClearsOnTurnCompletionFlushAndReconnectReset() {
         let clock = TestClock()
-        let audioQueue = DispatchQueue(label: "ee.personal.khuu.tests.audio.respond")
-        let dspQueue = DispatchQueue(label: "ee.personal.khuu.tests.dsp.respond")
-        let engine = LiveAudioEngine(
-            audioQueue: audioQueue,
-            dspQueue: dspQueue,
-            modelRespondingNowMs: { clock.nowMs }
-        )
+        let fixture = makeEngine(queueSuffix: "respond", nowMs: { clock.nowMs })
+        let engine = fixture.engine
+        let audioQueue = fixture.audioQueue
         let lease = engine.acquireOwnership(.conversation, callbacks: AudioEngineCallbacks())
 
         engine.setModelResponding(true)

@@ -48,6 +48,18 @@ public struct AmbientSoundTracker: Sendable {
         "siren",
     ]
 
+    private static let speechSmoothingRetainFactor = 0.55
+    private static let speechSmoothingNewFactor = 0.45
+    private static let processorSpeechConfidenceThreshold = 0.58
+    private static let processorSpeechNoiseMargin = 0.12
+    private static let rejectedNoiseConfidenceThreshold = 0.62
+    private static let rejectedNoiseMaxSpeechConfidence = 0.35
+    private static let noisyNoiseConfidenceThreshold = 0.48
+    private static let noisyNoiseFloorThreshold = 0.018
+    private static let quietNoiseConfidenceCeiling = 0.36
+    private static let quietNoiseFloorCeiling = 0.014
+    private static let hysteresisDurationMs: Double = 2_500
+
     private var smoothedSpeech: Double = 0
     private var smoothedNoise: Double = 0
     private var noisyStreakStartMs: Double? = nil
@@ -90,19 +102,23 @@ public struct AmbientSoundTracker: Sendable {
         let clampedSpeech = max(0, min(1, speechConfidence.isFinite ? speechConfidence : 0))
         let clampedNoise = max(0, min(1, noiseConfidence.isFinite ? noiseConfidence : 0))
 
-        smoothedSpeech = smoothedSpeech * 0.55 + clampedSpeech * 0.45
-        smoothedNoise = smoothedNoise * 0.55 + clampedNoise * 0.45
+        smoothedSpeech = smoothedSpeech * Self.speechSmoothingRetainFactor + clampedSpeech * Self.speechSmoothingNewFactor
+        smoothedNoise = smoothedNoise * Self.speechSmoothingRetainFactor + clampedNoise * Self.speechSmoothingNewFactor
 
-        let isProcessorSpeech = smoothedSpeech >= 0.58 && smoothedSpeech > (smoothedNoise + 0.12)
-        let isRejectedNoise = smoothedNoise >= 0.62 && smoothedSpeech < 0.35
+        let isProcessorSpeech = smoothedSpeech >= Self.processorSpeechConfidenceThreshold
+            && smoothedSpeech > (smoothedNoise + Self.processorSpeechNoiseMargin)
+        let isRejectedNoise = smoothedNoise >= Self.rejectedNoiseConfidenceThreshold
+            && smoothedSpeech < Self.rejectedNoiseMaxSpeechConfidence
 
-        let noisySample = smoothedNoise >= 0.48 || noiseFloor >= 0.018
-        let quietSample = smoothedNoise < 0.36 && noiseFloor < 0.014
+        let noisySample = smoothedNoise >= Self.noisyNoiseConfidenceThreshold
+            || noiseFloor >= Self.noisyNoiseFloorThreshold
+        let quietSample = smoothedNoise < Self.quietNoiseConfidenceCeiling
+            && noiseFloor < Self.quietNoiseFloorCeiling
 
         if noisySample {
             quietStreakStartMs = nil
             if let start = noisyStreakStartMs {
-                if !ambientNoisy && (nowMs - start) >= 2_500 {
+                if !ambientNoisy && (nowMs - start) >= Self.hysteresisDurationMs {
                     ambientNoisy = true
                 }
             } else {
@@ -111,7 +127,7 @@ public struct AmbientSoundTracker: Sendable {
         } else if quietSample {
             noisyStreakStartMs = nil
             if let start = quietStreakStartMs {
-                if ambientNoisy && (nowMs - start) >= 2_500 {
+                if ambientNoisy && (nowMs - start) >= Self.hysteresisDurationMs {
                     ambientNoisy = false
                 }
             } else {
@@ -164,6 +180,10 @@ private struct SendableAudioFormatBox: @unchecked Sendable {
 /// Real-time on-device SoundAnalysis classifier feeding neural speech/noise cues to LiveAudioEngine.
 public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
     private static let maxInFlightBuffers = 4
+    private static let staleResultIntervalMs: Double = 1_500
+    private static let streamAnalysisWindowSeconds = 0.75
+    private static let streamAnalysisWindowPreferredTimescale: Int32 = 1_000
+    private static let streamAnalysisOverlapFactor = 0.5
 
     private struct State {
         var enabled: Bool = true
@@ -200,18 +220,22 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
         ProcessInfo.processInfo.systemUptime * 1000.0
     }
 
+    /// Resets tracker/latest/result state under the caller's lock and returns the noise-change
+    /// callback only when the previous snapshot reported `isAmbientNoisy`.
+    private static func clearClassificationStateLocked(_ state: inout State) -> (@Sendable (Bool) -> Void)? {
+        let wasNoisy = state.latest.isAmbientNoisy
+        state.tracker.reset()
+        state.latest = .neutral
+        state.lastResultAtMs = nil
+        return wasNoisy ? state.onAmbientNoisyChanged : nil
+    }
+
     public func setEnabled(_ enabled: Bool) {
         let notifyClear: (@Sendable (Bool) -> Void)? = lock.withLockUnchecked { state in
             state.enabled = enabled
-            if !enabled {
-                // Keep the observer generation intact so re-enabling receives results again.
-                let wasNoisy = state.latest.isAmbientNoisy
-                state.tracker.reset()
-                state.latest = .neutral
-                state.lastResultAtMs = nil
-                return wasNoisy ? state.onAmbientNoisyChanged : nil
-            }
-            return nil
+            guard !enabled else { return nil }
+            // Keep the observer generation intact so re-enabling receives results again.
+            return Self.clearClassificationStateLocked(&state)
         }
         notifyClear?(false)
     }
@@ -224,44 +248,46 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
     public func currentSnapshot(nowMs: Double = ProcessInfo.processInfo.systemUptime * 1000) -> AmbientSoundSnapshot {
         typealias SnapshotResult = (
             snapshot: AmbientSoundSnapshot,
-            notifyClear: Bool,
             callback: (@Sendable (Bool) -> Void)?
         )
         let result: SnapshotResult = lock.withLockUnchecked { state -> SnapshotResult in
-            guard state.enabled else { return (snapshot: .neutral, notifyClear: false, callback: nil) }
-            if let lastAt = state.lastResultAtMs, (nowMs - lastAt) > 1_500 {
+            guard state.enabled else { return (snapshot: .neutral, callback: nil) }
+            if let lastAt = state.lastResultAtMs, (nowMs - lastAt) > Self.staleResultIntervalMs {
                 // Stale neural classifier results must never pin ambientNoisy=true forever.
-                let wasNoisy = state.latest.isAmbientNoisy
-                state.tracker.reset()
-                state.latest = .neutral
-                state.lastResultAtMs = nil
-                return (snapshot: .neutral, notifyClear: wasNoisy, callback: state.onAmbientNoisyChanged)
+                return (snapshot: .neutral, callback: Self.clearClassificationStateLocked(&state))
             }
-            return (snapshot: state.latest, notifyClear: false, callback: nil)
+            return (snapshot: state.latest, callback: nil)
         }
-        if result.notifyClear {
-            result.callback?(false)
-        }
+        result.callback?(false)
         return result.snapshot
     }
 
     /// Clears ambient noise classification after a transient classifier failure or format mismatch
     /// so `isAmbientNoisy` never sticks at `true` when SoundAnalysis stops delivering results.
     private func resetClassificationStateAndNotifyIfNoisy(generation: UInt64? = nil) {
-        typealias ClearResult = (wasNoisy: Bool, callback: (@Sendable (Bool) -> Void)?)
-        let clear: ClearResult = lock.withLockUnchecked { state -> ClearResult in
+        let notifyClear: (@Sendable (Bool) -> Void)? = lock.withLockUnchecked { state in
             if let generation, state.generation != generation {
-                return (wasNoisy: false, callback: nil)
+                return nil
             }
-            let wasNoisy = state.latest.isAmbientNoisy
-            state.tracker.reset()
-            state.latest = .neutral
-            state.lastResultAtMs = nil
-            return (wasNoisy: wasNoisy, callback: state.onAmbientNoisyChanged)
+            return Self.clearClassificationStateLocked(&state)
         }
-        if clear.wasNoisy {
-            clear.callback?(false)
-        }
+        notifyClear?(false)
+    }
+
+    private func makeStreamAnalyzer(
+        format: AVAudioFormat,
+        generation: UInt64
+    ) throws -> (analyzer: SNAudioStreamAnalyzer, proxy: WeakSoundAnalysisObserver) {
+        let analyzer = SNAudioStreamAnalyzer(format: format)
+        let proxy = WeakSoundAnalysisObserver(owner: self, generation: generation)
+        let request = try SNClassifySoundRequest(classifierIdentifier: .version1)
+        request.windowDuration = CMTime(
+            seconds: Self.streamAnalysisWindowSeconds,
+            preferredTimescale: Self.streamAnalysisWindowPreferredTimescale
+        )
+        request.overlapFactor = .init(Self.streamAnalysisOverlapFactor)
+        try analyzer.add(request, withObserver: proxy)
+        return (analyzer, proxy)
     }
 
     public func configure(format: AVAudioFormat) {
@@ -277,15 +303,10 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
             self.observerProxy = nil
             self.configuredFormat = box.format
             self.analysisFramePosition = 0
-            let analyzer = SNAudioStreamAnalyzer(format: box.format)
-            let proxy = WeakSoundAnalysisObserver(owner: self, generation: generation)
             do {
-                let request = try SNClassifySoundRequest(classifierIdentifier: .version1)
-                request.windowDuration = CMTime(seconds: 0.75, preferredTimescale: 1_000)
-                request.overlapFactor = 0.5
-                try analyzer.add(request, withObserver: proxy)
-                self.streamAnalyzer = analyzer
-                self.observerProxy = proxy
+                let stream = try self.makeStreamAnalyzer(format: box.format, generation: generation)
+                self.streamAnalyzer = stream.analyzer
+                self.observerProxy = stream.proxy
             } catch {
                 self.streamAnalyzer = nil
                 self.observerProxy = nil
@@ -298,11 +319,7 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
     /// resume neural VAD immediately on unmute.
     public func resetTracking() {
         let notifyClear: (@Sendable (Bool) -> Void)? = lock.withLockUnchecked { state in
-            let wasNoisy = state.latest.isAmbientNoisy
-            state.tracker.reset()
-            state.latest = .neutral
-            state.lastResultAtMs = nil
-            return wasNoisy ? state.onAmbientNoisyChanged : nil
+            Self.clearClassificationStateLocked(&state)
         }
         notifyClear?(false)
     }
@@ -310,11 +327,7 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
     public func reset() {
         let notifyClear: (@Sendable (Bool) -> Void)? = lock.withLockUnchecked { state in
             state.generation &+= 1
-            let wasNoisy = state.latest.isAmbientNoisy
-            state.tracker.reset()
-            state.latest = .neutral
-            state.lastResultAtMs = nil
-            return wasNoisy ? state.onAmbientNoisyChanged : nil
+            return Self.clearClassificationStateLocked(&state)
         }
         notifyClear?(false)
         queue.async { [weak self] in
@@ -330,16 +343,11 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
     /// audio so `analysisFramePosition` never grows unbounded over long sessions.
     private func refreshStreamAnalyzerOnQueue(format: AVAudioFormat) {
         let generation = lock.withLockUnchecked { $0.generation }
-        let analyzer = SNAudioStreamAnalyzer(format: format)
-        let proxy = WeakSoundAnalysisObserver(owner: self, generation: generation)
         do {
-            let request = try SNClassifySoundRequest(classifierIdentifier: .version1)
-            request.windowDuration = CMTime(seconds: 0.75, preferredTimescale: 1_000)
-            request.overlapFactor = 0.5
-            try analyzer.add(request, withObserver: proxy)
+            let stream = try makeStreamAnalyzer(format: format, generation: generation)
             streamAnalyzer?.removeAllRequests()
-            streamAnalyzer = analyzer
-            observerProxy = proxy
+            streamAnalyzer = stream.analyzer
+            observerProxy = stream.proxy
             analysisFramePosition = 0
         } catch {
             // Keep the existing analyzer alive; reset the frame counter window and retry later.
@@ -422,10 +430,9 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
         }
     }
 
-    fileprivate func handleClassificationFailure(_ error: Error, generation: UInt64) {
+    fileprivate func handleClassificationFailure(_: Error, generation: UInt64) {
         // Gracefully degrade to RMS-only gating if SoundAnalysis model fails on Simulator,
         // and clear ambientNoisy so a failure cannot leave the flag stuck true forever.
-        _ = error
         resetClassificationStateAndNotifyIfNoisy(generation: generation)
     }
 }
