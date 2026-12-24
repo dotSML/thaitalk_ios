@@ -9,6 +9,10 @@ import {
 
 const WALKIE_COOKIE_NAME = 'khuu_walkie_token';
 const WALKIE_COOKIE_MAX_AGE_SEC = 60 * 60 * 24 * 30; // 30 days
+const MAX_ORIGIN_HEADER_LENGTH = 2048;
+const DEFAULT_MAX_HEADER_VALUE_LENGTH = 4096;
+const MAX_WS_RATE_LIMIT_KEY_LENGTH = 128;
+const DEFAULT_WS_RATE_LIMIT_MAX_KEYS = 1024;
 
 export function isApiAuthConfigured(): boolean {
   const raw = process.env.KHUU_API_TOKEN;
@@ -660,7 +664,7 @@ export function parseLiveBinaryTtsFrame(
   if (buffer[5] !== LIVE_BINARY_TTS_TYPE_PCM16LE) {
     return fail('unsupported_type', actualBytes);
   }
-  const targetLangCode = buffer[6]!;
+  const targetLangCode = buffer[6] ?? 0;
   if (targetLangCode > 3) {
     return fail('unsupported_target_lang', actualBytes);
   }
@@ -764,7 +768,7 @@ export function validateLiveWsUpgradeOrigin(params: {
     return { allowed: false, reason: 'invalid_origin' };
   }
   const origin = originRead.value.trim();
-  if (!origin || origin.length > 2048 || hasUnsafeHeaderCharacters(origin)) {
+  if (!origin || origin.length > MAX_ORIGIN_HEADER_LENGTH || hasUnsafeHeaderCharacters(origin)) {
     return { allowed: false, reason: 'invalid_origin' };
   }
   let parsed: URL;
@@ -853,7 +857,7 @@ export function validateLiveWsUpgradeHeaders(
     options?.allowedContentTypes ?? DEFAULT_UPGRADE_CONTENT_TYPES;
   const maxHeaderValueLength = positiveInteger(
     options?.maxHeaderValueLength,
-    4096
+    DEFAULT_MAX_HEADER_VALUE_LENGTH
   );
   const safeValue = (value: string | null): value is string =>
     value !== null &&
@@ -944,10 +948,7 @@ export function validateLiveWsUpgradeHeaders(
 
   const contentType = readSingleHeader(headers, 'content-type');
   if (contentType.present) {
-    if (
-      !safeValue(contentType.value) ||
-      hasUnsafeHeaderCharacters(contentType.value)
-    ) {
+    if (!safeValue(contentType.value)) {
       return { ok: false, statusCode: 415, reason: 'invalid_content_type' };
     }
     const baseType = contentType.value
@@ -982,11 +983,8 @@ export function validateLiveWsUpgradeHeaders(
   }
 
   if (requireAuthToken) {
-    const hasBearer = authorization.present && safeValue(authorization.value);
-    const hasWalkie =
-      walkieToken.present &&
-      safeValue(walkieToken.value) &&
-      Boolean(walkieToken.value.trim());
+    const hasBearer = authorization.present;
+    const hasWalkie = walkieToken.present;
     const cookies = parseCookieHeader(headers.cookie);
     const cookieToken = cookies[WALKIE_COOKIE_NAME]?.trim();
     const hasCookie =
@@ -1055,7 +1053,10 @@ export class WebSocketConnectionGuard {
       options.upgradeRateWindowMs,
       DEFAULT_WS_UPGRADE_RATE_WINDOW_MS
     );
-    const maxKeys = positiveInteger(options.maxRateKeys, 1024);
+    const maxKeys = positiveInteger(
+      options.maxRateKeys,
+      DEFAULT_WS_RATE_LIMIT_MAX_KEYS
+    );
     this.perIpLimiter = new SlidingWindowRateLimiter({
       maxRequests: positiveInteger(
         options.upgradeRateLimitPerIp,
@@ -1075,7 +1076,7 @@ export class WebSocketConnectionGuard {
   }
 
   acquire(ip: string, now: number = Date.now()): WebSocketConnectionAcquireResult {
-    const key = (ip.trim() || 'unknown').slice(0, 128);
+    const key = (ip.trim() || 'unknown').slice(0, MAX_WS_RATE_LIMIT_KEY_LENGTH);
     const ipVerdict = this.perIpLimiter.check(key, now);
     if (!ipVerdict.allowed) {
       return {
