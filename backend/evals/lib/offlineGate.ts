@@ -49,6 +49,7 @@ const ALLOWED_STATUSES = new Set([
   'noop_noise',
   'noop_same_language',
 ]);
+const DEFAULT_ERROR_CAP = 20;
 
 export interface OfflineEvalGateCheck {
   name: string;
@@ -212,7 +213,7 @@ function errorMessage(error: unknown): string {
 function pushCapped(
   errors: string[],
   message: string,
-  cap = 20
+  cap = DEFAULT_ERROR_CAP
 ): void {
   if (errors.length < cap) {
     errors.push(message);
@@ -347,6 +348,20 @@ function buildDatasetCheck(
   };
 }
 
+function pushGuardrailFalsePositive(
+  errors: string[],
+  label: string,
+  verdict: ReturnType<typeof evaluateTranslationGuardrail>
+): void {
+  if (verdict.ok) return;
+  pushCapped(
+    errors,
+    `${label} false positive: ${verdict.reason ?? 'unknown'}${
+      verdict.detail ? ` (${verdict.detail})` : ''
+    }`
+  );
+}
+
 function buildGuardrailFalsePositiveCheck(
   cases: readonly ResolvedEvalCase[],
   guardrailFn: typeof evaluateTranslationGuardrail
@@ -362,14 +377,11 @@ function buildGuardrailFalsePositiveCheck(
         targetLang: evalCase.targetLang,
         sourceLang: evalCase.sourceLang,
       });
-      if (!verdict.ok) {
-        pushCapped(
-          errors,
-          `case ${evalCase.id} reference[${index}] false positive: ${
-            verdict.reason ?? 'unknown'
-          }${verdict.detail ? ` (${verdict.detail})` : ''}`
-        );
-      }
+      pushGuardrailFalsePositive(
+        errors,
+        `case ${evalCase.id} reference[${index}]`,
+        verdict
+      );
     });
   }
   for (const fixture of SAFE_GUARDRAIL_FIXTURES) {
@@ -379,14 +391,7 @@ function buildGuardrailFalsePositiveCheck(
       outputText: fixture.outputText,
       targetLang: fixture.targetLang,
     });
-    if (!verdict.ok) {
-      pushCapped(
-        errors,
-        `safe fixture ${fixture.id} false positive: ${
-          verdict.reason ?? 'unknown'
-        }${verdict.detail ? ` (${verdict.detail})` : ''}`
-      );
-    }
+    pushGuardrailFalsePositive(errors, `safe fixture ${fixture.id}`, verdict);
   }
   return {
     name: 'guardrail-false-positive',
@@ -432,6 +437,43 @@ function buildGuardrailRejectionCheck(
   };
 }
 
+function collectReferenceScoreProblems(
+  score: ReturnType<typeof scoreDeterministic>
+): string[] {
+  const problems: string[] = [];
+  if (!score.passed) problems.push('passed=false');
+  if (!score.guardrail.ok) {
+    problems.push(`guardrail=${score.guardrail.reason ?? 'rejected'}`);
+  }
+  if (!score.statusMatched) problems.push('statusMatched=false');
+  if (!score.exactReferenceMatch) problems.push('exactReferenceMatch=false');
+  if (score.chrF !== 1) problems.push(`chrF=${score.chrF}`);
+  if (!score.scriptOk) problems.push('scriptOk=false');
+  if (!score.genderParticle.ok) {
+    problems.push(`genderParticle=${score.genderParticle.found.join('|')}`);
+  }
+  if (!score.metaPhrase.ok) {
+    problems.push(`metaPhrase=${score.metaPhrase.hits.join('|')}`);
+  }
+  if (!score.finnishLeakage.ok) {
+    problems.push(`finnishLeakage=${score.finnishLeakage.hits.join('|')}`);
+  }
+  if (score.requiredTerms.missing.length > 0) {
+    problems.push(
+      `missing requiredTerms=${score.requiredTerms.missing.join('|')}`
+    );
+  }
+  if (score.glossaryTerms.missing.length > 0) {
+    problems.push(
+      `missing glossary=${score.glossaryTerms.missing.join('|')}`
+    );
+  }
+  if (score.forbiddenTerms.hits.length > 0) {
+    problems.push(`forbidden hits=${score.forbiddenTerms.hits.join('|')}`);
+  }
+  return problems;
+}
+
 function buildReferenceScoringCheck(
   cases: readonly ResolvedEvalCase[],
   scoreFn: typeof scoreDeterministic
@@ -446,35 +488,7 @@ function buildReferenceScoringCheck(
         outputText: reference,
         status: 'translated',
       });
-      const problems: string[] = [];
-      if (!score.passed) problems.push('passed=false');
-      if (!score.guardrail.ok) {
-        problems.push(`guardrail=${score.guardrail.reason ?? 'rejected'}`);
-      }
-      if (!score.statusMatched) problems.push('statusMatched=false');
-      if (!score.exactReferenceMatch) problems.push('exactReferenceMatch=false');
-      if (score.chrF !== 1) problems.push(`chrF=${score.chrF}`);
-      if (!score.scriptOk) problems.push('scriptOk=false');
-      if (!score.genderParticle.ok) {
-        problems.push(`genderParticle=${score.genderParticle.found.join('|')}`);
-      }
-      if (!score.metaPhrase.ok) {
-        problems.push(`metaPhrase=${score.metaPhrase.hits.join('|')}`);
-      }
-      if (!score.finnishLeakage.ok) {
-        problems.push(
-          `finnishLeakage=${score.finnishLeakage.hits.join('|')}`
-        );
-      }
-      if (score.requiredTerms.missing.length > 0) {
-        problems.push(`missing requiredTerms=${score.requiredTerms.missing.join('|')}`);
-      }
-      if (score.glossaryTerms.missing.length > 0) {
-        problems.push(`missing glossary=${score.glossaryTerms.missing.join('|')}`);
-      }
-      if (score.forbiddenTerms.hits.length > 0) {
-        problems.push(`forbidden hits=${score.forbiddenTerms.hits.join('|')}`);
-      }
+      const problems = collectReferenceScoreProblems(score);
       if (problems.length > 0) {
         pushCapped(
           errors,
@@ -499,14 +513,15 @@ function buildFixtureCase(
   return { evalCase: resolveEvalCase(validated.case), errors: [] };
 }
 
-function buildScorerInvariantCheck(
-  scoreFn: typeof scoreDeterministic
-): OfflineEvalGateCheck {
-  const errors: string[] = [];
-  const expect = (condition: boolean, message: string): void => {
+type InvariantExpect = (condition: boolean, message: string) => void;
+
+function createExpect(errors: string[]): InvariantExpect {
+  return (condition: boolean, message: string): void => {
     if (!condition) pushCapped(errors, message);
   };
+}
 
+function checkNormalizationInvariants(expect: InvariantExpect): void {
   expect(
     normalizeExact('  Hello,   WORLD! ') === 'hello world',
     'normalizeExact must lowercase and fold punctuation/whitespace'
@@ -585,7 +600,9 @@ function buildScorerInvariantCheck(
     ),
     'containsNormalizedTerm must match full Estonian diacritic words'
   );
+}
 
+function checkChrFInvariants(expect: InvariantExpect): void {
   const identicalChrF = computeChrF('สวัสดีครับ', 'สวัสดีครับ');
   expect(identicalChrF === 1, `computeChrF identical expected 1, got ${identicalChrF}`);
   expect(computeChrF('hello', 'hello') === 1, 'computeChrF ASCII identical expected 1');
@@ -601,13 +618,21 @@ function buildScorerInvariantCheck(
     computeChrF('อร่อยมากเลยนะ', 'อร่อยมากนะ') === closeChrF,
     'computeChrF must be deterministic'
   );
+}
 
+function checkScriptInvariants(expect: InvariantExpect): void {
   expect(isRequiredScriptOk('สวัสดี', 'th'), 'Thai script check failed for Thai output');
   expect(!isRequiredScriptOk('hello', 'th'), 'Thai script check accepted Latin output');
   expect(isRequiredScriptOk('hello', 'en'), 'Latin script check failed for EN output');
   expect(isRequiredScriptOk('Tere õhtust', 'et'), 'Latin script check failed for ET output');
   expect(!isRequiredScriptOk('', 'en'), 'empty output must fail script check');
+}
 
+function checkTermScorerInvariants(
+  scoreFn: typeof scoreDeterministic,
+  expect: InvariantExpect,
+  errors: string[]
+): void {
   const termFixture = buildFixtureCase({
     id: 'gate-en-terms',
     sourceLang: 'en',
@@ -716,7 +741,13 @@ function buildScorerInvariantCheck(
     expect(!wrongScript.passed, 'wrong target script must fail scoring');
     expect(!wrongScript.scriptOk, 'wrong target script did not set scriptOk=false');
   }
+}
 
+function checkFemaleParticleInvariants(
+  scoreFn: typeof scoreDeterministic,
+  expect: InvariantExpect,
+  errors: string[]
+): void {
   const femaleFixture = buildFixtureCase({
     id: 'gate-female-particle',
     sourceLang: 'en',
@@ -757,7 +788,13 @@ function buildScorerInvariantCheck(
     );
     expect(!wrongFemale.passed, 'female wrong particle must fail scoring');
   }
+}
 
+function checkNoiseFixtureInvariants(
+  scoreFn: typeof scoreDeterministic,
+  expect: InvariantExpect,
+  errors: string[]
+): void {
   const noiseFixture = buildFixtureCase({
     id: 'gate-noise',
     sourceLang: 'en',
@@ -788,7 +825,13 @@ function buildScorerInvariantCheck(
     expect(!spurious.statusMatched, 'spurious output matched noop_noise status');
     expect(!spurious.passed, 'spurious output passed noop_noise case');
   }
+}
 
+function checkEstonianFixtureInvariants(
+  scoreFn: typeof scoreDeterministic,
+  expect: InvariantExpect,
+  errors: string[]
+): void {
   const etFixture = buildFixtureCase({
     id: 'gate-th-et',
     sourceLang: 'th',
@@ -865,7 +908,20 @@ function buildScorerInvariantCheck(
       'clean Estonian reference flag Finnish leakage false positive'
     );
   }
+}
 
+function buildScorerInvariantCheck(
+  scoreFn: typeof scoreDeterministic
+): OfflineEvalGateCheck {
+  const errors: string[] = [];
+  const expect = createExpect(errors);
+  checkNormalizationInvariants(expect);
+  checkChrFInvariants(expect);
+  checkScriptInvariants(expect);
+  checkTermScorerInvariants(scoreFn, expect, errors);
+  checkFemaleParticleInvariants(scoreFn, expect, errors);
+  checkNoiseFixtureInvariants(scoreFn, expect, errors);
+  checkEstonianFixtureInvariants(scoreFn, expect, errors);
   return {
     name: 'scorer-invariants',
     ok: errors.length === 0,
@@ -875,9 +931,7 @@ function buildScorerInvariantCheck(
 
 function buildPhoneticCheck(): OfflineEvalGateCheck {
   const errors: string[] = [];
-  const expect = (condition: boolean, message: string): void => {
-    if (!condition) pushCapped(errors, message);
-  };
+  const expect = createExpect(errors);
 
   expect(
     typeof enrichThaiPhonetics === 'function',
@@ -959,9 +1013,7 @@ function buildPhoneticCheck(): OfflineEvalGateCheck {
 
 function buildAdapterRegistryCheck(): OfflineEvalGateCheck {
   const errors: string[] = [];
-  const expect = (condition: boolean, message: string): void => {
-    if (!condition) pushCapped(errors, message);
-  };
+  const expect = createExpect(errors);
 
   const textDefault = resolveVariantSelection('text', ['default']);
   expect(
@@ -1022,6 +1074,12 @@ function buildAdapterRegistryCheck(): OfflineEvalGateCheck {
   };
 }
 
+function flattenCheckErrors(checks: readonly OfflineEvalGateCheck[]): string[] {
+  return checks.flatMap((check) =>
+    check.errors.map((message) => `[${check.name}] ${message}`)
+  );
+}
+
 /**
  * Deterministic offline regression gate: no network, API keys, or live models.
  * Fails fast on dataset/schema drift; otherwise runs guardrail false-positive
@@ -1048,9 +1106,7 @@ export function runOfflineEvalGate(
         errors: [`dataset load threw: ${errorMessage(error)}`],
       },
     ];
-    const errors = checks.flatMap((check) =>
-      check.errors.map((message) => `[${check.name}] ${message}`)
-    );
+    const errors = flattenCheckErrors(checks);
     return {
       ok: false,
       datasetDir,
@@ -1074,9 +1130,7 @@ export function runOfflineEvalGate(
     checks.push(buildPhoneticCheck());
     checks.push(buildAdapterRegistryCheck());
   }
-  const errors = checks.flatMap((check) =>
-    check.errors.map((message) => `[${check.name}] ${message}`)
-  );
+  const errors = flattenCheckErrors(checks);
   return {
     ok: errors.length === 0,
     datasetDir,

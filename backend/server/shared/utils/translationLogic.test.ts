@@ -30,6 +30,39 @@ import {
   sanitizeLivePreviewInput,
 } from './translationLogic.ts';
 
+function makePartnerProfile(
+  politeParticle: 'khrap' | 'kha' | 'none',
+  register: 'polite' | 'casual' | 'formal',
+  relationshipPreset?: 'partner' | 'friend' | 'elder' | 'service'
+) {
+  return {
+    politeParticle,
+    register,
+    customGlossary: {},
+    ...(relationshipPreset ? { relationshipPreset } : {}),
+  };
+}
+
+const UNTOUCHED_DEFAULT_PROFILE = makePartnerProfile('none', 'casual');
+
+function nativePromptWithProfile(
+  partnerProfile: ReturnType<typeof makePartnerProfile>,
+  overrides: {
+    sourceLang?: 'en' | 'th' | 'et';
+    targetLang?: 'en' | 'th' | 'et';
+    tone?: 'couple' | 'casual' | 'polite';
+    speakerGender?: 'male' | 'female' | 'neutral';
+  } = {}
+): string {
+  return buildNativeTranslationPrompt({
+    sourceLang: overrides.sourceLang ?? 'en',
+    targetLang: overrides.targetLang ?? 'th',
+    tone: overrides.tone ?? 'polite',
+    speakerGender: overrides.speakerGender ?? 'male',
+    partnerProfile,
+  });
+}
+
 test('detectPrimaryLanguage accurately distinguishes Thai and English strings', () => {
   assert.equal(detectPrimaryLanguage('Are you hungry?'), 'en');
   assert.equal(detectPrimaryLanguage('หิวหรือยัง ไปกินข้าวกันไหม'), 'th');
@@ -355,13 +388,10 @@ test('Estonian partner language allows Estonian diacritics (ä/ö/ü/õ) and bui
 });
 
 test('polite Thai prompt encodes statement/question/soft-request particles, gender defaults for politeParticle none, and ET->TH spoken guidance', () => {
-  const maleNonePolite = buildNativeTranslationPrompt({
-    sourceLang: 'et',
-    targetLang: 'th',
-    tone: 'polite',
-    speakerGender: 'male',
-    partnerProfile: { politeParticle: 'none', register: 'polite', customGlossary: {} },
-  });
+  const maleNonePolite = nativePromptWithProfile(
+    makePartnerProfile('none', 'polite'),
+    { sourceLang: 'et', speakerGender: 'male' }
+  );
   assert.match(maleNonePolite, /statements end with ครับ/);
   assert.match(maleNonePolite, /questions end with ครับ/);
   assert.match(maleNonePolite, /soft requests end with นะครับ/);
@@ -377,25 +407,19 @@ test('polite Thai prompt encodes statement/question/soft-request particles, gend
   assert.match(maleNonePolite, /decimal comma/);
   assert.match(maleNonePolite, /euros/);
 
-  const femaleNonePolite = buildNativeTranslationPrompt({
-    sourceLang: 'et',
-    targetLang: 'th',
-    tone: 'polite',
-    speakerGender: 'female',
-    partnerProfile: { politeParticle: 'none', register: 'formal', customGlossary: {} },
-  });
+  const femaleNonePolite = nativePromptWithProfile(
+    makePartnerProfile('none', 'formal'),
+    { sourceLang: 'et', speakerGender: 'female' }
+  );
   assert.match(femaleNonePolite, /statements end with ค่ะ/);
   assert.match(femaleNonePolite, /questions end with คะ/);
   assert.match(femaleNonePolite, /soft requests end with นะคะ/);
   assert.match(femaleNonePolite, /never mix in male ครับ/);
 
-  const neutralNonePolite = buildNativeTranslationPrompt({
-    sourceLang: 'en',
-    targetLang: 'th',
-    tone: 'polite',
-    speakerGender: 'neutral',
-    partnerProfile: { politeParticle: 'none', register: 'polite', customGlossary: {} },
-  });
+  const neutralNonePolite = nativePromptWithProfile(
+    makePartnerProfile('none', 'polite'),
+    { speakerGender: 'neutral' }
+  );
   assert.match(neutralNonePolite, /stays naturally polite/);
   assert.match(neutralNonePolite, /never mix male and female particles/);
   assert.doesNotMatch(neutralNonePolite, /Estonian → Thai spoken guidance/);
@@ -988,65 +1012,47 @@ test('resolveEffectiveThaiPoliteParticle enforces active speaker gender over con
 });
 
 test('buildNativeTranslationPrompt never lets Thai partner profile override active speaker gender particles', () => {
-  const maleWithKha = buildNativeTranslationPrompt({
-    sourceLang: 'en',
-    targetLang: 'th',
-    tone: 'polite',
-    speakerGender: 'male',
-    partnerProfile: { politeParticle: 'kha', register: 'polite', customGlossary: {} },
-  });
+  const maleWithKha = nativePromptWithProfile(
+    makePartnerProfile('kha', 'polite')
+  );
   assert.match(maleWithKha, /Use polite\/formal Thai for this male speaker/);
   assert.match(maleWithKha, /statements end with ครับ/);
   assert.doesNotMatch(maleWithKha, /Use polite\/formal Thai for this female speaker/);
   assert.doesNotMatch(maleWithKha, /statements end with ค่ะ/);
 
-  const femaleWithKhrap = buildNativeTranslationPrompt({
-    sourceLang: 'en',
-    targetLang: 'th',
-    tone: 'polite',
-    speakerGender: 'female',
-    partnerProfile: { politeParticle: 'khrap', register: 'polite', customGlossary: {} },
-  });
+  const femaleWithKhrap = nativePromptWithProfile(
+    makePartnerProfile('khrap', 'polite'),
+    { speakerGender: 'female' }
+  );
   assert.match(femaleWithKhrap, /Use polite\/formal Thai for this female speaker/);
   assert.match(femaleWithKhrap, /statements end with ค่ะ/);
   assert.doesNotMatch(femaleWithKhrap, /Use polite\/formal Thai for this male speaker/);
   assert.doesNotMatch(femaleWithKhrap, /statements end with ครับ/);
 
-  const neutralWithKha = buildNativeTranslationPrompt({
-    sourceLang: 'en',
-    targetLang: 'th',
-    tone: 'polite',
-    speakerGender: 'neutral',
-    partnerProfile: { politeParticle: 'kha', register: 'polite', customGlossary: {} },
-  });
+  const neutralWithKha = nativePromptWithProfile(
+    makePartnerProfile('kha', 'polite'),
+    { speakerGender: 'neutral' }
+  );
   assert.match(neutralWithKha, /Use polite\/formal Thai for this female speaker/);
 
-  const maleWithNone = buildNativeTranslationPrompt({
-    sourceLang: 'en',
-    targetLang: 'th',
-    tone: 'casual',
-    speakerGender: 'male',
-    partnerProfile: { politeParticle: 'none', register: 'casual', customGlossary: {} },
-  });
+  const maleWithNone = nativePromptWithProfile(
+    makePartnerProfile('none', 'casual'),
+    { tone: 'casual' }
+  );
   assert.match(maleWithNone, /The active speaker is male\./);
 });
 
 test('resolveEffectiveRegister honors explicit profiles but never lets an untouched iOS default downgrade the user tone', () => {
-  const untouchedDefault = {
-    register: 'casual' as const,
-    politeParticle: 'none' as const,
-    customGlossary: {},
-  };
   assert.equal(
-    resolveEffectiveRegister({ tone: 'polite', partnerProfile: untouchedDefault }),
+    resolveEffectiveRegister({ tone: 'polite', partnerProfile: UNTOUCHED_DEFAULT_PROFILE }),
     'polite'
   );
   assert.equal(
-    resolveEffectiveRegister({ tone: 'couple', partnerProfile: untouchedDefault }),
+    resolveEffectiveRegister({ tone: 'couple', partnerProfile: UNTOUCHED_DEFAULT_PROFILE }),
     'couple'
   );
   assert.equal(
-    resolveEffectiveRegister({ tone: 'casual', partnerProfile: untouchedDefault }),
+    resolveEffectiveRegister({ tone: 'casual', partnerProfile: UNTOUCHED_DEFAULT_PROFILE }),
     'casual'
   );
   assert.equal(resolveEffectiveRegister({ tone: 'polite' }), 'polite');
@@ -1075,7 +1081,7 @@ test('resolveEffectiveRegister honors explicit profiles but never lets an untouc
     resolveEffectiveRegister({
       tone: 'polite',
       partnerProfile: {
-        ...untouchedDefault,
+        ...UNTOUCHED_DEFAULT_PROFILE,
         relationshipPreset: 'partner',
       },
     }),
@@ -1095,17 +1101,8 @@ test('resolveEffectiveRegister honors explicit profiles but never lets an untouc
 });
 
 test('buildNativeTranslationPrompt ignores untouched default partner profile when tone is polite and scopes register rules to the target language', () => {
-  const untouchedDefault = {
-    register: 'casual' as const,
-    politeParticle: 'none' as const,
-    customGlossary: {},
-  };
-  const politeMale = buildNativeTranslationPrompt({
-    sourceLang: 'en',
-    targetLang: 'th',
-    tone: 'polite',
+  const politeMale = nativePromptWithProfile(UNTOUCHED_DEFAULT_PROFILE, {
     speakerGender: 'male',
-    partnerProfile: untouchedDefault,
   });
   assert.match(politeMale, /Register: polite\./);
   assert.match(politeMale, /Use polite\/formal Thai for this male speaker/);
@@ -1114,22 +1111,16 @@ test('buildNativeTranslationPrompt ignores untouched default partner profile whe
   assert.doesNotMatch(politeMale, /Use relaxed casual everyday Thai/);
   assert.doesNotMatch(politeMale, /Use warm, natural conversational phrasing/);
 
-  const politeFemale = buildNativeTranslationPrompt({
+  const politeFemale = nativePromptWithProfile(UNTOUCHED_DEFAULT_PROFILE, {
     sourceLang: 'et',
-    targetLang: 'th',
-    tone: 'polite',
     speakerGender: 'female',
-    partnerProfile: untouchedDefault,
   });
   assert.match(politeFemale, /Use polite\/formal Thai for this female speaker/);
   assert.match(politeFemale, /statements end with ค่ะ/);
 
-  const couple = buildNativeTranslationPrompt({
-    sourceLang: 'en',
-    targetLang: 'th',
+  const couple = nativePromptWithProfile(UNTOUCHED_DEFAULT_PROFILE, {
     tone: 'couple',
     speakerGender: 'male',
-    partnerProfile: untouchedDefault,
   });
   assert.match(couple, /Register: couple\./);
   assert.match(couple, /Use warm, intimate everyday couple Thai/);
@@ -1222,16 +1213,11 @@ test('buildNativeTranslationPrompt emits Estonian register rules and full TH->ET
 });
 
 test('resolveEffectiveRegister resolves untouched default elder/service profiles to polite and prompts derive gender-appropriate particles', () => {
-  const untouchedDefault = {
-    register: 'casual' as const,
-    politeParticle: 'none' as const,
-    customGlossary: {},
-  };
   for (const preset of ['elder', 'service'] as const) {
     assert.equal(
       resolveEffectiveRegister({
         tone: 'couple',
-        partnerProfile: { ...untouchedDefault, relationshipPreset: preset },
+        partnerProfile: { ...UNTOUCHED_DEFAULT_PROFILE, relationshipPreset: preset },
       }),
       'polite'
     );
@@ -1252,30 +1238,24 @@ test('resolveEffectiveRegister resolves untouched default elder/service profiles
   assert.equal(
     resolveEffectiveRegister({
       tone: 'polite',
-      partnerProfile: { ...untouchedDefault, relationshipPreset: 'partner' },
+      partnerProfile: { ...UNTOUCHED_DEFAULT_PROFILE, relationshipPreset: 'partner' },
     }),
     'casual'
   );
 
-  const maleService = buildNativeTranslationPrompt({
-    sourceLang: 'en',
-    targetLang: 'th',
-    tone: 'couple',
-    speakerGender: 'male',
-    partnerProfile: { ...untouchedDefault, relationshipPreset: 'service' },
-  });
+  const maleService = nativePromptWithProfile(
+    makePartnerProfile('none', 'casual', 'service'),
+    { tone: 'couple', speakerGender: 'male' }
+  );
   assert.match(maleService, /Register: polite\./);
   assert.doesNotMatch(maleService, /Register: casual\./);
   assert.match(maleService, /statements end with ครับ/);
   assert.doesNotMatch(maleService, /Polite particle: none/);
 
-  const femaleElder = buildNativeTranslationPrompt({
-    sourceLang: 'en',
-    targetLang: 'th',
-    tone: 'couple',
-    speakerGender: 'female',
-    partnerProfile: { ...untouchedDefault, relationshipPreset: 'elder' },
-  });
+  const femaleElder = nativePromptWithProfile(
+    makePartnerProfile('none', 'casual', 'elder'),
+    { tone: 'couple', speakerGender: 'female' }
+  );
   assert.match(femaleElder, /Register: polite\./);
   assert.match(femaleElder, /statements end with ค่ะ/);
 });

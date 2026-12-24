@@ -9,6 +9,33 @@ export class RequestTimeoutError extends Error {
 }
 
 const MAX_TIMEOUT_MS = 2_147_483_647;
+const MILLISECONDS_PER_SECOND = 1000;
+const LIVE_PLAYBACK_WATCHDOG_DEFAULT_MIN_MS = 2000;
+const LIVE_PLAYBACK_WATCHDOG_DEFAULT_MAX_MS = 180000;
+const LIVE_PLAYBACK_WATCHDOG_BASE_BUFFER_MS = 2200;
+const LIVE_STREAMING_OUTPUT_TIMEOUT_MS = 8500;
+const MANUAL_FINISH_PENDING_TRANSCRIPT_TIMEOUT_MS = 13000;
+const MANUAL_FINISH_DEFAULT_TIMEOUT_MS = 11000;
+const MIN_ACTIVITY_BOUNDED_TIMEOUT_MS = 1000;
+const MIN_ACTIVITY_BOUNDED_TIMEOUT_FLOOR_MS = 250;
+const SONIOX_GEMINI_TURN_BASE_TIMEOUT_MS = 10000;
+const SONIOX_GEMINI_TURN_CHARS_PER_STEP = 60;
+const SONIOX_GEMINI_TURN_MAX_TIMEOUT_MS = 20000;
+const TTS_TIMEOUT_BASE_MS = 12000;
+const TTS_TIMEOUT_CHARS_PER_STEP = 80;
+const TTS_TIMEOUT_STEP_MS = 1500;
+const TTS_TIMEOUT_MAX_MS = 35000;
+const PLAYBACK_DRAIN_TAIL_MIN_MS = 220;
+const PLAYBACK_DRAIN_TAIL_MAX_MS = 550;
+const DEFAULT_LRU_MAX_ENTRIES = 64;
+const WS_OPEN_READY_STATE = 1;
+const DEFAULT_RATE_LIMIT_MAX_REQUESTS = 60;
+const DEFAULT_RATE_LIMIT_WINDOW_MS = 60_000;
+const MIN_RATE_LIMIT_WINDOW_MS = 1000;
+const DEFAULT_RATE_LIMIT_MAX_KEYS = 1024;
+const MIN_RATE_LIMIT_MAX_KEYS = 32;
+const MIN_RATE_LIMIT_RETRY_AFTER_MS = 1000;
+const MAX_RATE_LIMIT_KEY_CHARS = 128;
 
 function clampTimeoutMs(timeoutMs: number, fallbackMs = 10_000): number {
   if (!Number.isFinite(timeoutMs)) return fallbackMs;
@@ -173,14 +200,16 @@ export const LIVE_TURN_MAX_TOTAL_MS = 120000;
  */
 export function computeLivePlaybackWatchdogMs(
   remainingAudioSec: number,
-  minMs = 2000,
-  maxMs = 180000
+  minMs = LIVE_PLAYBACK_WATCHDOG_DEFAULT_MIN_MS,
+  maxMs = LIVE_PLAYBACK_WATCHDOG_DEFAULT_MAX_MS
 ): number {
   const safeRemainingSec =
     typeof remainingAudioSec === 'number' && Number.isFinite(remainingAudioSec)
       ? Math.max(0, remainingAudioSec)
       : 0;
-  const computed = Math.ceil(safeRemainingSec * 1000) + 2200;
+  const computed =
+    Math.ceil(safeRemainingSec * MILLISECONDS_PER_SECOND) +
+    LIVE_PLAYBACK_WATCHDOG_BASE_BUFFER_MS;
   return Math.max(minMs, Math.min(maxMs, computed));
 }
 
@@ -195,9 +224,11 @@ export function resolveManualFinishFailsafeMs(
   hasStreamingOutput = false
 ): number {
   if (hasStreamingOutput) {
-    return 8500;
+    return LIVE_STREAMING_OUTPUT_TIMEOUT_MS;
   }
-  return hasPendingTranscript ? 13000 : 11000;
+  return hasPendingTranscript
+    ? MANUAL_FINISH_PENDING_TRANSCRIPT_TIMEOUT_MS
+    : MANUAL_FINISH_DEFAULT_TIMEOUT_MS;
 }
 
 /**
@@ -210,12 +241,21 @@ export function computeActivityBoundedTimeoutMs(params: {
   elapsedMs: number;
   maxTotalMs?: number;
 }): number {
-  const maxTotal = Math.max(1000, params.maxTotalMs ?? LIVE_TURN_MAX_TOTAL_MS);
+  const maxTotal = Math.max(
+    MIN_ACTIVITY_BOUNDED_TIMEOUT_MS,
+    params.maxTotalMs ?? LIVE_TURN_MAX_TOTAL_MS
+  );
   const safeElapsed = Number.isFinite(params.elapsedMs)
     ? Math.max(0, params.elapsedMs)
     : 0;
-  const remainingCeiling = Math.max(250, maxTotal - safeElapsed);
-  const safeIdle = Math.max(250, params.idleTimeoutMs);
+  const remainingCeiling = Math.max(
+    MIN_ACTIVITY_BOUNDED_TIMEOUT_FLOOR_MS,
+    maxTotal - safeElapsed
+  );
+  const safeIdle = Math.max(
+    MIN_ACTIVITY_BOUNDED_TIMEOUT_FLOOR_MS,
+    params.idleTimeoutMs
+  );
   return Math.min(safeIdle, remainingCeiling);
 }
 
@@ -229,13 +269,19 @@ export function resolveSonioxGeminiTurnTimeoutMs(params: {
   sourceCharCount: number;
 }): number {
   if (params.hasProducedOutput) {
-    return 8500;
+    return LIVE_STREAMING_OUTPUT_TIMEOUT_MS;
   }
   const safeChars = Number.isFinite(params.sourceCharCount)
     ? Math.max(0, params.sourceCharCount)
     : 0;
-  const scaled = 10000 + Math.ceil(safeChars / 60) * 1000;
-  return Math.max(10000, Math.min(20000, scaled));
+  const scaled =
+    SONIOX_GEMINI_TURN_BASE_TIMEOUT_MS +
+    Math.ceil(safeChars / SONIOX_GEMINI_TURN_CHARS_PER_STEP) *
+      MILLISECONDS_PER_SECOND;
+  return Math.max(
+    SONIOX_GEMINI_TURN_BASE_TIMEOUT_MS,
+    Math.min(SONIOX_GEMINI_TURN_MAX_TIMEOUT_MS, scaled)
+  );
 }
 
 /**
@@ -244,8 +290,13 @@ export function resolveSonioxGeminiTurnTimeoutMs(params: {
  */
 export function resolveTtsTimeoutMs(textLength: number): number {
   const safeLen = Number.isFinite(textLength) ? Math.max(0, textLength) : 0;
-  const scaled = 12000 + Math.ceil(safeLen / 80) * 1500;
-  return Math.max(12000, Math.min(35000, scaled));
+  const scaled =
+    TTS_TIMEOUT_BASE_MS +
+    Math.ceil(safeLen / TTS_TIMEOUT_CHARS_PER_STEP) * TTS_TIMEOUT_STEP_MS;
+  return Math.max(
+    TTS_TIMEOUT_BASE_MS,
+    Math.min(TTS_TIMEOUT_MAX_MS, scaled)
+  );
 }
 
 /**
@@ -258,7 +309,24 @@ export function computePlaybackDrainTailMs(hardwareTailMs: number): number {
     typeof hardwareTailMs === 'number' && Number.isFinite(hardwareTailMs)
       ? Math.max(0, hardwareTailMs)
       : 0;
-  return Math.max(220, Math.min(550, Math.ceil(safeTail)));
+  return Math.max(
+    PLAYBACK_DRAIN_TAIL_MIN_MS,
+    Math.min(PLAYBACK_DRAIN_TAIL_MAX_MS, Math.ceil(safeTail))
+  );
+}
+
+function tryParseJsonObject<T extends object>(
+  candidate: string
+): Partial<T> | null {
+  try {
+    const parsed: unknown = JSON.parse(candidate);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -283,25 +351,15 @@ export function safeParseJsonObject<T extends object = Record<string, unknown>>(
     .replace(/\s*```$/i, '')
     .trim();
 
-  const tryParse = (candidate: string): Partial<T> | null => {
-    try {
-      const parsed: unknown = JSON.parse(candidate);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return parsed;
-      }
-      return null;
-    } catch {
-      return null;
-    }
-  };
-
-  const direct = tryParse(unfenced);
+  const direct = tryParseJsonObject<T>(unfenced);
   if (direct) return direct;
 
   const firstBrace = unfenced.indexOf('{');
   const lastBrace = unfenced.lastIndexOf('}');
   if (firstBrace !== -1 && lastBrace > firstBrace) {
-    const sliced = tryParse(unfenced.slice(firstBrace, lastBrace + 1));
+    const sliced = tryParseJsonObject<T>(
+      unfenced.slice(firstBrace, lastBrace + 1)
+    );
     if (sliced) return sliced;
   }
 
@@ -319,7 +377,7 @@ export class BoundedLruCache<K, V> {
   constructor(maxEntries: number) {
     this.maxEntries = Number.isFinite(maxEntries)
       ? Math.max(1, Math.floor(maxEntries))
-      : 64;
+      : DEFAULT_LRU_MAX_ENTRIES;
   }
 
   get size(): number {
@@ -372,7 +430,7 @@ export function safeWsSend(
   ws: SendableWebSocketLike | null | undefined,
   payload: unknown
 ): boolean {
-  if (!ws || ws.readyState !== 1) return false;
+  if (!ws || ws.readyState !== WS_OPEN_READY_STATE) return false;
   try {
     ws.send(payload);
     return true;
@@ -588,13 +646,18 @@ export class SlidingWindowRateLimiter {
   }) {
     this.maxRequests = Number.isFinite(options.maxRequests)
       ? Math.max(1, Math.floor(options.maxRequests))
-      : 60;
+      : DEFAULT_RATE_LIMIT_MAX_REQUESTS;
     this.windowMs = Number.isFinite(options.windowMs)
-      ? Math.max(1000, Math.floor(options.windowMs))
-      : 60_000;
-    this.maxKeys = Number.isFinite(options.maxKeys ?? 1024)
-      ? Math.max(32, Math.floor(options.maxKeys ?? 1024))
-      : 1024;
+      ? Math.max(MIN_RATE_LIMIT_WINDOW_MS, Math.floor(options.windowMs))
+      : DEFAULT_RATE_LIMIT_WINDOW_MS;
+    this.maxKeys = Number.isFinite(
+      options.maxKeys ?? DEFAULT_RATE_LIMIT_MAX_KEYS
+    )
+      ? Math.max(
+          MIN_RATE_LIMIT_MAX_KEYS,
+          Math.floor(options.maxKeys ?? DEFAULT_RATE_LIMIT_MAX_KEYS)
+        )
+      : DEFAULT_RATE_LIMIT_MAX_KEYS;
   }
 
   private evictIfNeeded(cutoff: number): void {
@@ -615,14 +678,17 @@ export class SlidingWindowRateLimiter {
   }
 
   check(key: string, now = Date.now()): { allowed: boolean; retryAfterMs: number } {
-    const cleanKey = (key || 'unknown').slice(0, 128);
+    const cleanKey = (key || 'unknown').slice(0, MAX_RATE_LIMIT_KEY_CHARS);
     const cutoff = now - this.windowMs;
     const existing = this.hits.get(cleanKey);
     const recent = existing ? existing.filter((ts) => ts > cutoff) : [];
 
     if (recent.length >= this.maxRequests) {
       const oldestInWindow = recent[0] ?? now;
-      const retryAfterMs = Math.max(1000, oldestInWindow + this.windowMs - now);
+      const retryAfterMs = Math.max(
+        MIN_RATE_LIMIT_RETRY_AFTER_MS,
+        oldestInWindow + this.windowMs - now
+      );
       // Refresh LRU order on blocked hits too so active attackers cannot force-evict themselves
       this.hits.delete(cleanKey);
       this.hits.set(cleanKey, recent);

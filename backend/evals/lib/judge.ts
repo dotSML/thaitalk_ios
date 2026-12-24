@@ -9,6 +9,10 @@ import {
 
 export const JUDGE_PROMPT_VERSION = 'v1';
 
+const DEFAULT_JUDGE_TIMEOUT_MS = 25_000;
+const JUDGE_MAX_OUTPUT_TOKENS = 1024;
+const JUDGE_MAX_RESPONSE_CHARS = 32_000;
+
 export type JudgeProvider = 'gemini' | 'anthropic';
 
 export interface JudgeDeps {
@@ -58,10 +62,6 @@ Set meaningPreserved=false if the candidate changes the core meaning.
 Set criticalError=true if the candidate changes meaning, flips negation, alters a number/date/name/place/glossary entity, adds substantive content, or translates into the wrong language.
 List concrete problems in issues (empty array if none) and briefly justify scores in rationale.
 Respond with ONLY a JSON object matching the required schema.`;
-
-function describeGender(gender: string): string {
-  return gender;
-}
 
 function formatContext(evalCase: ResolvedEvalCase): string {
   if (evalCase.context.length === 0) return '(none)';
@@ -119,7 +119,7 @@ export function buildJudgePrompt(
   const userContent = `SOURCE (${evalCase.sourceLang}): "${evalCase.sourceText}"
 TARGET (${evalCase.targetLang})
 TONE: ${evalCase.tone}
-SOURCE SPEAKER GENDER: ${describeGender(evalCase.speakerGender)}
+SOURCE SPEAKER GENDER: ${evalCase.speakerGender}
 PARTNER PROFILE / GLOSSARY / MEMORY:
 ${profile}
 
@@ -208,6 +208,75 @@ export function parseJudgeResponse(
   };
 }
 
+function judgeTimeoutMessage(model: string): string {
+  return `Judge request (${model}) timed out.`;
+}
+
+async function requestAnthropicJudgeRawText(params: {
+  model: string;
+  systemInstruction: string;
+  userContent: string;
+  timeoutMs: number;
+  signal?: AbortSignal;
+  deps?: JudgeDeps;
+}): Promise<string> {
+  const opener = params.deps?.anthropicStreamOpener ?? openAnthropicTextStream;
+  return withAbortableTimeout(
+    async (abortSignal) => {
+      const stream = await opener({
+        model: params.model,
+        systemInstruction: params.systemInstruction,
+        userPrompt: params.userContent,
+        maxTokens: JUDGE_MAX_OUTPUT_TOKENS,
+        signal: abortSignal,
+      });
+      let out = '';
+      for await (const delta of stream) {
+        out += delta;
+        if (out.length > JUDGE_MAX_RESPONSE_CHARS) {
+          throw new Error('Judge response exceeded maximum length.');
+        }
+      }
+      return out;
+    },
+    params.timeoutMs,
+    judgeTimeoutMessage(params.model),
+    params.signal
+  );
+}
+
+async function requestGeminiJudgeRawText(params: {
+  model: string;
+  systemInstruction: string;
+  userContent: string;
+  timeoutMs: number;
+  signal?: AbortSignal;
+  deps?: JudgeDeps;
+}): Promise<string> {
+  const ai = params.deps?.aiClient ?? getGeminiClient();
+  const response = await withAbortableTimeout(
+    (abortSignal) =>
+      ai.models.generateContent({
+        model: params.model,
+        contents: params.userContent,
+        config: {
+          systemInstruction: params.systemInstruction,
+          responseMimeType: 'application/json',
+          responseSchema: JUDGE_RESPONSE_SCHEMA,
+          temperature: 0,
+          abortSignal,
+          thinkingConfig: {
+            thinkingLevel: ThinkingLevel.LOW,
+          },
+        },
+      }),
+    params.timeoutMs,
+    judgeTimeoutMessage(params.model),
+    params.signal
+  );
+  return response.text ?? '';
+}
+
 export async function judgeTranslation(params: {
   evalCase: ResolvedEvalCase;
   candidateText: string;
@@ -221,56 +290,27 @@ export async function judgeTranslation(params: {
     params.evalCase,
     params.candidateText
   );
-  const timeoutMs = params.timeoutMs ?? 25_000;
-  let rawText = '';
+  const timeoutMs = params.timeoutMs ?? DEFAULT_JUDGE_TIMEOUT_MS;
+  let rawText: string;
 
   if (params.provider === 'anthropic') {
-    const opener = params.deps?.anthropicStreamOpener ?? openAnthropicTextStream;
-    rawText = await withAbortableTimeout(
-      async (abortSignal) => {
-        const stream = await opener({
-          model: params.model,
-          systemInstruction,
-          userPrompt: userContent,
-          maxTokens: 1024,
-          signal: abortSignal,
-        });
-        let out = '';
-        for await (const delta of stream) {
-          out += delta;
-          if (out.length > 32_000) {
-            throw new Error('Judge response exceeded maximum length.');
-          }
-        }
-        return out;
-      },
+    rawText = await requestAnthropicJudgeRawText({
+      model: params.model,
+      systemInstruction,
+      userContent,
       timeoutMs,
-      `Judge request (${params.model}) timed out.`,
-      params.signal
-    );
+      signal: params.signal,
+      deps: params.deps,
+    });
   } else {
-    const ai = params.deps?.aiClient ?? getGeminiClient();
-    const response = await withAbortableTimeout(
-      (abortSignal) =>
-        ai.models.generateContent({
-          model: params.model,
-          contents: userContent,
-          config: {
-            systemInstruction,
-            responseMimeType: 'application/json',
-            responseSchema: JUDGE_RESPONSE_SCHEMA,
-            temperature: 0,
-            abortSignal,
-            thinkingConfig: {
-              thinkingLevel: ThinkingLevel.LOW,
-            },
-          },
-        }),
+    rawText = await requestGeminiJudgeRawText({
+      model: params.model,
+      systemInstruction,
+      userContent,
       timeoutMs,
-      `Judge request (${params.model}) timed out.`,
-      params.signal
-    );
-    rawText = response.text ?? '';
+      signal: params.signal,
+      deps: params.deps,
+    });
   }
 
   const parsed = parseJudgeResponse(rawText);

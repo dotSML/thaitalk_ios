@@ -384,8 +384,8 @@ const LIVE_LLM_MODEL_ID_SET: ReadonlySet<string> = new Set(
 );
 
 const LIVE_MODEL_ALIASES: ReadonlyMap<string, LiveModelId> = new Map([
-  ['default', 'soniox_gemini_polish'],
-  ['polish', 'soniox_gemini_polish'],
+  ['default', DEFAULT_LIVE_MODEL],
+  ['polish', DEFAULT_LIVE_MODEL],
   ['soniox-gemini-polish', 'soniox_gemini_polish'],
   ['soniox_sts_v6', 'soniox_sts_v6'],
   ['soniox-sts-v6', 'soniox_sts_v6'],
@@ -475,15 +475,7 @@ export function resolveLoadShedLiveConfig(
       isShed: true,
     };
   }
-  if (spec.id === 'gemini-4-neon') {
-    return {
-      modelId: 'gemini-4-helium',
-      provider: 'gemini',
-      thinkingLevel: 'minimal',
-      isShed: true,
-    };
-  }
-  if (spec.id === 'gemini-4-helium') {
+  if (spec.id === 'gemini-4-neon' || spec.id === 'gemini-4-helium') {
     return {
       modelId: 'gemini-4-helium',
       provider: 'gemini',

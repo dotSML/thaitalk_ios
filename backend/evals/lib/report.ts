@@ -290,6 +290,27 @@ export function buildCaseOutcomes(
   return outcomes;
 }
 
+const METRIC_KEYS: Array<keyof AggregateSummary> = [
+  'passedRate',
+  'errorCount',
+  'guardrailRejectRate',
+  'requiredTermsRecall',
+  'glossaryRecall',
+  'chrFMean',
+  'exactMatchRate',
+  'judgeMeanAccuracy',
+  'judgeCriticalErrorRate',
+  'judgePassedRate',
+  'durationP50Ms',
+  'durationP95Ms',
+  'asrWerMean',
+  'asrCerMean',
+  'emptyTurnRate',
+];
+const CHRF_DELTA = 0.03;
+const JUDGE_DELTA = 1.0;
+const MAX_DETAIL_ROWS = 50;
+
 export function compareWithBaseline(
   current: RunReport,
   baseline: RunReport,
@@ -298,28 +319,11 @@ export function compareWithBaseline(
 ): BaselineComparison {
   const variants: VariantComparison[] = [];
   const currentVariantIds = Object.keys(current.aggregates);
-  const metricKeys: Array<keyof AggregateSummary> = [
-    'passedRate',
-    'errorCount',
-    'guardrailRejectRate',
-    'requiredTermsRecall',
-    'glossaryRecall',
-    'chrFMean',
-    'exactMatchRate',
-    'judgeMeanAccuracy',
-    'judgeCriticalErrorRate',
-    'judgePassedRate',
-    'durationP50Ms',
-    'durationP95Ms',
-    'asrWerMean',
-    'asrCerMean',
-    'emptyTurnRate',
-  ];
   for (const variantId of currentVariantIds) {
     const currentAgg = current.aggregates[variantId]!;
     const baselineAgg = baseline.aggregates[variantId];
     const metricDeltas: Record<string, number | null> = {};
-    for (const key of metricKeys) {
+    for (const key of METRIC_KEYS) {
       const currentVal = currentAgg[key];
       const baselineVal = baselineAgg ? baselineAgg[key] : null;
       metricDeltas[key] =
@@ -337,8 +341,6 @@ export function compareWithBaseline(
     const baselineOutcomes = buildCaseOutcomes(baselineResults);
     const improved: CaseDelta[] = [];
     const regressed: CaseDelta[] = [];
-    const CHRF_DELTA = 0.03;
-    const JUDGE_DELTA = 1.0;
 
     for (const [caseId, cur] of currentOutcomes) {
       const base = baselineOutcomes.get(caseId);
@@ -474,6 +476,187 @@ function aggregateRow(label: string, summary: AggregateSummary): string {
   )} |`;
 }
 
+function renderVariantNotes(lines: string[], report: RunReport): void {
+  for (const variantId of Object.keys(report.aggregates)) {
+    const agg = report.aggregates[variantId]!;
+    const notes: string[] = [];
+    if (agg.judgeCount > 0 || agg.judgeErrorCount > 0) {
+      notes.push(
+        `judged=${agg.judgeCount}, judgeErrors=${agg.judgeErrorCount}`
+      );
+    }
+    const errorEntries = Object.entries(agg.errorCategories);
+    if (errorEntries.length > 0) {
+      notes.push(
+        `errors: ${errorEntries
+          .map(([category, count]) => `${category}=${count}`)
+          .join(', ')}`
+      );
+    }
+    if (agg.ttftP50Ms !== null) {
+      notes.push(`ttft p50=${fmtNum(agg.ttftP50Ms, 0)}ms`);
+    }
+    if (agg.asrSampleCount > 0) {
+      notes.push(
+        `ASR WER=${fmtNum(agg.asrWerMean, 3)} CER=${fmtNum(
+          agg.asrCerMean,
+          3
+        )}`
+      );
+    }
+    if (agg.liveSampleCount > 0) {
+      notes.push(
+        `empty turns=${fmtPct(agg.emptyTurnRate)}; e2e p50=${fmtNum(
+          agg.e2eP50Ms,
+          0
+        )}ms p95=${fmtNum(agg.e2eP95Ms, 0)}ms; firstAudio p50=${fmtNum(
+          agg.firstAudioLatencyP50Ms,
+          0
+        )}ms`
+      );
+    }
+    if (notes.length > 0) {
+      lines.push('');
+      lines.push(`- **${variantId}**: ${notes.join(' · ')}`);
+    }
+  }
+}
+
+function renderSliceSections(lines: string[], report: RunReport): void {
+  lines.push('');
+  lines.push('### Slices');
+  for (const variantId of Object.keys(report.aggregates)) {
+    const agg = report.aggregates[variantId]!;
+    const dimensions: Array<[string, Record<string, AggregateSummary>]> = [
+      ['language pair', agg.slices.languagePair],
+      ['direction', agg.slices.direction],
+      ['tone', agg.slices.tone],
+      ['tag', agg.slices.tag],
+    ];
+    lines.push('');
+    lines.push(`#### ${variantId}`);
+    for (const [dimension, slices] of dimensions) {
+      const keys = Object.keys(slices);
+      if (keys.length === 0) continue;
+      lines.push('');
+      lines.push(`**${dimension}**`);
+      lines.push('');
+      lines.push(
+        '| Slice | Cases | Err | Pass% | Terms% | chrF | Judge acc | Crit% | p50 ms |'
+      );
+      lines.push('|---|---:|---:|---:|---:|---:|---:|---:|---:|');
+      for (const key of keys) {
+        const slice = slices[key]!;
+        lines.push(
+          `| ${key} | ${slice.caseCount} | ${slice.errorCount} | ${fmtPct(
+            slice.passedRate
+          )} | ${fmtPct(slice.requiredTermsRecall)} | ${fmtNum(
+            slice.chrFMean,
+            3
+          )} | ${fmtNum(slice.judgeMeanAccuracy, 2)} | ${fmtPct(
+            slice.judgeCriticalErrorRate
+          )} | ${fmtNum(slice.durationP50Ms, 0)} |`
+        );
+      }
+    }
+  }
+}
+
+function renderErrorSection(lines: string[], report: RunReport): void {
+  const errors = report.results.filter((r) => Boolean(r.attempt.error));
+  if (errors.length === 0) return;
+  lines.push('');
+  lines.push(`## Errors (${errors.length})`);
+  lines.push('');
+  for (const result of errors.slice(0, MAX_DETAIL_ROWS)) {
+    const error = result.attempt.error!;
+    lines.push(
+      `- [${result.variantId}] ${result.caseId}: **${error.category}** — ${truncate(
+        error.message
+      )}`
+    );
+  }
+  if (errors.length > MAX_DETAIL_ROWS) {
+    lines.push(
+      `- …and ${errors.length - MAX_DETAIL_ROWS} more in the JSON report.`
+    );
+  }
+}
+
+function renderFailedChecksSection(lines: string[], report: RunReport): void {
+  const failed = report.results.filter(
+    (r) => !r.attempt.error && !r.score.passed
+  );
+  if (failed.length === 0) return;
+  lines.push('');
+  lines.push(`## Failed deterministic checks (${failed.length})`);
+  lines.push('');
+  for (const result of failed.slice(0, MAX_DETAIL_ROWS)) {
+    const reasons: string[] = [];
+    if (!result.score.guardrail.ok) {
+      reasons.push(
+        `guardrail=${result.score.guardrail.reason ?? 'rejected'}`
+      );
+    }
+    if (!result.score.statusMatched) reasons.push('status mismatch');
+    if (result.score.requiredTerms.missing.length > 0) {
+      reasons.push(
+        `missing=${result.score.requiredTerms.missing.join(', ')}`
+      );
+    }
+    if (result.score.forbiddenTerms.hits.length > 0) {
+      reasons.push(
+        `forbidden=${result.score.forbiddenTerms.hits.join(', ')}`
+      );
+    }
+    if (!result.score.scriptOk) reasons.push('wrong script');
+    if (!result.score.genderParticle.ok) {
+      reasons.push('gender particle mismatch');
+    }
+    if (!result.score.metaPhrase.ok) reasons.push('meta phrase');
+    if (!result.score.finnishLeakage.ok) reasons.push('finnish leakage');
+    lines.push(
+      `- [${result.variantId}] ${result.caseId}: ${reasons.join('; ')}`
+    );
+  }
+  if (failed.length > MAX_DETAIL_ROWS) {
+    lines.push(
+      `- …and ${failed.length - MAX_DETAIL_ROWS} more in the JSON report.`
+    );
+  }
+}
+
+function renderCriticalJudgeSection(lines: string[], report: RunReport): void {
+  const critical = report.results.filter((r) => r.judge?.criticalError);
+  if (critical.length === 0) return;
+  lines.push('');
+  lines.push(`## Judge critical errors (${critical.length})`);
+  lines.push('');
+  for (const result of critical.slice(0, MAX_DETAIL_ROWS)) {
+    const judge = result.judge!;
+    const issues =
+      judge.issues.length > 0 ? ` (${judge.issues.join('; ')})` : '';
+    lines.push(
+      `- [${result.variantId}] ${result.caseId}: ${truncate(
+        judge.rationale,
+        120
+      )}${truncate(issues, 120)}`
+    );
+  }
+}
+
+function renderSkippedSection(lines: string[], report: RunReport): void {
+  if (report.skipped.length === 0) return;
+  lines.push('');
+  lines.push(`## Skipped (${report.skipped.length})`);
+  lines.push('');
+  for (const skipped of report.skipped) {
+    lines.push(
+      `- [${skipped.variantId}] ${skipped.caseId}: ${skipped.reason}`
+    );
+  }
+}
+
 export function renderMarkdownReport(report: RunReport): string {
   const lines: string[] = [];
   const meta = report.metadata;
@@ -529,174 +712,12 @@ export function renderMarkdownReport(report: RunReport): string {
     lines.push(aggregateRow(variantId, report.aggregates[variantId]!));
   }
 
-  for (const variantId of Object.keys(report.aggregates)) {
-    const agg = report.aggregates[variantId]!;
-    const notes: string[] = [];
-    if (agg.judgeCount > 0 || agg.judgeErrorCount > 0) {
-      notes.push(
-        `judged=${agg.judgeCount}, judgeErrors=${agg.judgeErrorCount}`
-      );
-    }
-    const errorEntries = Object.entries(agg.errorCategories);
-    if (errorEntries.length > 0) {
-      notes.push(
-        `errors: ${errorEntries
-          .map(([category, count]) => `${category}=${count}`)
-          .join(', ')}`
-      );
-    }
-    if (agg.ttftP50Ms !== null) {
-      notes.push(`ttft p50=${fmtNum(agg.ttftP50Ms, 0)}ms`);
-    }
-    if (agg.asrSampleCount > 0) {
-      notes.push(
-        `ASR WER=${fmtNum(agg.asrWerMean, 3)} CER=${fmtNum(
-          agg.asrCerMean,
-          3
-        )}`
-      );
-    }
-    if (agg.liveSampleCount > 0) {
-      notes.push(
-        `empty turns=${fmtPct(agg.emptyTurnRate)}; e2e p50=${fmtNum(
-          agg.e2eP50Ms,
-          0
-        )}ms p95=${fmtNum(agg.e2eP95Ms, 0)}ms; firstAudio p50=${fmtNum(
-          agg.firstAudioLatencyP50Ms,
-          0
-        )}ms`
-      );
-    }
-    if (notes.length > 0) {
-      lines.push('');
-      lines.push(`- **${variantId}**: ${notes.join(' · ')}`);
-    }
-  }
-
-  lines.push('');
-  lines.push('### Slices');
-  for (const variantId of Object.keys(report.aggregates)) {
-    const agg = report.aggregates[variantId]!;
-    const dimensions: Array<[string, Record<string, AggregateSummary>]> = [
-      ['language pair', agg.slices.languagePair],
-      ['direction', agg.slices.direction],
-      ['tone', agg.slices.tone],
-      ['tag', agg.slices.tag],
-    ];
-    lines.push('');
-    lines.push(`#### ${variantId}`);
-    for (const [dimension, slices] of dimensions) {
-      const keys = Object.keys(slices);
-      if (keys.length === 0) continue;
-      lines.push('');
-      lines.push(`**${dimension}**`);
-      lines.push('');
-      lines.push(
-        '| Slice | Cases | Err | Pass% | Terms% | chrF | Judge acc | Crit% | p50 ms |'
-      );
-      lines.push('|---|---:|---:|---:|---:|---:|---:|---:|---:|');
-      for (const key of keys) {
-        const slice = slices[key]!;
-        lines.push(
-          `| ${key} | ${slice.caseCount} | ${slice.errorCount} | ${fmtPct(
-            slice.passedRate
-          )} | ${fmtPct(slice.requiredTermsRecall)} | ${fmtNum(
-            slice.chrFMean,
-            3
-          )} | ${fmtNum(slice.judgeMeanAccuracy, 2)} | ${fmtPct(
-            slice.judgeCriticalErrorRate
-          )} | ${fmtNum(slice.durationP50Ms, 0)} |`
-        );
-      }
-    }
-  }
-
-  const errors = report.results.filter((r) => Boolean(r.attempt.error));
-  if (errors.length > 0) {
-    lines.push('');
-    lines.push(`## Errors (${errors.length})`);
-    lines.push('');
-    for (const result of errors.slice(0, 50)) {
-      const error = result.attempt.error!;
-      lines.push(
-        `- [${result.variantId}] ${result.caseId}: **${error.category}** — ${truncate(
-          error.message
-        )}`
-      );
-    }
-    if (errors.length > 50) {
-      lines.push(`- …and ${errors.length - 50} more in the JSON report.`);
-    }
-  }
-
-  const failed = report.results.filter(
-    (r) => !r.attempt.error && !r.score.passed
-  );
-  if (failed.length > 0) {
-    lines.push('');
-    lines.push(`## Failed deterministic checks (${failed.length})`);
-    lines.push('');
-    for (const result of failed.slice(0, 50)) {
-      const reasons: string[] = [];
-      if (!result.score.guardrail.ok) {
-        reasons.push(
-          `guardrail=${result.score.guardrail.reason ?? 'rejected'}`
-        );
-      }
-      if (!result.score.statusMatched) reasons.push('status mismatch');
-      if (result.score.requiredTerms.missing.length > 0) {
-        reasons.push(
-          `missing=${result.score.requiredTerms.missing.join(', ')}`
-        );
-      }
-      if (result.score.forbiddenTerms.hits.length > 0) {
-        reasons.push(
-          `forbidden=${result.score.forbiddenTerms.hits.join(', ')}`
-        );
-      }
-      if (!result.score.scriptOk) reasons.push('wrong script');
-      if (!result.score.genderParticle.ok) {
-        reasons.push('gender particle mismatch');
-      }
-      if (!result.score.metaPhrase.ok) reasons.push('meta phrase');
-      if (!result.score.finnishLeakage.ok) reasons.push('finnish leakage');
-      lines.push(
-        `- [${result.variantId}] ${result.caseId}: ${reasons.join('; ')}`
-      );
-    }
-    if (failed.length > 50) {
-      lines.push(`- …and ${failed.length - 50} more in the JSON report.`);
-    }
-  }
-
-  const critical = report.results.filter((r) => r.judge?.criticalError);
-  if (critical.length > 0) {
-    lines.push('');
-    lines.push(`## Judge critical errors (${critical.length})`);
-    lines.push('');
-    for (const result of critical.slice(0, 50)) {
-      const judge = result.judge!;
-      const issues =
-        judge.issues.length > 0 ? ` (${judge.issues.join('; ')})` : '';
-      lines.push(
-        `- [${result.variantId}] ${result.caseId}: ${truncate(
-          judge.rationale,
-          120
-        )}${truncate(issues, 120)}`
-      );
-    }
-  }
-
-  if (report.skipped.length > 0) {
-    lines.push('');
-    lines.push(`## Skipped (${report.skipped.length})`);
-    lines.push('');
-    for (const skipped of report.skipped) {
-      lines.push(
-        `- [${skipped.variantId}] ${skipped.caseId}: ${skipped.reason}`
-      );
-    }
-  }
+  renderVariantNotes(lines, report);
+  renderSliceSections(lines, report);
+  renderErrorSection(lines, report);
+  renderFailedChecksSection(lines, report);
+  renderCriticalJudgeSection(lines, report);
+  renderSkippedSection(lines, report);
 
   return lines.join('\n');
 }

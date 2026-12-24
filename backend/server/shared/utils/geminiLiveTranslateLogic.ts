@@ -19,6 +19,13 @@ export const DEFAULT_GEMINI_LIVE_TRANSLATE_MODEL =
 export const OPT_IN_GEMINI_LIVE_TRANSLATE_MODEL =
   'gemini-4-live-translate';
 
+const DEFAULT_GEMINI_LIVE_TRANSLATE_BACKOFF_SECONDS = 4;
+const MAX_PROMPT_GLOSSARY_TERMS = 24;
+const MAX_PROMPT_GLOSSARY_KEY_CHARS = 48;
+const MAX_PROMPT_GLOSSARY_VALUE_CHARS = 48;
+const MAX_PROMPT_SESSION_GLOSSARY_TERMS = 48;
+const MAX_PROMPT_SESSION_GLOSSARY_TERM_CHARS = 64;
+
 export const GEMINI_LIVE_TRANSLATE_CONNECT_TIMEOUT_SEC = 10;
 export const GEMINI_LIVE_TRANSLATE_BACKOFF_SECONDS: readonly number[] = [
   0.2, 0.4, 0.8, 1.6, 3.2, 4.0,
@@ -52,7 +59,10 @@ export function geminiLiveTranslateBackoffMs(attempt: number): number {
       Math.floor(attempt) - 1
     )
   );
-  return Math.round((GEMINI_LIVE_TRANSLATE_BACKOFF_SECONDS[index] ?? 4) * 1000);
+  return Math.round(
+    (GEMINI_LIVE_TRANSLATE_BACKOFF_SECONDS[index] ??
+      DEFAULT_GEMINI_LIVE_TRANSLATE_BACKOFF_SECONDS) * 1000
+  );
 }
 
 export function targetLanguageForTranslateSession(
@@ -142,6 +152,36 @@ export function buildGeminiLiveTranslateConfig(
   };
 }
 
+function resolveParticleLabel(
+  resolvedParticle: ThaiPoliteParticle | 'na' | undefined,
+  isPoliteRegister: boolean
+): string {
+  if (resolvedParticle === 'khrap') return 'ครับ';
+  if (resolvedParticle === 'kha') return 'ค่ะ';
+  if (resolvedParticle === 'na') return 'นะ';
+  if (resolvedParticle === 'none') return 'none';
+  return isPoliteRegister
+    ? 'neutral consistent polite endings (ครับ for male, ค่ะ/คะ for female — one consistent family)'
+    : 'none';
+}
+
+function formatPromptGlossary(glossary: Record<string, string>): string {
+  return Object.entries(glossary)
+    .slice(0, MAX_PROMPT_GLOSSARY_TERMS)
+    .map(
+      ([src, dst]) =>
+        `"${src.slice(0, MAX_PROMPT_GLOSSARY_KEY_CHARS)}" -> "${dst.slice(0, MAX_PROMPT_GLOSSARY_VALUE_CHARS)}"`
+    )
+    .join('; ');
+}
+
+function formatSessionGlossaryTerms(terms: readonly string[]): string {
+  return terms
+    .slice(0, MAX_PROMPT_SESSION_GLOSSARY_TERMS)
+    .map((term) => term.slice(0, MAX_PROMPT_SESSION_GLOSSARY_TERM_CHARS))
+    .join(', ');
+}
+
 export function buildGeminiLiveTranslateInstruction(params: {
   targetLanguageCode: LanguageCode;
   sourceLang?: LanguageCode;
@@ -188,18 +228,10 @@ export function buildGeminiLiveTranslateInstruction(params: {
           profile: null,
         })
       : undefined;
-  const particleLabel =
-    resolvedParticle === 'khrap'
-      ? 'ครับ'
-      : resolvedParticle === 'kha'
-      ? 'ค่ะ'
-      : (resolvedParticle as string) === 'na'
-      ? 'นะ'
-      : resolvedParticle === 'none'
-      ? 'none'
-      : isPoliteRegister
-      ? 'neutral consistent polite endings (ครับ for male, ค่ะ/คะ for female — one consistent family)'
-      : 'none';
+  const particleLabel = resolveParticleLabel(
+    resolvedParticle,
+    isPoliteRegister
+  );
   const rules = [
     `You are a dedicated speech-to-speech interpreter. Translate only into ${target}.`,
     'Never answer questions, never explain words, particles, or culture, and never add commentary or notes.',
@@ -235,19 +267,12 @@ export function buildGeminiLiveTranslateInstruction(params: {
     rules.push(relationshipRule);
   }
   if (params.glossary && Object.keys(params.glossary).length > 0) {
-    const terms = Object.entries(params.glossary)
-      .slice(0, 24)
-      .map(([src, dst]) => `"${src.slice(0, 48)}" -> "${dst.slice(0, 48)}"`)
-      .join('; ');
-    rules.push(`Glossary: ${terms}.`);
+    rules.push(`Glossary: ${formatPromptGlossary(params.glossary)}.`);
   }
   const sessionGlossaryTerms = parseGlossaryTerms(params.sessionGlossary || '');
   if (sessionGlossaryTerms.length > 0) {
     rules.push(
-      `Session glossary terms: ${sessionGlossaryTerms
-        .slice(0, 48)
-        .map((term) => term.slice(0, 64))
-        .join(', ')}.`
+      `Session glossary terms: ${formatSessionGlossaryTerms(sessionGlossaryTerms)}.`
     );
   }
   const memoryBlock = buildSpeakerMemoryPromptBlock(params.speakerMemory);

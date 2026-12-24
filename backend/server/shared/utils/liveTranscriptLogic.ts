@@ -2,6 +2,10 @@ import type { LanguageCode, PartnerLanguage } from '../types/translator.ts';
 
 const THAI_CHAR_REGEX = /[\u0E00-\u0E7F]/g;
 const LATIN_CHAR_REGEX = /[A-Za-zÄÖÜÕäöüõŠŽšž]/g;
+const THAI_SCALAR_RE = /[\u0E00-\u0E7F]/;
+const THAI_RUN_RE = /[\u0E00-\u0E7F]{2,}/;
+const SCRIPT_LETTER_RE = /[A-Za-zÄÖÜÕäöüõŠŽšž\u0E00-\u0E7F]/;
+const SCRIPT_LETTER_GLOBAL_RE = /[A-Za-zÄÖÜÕäöüõŠŽšž\u0E00-\u0E7F]/g;
 const LETTER_OR_DIGIT_REGEX = /[A-Za-zÄÖÜÕäöüõŠŽšž\u0E00-\u0E7F0-9\u0E50-\u0E59]/;
 const THAI_GRAMMAR_MARKER_REGEX =
   /(?:นะ|ครับ|ค่ะ|คะ|มั้ย|ไหม|ป่าว|เหรอ|หรือ|ยัง|แล้ว|อยู่|หน่อย|กัน|เลย|มาก|ไป|มา|ไม่|ได้|จะ|ให้|เอา|อยาก|ต้อง|ซื้อ|กิน|ดู|สั่ง|ส่ง|ชอบ|จอง|เจอ|ที่|ใช้|กำลัง|เพิ่ง|เปิด|ปิด|มี|เป็น|คือ|ว่า|ก็|กี่|เท่าไหร่|เท่าไร|ใคร|ไหน)/;
@@ -58,6 +62,8 @@ const NON_ET_ASR_PHANTOM_REGEX = /^(?:vale)[.!?\s]*$/i;
 
 const UNSPACED_THAI_LOOP_RE = /([\u0E00-\u0E7F]{2,16})(?:\s*\1){2,}/g;
 const UNSPACED_LATIN_LOOP_RE = /([A-Za-zÄÖÜÕäöüõŠŽšž]{3,16})\1{2,}/gi;
+const UNSPACED_LOOP_PUNCTUATION_RE = /[\s.!?,;:"'“”‘’()…]+/g;
+const DEFAULT_PHANTOM_FILTER_CONFIDENCE = 0.72;
 
 function normalizeLoopWord(word: string): string {
   return word
@@ -79,6 +85,55 @@ export interface DeloopResult {
  * - 1-to-4 word n-gram repetition loops (`"thank you thank you thank you"`, `"ค่ะ ค่ะ ค่ะ ค่ะ"`)
  * - Trailing hallucination loops after valid preceding speech (`"Let us go you you you"` -> `"Let us go"`).
  */
+function processUnspacedLoops(
+  input: string,
+  regex: RegExp
+): { text: string; hadLoop: boolean } {
+  regex.lastIndex = 0;
+  const matches = Array.from(input.matchAll(regex));
+  if (matches.length === 0) return { text: input, hadLoop: false };
+
+  // If a single unspaced loop spans the entire utterance (ignoring edge punctuation/whitespace)
+  if (matches.length === 1) {
+    const m = matches[0]!;
+    const before = input
+      .slice(0, m.index ?? 0)
+      .replace(UNSPACED_LOOP_PUNCTUATION_RE, '');
+    const after = input
+      .slice((m.index ?? 0) + m[0].length)
+      .replace(UNSPACED_LOOP_PUNCTUATION_RE, '');
+    if (!before && !after) {
+      return { text: '', hadLoop: true };
+    }
+  }
+
+  // Strip trailing unspaced loops completely; collapse mid-sentence loops to 1 copy
+  let out = '';
+  let lastEnd = 0;
+  for (const m of matches) {
+    const start = m.index ?? 0;
+    const end = start + m[0].length;
+    const afterClean = input
+      .slice(end)
+      .replace(UNSPACED_LOOP_PUNCTUATION_RE, '');
+    const beforeClean = input
+      .slice(0, start)
+      .replace(UNSPACED_LOOP_PUNCTUATION_RE, '');
+    out += input.slice(lastEnd, start);
+    if (!afterClean && beforeClean) {
+      // Trailing unspaced hallucination after valid speech -> strip loop tail
+    } else {
+      out += m[1]!;
+    }
+    lastEnd = end;
+  }
+  out += input.slice(lastEnd);
+  return {
+    text: out.replace(/\s+/g, ' ').replace(/\s+([,?!.:;])/g, '$1').trim(),
+    hadLoop: true,
+  };
+}
+
 export function deloopTranscript(text: string): DeloopResult {
   const initial = text.replace(/\s+/g, ' ').trim();
   if (!initial) {
@@ -89,49 +144,15 @@ export function deloopTranscript(text: string): DeloopResult {
   let hadLoop = false;
 
   // Step 1: Check unspaced repeating Thai / Latin chunks (3+ consecutive copies)
-  const checkUnspaced = (input: string, regex: RegExp): string => {
-    regex.lastIndex = 0;
-    const matches = Array.from(input.matchAll(regex));
-    if (matches.length === 0) return input;
-    hadLoop = true;
-
-    // If a single unspaced loop spans the entire utterance (ignoring edge punctuation/whitespace)
-    if (matches.length === 1) {
-      const m = matches[0]!;
-      const before = input.slice(0, m.index ?? 0).replace(/[\s.!?,;:"'“”‘’()…]+/g, '');
-      const after = input
-        .slice((m.index ?? 0) + m[0].length)
-        .replace(/[\s.!?,;:"'“”‘’()…]+/g, '');
-      if (!before && !after) {
-        return '';
-      }
-    }
-
-    // Strip trailing unspaced loops completely; collapse mid-sentence loops to 1 copy
-    let out = '';
-    let lastEnd = 0;
-    for (const m of matches) {
-      const start = m.index ?? 0;
-      const end = start + m[0].length;
-      const afterClean = input.slice(end).replace(/[\s.!?,;:"'“”‘’()…]+/g, '');
-      const beforeClean = input.slice(0, start).replace(/[\s.!?,;:"'“”‘’()…]+/g, '');
-      out += input.slice(lastEnd, start);
-      if (!afterClean && beforeClean) {
-        // Trailing unspaced hallucination after valid speech -> strip loop tail
-      } else {
-        out += m[1]!;
-      }
-      lastEnd = end;
-    }
-    out += input.slice(lastEnd);
-    return out.replace(/\s+/g, ' ').replace(/\s+([,?!.:;])/g, '$1').trim();
-  };
-
-  current = checkUnspaced(current, UNSPACED_THAI_LOOP_RE);
+  const thaiLoops = processUnspacedLoops(current, UNSPACED_THAI_LOOP_RE);
+  current = thaiLoops.text;
+  if (thaiLoops.hadLoop) hadLoop = true;
   if (!current && hadLoop) {
     return { text: '', hadLoop: true, droppedEntirely: true };
   }
-  current = checkUnspaced(current, UNSPACED_LATIN_LOOP_RE);
+  const latinLoops = processUnspacedLoops(current, UNSPACED_LATIN_LOOP_RE);
+  current = latinLoops.text;
+  if (latinLoops.hadLoop) hadLoop = true;
   if (!current && hadLoop) {
     return { text: '', hadLoop: true, droppedEntirely: true };
   }
@@ -232,6 +253,26 @@ export interface ConfidenceGatedPhantomOptions {
   phantomFilterConfidence?: number;
 }
 
+function resolvePhantomFilterConfidence(
+  options?: ConfidenceGatedPhantomOptions
+): number {
+  return typeof options?.phantomFilterConfidence === 'number' &&
+    Number.isFinite(options.phantomFilterConfidence)
+    ? options.phantomFilterConfidence
+    : DEFAULT_PHANTOM_FILTER_CONFIDENCE;
+}
+
+function hasConfidenceAtLeast(
+  options: ConfidenceGatedPhantomOptions | undefined,
+  threshold: number
+): boolean {
+  return (
+    typeof options?.calibratedConfidence === 'number' &&
+    Number.isFinite(options.calibratedConfidence) &&
+    options.calibratedConfidence >= threshold
+  );
+}
+
 /**
  * Evaluates Bag-of-Hallucinations (BoH) phrases gated by calibrated ASR confidence and
  * utterance duration so clear intentional speech (e.g. "Gracias" at 0.95) survives while
@@ -248,11 +289,7 @@ export function isConfidenceGatedPhantom(
     return false;
   }
 
-  const threshold =
-    typeof options?.phantomFilterConfidence === 'number' &&
-    Number.isFinite(options.phantomFilterConfidence)
-      ? options.phantomFilterConfidence
-      : 0.72;
+  const threshold = resolvePhantomFilterConfidence(options);
   if (threshold <= 0) return false;
 
   const conf = options?.calibratedConfidence;
@@ -318,7 +355,7 @@ export function isShortTurnRatePhantom(
     Number.isFinite(options.confidenceThreshold) &&
     options.confidenceThreshold > 0
       ? options.confidenceThreshold
-      : 0.72;
+      : DEFAULT_PHANTOM_FILTER_CONFIDENCE;
   if (
     typeof calibratedConfidence !== 'number' ||
     !Number.isFinite(calibratedConfidence) ||
@@ -499,7 +536,7 @@ export function resolveLiveTurnLanguages(
     };
   }
 
-  const hasInputLetters = /[A-Za-zÄÖÜÕäöüõŠŽšž\u0E00-\u0E7F]/.test(inputText);
+  const hasInputLetters = SCRIPT_LETTER_RE.test(inputText);
   if (hasInputLetters) {
     const sourceLang = detectPrimaryLanguage(inputText, partnerLang);
     return {
@@ -508,7 +545,7 @@ export function resolveLiveTurnLanguages(
     };
   }
 
-  const hasOutputLetters = /[A-Za-zÄÖÜÕäöüõŠŽšž\u0E00-\u0E7F]/.test(outputText);
+  const hasOutputLetters = SCRIPT_LETTER_RE.test(outputText);
   if (hasOutputLetters) {
     const targetLang = detectPrimaryLanguage(outputText, partnerLang);
     return {
@@ -569,7 +606,7 @@ function hasSuspiciousForeignLatin(
   }
   // Permit names/loanwords with diacritics (e.g. "Pärnu", "jalapeño", "Müller") when embedded in
   // Thai speech or a multi-word English/Estonian sentence; reject only short isolated fragments.
-  if (/[\u0E00-\u0E7F]/.test(cleaned)) {
+  if (THAI_SCALAR_RE.test(cleaned)) {
     return false;
   }
   const wordCount = cleaned.split(/\s+/).filter(Boolean).length;
@@ -577,17 +614,8 @@ function hasSuspiciousForeignLatin(
     return false;
   }
   // High-confidence proper names/loanwords like "Müller" must survive.
-  const threshold =
-    typeof options?.phantomFilterConfidence === 'number' &&
-    Number.isFinite(options.phantomFilterConfidence)
-      ? options.phantomFilterConfidence
-      : 0.72;
-  if (
-    threshold > 0 &&
-    typeof options?.calibratedConfidence === 'number' &&
-    Number.isFinite(options.calibratedConfidence) &&
-    options.calibratedConfidence >= threshold
-  ) {
+  const threshold = resolvePhantomFilterConfidence(options);
+  if (threshold > 0 && hasConfidenceAtLeast(options, threshold)) {
     return false;
   }
   return true;
@@ -621,16 +649,9 @@ export function isForeignOrNoiseHallucination(
     return true;
   }
   if (partnerLang !== 'et' && NON_ET_ASR_PHANTOM_REGEX.test(cleaned)) {
-    const threshold =
-      typeof options?.phantomFilterConfidence === 'number' &&
-      Number.isFinite(options.phantomFilterConfidence)
-        ? options.phantomFilterConfidence
-        : 0.72;
+    const threshold = resolvePhantomFilterConfidence(options);
     if (threshold > 0) {
-      const hasHighConf =
-        typeof options?.calibratedConfidence === 'number' &&
-        Number.isFinite(options.calibratedConfidence) &&
-        options.calibratedConfidence >= threshold;
+      const hasHighConf = hasConfidenceAtLeast(options, threshold);
       if (!hasHighConf) {
         return true;
       }
@@ -672,8 +693,8 @@ export function isSameLanguageEcho(
 ): boolean {
   const inClean = cleanLiveTranscript(inputText);
   const outClean = cleanLiveTranscript(outputText);
-  const inLetters = inClean.match(/[A-Za-zÄÖÜÕäöüõŠŽšž\u0E00-\u0E7F]/g);
-  const outLetters = outClean.match(/[A-Za-zÄÖÜÕäöüõŠŽšž\u0E00-\u0E7F]/g);
+  const inLetters = inClean.match(SCRIPT_LETTER_GLOBAL_RE);
+  const outLetters = outClean.match(SCRIPT_LETTER_GLOBAL_RE);
   if (
     !inLetters ||
     inLetters.length < 2 ||
@@ -692,6 +713,20 @@ export function isSameLanguageEcho(
   return inLang === outLang;
 }
 
+function normalizeEchoText(text: string): string {
+  return cleanLiveTranscript(text)
+    .toLowerCase()
+    .replace(/เค้า/g, 'เขา')
+    .replace(/มั้ย/g, 'ไหม')
+    .replace(/คับ/g, 'ครับ')
+    .replace(/อ่ะ/g, 'อะ')
+    .replace(/ป่าว/g, 'เปล่า')
+    .replace(/รึ/g, 'หรือ')
+    .replace(/[^\p{L}\p{M}\p{N}\s]/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 /**
  * Detects whether an incoming Auto Live transcript is likely an acoustic echo
  * of the interpreter's own just-spoken translation leaking back into the mic.
@@ -702,21 +737,8 @@ export function isLikelyPlaybackEcho(
   elapsedMs: number
 ): boolean {
   if (elapsedMs < 0 || elapsedMs > 5000) return false;
-  const normalize = (s: string) =>
-    cleanLiveTranscript(s)
-      .toLowerCase()
-      .replace(/เค้า/g, 'เขา')
-      .replace(/มั้ย/g, 'ไหม')
-      .replace(/คับ/g, 'ครับ')
-      .replace(/อ่ะ/g, 'อะ')
-      .replace(/ป่าว/g, 'เปล่า')
-      .replace(/รึ/g, 'หรือ')
-      .replace(/[^\p{L}\p{M}\p{N}\s]/gu, '')
-      .replace(/\s+/g, ' ')
-      .trim();
-
-  const normIn = normalize(incomingInput);
-  const normPrev = normalize(lastModelOutput);
+  const normIn = normalizeEchoText(incomingInput);
+  const normPrev = normalizeEchoText(lastModelOutput);
   if (normIn.length < 2 || normPrev.length < 3) return false;
 
   // Compact comparison without spaces catches Thai syllable spacing & colloquial variants
@@ -742,7 +764,7 @@ export function isLikelyPlaybackEcho(
   if (normIn.length < 3) return false;
 
   // Word overlap check for multi-word Latin-script phrases (English / Estonian)
-  const hasThai = /[\u0E00-\u0E7F]/.test(normIn) || /[\u0E00-\u0E7F]/.test(normPrev);
+  const hasThai = THAI_SCALAR_RE.test(normIn) || THAI_SCALAR_RE.test(normPrev);
   const inWords = normIn.split(' ').filter((w) => w.length >= 2);
   const prevWords = new Set(normPrev.split(' ').filter((w) => w.length >= 2));
 
@@ -773,6 +795,51 @@ export function isLikelyPlaybackEcho(
   return false;
 }
 
+function recoverThaiPrefix(
+  outClean: string,
+  partnerLang: PartnerLanguage
+): string {
+  // If a target Thai translation was prefixed with stray third-language meta text (e.g. "البحث عن: สวัสดี"),
+  // recover the clean Thai substring rather than dropping the entire spoken translation.
+  if (
+    outClean &&
+    isForeignOrNoiseHallucination(outClean, partnerLang) &&
+    THAI_RUN_RE.test(outClean)
+  ) {
+    const thaiStart = outClean.search(THAI_SCALAR_RE);
+    if (thaiStart >= 0) {
+      const candidate = outClean.slice(thaiStart).trim();
+      if (candidate && !isForeignOrNoiseHallucination(candidate, partnerLang)) {
+        return candidate;
+      }
+    }
+  }
+  return outClean;
+}
+
+function isIdenticalEchoText(inputText: string, outputText: string): boolean {
+  return (
+    /\p{L}/u.test(inputText) &&
+    inputText.toLowerCase() === outputText.toLowerCase() &&
+    inputText.length >= 4
+  );
+}
+
+function hasOutputScriptMismatch(
+  outClean: string,
+  targetLang: LanguageCode
+): boolean {
+  const outThaiCount = outClean.match(THAI_CHAR_REGEX)?.length ?? 0;
+  const outLatinCount = outClean.match(LATIN_CHAR_REGEX)?.length ?? 0;
+  if (targetLang === 'th' && outThaiCount === 0 && outLatinCount > 0) {
+    return true;
+  }
+  if (targetLang !== 'th' && outThaiCount > outLatinCount) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Validates and prepares a completed Gemini Live turn before committing it to
  * conversation history. Returns null if the turn was background noise, a
@@ -794,23 +861,10 @@ export function prepareLiveTurnCommit(params: {
   const partnerLang: PartnerLanguage =
     params.partnerLang === 'et' || params.speaker === 'et' ? 'et' : 'en';
   const inClean = cleanLiveTranscript(params.rawIn);
-  let outClean = cleanLiveTranscript(params.rawOut);
-
-  // If a target Thai translation was prefixed with stray third-language meta text (e.g. "البحث عن: สวัสดี"),
-  // recover the clean Thai substring rather than dropping the entire spoken translation.
-  if (
-    outClean &&
-    isForeignOrNoiseHallucination(outClean, partnerLang) &&
-    /[\u0E00-\u0E7F]{2,}/.test(outClean)
-  ) {
-    const thaiStart = outClean.search(/[\u0E00-\u0E7F]/);
-    if (thaiStart >= 0) {
-      const candidate = outClean.slice(thaiStart).trim();
-      if (candidate && !isForeignOrNoiseHallucination(candidate, partnerLang)) {
-        outClean = candidate;
-      }
-    }
-  }
+  const outClean = recoverThaiPrefix(
+    cleanLiveTranscript(params.rawOut),
+    partnerLang
+  );
 
   // If Gemini's interpreter stayed silent (no translated output), drop phantom ASR noise
   if (!outClean || isForeignOrNoiseHallucination(outClean, partnerLang)) {
@@ -837,11 +891,7 @@ export function prepareLiveTurnCommit(params: {
   // trust the server direction unless input and output are literally identical text.
   if (usableInput) {
     if (hasAuthoritativeServerLang) {
-      if (
-        /\p{L}/u.test(usableInput) &&
-        usableInput.toLowerCase() === outClean.toLowerCase() &&
-        usableInput.length >= 4
-      ) {
+      if (isIdenticalEchoText(usableInput, outClean)) {
         return null;
       }
     } else if (isSameLanguageEcho(usableInput, outClean, partnerLang)) {
@@ -861,12 +911,7 @@ export function prepareLiveTurnCommit(params: {
 
   // Even when input transcription was empty, never accept output in the wrong language/script
   // (e.g., Thai echo when translating TH -> EN/ET, or pure Latin echo when translating EN/ET -> TH).
-  const outThaiCount = outClean.match(THAI_CHAR_REGEX)?.length ?? 0;
-  const outLatinCount = outClean.match(LATIN_CHAR_REGEX)?.length ?? 0;
-  if (targetLang === 'th' && outThaiCount === 0 && outLatinCount > 0) {
-    return null;
-  }
-  if (targetLang !== 'th' && outThaiCount > outLatinCount) {
+  if (hasOutputScriptMismatch(outClean, targetLang)) {
     return null;
   }
 

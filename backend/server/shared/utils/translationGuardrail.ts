@@ -96,6 +96,31 @@ const UNSPACED_LATIN_LOOP_RE =
 const TRAILING_PARENTHETICAL_RE = /\([^()]*\)\s*[.!?…]*$/u;
 const TRAILING_DASH_GLOSS_RE = /(?:—|–|--|\s-\s)([^—–]*?)\s*[.!?…]*$/u;
 
+const SHORT_SOURCE_MAX_LEN = 12;
+const MEDIUM_SOURCE_MAX_LEN = 40;
+const SHORT_SOURCE_THAI_ET_FACTOR = 4.0;
+const SHORT_SOURCE_THAI_ET_OFFSET = 34;
+const SHORT_SOURCE_DEFAULT_FACTOR = 3.5;
+const SHORT_SOURCE_DEFAULT_OFFSET = 30;
+const MEDIUM_SOURCE_THAI_MAX_RATIO = 2.2;
+const MEDIUM_SOURCE_THAI_ET_MAX_RATIO = 3.0;
+const MEDIUM_SOURCE_DEFAULT_MAX_RATIO = 2.5;
+const LONG_SOURCE_THAI_MAX_RATIO = 1.8;
+const LONG_SOURCE_THAI_ET_MAX_RATIO = 2.4;
+const LONG_SOURCE_DEFAULT_MAX_RATIO = 2.0;
+const MIN_THAI_SCRIPT_CHECK_LENGTH = 25;
+const MAX_LATIN_SHARE_FOR_THAI = 0.35;
+const MAX_THAI_SHARE_FOR_PARTNER = 0.2;
+const MIN_COMPRESSION_CHECK_BYTES = 80;
+const THAI_MAX_COMPRESSION_RATIO = 3.3;
+const DEFAULT_MAX_COMPRESSION_RATIO = 2.4;
+const MAX_TRAILING_GLOSS_SHARE = 0.3;
+const META_QUESTION_MAX_EXPANSION = 2.5;
+const META_QUESTION_MIN_CHARS = 80;
+const THAI_META_QUESTION_MAX_EXPANSION = 1.8;
+const THAI_META_QUESTION_MIN_CHARS = 60;
+const TARGET_LANG_PREFIX_CHARS = 2;
+
 function scalarLength(value: string): number {
   return Array.from(value).length;
 }
@@ -163,15 +188,22 @@ function stripSourceVerbatimThaiTokens(
   return stripped;
 }
 
+const FINNISH_ONLY_MARKER_REGEXES: ReadonlyArray<{
+  marker: string;
+  regex: RegExp;
+}> = FINNISH_ONLY_MARKERS.map((marker) => ({
+  marker,
+  regex: new RegExp(
+    `(?<![\\p{L}])${escapeRegExp(marker)}(?![\\p{L}])`,
+    'iu'
+  ),
+}));
+
 function findFinnishLeakageMarker(
   output: string,
   source: string
 ): string | null {
-  for (const marker of FINNISH_ONLY_MARKERS) {
-    const regex = new RegExp(
-      `(?<![\\p{L}])${escapeRegExp(marker)}(?![\\p{L}])`,
-      'iu'
-    );
+  for (const { marker, regex } of FINNISH_ONLY_MARKER_REGEXES) {
     if (regex.test(output) && !regex.test(source)) {
       return marker;
     }
@@ -255,7 +287,10 @@ export function detectEnglishMetaPhrase(
 ): string | null {
   const output = params.outputText.trim();
   const source = params.sourceText.trim();
-  const target = (params.targetLang || '').trim().toLowerCase().slice(0, 2);
+  const target = (params.targetLang || '')
+    .trim()
+    .toLowerCase()
+    .slice(0, TARGET_LANG_PREFIX_CHARS);
   if (target !== 'en') return null;
   const sourceLower = source.toLowerCase();
   const srcLen = scalarLength(source);
@@ -268,7 +303,9 @@ export function detectEnglishMetaPhrase(
   if (matchedEnMeta.length === 0) return null;
   // Allow a literal translation of a Thai/English question *about* language.
   const isQuestionLike = /\?\s*$/u.test(output);
-  const shortEnough = outLen <= Math.max(srcLen * 2.5, 80);
+  const shortEnough =
+    outLen <=
+    Math.max(srcLen * META_QUESTION_MAX_EXPANSION, META_QUESTION_MIN_CHARS);
   const allowedLiteralQuestion =
     sourceAsksAboutLanguage(sourceLower) &&
     matchedEnMeta.length === 1 &&
@@ -288,7 +325,10 @@ export function detectEstonianMetaPhrase(
 ): string | null {
   const output = params.outputText.trim();
   const source = params.sourceText.trim();
-  const target = (params.targetLang || '').trim().toLowerCase().slice(0, 2);
+  const target = (params.targetLang || '')
+    .trim()
+    .toLowerCase()
+    .slice(0, TARGET_LANG_PREFIX_CHARS);
   const sourceLower = source.toLowerCase();
   const srcLen = scalarLength(source);
   const outLen = scalarLength(output);
@@ -300,7 +340,9 @@ export function detectEstonianMetaPhrase(
   if (matchedEtMeta.length === 0) return null;
   // Allow a literal translation of an Estonian question *about* language.
   const isQuestionLike = /\?\s*$/u.test(output);
-  const shortEnough = outLen <= Math.max(srcLen * 2.5, 80);
+  const shortEnough =
+    outLen <=
+    Math.max(srcLen * META_QUESTION_MAX_EXPANSION, META_QUESTION_MIN_CHARS);
   const allowedLiteralQuestion =
     target === 'et' &&
     sourceAsksAboutLanguage(sourceLower) &&
@@ -316,29 +358,29 @@ export function detectEstonianMetaPhrase(
  * output, calibrated for EN<->TH expansion and script purity. Mirrored on iOS
  * in `Packages/KhuuCore/Sources/KhuuCore/Core/TranslationGuardrail.swift`.
  */
-export function evaluateTranslationGuardrail(
-  params: EvaluateTranslationGuardrailParams
-): TranslationGuardrailResult {
-  const source = params.sourceText.trim();
-  const output = params.outputText.trim();
-  if (!output) {
-    return { ok: false, reason: 'empty_output', detail: 'empty output' };
-  }
-
-  const srcLen = scalarLength(source);
-  const outLen = scalarLength(output);
-  const target = (params.targetLang || '').trim().toLowerCase().slice(0, 2);
-  const sourceLang = (params.sourceLang || '').trim().toLowerCase().slice(0, 2);
-  const isThaiToEstonian = target === 'et' && sourceLang === 'th';
-
-  // 1. Piecewise length-ratio ceiling (EN->TH / TH->EN calibrated).
-  // Thai is compact and unspaced while Estonian is agglutinative with longer
-  // Latin words, so TH->ET legitimately expands more than TH->EN.
+function checkLengthRatio(params: {
+  sourceLength: number;
+  outputLength: number;
+  target: string;
+  isThaiToEstonian: boolean;
+}): TranslationGuardrailResult | null {
+  const {
+    sourceLength: srcLen,
+    outputLength: outLen,
+    target,
+    isThaiToEstonian,
+  } = params;
   if (srcLen > 0) {
-    if (srcLen <= 12) {
+    if (srcLen <= SHORT_SOURCE_MAX_LEN) {
       const limit = isThaiToEstonian
-        ? Math.max(4.0 * srcLen, srcLen + 34)
-        : Math.max(3.5 * srcLen, srcLen + 30);
+        ? Math.max(
+            SHORT_SOURCE_THAI_ET_FACTOR * srcLen,
+            srcLen + SHORT_SOURCE_THAI_ET_OFFSET
+          )
+        : Math.max(
+            SHORT_SOURCE_DEFAULT_FACTOR * srcLen,
+            srcLen + SHORT_SOURCE_DEFAULT_OFFSET
+          );
       if (outLen > limit) {
         return {
           ok: false,
@@ -346,10 +388,14 @@ export function evaluateTranslationGuardrail(
           detail: `short-source expansion ${outLen}>${limit}`,
         };
       }
-    } else if (srcLen <= 40) {
+    } else if (srcLen <= MEDIUM_SOURCE_MAX_LEN) {
       const ratio = outLen / srcLen;
       const maxRatio =
-        target === 'th' ? 2.2 : isThaiToEstonian ? 3.0 : 2.5;
+        target === 'th'
+          ? MEDIUM_SOURCE_THAI_MAX_RATIO
+          : isThaiToEstonian
+          ? MEDIUM_SOURCE_THAI_ET_MAX_RATIO
+          : MEDIUM_SOURCE_DEFAULT_MAX_RATIO;
       if (ratio > maxRatio) {
         return {
           ok: false,
@@ -360,7 +406,11 @@ export function evaluateTranslationGuardrail(
     } else {
       const ratio = outLen / srcLen;
       const maxRatio =
-        target === 'th' ? 1.8 : isThaiToEstonian ? 2.4 : 2.0;
+        target === 'th'
+          ? LONG_SOURCE_THAI_MAX_RATIO
+          : isThaiToEstonian
+          ? LONG_SOURCE_THAI_ET_MAX_RATIO
+          : LONG_SOURCE_DEFAULT_MAX_RATIO;
       if (ratio > maxRatio) {
         return {
           ok: false,
@@ -370,15 +420,23 @@ export function evaluateTranslationGuardrail(
       }
     }
   }
+  return null;
+}
 
-  // 2. Target-script purity.
+function checkScriptPurity(params: {
+  source: string;
+  output: string;
+  outputLength: number;
+  target: string;
+}): TranslationGuardrailResult | null {
+  const { source, output, outputLength: outLen, target } = params;
   if (target === 'th') {
-    if (outLen > 25) {
+    if (outLen > MIN_THAI_SCRIPT_CHECK_LENGTH) {
       const stripped = stripSourceVerbatimLatinTokens(output, source);
       const thaiCount = countMatches(stripped, THAI_SCALAR_RE);
       const latinCount = countMatches(stripped, LATIN_LETTER_RE);
       const alphaTotal = thaiCount + latinCount;
-      if (alphaTotal > 0 && latinCount / alphaTotal > 0.35) {
+      if (alphaTotal > 0 && latinCount / alphaTotal > MAX_LATIN_SHARE_FOR_THAI) {
         return {
           ok: false,
           reason: 'script_purity',
@@ -393,7 +451,7 @@ export function evaluateTranslationGuardrail(
     const thaiCount = countMatches(strippedOutput, THAI_SCALAR_RE);
     const latinCount = countMatches(output, LATIN_LETTER_RE);
     const alphaTotal = thaiCount + latinCount;
-    if (alphaTotal > 0 && thaiCount / alphaTotal > 0.2) {
+    if (alphaTotal > 0 && thaiCount / alphaTotal > MAX_THAI_SHARE_FOR_PARTNER) {
       return {
         ok: false,
         reason: 'script_purity',
@@ -401,7 +459,6 @@ export function evaluateTranslationGuardrail(
       };
     }
   }
-
   // 2b. Production Finnish-leakage detector for Estonian targets.
   if (target === 'et') {
     const finnishMarker = findFinnishLeakageMarker(output, source);
@@ -413,15 +470,32 @@ export function evaluateTranslationGuardrail(
       };
     }
   }
+  return null;
+}
 
-  // 3. Bilingual meta-commentary blacklist (absent from source).
+function checkMetaCommentary(params: {
+  guardrailParams: EvaluateTranslationGuardrailParams;
+  source: string;
+  output: string;
+  outputLength: number;
+  sourceLength: number;
+  target: string;
+}): TranslationGuardrailResult | null {
+  const {
+    guardrailParams,
+    source,
+    output,
+    outputLength: outLen,
+    sourceLength: srcLen,
+    target,
+  } = params;
   const outputLower = output.toLowerCase();
   const sourceLower = source.toLowerCase();
   const metaLabel = detectEnglishMetaPhrase({
-    sourceText: params.sourceText,
-    outputText: params.outputText,
-    targetLang: params.targetLang,
-    sourceLang: params.sourceLang,
+    sourceText: guardrailParams.sourceText,
+    outputText: guardrailParams.outputText,
+    targetLang: guardrailParams.targetLang,
+    sourceLang: guardrailParams.sourceLang,
   });
   if (metaLabel !== null) {
     return {
@@ -431,10 +505,10 @@ export function evaluateTranslationGuardrail(
     };
   }
   const etMetaLabel = detectEstonianMetaPhrase({
-    sourceText: params.sourceText,
-    outputText: params.outputText,
-    targetLang: params.targetLang,
-    sourceLang: params.sourceLang,
+    sourceText: guardrailParams.sourceText,
+    outputText: guardrailParams.outputText,
+    targetLang: guardrailParams.targetLang,
+    sourceLang: guardrailParams.sourceLang,
   });
   if (etMetaLabel !== null) {
     return {
@@ -455,7 +529,12 @@ export function evaluateTranslationGuardrail(
       /(?:อะไร|ไหม|มั้ย|หรือเปล่า|อย่างไร|ยังไง|\?)\s*(?:นะครับ|นะคะ|ครับ|ค่ะ|คะ|นะ|จ๊ะ|จ้ะ)?\s*$/u.test(
         output
       );
-    const shortEnough = outLen <= Math.max(srcLen * 1.8, 60);
+    const shortEnough =
+      outLen <=
+      Math.max(
+        srcLen * THAI_META_QUESTION_MAX_EXPANSION,
+        THAI_META_QUESTION_MIN_CHARS
+      );
     const allowedLiteralQuestion =
       target === 'th' &&
       sourceAsksAboutLanguage(sourceLower) &&
@@ -470,13 +549,21 @@ export function evaluateTranslationGuardrail(
       };
     }
   }
+  return null;
+}
 
+function checkTrailingGlosses(params: {
+  source: string;
+  output: string;
+  outputLength: number;
+}): TranslationGuardrailResult | null {
+  const { source, output, outputLength: outLen } = params;
   // Trailing parenthetical / em-dash glosses > 30% of output length when source has none.
   if (!source.includes('(')) {
     const match = output.match(TRAILING_PARENTHETICAL_RE);
     if (match) {
       const trailingLen = scalarLength(match[0]);
-      if (trailingLen / Math.max(1, outLen) > 0.3) {
+      if (trailingLen / Math.max(1, outLen) > MAX_TRAILING_GLOSS_SHARE) {
         return {
           ok: false,
           reason: 'parenthetical_gloss',
@@ -489,7 +576,7 @@ export function evaluateTranslationGuardrail(
     const match = output.match(TRAILING_DASH_GLOSS_RE);
     if (match) {
       const trailingLen = scalarLength(match[0]);
-      if (trailingLen / Math.max(1, outLen) > 0.3) {
+      if (trailingLen / Math.max(1, outLen) > MAX_TRAILING_GLOSS_SHARE) {
         return {
           ok: false,
           reason: 'parenthetical_gloss',
@@ -498,20 +585,33 @@ export function evaluateTranslationGuardrail(
       }
     }
   }
+  return null;
+}
 
+function checkRepetitionLoop(params: {
+  output: string;
+  target: string;
+}): TranslationGuardrailResult | null {
+  const { output, target } = params;
   // 4. Decoder-loop guard: compression ratio + repeated >=4-token spans.
   // Thai UTF-8 uses 3-byte scalars over a narrow range, so natural Thai has
   // higher gzip ratios than Latin; keep the ceiling calibrated per target.
   const utf8Bytes = Buffer.byteLength(output, 'utf8');
-  const maxCompressionRatio = target === 'th' ? 3.3 : 2.4;
-  if (utf8Bytes > 80) {
+  const maxCompressionRatio =
+    target === 'th' ? THAI_MAX_COMPRESSION_RATIO : DEFAULT_MAX_COMPRESSION_RATIO;
+  if (utf8Bytes > MIN_COMPRESSION_CHECK_BYTES) {
     try {
       const compressedBytes = gzipSync(Buffer.from(output, 'utf8')).length;
-      if (compressedBytes > 0 && utf8Bytes / compressedBytes > maxCompressionRatio) {
+      if (
+        compressedBytes > 0 &&
+        utf8Bytes / compressedBytes > maxCompressionRatio
+      ) {
         return {
           ok: false,
           reason: 'repetition_loop',
-          detail: `compression ratio ${(utf8Bytes / compressedBytes).toFixed(2)}>${maxCompressionRatio}`,
+          detail: `compression ratio ${(
+            utf8Bytes / compressedBytes
+          ).toFixed(2)}>${maxCompressionRatio}`,
         };
       }
     } catch {
@@ -525,6 +625,75 @@ export function evaluateTranslationGuardrail(
       detail: 'repeated token span',
     };
   }
+  return null;
+}
+
+/**
+ * Deterministic, sub-millisecond rejection gate for LLM-generated translation
+ * output, calibrated for EN<->TH expansion and script purity. Mirrored on iOS
+ * in `Packages/KhuuCore/Sources/KhuuCore/Core/TranslationGuardrail.swift`.
+ */
+export function evaluateTranslationGuardrail(
+  params: EvaluateTranslationGuardrailParams
+): TranslationGuardrailResult {
+  const source = params.sourceText.trim();
+  const output = params.outputText.trim();
+  if (!output) {
+    return { ok: false, reason: 'empty_output', detail: 'empty output' };
+  }
+
+  const srcLen = scalarLength(source);
+  const outLen = scalarLength(output);
+  const target = (params.targetLang || '')
+    .trim()
+    .toLowerCase()
+    .slice(0, TARGET_LANG_PREFIX_CHARS);
+  const sourceLang = (params.sourceLang || '')
+    .trim()
+    .toLowerCase()
+    .slice(0, TARGET_LANG_PREFIX_CHARS);
+  const isThaiToEstonian = target === 'et' && sourceLang === 'th';
+
+  // 1. Piecewise length-ratio ceiling (EN->TH / TH->EN calibrated).
+  // Thai is compact and unspaced while Estonian is agglutinative with longer
+  // Latin words, so TH->ET legitimately expands more than TH->EN.
+  const lengthRatioResult = checkLengthRatio({
+    sourceLength: srcLen,
+    outputLength: outLen,
+    target,
+    isThaiToEstonian,
+  });
+  if (lengthRatioResult) return lengthRatioResult;
+
+  // 2. Target-script purity.
+  const scriptPurityResult = checkScriptPurity({
+    source,
+    output,
+    outputLength: outLen,
+    target,
+  });
+  if (scriptPurityResult) return scriptPurityResult;
+
+  // 3. Bilingual meta-commentary blacklist (absent from source).
+  const metaCommentaryResult = checkMetaCommentary({
+    guardrailParams: params,
+    source,
+    output,
+    outputLength: outLen,
+    sourceLength: srcLen,
+    target,
+  });
+  if (metaCommentaryResult) return metaCommentaryResult;
+
+  const trailingGlossResult = checkTrailingGlosses({
+    source,
+    output,
+    outputLength: outLen,
+  });
+  if (trailingGlossResult) return trailingGlossResult;
+
+  const repetitionLoopResult = checkRepetitionLoop({ output, target });
+  if (repetitionLoopResult) return repetitionLoopResult;
 
   return { ok: true };
 }

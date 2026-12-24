@@ -20,6 +20,25 @@ function translationJson(translation: string): string {
   });
 }
 
+function requestSystemInstruction(
+  calls: Array<Record<string, unknown>>
+): string {
+  const request = calls[0];
+  if (!request) throw new Error('expected a captured request');
+  const config = request.config as Record<string, unknown>;
+  return String(config.systemInstruction);
+}
+
+function assertPromptIncludesAll(
+  prompt: string,
+  terms: readonly string[],
+  label: string
+): void {
+  for (const term of terms) {
+    assert.ok(prompt.includes(term), `${label} missing ${term}`);
+  }
+}
+
 function makeMockClient(options?: {
   translation?: string;
   streamDeltas?: string[];
@@ -135,7 +154,7 @@ test('runTextVariant native forwards case context, profile, memory, and explicit
     assert.equal(req.model, 'custom-model');
     const config = req.config as Record<string, unknown>;
     assert.equal(config.responseMimeType, 'application/json');
-    const systemInstruction = String(config.systemInstruction);
+    const systemInstruction = requestSystemInstruction(generateContentCalls);
     assert.match(systemInstruction, /Preferred glossary/i);
     assert.match(systemInstruction, /Ploy/);
     assert.match(String(req.contents), /<readonly_context>/);
@@ -211,8 +230,7 @@ test('runTextVariant llm-tts streams production prompts with partnerProfile, con
   assert.equal(streamCalls.length, 1);
   const req = streamCalls[0]!;
   assert.equal(req.model, 'gemini-4-helium');
-  const config = req.config as Record<string, unknown>;
-  const systemInstruction = String(config.systemInstruction);
+  const systemInstruction = requestSystemInstruction(streamCalls);
   assert.match(systemInstruction, /Ploy/);
   assert.match(systemInstruction, /Suvarnabhumi/);
   assert.match(systemInstruction, /ตังค์/);
@@ -253,13 +271,21 @@ test('runTextVariant passes sessionGlossary consistently to native, polish, and 
     deps: nativeMock.deps,
   });
   assert.equal(nativeAttempt.error, undefined);
-  const nativeSystem = String(
-    (nativeMock.generateContentCalls[0]!.config as Record<string, unknown>)
-      .systemInstruction
+  const nativeSystem = requestSystemInstruction(
+    nativeMock.generateContentCalls
   );
-  for (const term of ['Ploy', 'Suvarnabhumi', 'สุวรรณภูมิ', 'Register: polite.', 'statements end with ครับ', 'Preferred glossary: "mom" -> "แม่".']) {
-    assert.ok(nativeSystem.includes(term), `native prompt missing ${term}`);
-  }
+  assertPromptIncludesAll(
+    nativeSystem,
+    [
+      'Ploy',
+      'Suvarnabhumi',
+      'สุวรรณภูมิ',
+      'Register: polite.',
+      'statements end with ครับ',
+      'Preferred glossary: "mom" -> "แม่".',
+    ],
+    'native prompt'
+  );
 
   const polishMock = makeMockClient({ translation: 'เราจะลงที่สุวรรณภูมิตอน 9 โมง' });
   const polishAttempt = await runTextVariant({
@@ -268,13 +294,20 @@ test('runTextVariant passes sessionGlossary consistently to native, polish, and 
     deps: polishMock.deps,
   });
   assert.equal(polishAttempt.error, undefined);
-  const polishSystem = String(
-    (polishMock.generateContentCalls[0]!.config as Record<string, unknown>)
-      .systemInstruction
+  const polishSystem = requestSystemInstruction(
+    polishMock.generateContentCalls
   );
-  for (const term of ['Suvarnabhumi', 'สุวรรณภูมิ', 'Register: polite.', 'statements end with ครับ', 'Preferred glossary:']) {
-    assert.ok(polishSystem.includes(term), `polish prompt missing ${term}`);
-  }
+  assertPromptIncludesAll(
+    polishSystem,
+    [
+      'Suvarnabhumi',
+      'สุวรรณภูมิ',
+      'Register: polite.',
+      'statements end with ครับ',
+      'Preferred glossary:',
+    ],
+    'polish prompt'
+  );
   assert.match(polishSystem, /"mom" -> "แม่"/);
   assert.match(polishSystem, /"Suvarnabhumi" -> "Suvarnabhumi"/);
 
@@ -285,12 +318,19 @@ test('runTextVariant passes sessionGlossary consistently to native, polish, and 
     deps: llmMock.deps,
   });
   assert.equal(llmAttempt.error, undefined);
-  const llmSystem = String(
-    (llmMock.streamCalls[0]!.config as Record<string, unknown>).systemInstruction
+  const llmSystem = requestSystemInstruction(llmMock.streamCalls);
+  assertPromptIncludesAll(
+    llmSystem,
+    [
+      'Ploy',
+      'Suvarnabhumi',
+      'สุวรรณภูมิ',
+      'Register: polite.',
+      'Polite particle: ครับ.',
+      'Preferred glossary: "mom" -> "แม่".',
+    ],
+    'llm-tts prompt'
   );
-  for (const term of ['Ploy', 'Suvarnabhumi', 'สุวรรณภูมิ', 'Register: polite.', 'Polite particle: ครับ.', 'Preferred glossary: "mom" -> "แม่".']) {
-    assert.ok(llmSystem.includes(term), `llm-tts prompt missing ${term}`);
-  }
 
   assert.equal(
     JSON.stringify(evalCase.partnerProfile),
@@ -420,9 +460,8 @@ test('runTextVariant merges session glossary with speaker memory and partner pro
     deps: nativeMock.deps,
   });
   assert.equal(nativeAttempt.error, undefined);
-  const nativeSystem = String(
-    (nativeMock.generateContentCalls[0]!.config as Record<string, unknown>)
-      .systemInstruction
+  const nativeSystem = requestSystemInstruction(
+    nativeMock.generateContentCalls
   );
   assert.match(
     nativeSystem,
@@ -439,9 +478,8 @@ test('runTextVariant merges session glossary with speaker memory and partner pro
     deps: polishMock.deps,
   });
   assert.equal(polishAttempt.error, undefined);
-  const polishSystem = String(
-    (polishMock.generateContentCalls[0]!.config as Record<string, unknown>)
-      .systemInstruction
+  const polishSystem = requestSystemInstruction(
+    polishMock.generateContentCalls
   );
   assert.match(polishSystem, /"Mom" -> "แม่"/);
   assert.match(polishSystem, /"Suvarnabhumi" -> "Suvarnabhumi"/);
@@ -459,9 +497,8 @@ test('runTextVariant merges session glossary with speaker memory and partner pro
     deps: noProfileMock.deps,
   });
   assert.equal(noProfileAttempt.error, undefined);
-  const noProfileSystem = String(
-    (noProfileMock.generateContentCalls[0]!.config as Record<string, unknown>)
-      .systemInstruction
+  const noProfileSystem = requestSystemInstruction(
+    noProfileMock.generateContentCalls
   );
   assert.match(noProfileSystem, /"Suvarnabhumi" -> "Suvarnabhumi"/);
 });
