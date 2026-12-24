@@ -365,3 +365,445 @@ test('openAnthropicTextStream enforces the 256 KB SSE line buffer cap', async ()
     }
   );
 });
+
+function streamResponseFromChunks(
+  chunks: readonly string[],
+  status = 200,
+  statusText = ''
+): Response {
+  const encoder = new TextEncoder();
+  let index = 0;
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      const chunk = chunks[index];
+      index += 1;
+      if (chunk === undefined) {
+        controller.close();
+        return;
+      }
+      controller.enqueue(encoder.encode(chunk));
+    },
+  });
+  return new Response(body, {
+    status,
+    statusText,
+    headers: { 'content-type': 'text/event-stream' },
+  });
+}
+
+function makeFetchReturning(response: Response): {
+  fetchImpl: typeof fetch;
+  calls: Array<{ url: string; init: RequestInit | undefined }>;
+} {
+  const calls: Array<{ url: string; init: RequestInit | undefined }> = [];
+  const fetchImpl = (async (
+    input: RequestInfo | URL,
+    init?: RequestInit
+  ): Promise<Response> => {
+    const url =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input.url;
+    calls.push({ url, init });
+    return response;
+  }) as typeof fetch;
+  return { fetchImpl, calls };
+}
+
+async function drainAnthropicStream(
+  stream: AsyncIterable<string>
+): Promise<string[]> {
+  const deltas: string[] = [];
+  for await (const delta of stream) deltas.push(delta);
+  return deltas;
+}
+
+test('openAnthropicTextStream parses non-JSON, empty, truncated, and malformed HTTP error bodies', async () => {
+  const makeOpen = (
+    response: Response,
+    signal?: AbortSignal
+  ): Promise<AsyncIterable<string>> => {
+    const { fetchImpl } = makeFetchReturning(response);
+    return openAnthropicTextStream({
+      model: 'claude-haiku-5-5',
+      systemInstruction: 'SYS',
+      userPrompt: 'Hi',
+      apiKey: 'sk-ant-test',
+      fetchImpl,
+      signal,
+    });
+  };
+
+  await assert.rejects(
+    () => makeOpen(new Response('plain upstream error', { status: 502, statusText: 'Bad Gateway' })),
+    { message: 'Anthropic API (502): plain upstream error' }
+  );
+  await assert.rejects(
+    () =>
+      makeOpen(
+        new Response('{"message":"top level message"}', {
+          status: 400,
+          statusText: 'Bad Request',
+        })
+      ),
+    { message: 'Anthropic API (400): top level message' }
+  );
+  await assert.rejects(
+    () =>
+      makeOpen(
+        new Response(
+          '{"error":{"type":"x","message":123},"message":"fallback message"}',
+          { status: 400 }
+        )
+      ),
+    { message: 'Anthropic API (400 x): fallback message' }
+  );
+  await assert.rejects(
+    () =>
+      makeOpen(
+        new Response('{"error":{"type":"weird_type","message":"weird detail"}}', {
+          status: 418,
+        })
+      ),
+    { message: 'Anthropic API (418 weird_type): weird detail' }
+  );
+  await assert.rejects(
+    () => makeOpen(new Response('{"error":{"type":"t"}}', { status: 400 })),
+    { message: 'Anthropic API (400 t): {"error":{"type":"t"}}' }
+  );
+  await assert.rejects(
+    () => makeOpen(new Response('', { status: 503, statusText: 'Service Unavailable' })),
+    { message: 'Anthropic API (503): Service Unavailable' }
+  );
+  await assert.rejects(
+    () => makeOpen(new Response('', { status: 503, statusText: '' })),
+    { message: 'Anthropic API (503): Request failed' }
+  );
+
+  const longBody = 'z'.repeat(5000);
+  await assert.rejects(
+    () => makeOpen(new Response(longBody, { status: 500 })),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.equal(
+        err.message,
+        `Anthropic API (500): ${'z'.repeat(4096)}`
+      );
+      return true;
+    }
+  );
+
+  const unreadable = new Response(null, {
+    status: 503,
+    statusText: 'Unavailable',
+  });
+  Object.defineProperty(unreadable, 'text', {
+    value: async (): Promise<string> => {
+      throw new Error('body read failed');
+    },
+  });
+  await assert.rejects(
+    () => makeOpen(unreadable),
+    { message: 'Anthropic API (503): Unavailable' }
+  );
+});
+
+test('openAnthropicTextStream rejects a 200 response with a null body', async () => {
+  const { fetchImpl, calls } = makeFetchReturning(
+    new Response(null, { status: 200 })
+  );
+  await assert.rejects(
+    () =>
+      openAnthropicTextStream({
+        model: 'claude-haiku-5-5',
+        systemInstruction: 'SYS',
+        userPrompt: 'Hi',
+        apiKey: 'sk-ant-test',
+        fetchImpl,
+      }),
+    {
+      message:
+        'Anthropic API (200 empty_body): Anthropic API returned an empty response body.',
+    }
+  );
+  assert.equal(calls.length, 1);
+});
+
+test('openAnthropicTextStream distinguishes SSE event payload overflow from line overflow', async () => {
+  const eventOverflow = streamResponseFromChunks([
+    `data: ${'x'.repeat(100 * 1024)}\n`,
+    `data: ${'x'.repeat(100 * 1024)}\n`,
+    `data: ${'x'.repeat(100 * 1024)}\n`,
+  ]);
+  const eventResult = await openAnthropicTextStream({
+    model: 'claude-haiku-5-5',
+    systemInstruction: 'SYS',
+    userPrompt: 'Hi',
+    apiKey: 'sk-ant-test',
+    fetchImpl: makeFetchReturning(eventOverflow).fetchImpl,
+  });
+  await assert.rejects(
+    () => drainAnthropicStream(eventResult),
+    {
+      message:
+        'Anthropic API (stream buffer_overflow): SSE event payload exceeded maximum buffer size.',
+    }
+  );
+
+  const lineOverflow = streamResponseFromChunks(['x'.repeat(270 * 1024)]);
+  const lineResult = await openAnthropicTextStream({
+    model: 'claude-haiku-5-5',
+    systemInstruction: 'SYS',
+    userPrompt: 'Hi',
+    apiKey: 'sk-ant-test',
+    fetchImpl: makeFetchReturning(lineOverflow).fetchImpl,
+  });
+  await assert.rejects(
+    () => drainAnthropicStream(lineResult),
+    {
+      message:
+        'Anthropic API (stream buffer_overflow): SSE line buffer exceeded maximum size.',
+    }
+  );
+});
+
+test('openAnthropicTextStream handles already-aborted and mid-read aborted signals', async () => {
+  const preAbortedString = new AbortController();
+  preAbortedString.abort('stop now');
+  const stringStream = await openAnthropicTextStream({
+    model: 'claude-haiku-5-5',
+    systemInstruction: 'SYS',
+    userPrompt: 'Hi',
+    apiKey: 'sk-ant-test',
+    signal: preAbortedString.signal,
+    fetchImpl: makeFetchReturning(
+      streamResponseFromChunks([
+        'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}\n\n',
+      ])
+    ).fetchImpl,
+  });
+  await assert.rejects(
+    () => drainAnthropicStream(stringStream),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.equal(err.message, 'stop now');
+      assert.equal(err.name, 'AbortError');
+      return true;
+    }
+  );
+
+  const reason = new Error('already aborted reason');
+  const preAbortedError = new AbortController();
+  preAbortedError.abort(reason);
+  const errorStream = await openAnthropicTextStream({
+    model: 'claude-haiku-5-5',
+    systemInstruction: 'SYS',
+    userPrompt: 'Hi',
+    apiKey: 'sk-ant-test',
+    signal: preAbortedError.signal,
+    fetchImpl: makeFetchReturning(
+      streamResponseFromChunks(['data: [DONE]\n\n'])
+    ).fetchImpl,
+  });
+  await assert.rejects(
+    () => drainAnthropicStream(errorStream),
+    (err: unknown) => err === reason
+  );
+
+  const midRead = new AbortController();
+  const midReadReason = new Error('aborted during read');
+  const encoder = new TextEncoder();
+  let pulled = false;
+  const midReadBody = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (pulled) {
+        controller.close();
+        return;
+      }
+      pulled = true;
+      midRead.abort(midReadReason);
+      controller.enqueue(
+        encoder.encode(
+          'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"ignored"}}\n\n'
+        )
+      );
+    },
+  });
+  const midReadStream = await openAnthropicTextStream({
+    model: 'claude-haiku-5-5',
+    systemInstruction: 'SYS',
+    userPrompt: 'Hi',
+    apiKey: 'sk-ant-test',
+    signal: midRead.signal,
+    fetchImpl: makeFetchReturning(
+      new Response(midReadBody, { status: 200 })
+    ).fetchImpl,
+  });
+  await assert.rejects(
+    () => drainAnthropicStream(midReadStream),
+    (err: unknown) => err === midReadReason
+  );
+});
+
+test('openAnthropicTextStream ignores malformed non-error events and emits stream error details', async () => {
+  const stream = await openAnthropicTextStream({
+    model: 'claude-haiku-5-5',
+    systemInstruction: 'SYS',
+    userPrompt: 'Hi',
+    apiKey: 'sk-ant-test',
+    fetchImpl: makeFetchReturning(
+      streamResponseFromChunks([
+        'data: not-json\n\n',
+        'event: ping\n\n',
+        'data: [DONE]\n\n',
+        ': keepalive\n\n',
+        'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}\n\n',
+        'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":""}}\n\n',
+        'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":123}}\n\n',
+      ])
+    ).fetchImpl,
+  });
+  assert.deepEqual(await drainAnthropicStream(stream), ['ok']);
+
+  const malformedError = await openAnthropicTextStream({
+    model: 'claude-haiku-5-5',
+    systemInstruction: 'SYS',
+    userPrompt: 'Hi',
+    apiKey: 'sk-ant-test',
+    fetchImpl: makeFetchReturning(
+      streamResponseFromChunks(['event: error\ndata: {broken\n\n'])
+    ).fetchImpl,
+  });
+  await assert.rejects(
+    () => drainAnthropicStream(malformedError),
+    { message: 'Anthropic API (stream error): {broken' }
+  );
+
+  const missingFields = await openAnthropicTextStream({
+    model: 'claude-haiku-5-5',
+    systemInstruction: 'SYS',
+    userPrompt: 'Hi',
+    apiKey: 'sk-ant-test',
+    fetchImpl: makeFetchReturning(
+      streamResponseFromChunks([
+        'event: error\ndata: {"type":"error"}\n\n',
+      ])
+    ).fetchImpl,
+  });
+  await assert.rejects(
+    () => drainAnthropicStream(missingFields),
+    { message: 'Anthropic API (stream error): Upstream SSE stream error' }
+  );
+});
+
+test('openAnthropicTextStream maps SSE error types to HTTP-like statuses', async () => {
+  const cases: Array<[string, string]> = [
+    ['invalid_request_error', '400 invalid_request_error'],
+    ['authentication_error', '401 authentication_error'],
+    ['permission_error', '403 permission_error'],
+    ['not_found_error', '404 not_found_error'],
+    ['request_too_large', '413 request_too_large'],
+    ['rate_limit_error', '429 rate_limit_error'],
+    ['api_error', '500 api_error'],
+    ['overloaded_error', '529 overloaded_error'],
+    ['unknown_error', 'stream unknown_error'],
+  ];
+  for (const [errorType, label] of cases) {
+    const payload = JSON.stringify({
+      type: 'error',
+      error: { type: errorType, message: 'details' },
+    });
+    const stream = await openAnthropicTextStream({
+      model: 'claude-haiku-5-5',
+      systemInstruction: 'SYS',
+      userPrompt: 'Hi',
+      apiKey: 'sk-ant-test',
+      fetchImpl: makeFetchReturning(
+        streamResponseFromChunks([`event: error\ndata: ${payload}\n\n`])
+      ).fetchImpl,
+    });
+    await assert.rejects(
+      () => drainAnthropicStream(stream),
+      { message: `Anthropic API (${label}): details` }
+    );
+  }
+});
+
+test('openAnthropicTextStream floors valid maxTokens, defaults invalid values, and falls back to env API key', async () => {
+  const captureBodyAndHeaders = async (
+    params: Partial<Parameters<typeof openAnthropicTextStream>[0]>
+  ): Promise<{ body: Record<string, unknown>; authorization: string | undefined }> => {
+    let seenBody: Record<string, unknown> = {};
+    let seenAuth: string | undefined;
+    const fetchImpl = (async (
+      _input: RequestInfo | URL,
+      init?: RequestInit
+    ): Promise<Response> => {
+      if (typeof init?.body !== 'string') {
+        throw new Error('Expected string request body');
+      }
+      seenBody = JSON.parse(init.body) as Record<string, unknown>;
+      const headers = init?.headers as Record<string, string> | undefined;
+      seenAuth = headers?.Authorization;
+      return streamResponseFromChunks([
+        'data: {"type":"message_stop"}\n\n',
+      ]);
+    }) as typeof fetch;
+    const stream = await openAnthropicTextStream({
+      model: 'claude-haiku-5-5',
+      systemInstruction: 'SYS',
+      userPrompt: 'Hi',
+      ...params,
+      fetchImpl,
+    });
+    await drainAnthropicStream(stream);
+    return { body: seenBody, authorization: seenAuth };
+  };
+
+  const floored = await captureBodyAndHeaders({
+    apiKey: 'sk-ant-test',
+    maxTokens: 12.9,
+  });
+  assert.equal(floored.body.max_tokens, 12);
+
+  for (const invalid of [0, -3, Number.NaN, Number.POSITIVE_INFINITY]) {
+    const result = await captureBodyAndHeaders({
+      apiKey: 'sk-ant-test',
+      maxTokens: invalid,
+    });
+    assert.equal(result.body.max_tokens, 1024);
+  }
+  const omitted = await captureBodyAndHeaders({ apiKey: 'sk-ant-test' });
+  assert.equal(omitted.body.max_tokens, 1024);
+
+  const previousKey = process.env.ANTHROPIC_API_KEY;
+  try {
+    process.env.ANTHROPIC_API_KEY = '  sk-ant-env-key  ';
+    const fromEnv = await captureBodyAndHeaders({});
+    assert.equal(fromEnv.authorization, 'Bearer sk-ant-env-key');
+
+    const override = await captureBodyAndHeaders({
+      apiKey: '  sk-ant-override  ',
+    });
+    assert.equal(override.authorization, 'Bearer sk-ant-override');
+
+    delete process.env.ANTHROPIC_API_KEY;
+    await assert.rejects(
+      () =>
+        openAnthropicTextStream({
+          model: 'claude-haiku-5-5',
+          systemInstruction: 'SYS',
+          userPrompt: 'Hi',
+          fetchImpl: async () => {
+            throw new Error('fetch must not be called');
+          },
+        }),
+      /ANTHROPIC_API_KEY is not configured/
+    );
+  } finally {
+    if (previousKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+    else process.env.ANTHROPIC_API_KEY = previousKey;
+  }
+});

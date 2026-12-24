@@ -109,6 +109,134 @@ class CheckContractsTests(unittest.TestCase):
             errors = validate_repo(copy_root)
             self.assertTrue(any("meta_commentary" in err for err in errors))
 
+    def test_detects_malformed_json_fixture_and_returns_early(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = Path(tmp) / "repo"
+            self._copy_backend_subset(copy_root)
+            fixture = copy_root / "contracts" / "fixtures" / "v1" / "http_translate.json"
+            fixture.write_text("{broken json", encoding="utf-8")
+            errors = validate_repo(copy_root)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("Invalid JSON in http_translate.json", errors[0])
+
+    def test_detects_missing_typescript_source_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = Path(tmp) / "repo"
+            self._copy_backend_subset(copy_root)
+            missing = copy_root / "backend" / "server.ts"
+            missing.unlink()
+            errors = validate_repo(copy_root)
+            self.assertEqual(errors, [f"Missing expected file: {missing}"])
+
+    def test_detects_missing_tts_and_stt_backend_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = Path(tmp) / "repo"
+            self._copy_backend_subset(copy_root)
+            fixture = copy_root / "contracts" / "fixtures" / "v1" / "http_live_capabilities.json"
+            data = json.loads(fixture.read_text(encoding="utf-8"))
+            data["ttsBackends"] = [
+                entry
+                for entry in data["ttsBackends"]
+                if entry.get("id") != "gemini-3.8-tts"
+            ]
+            data["sttBackends"] = [
+                entry
+                for entry in data["sttBackends"]
+                if entry.get("id") != "gemini-transcribe-live-1"
+            ]
+            data["providers"]["gemini"] = "yes"
+            fixture.write_text(json.dumps(data), encoding="utf-8")
+            errors = validate_repo(copy_root)
+            self.assertTrue(
+                any("missing TTS backend: gemini-3.8-tts" in err for err in errors)
+            )
+            self.assertTrue(
+                any(
+                    "missing STT backend: gemini-transcribe-live-1" in err
+                    for err in errors
+                )
+            )
+            self.assertTrue(
+                any("providers.gemini must be boolean" in err for err in errors)
+            )
+
+    def test_detects_missing_client_frame_types_and_ignores_non_dict_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = Path(tmp) / "repo"
+            self._copy_backend_subset(copy_root)
+            fixture = (
+                copy_root
+                / "contracts"
+                / "fixtures"
+                / "v1"
+                / "ws_live_client_frames.json"
+            )
+            data = json.loads(fixture.read_text(encoding="utf-8"))
+            data["frames"] = [
+                frame
+                for frame in data["frames"]
+                if frame.get("type") != "sessionInit"
+            ] + [None, "not-a-frame", {"missingType": True}]
+            fixture.write_text(json.dumps(data), encoding="utf-8")
+            errors = validate_repo(copy_root)
+            self.assertTrue(
+                any("missing frame type: sessionInit" in err for err in errors)
+            )
+            self.assertFalse(
+                any("Backend missing client frame handling: sessionInit" in err for err in errors)
+            )
+
+    def test_detects_missing_server_frame_types(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = Path(tmp) / "repo"
+            self._copy_backend_subset(copy_root)
+            fixture = (
+                copy_root
+                / "contracts"
+                / "fixtures"
+                / "v1"
+                / "ws_live_server_frames.json"
+            )
+            data = json.loads(fixture.read_text(encoding="utf-8"))
+            data["frames"] = [
+                frame
+                for frame in data["frames"]
+                if frame.get("type") not in ("ready", "guardrail_event")
+            ]
+            fixture.write_text(json.dumps(data), encoding="utf-8")
+            errors = validate_repo(copy_root)
+            self.assertTrue(
+                any("missing frame type: ready" in err for err in errors)
+            )
+            self.assertTrue(
+                any(
+                    "missing frame type: guardrail_event" in err for err in errors
+                )
+            )
+
+    def test_detects_another_missing_guardrail_reason(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = Path(tmp) / "repo"
+            self._copy_backend_subset(copy_root)
+            path = (
+                copy_root
+                / "backend"
+                / "server"
+                / "shared"
+                / "utils"
+                / "translationGuardrail.ts"
+            )
+            path.write_text(
+                path.read_text(encoding="utf-8").replace(
+                    "repetition_loop", "repetition_removed"
+                ),
+                encoding="utf-8",
+            )
+            errors = validate_repo(copy_root)
+            self.assertTrue(
+                any("missing reason: repetition_loop" in err for err in errors)
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

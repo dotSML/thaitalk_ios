@@ -1,6 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import {
+  DEFAULT_WS_MAX_CONNECTIONS_PER_IP,
+  DEFAULT_WS_MAX_TOTAL_CONNECTIONS,
+  DEFAULT_WS_UPGRADE_RATE_LIMIT_PER_IP,
+  DEFAULT_WS_UPGRADE_RATE_LIMIT_TOTAL,
+  DEFAULT_WS_UPGRADE_RATE_WINDOW_MS,
   LIVE_BINARY_AUDIO_HEADER_BYTES,
   LIVE_BINARY_TTS_HEADER_BYTES,
   LIVE_BINARY_TTS_MAGIC,
@@ -15,23 +21,29 @@ import {
   MAX_LIVE_WS_INBOUND_FRAME_BYTES,
   SONIOX_WS_HARD_MAX_PAYLOAD_BYTES,
   WebSocketConnectionGuard,
+  asyncRoute,
+  createResponseAbortController,
   createWalkieTokenCookieHeader,
   encodeLiveBinaryTtsFrame,
   extractBearerToken,
   extractWalkieMemberToken,
+  getTrustedClientIpFromRequest,
   isApiAuthConfigured,
   isAuthorizedApiRequest,
   isLegacyWalkieTokenForAiAllowed,
   isProductionAuthMisconfigured,
   normalizeAllowedWsOrigins,
+  parseCookieHeader,
   parseLiveBinaryAudioFrame,
   parseLiveBinaryTtsFrame,
+  securityHeadersMiddleware,
   validateLiveWsBase64Audio,
   validateLiveWsInboundFrameSize,
   validateLiveWsUpgradeHeaders,
   validateLiveWsUpgradeOrigin,
   verifyApiToken,
   warnLegacyWalkieTokenUse,
+  wsRawDataToUtf8,
 } from './httpSecurity.ts';
 
 test('Bearer auth helpers enforce KHUU_API_TOKEN with fail-closed production behavior', () => {
@@ -701,4 +713,849 @@ test('encodeLiveBinaryTtsFrame and parseLiveBinaryTtsFrame round-trip KPT1 PCM16
   );
   reject(makeFrame({ payload: Buffer.alloc(3, 1) }), 'odd_pcm16_length');
   reject(makeFrame({ payloadLength: pcm.length - 2 }), 'payload_length_mismatch');
+});
+
+test('parseLiveBinaryAudioFrame and parseLiveBinaryTtsFrame reject non-buffer inputs and honor custom options', () => {
+  assert.deepEqual(parseLiveBinaryAudioFrame(null as unknown as Buffer), {
+    ok: false,
+    reason: 'invalid_input',
+    maxFrameBytes: MAX_LIVE_BINARY_AUDIO_FRAME_BYTES,
+    maxPayloadBytes: MAX_LIVE_WS_BINARY_AUDIO_BYTES,
+  });
+  assert.deepEqual(parseLiveBinaryAudioFrame('not-a-buffer' as unknown as Buffer), {
+    ok: false,
+    reason: 'invalid_input',
+    maxFrameBytes: MAX_LIVE_BINARY_AUDIO_FRAME_BYTES,
+    maxPayloadBytes: MAX_LIVE_WS_BINARY_AUDIO_BYTES,
+  });
+  assert.deepEqual(parseLiveBinaryTtsFrame({} as unknown as Buffer), {
+    ok: false,
+    reason: 'invalid_input',
+    maxFrameBytes: MAX_LIVE_BINARY_TTS_FRAME_BYTES,
+    maxPayloadBytes: MAX_LIVE_BINARY_TTS_PAYLOAD_BYTES,
+  });
+
+  const makeAudioFrame = (sampleRate = 16_000, payload = Buffer.from([1, 2, 3, 4, 5, 6])): Buffer => {
+    const header = Buffer.alloc(LIVE_BINARY_AUDIO_HEADER_BYTES);
+    header.write('KPA1', 0, 'ascii');
+    header[4] = 1;
+    header[5] = 1;
+    header.writeUInt32LE(sampleRate, 8);
+    header.writeUInt32LE(5, 12);
+    header.writeUInt32LE(payload.length, 16);
+    return Buffer.concat([header, payload]);
+  };
+  const audioFrame = makeAudioFrame();
+  const customFrameTooSmall = parseLiveBinaryAudioFrame(audioFrame, {
+    maxFrameBytes: 25,
+  });
+  assert.equal(customFrameTooSmall.ok, false);
+  if (!customFrameTooSmall.ok) {
+    assert.equal(customFrameTooSmall.reason, 'oversized_frame');
+    assert.equal(customFrameTooSmall.maxFrameBytes, 25);
+    assert.equal(customFrameTooSmall.actualBytes, audioFrame.length);
+  }
+  const customPayloadTooSmall = parseLiveBinaryAudioFrame(audioFrame, {
+    maxFrameBytes: 100,
+    maxPayloadBytes: 4,
+  });
+  assert.equal(customPayloadTooSmall.ok, false);
+  if (!customPayloadTooSmall.ok) {
+    assert.equal(customPayloadTooSmall.reason, 'oversized_payload');
+    assert.equal(customPayloadTooSmall.maxFrameBytes, 100);
+    assert.equal(customPayloadTooSmall.maxPayloadBytes, 4);
+  }
+  const invalidMaxFrameFallsBack = parseLiveBinaryAudioFrame(audioFrame, {
+    maxPayloadBytes: 100,
+    maxFrameBytes: -5,
+  });
+  assert.equal(invalidMaxFrameFallsBack.ok, true);
+  if (invalidMaxFrameFallsBack.ok) {
+    assert.equal(invalidMaxFrameFallsBack.totalBytes, audioFrame.length);
+  }
+  const zeroMaxFrameFallsBack = parseLiveBinaryAudioFrame(audioFrame, {
+    maxPayloadBytes: 100,
+    maxFrameBytes: 0,
+  });
+  assert.equal(zeroMaxFrameFallsBack.ok, true);
+
+  const emptySampleRates = parseLiveBinaryAudioFrame(audioFrame, {
+    allowedSampleRates: [],
+  });
+  assert.equal(emptySampleRates.ok, false);
+  if (!emptySampleRates.ok) assert.equal(emptySampleRates.reason, 'unsupported_sample_rate');
+
+  const makeTtsFrame = (
+    overrides: { targetLangCode?: number; sampleRate?: number; payload?: Buffer } = {}
+  ): Buffer => {
+    const payload = overrides.payload ?? Buffer.from([1, 2, 3, 4]);
+    const header = Buffer.alloc(LIVE_BINARY_TTS_HEADER_BYTES);
+    header.write(LIVE_BINARY_TTS_MAGIC, 0, 'ascii');
+    header[4] = LIVE_BINARY_TTS_VERSION;
+    header[5] = 1;
+    header[6] = overrides.targetLangCode ?? 3;
+    header[7] = 0;
+    header.writeUInt32LE(overrides.sampleRate ?? LIVE_BINARY_TTS_SAMPLE_RATE, 8);
+    header.writeUInt32LE(11, 12);
+    header.writeUInt32LE(payload.length, 16);
+    return Buffer.concat([header, payload]);
+  };
+  const maxLangFrame = parseLiveBinaryTtsFrame(makeTtsFrame({ targetLangCode: 3 }));
+  assert.equal(maxLangFrame.ok, true);
+  if (maxLangFrame.ok) assert.equal(maxLangFrame.targetLang, 'et');
+  const overLangFrame = parseLiveBinaryTtsFrame(makeTtsFrame({ targetLangCode: 4 }));
+  assert.equal(overLangFrame.ok, false);
+  if (!overLangFrame.ok) {
+    assert.equal(overLangFrame.reason, 'unsupported_target_lang');
+    assert.equal(overLangFrame.actualBytes, 24);
+  }
+  const customRateFrame = parseLiveBinaryTtsFrame(
+    makeTtsFrame({ sampleRate: 16_000 }),
+    { allowedSampleRates: [16_000] }
+  );
+  assert.equal(customRateFrame.ok, true);
+  if (customRateFrame.ok) assert.equal(customRateFrame.sampleRate, 16_000);
+  const customTtsFrameTooSmall = parseLiveBinaryTtsFrame(makeTtsFrame(), {
+    maxFrameBytes: 23,
+  });
+  assert.equal(customTtsFrameTooSmall.ok, false);
+  if (!customTtsFrameTooSmall.ok) {
+    assert.equal(customTtsFrameTooSmall.reason, 'oversized_frame');
+    assert.equal(customTtsFrameTooSmall.maxFrameBytes, 23);
+  }
+  const customTtsPayloadTooSmall = parseLiveBinaryTtsFrame(makeTtsFrame(), {
+    maxFrameBytes: 100,
+    maxPayloadBytes: 2,
+  });
+  assert.equal(customTtsPayloadTooSmall.ok, false);
+  if (!customTtsPayloadTooSmall.ok) {
+    assert.equal(customTtsPayloadTooSmall.reason, 'oversized_payload');
+    assert.equal(customTtsPayloadTooSmall.maxPayloadBytes, 2);
+  }
+});
+
+test('encodeLiveBinaryTtsFrame rejects non-object, non-buffer, and boundary-invalid inputs', () => {
+  const pcm = Buffer.from([1, 2]);
+  assert.equal(
+    encodeLiveBinaryTtsFrame(null as unknown as Parameters<typeof encodeLiveBinaryTtsFrame>[0]),
+    null
+  );
+  assert.equal(
+    encodeLiveBinaryTtsFrame({} as unknown as Parameters<typeof encodeLiveBinaryTtsFrame>[0]),
+    null
+  );
+  assert.equal(
+    encodeLiveBinaryTtsFrame({
+      pcm: new Uint8Array([1, 2]) as unknown as Buffer,
+      turnId: 1,
+    }),
+    null
+  );
+  assert.equal(
+    encodeLiveBinaryTtsFrame({ pcm, turnId: Number.NaN }),
+    null
+  );
+  assert.equal(
+    encodeLiveBinaryTtsFrame({ pcm, turnId: Number.POSITIVE_INFINITY }),
+    null
+  );
+  assert.equal(
+    encodeLiveBinaryTtsFrame({
+      pcm,
+      turnId: 0,
+      targetLang: 1 as unknown as 'th',
+    }),
+    null
+  );
+  assert.ok(
+    encodeLiveBinaryTtsFrame({
+      pcm,
+      turnId: 0xffffffff,
+      targetLang: 'et',
+    })
+  );
+  assert.equal(
+    encodeLiveBinaryTtsFrame({
+      pcm: Buffer.alloc(MAX_LIVE_BINARY_TTS_PAYLOAD_BYTES),
+      turnId: 1,
+      sampleRate: LIVE_BINARY_TTS_SAMPLE_RATE,
+    })?.length,
+    MAX_LIVE_BINARY_TTS_FRAME_BYTES
+  );
+});
+
+test('validateLiveWsUpgradeOrigin enforces origin length, control chars, host arrays, and allowMissingOrigin:false', () => {
+  const base = 'https://api.khuu.example/';
+  const exact = `${base}${'a'.repeat(2048 - base.length)}`;
+  assert.equal(exact.length, 2048);
+  assert.equal(
+    validateLiveWsUpgradeOrigin({
+      originHeader: exact,
+      hostHeader: 'api.khuu.example',
+      isProduction: true,
+    }).allowed,
+    true
+  );
+  const tooLong = `${exact}a`;
+  assert.equal(tooLong.length, 2049);
+  assert.deepEqual(
+    validateLiveWsUpgradeOrigin({
+      originHeader: tooLong,
+      hostHeader: 'api.khuu.example',
+      isProduction: true,
+    }),
+    { allowed: false, reason: 'invalid_origin' }
+  );
+
+  for (const origin of ['', '   ', 'https://api.khuu.example/\u0001', 'https://api.khuu.example/\u007f']) {
+    assert.deepEqual(
+      validateLiveWsUpgradeOrigin({
+        originHeader: origin,
+        hostHeader: 'api.khuu.example',
+        isProduction: true,
+      }),
+      { allowed: false, reason: 'invalid_origin' },
+      JSON.stringify(origin)
+    );
+  }
+
+  assert.deepEqual(
+    validateLiveWsUpgradeOrigin({
+      originHeader: 'https://api.khuu.example',
+      hostHeader: ['api.khuu.example', 'other.example'],
+      isProduction: true,
+    }),
+    { allowed: false, reason: 'invalid_origin' }
+  );
+  assert.equal(
+    validateLiveWsUpgradeOrigin({
+      originHeader: 'https://api.khuu.example',
+      hostHeader: ['api.khuu.example'],
+      isProduction: true,
+    }).allowed,
+    true
+  );
+  assert.equal(
+    validateLiveWsUpgradeOrigin({
+      originHeader: ['https://api.khuu.example'],
+      hostHeader: 'api.khuu.example',
+      isProduction: true,
+    }).allowed,
+    true
+  );
+
+  assert.deepEqual(
+    validateLiveWsUpgradeOrigin({
+      originHeader: undefined,
+      hostHeader: 'localhost:3000',
+      isProduction: false,
+      allowMissingOrigin: false,
+    }),
+    { allowed: false, reason: 'missing_origin' }
+  );
+  assert.deepEqual(
+    validateLiveWsUpgradeOrigin({
+      originHeader: undefined,
+      hostHeader: 'api.khuu.example',
+      isProduction: false,
+      allowMissingOrigin: false,
+    }),
+    { allowed: false, reason: 'missing_origin' }
+  );
+});
+
+test('validateLiveWsUpgradeHeaders enforces content types, cookie/token auth, and header size/control limits', () => {
+  const validHeaders: Record<string, string | undefined> = {
+    upgrade: 'websocket',
+    connection: 'Upgrade',
+    'sec-websocket-version': '13',
+    'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==',
+  };
+  for (const contentType of [
+    'audio/pcm',
+    'application/octet-stream',
+    'application/json; charset=utf-8',
+    'Audio/PCM; rate=16000',
+  ]) {
+    assert.deepEqual(
+      validateLiveWsUpgradeHeaders({ ...validHeaders, 'content-type': contentType }),
+      { ok: true },
+      contentType
+    );
+  }
+  assert.deepEqual(
+    validateLiveWsUpgradeHeaders(
+      { ...validHeaders, 'content-type': 'text/plain' },
+      { allowedContentTypes: ['text/plain'] }
+    ),
+    { ok: true }
+  );
+  assert.deepEqual(
+    validateLiveWsUpgradeHeaders(
+      { ...validHeaders, 'content-type': 'application/json' },
+      { allowedContentTypes: ['text/plain'] }
+    ),
+    { ok: false, statusCode: 415, reason: 'unsupported_content_type' }
+  );
+  assert.deepEqual(
+    validateLiveWsUpgradeHeaders({
+      ...validHeaders,
+      'content-type': 'application/json\u0001',
+    }),
+    { ok: false, statusCode: 415, reason: 'invalid_content_type' }
+  );
+  assert.deepEqual(
+    validateLiveWsUpgradeHeaders({
+      ...validHeaders,
+      'content-type': ['application/json', 'text/plain'],
+    } as unknown as Parameters<typeof validateLiveWsUpgradeHeaders>[0]),
+    { ok: false, statusCode: 415, reason: 'invalid_content_type' }
+  );
+  assert.deepEqual(
+    validateLiveWsUpgradeHeaders(
+      {
+        ...validHeaders,
+        'sec-websocket-key': 'AAAAAAAAAAAAAAAA',
+        'content-type': 'application/octet-stream',
+      },
+      { maxHeaderValueLength: 16 }
+    ),
+    { ok: false, statusCode: 415, reason: 'invalid_content_type' }
+  );
+
+  assert.deepEqual(
+    validateLiveWsUpgradeHeaders(
+      { ...validHeaders, cookie: 'khuu_walkie_token=' },
+      { requireAuthToken: true }
+    ),
+    { ok: false, statusCode: 401, reason: 'missing_auth_token' }
+  );
+  assert.deepEqual(
+    validateLiveWsUpgradeHeaders(
+      { ...validHeaders, cookie: 'khuu_walkie_token' },
+      { requireAuthToken: true }
+    ),
+    { ok: false, statusCode: 401, reason: 'missing_auth_token' }
+  );
+  assert.equal(
+    validateLiveWsUpgradeHeaders(
+      { ...validHeaders, cookie: `khuu_walkie_token=${'a'.repeat(50)}` },
+      { requireAuthToken: true, maxHeaderValueLength: 50 }
+    ).ok,
+    true
+  );
+  assert.deepEqual(
+    validateLiveWsUpgradeHeaders(
+      { ...validHeaders, cookie: `khuu_walkie_token=${'a'.repeat(51)}` },
+      { requireAuthToken: true, maxHeaderValueLength: 50 }
+    ),
+    { ok: false, statusCode: 401, reason: 'missing_auth_token' }
+  );
+  assert.deepEqual(
+    validateLiveWsUpgradeHeaders(
+      { ...validHeaders, cookie: 'khuu_walkie_token=bad\u0001token' },
+      { requireAuthToken: true }
+    ),
+    { ok: false, statusCode: 401, reason: 'missing_auth_token' }
+  );
+  assert.equal(
+    validateLiveWsUpgradeHeaders(
+      { ...validHeaders, authorization: 'Bearer token-only' },
+      { requireAuthToken: true }
+    ).ok,
+    true
+  );
+  assert.equal(
+    validateLiveWsUpgradeHeaders(
+      { ...validHeaders, 'x-walkie-token': 'walkie-only' },
+      { requireAuthToken: true }
+    ).ok,
+    true
+  );
+
+  for (const authorization of [
+    'Bearer ',
+    'Bearer a b',
+    'Bearer a\u0001b',
+    'Basic abc',
+    'bearer lowercase',
+  ]) {
+    assert.deepEqual(
+      validateLiveWsUpgradeHeaders({ ...validHeaders, authorization }),
+      { ok: false, statusCode: 401, reason: 'invalid_authorization' },
+      authorization
+    );
+  }
+  assert.deepEqual(
+    validateLiveWsUpgradeHeaders(
+      {
+        ...validHeaders,
+        'sec-websocket-key': 'AAAAAAAAAAAAAAAA',
+        authorization: `Bearer ${'a'.repeat(20)}`,
+      },
+      { maxHeaderValueLength: 20 }
+    ),
+    { ok: false, statusCode: 401, reason: 'invalid_authorization' }
+  );
+  assert.deepEqual(
+    validateLiveWsUpgradeHeaders(
+      {
+        ...validHeaders,
+        authorization: 'Bearer token',
+        'x-walkie-token': '   ',
+      },
+      { requireAuthToken: true }
+    ),
+    { ok: false, statusCode: 401, reason: 'invalid_auth_token' }
+  );
+  assert.deepEqual(
+    validateLiveWsUpgradeHeaders(
+      { ...validHeaders, 'x-walkie-token': 'a'.repeat(51) },
+      { requireAuthToken: true, maxHeaderValueLength: 50 }
+    ),
+    { ok: false, statusCode: 401, reason: 'invalid_auth_token' }
+  );
+});
+
+test('WebSocketConnectionGuard applies default limits, truncates IP keys, and evicts rate keys', () => {
+  assert.deepEqual(
+    [
+      DEFAULT_WS_MAX_TOTAL_CONNECTIONS,
+      DEFAULT_WS_MAX_CONNECTIONS_PER_IP,
+      DEFAULT_WS_UPGRADE_RATE_LIMIT_PER_IP,
+      DEFAULT_WS_UPGRADE_RATE_LIMIT_TOTAL,
+      DEFAULT_WS_UPGRADE_RATE_WINDOW_MS,
+    ],
+    [100, 8, 180, 1_800, 60_000]
+  );
+  const defaults = new WebSocketConnectionGuard();
+  const defaultAcquires = [];
+  for (let i = 0; i < 8; i += 1) {
+    const acquired = defaults.acquire('203.0.113.10', 1_000 + i);
+    assert.equal(acquired.allowed, true);
+    defaultAcquires.push(acquired);
+  }
+  const ninth = defaults.acquire('203.0.113.10', 1_010);
+  assert.equal(ninth.allowed, false);
+  if (!ninth.allowed) assert.equal(ninth.reason, 'per_ip_connection_limit');
+  for (const acquired of defaultAcquires) {
+    if (acquired.allowed) acquired.release();
+  }
+
+  for (let i = 0; i < 12; i += 1) {
+    for (let j = 0; j < 8; j += 1) {
+      const acquired = defaults.acquire(`10.0.${i}.${j + 1}`, 2_000 + i * 10 + j);
+      assert.equal(acquired.allowed, true);
+      if (acquired.allowed) acquired.release();
+    }
+  }
+  const totalGuard = new WebSocketConnectionGuard({
+    maxTotalConnections: 2,
+    maxConnectionsPerIp: 2,
+    upgradeRateLimitPerIp: 10,
+    upgradeRateLimitTotal: 10,
+  });
+  const firstA = totalGuard.acquire('10.0.0.1', 5_000);
+  const firstB = totalGuard.acquire('10.0.0.2', 5_001);
+  const globalLimit = totalGuard.acquire('10.0.0.3', 5_002);
+  assert.equal(firstA.allowed, true);
+  assert.equal(firstB.allowed, true);
+  assert.equal(globalLimit.allowed, false);
+  if (!globalLimit.allowed) assert.equal(globalLimit.reason, 'global_connection_limit');
+  if (firstA.allowed) firstA.release();
+  if (firstB.allowed) firstB.release();
+
+  const keyGuard = new WebSocketConnectionGuard({
+    maxTotalConnections: 10,
+    maxConnectionsPerIp: 1,
+    upgradeRateLimitPerIp: 100,
+    upgradeRateLimitTotal: 100,
+  });
+  const longA = `${'a'.repeat(128)}x`;
+  const longB = `${'a'.repeat(128)}y`;
+  const firstLong = keyGuard.acquire(longA, 6_000);
+  assert.equal(firstLong.allowed, true);
+  const secondLong = keyGuard.acquire(longB, 6_001);
+  assert.equal(secondLong.allowed, false);
+  if (!secondLong.allowed) {
+    assert.equal(secondLong.reason, 'per_ip_connection_limit');
+  }
+  assert.deepEqual(keyGuard.getStats(), {
+    activeTotalConnections: 1,
+    activeConnectionsByIp: { ['a'.repeat(128)]: 1 },
+  });
+  if (firstLong.allowed) firstLong.release();
+  const unknownA = keyGuard.acquire('', 6_002);
+  assert.equal(unknownA.allowed, true);
+  const unknownB = keyGuard.acquire('   ', 6_003);
+  assert.equal(unknownB.allowed, false);
+  if (!unknownB.allowed) {
+    assert.equal(unknownB.reason, 'per_ip_connection_limit');
+  }
+  assert.deepEqual(keyGuard.getStats(), {
+    activeTotalConnections: 1,
+    activeConnectionsByIp: { unknown: 1 },
+  });
+  if (unknownA.allowed) unknownA.release();
+
+  const rateGuard = new WebSocketConnectionGuard({
+    maxTotalConnections: 1_000,
+    maxConnectionsPerIp: 10,
+    upgradeRateLimitPerIp: 1,
+    upgradeRateLimitTotal: 1_000,
+    upgradeRateWindowMs: 60_000,
+    maxRateKeys: 2,
+  });
+  const ip0First = rateGuard.acquire('ip0', 10_000);
+  assert.equal(ip0First.allowed, true);
+  if (ip0First.allowed) ip0First.release();
+  const ip0Blocked = rateGuard.acquire('ip0', 10_001);
+  assert.equal(ip0Blocked.allowed, false);
+  if (!ip0Blocked.allowed) {
+    assert.equal(ip0Blocked.reason, 'per_ip_rate_limit');
+    assert.equal(ip0Blocked.retryAfterMs, 59_999);
+  }
+  // SlidingWindowRateLimiter clamps maxKeys to a minimum of 32, so 32 other
+  // distinct keys are needed to evict ip0 from the per-IP limiter.
+  for (let i = 1; i <= 32; i += 1) {
+    const acquired = rateGuard.acquire(`ip${i}`, 10_001);
+    assert.equal(acquired.allowed, true);
+    if (acquired.allowed) acquired.release();
+  }
+  const ip0AfterEviction = rateGuard.acquire('ip0', 10_002);
+  assert.equal(ip0AfterEviction.allowed, true);
+});
+
+test('parseCookieHeader parses robust cookie variants into a plain object', () => {
+  assert.deepEqual(parseCookieHeader(undefined), {});
+  assert.deepEqual(parseCookieHeader(''), {});
+  assert.deepEqual(parseCookieHeader('   '), {});
+  assert.deepEqual(
+    parseCookieHeader(' a=1; b = 2 ; c= x=y ; =skip; noval; k= ; a=3 '),
+    { a: '3', b: '2', c: 'x=y', k: '' }
+  );
+  assert.deepEqual(parseCookieHeader(['a=1', 'b=2; c=3']), {
+    a: '1',
+    b: '2',
+    c: '3',
+  });
+  assert.deepEqual(parseCookieHeader('=v'), {});
+  assert.deepEqual(parseCookieHeader(';;;'), {});
+});
+
+test('createResponseAbortController aborts only on close before writableEnded and cleans up listener', () => {
+  class FakeResponse extends EventEmitter {
+    writableEnded = false;
+  }
+  const makeController = (writableEnded: boolean) => {
+    const res = new FakeResponse();
+    res.writableEnded = writableEnded;
+    const controller = createResponseAbortController(
+      res as unknown as Parameters<typeof createResponseAbortController>[0]
+    );
+    return { res, controller };
+  };
+
+  const open = makeController(false);
+  assert.equal(open.controller.signal.aborted, false);
+  assert.equal(open.res.listenerCount('close'), 1);
+  open.res.emit('close');
+  assert.equal(open.controller.signal.aborted, true);
+  const reason = open.controller.signal.reason;
+  assert.ok(reason instanceof Error);
+  assert.equal(reason.message, 'Client disconnected.');
+  open.controller.cleanup();
+  assert.equal(open.res.listenerCount('close'), 0);
+
+  const ended = makeController(true);
+  ended.res.emit('close');
+  assert.equal(ended.controller.signal.aborted, false);
+  ended.controller.cleanup();
+  assert.equal(ended.res.listenerCount('close'), 0);
+
+  const cleanedBeforeClose = makeController(false);
+  cleanedBeforeClose.controller.cleanup();
+  assert.equal(cleanedBeforeClose.res.listenerCount('close'), 0);
+  cleanedBeforeClose.res.emit('close');
+  assert.equal(cleanedBeforeClose.controller.signal.aborted, false);
+});
+
+test('securityHeadersMiddleware sets baseline headers, conditional HSTS, and calls next', () => {
+  const run = (
+    req: { secure?: boolean; headers: Record<string, string | string[] | undefined> }
+  ): { headers: Record<string, string>; nextCalls: number } => {
+    const headers: Record<string, string> = {};
+    let nextCalls = 0;
+    const res = {
+      setHeader: (name: string, value: string) => {
+        headers[name] = value;
+      },
+    };
+    const request = {
+      secure: req.secure ?? false,
+      headers: req.headers,
+    };
+    securityHeadersMiddleware(
+      request as unknown as Parameters<typeof securityHeadersMiddleware>[0],
+      res as unknown as Parameters<typeof securityHeadersMiddleware>[1],
+      () => {
+        nextCalls += 1;
+      }
+    );
+    return { headers, nextCalls };
+  };
+
+  const baseline = run({ headers: {} });
+  assert.equal(baseline.nextCalls, 1);
+  assert.deepEqual(baseline.headers, {
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'strict-origin-when-cross-origin',
+    'X-Frame-Options': 'SAMEORIGIN',
+    'Permissions-Policy': 'geolocation=(), payment=()',
+    'Content-Security-Policy':
+      "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self'; connect-src 'self' ws: wss: https:; frame-ancestors 'self'",
+  });
+
+  const secure = run({ secure: true, headers: {} });
+  assert.equal(
+    secure.headers['Strict-Transport-Security'],
+    'max-age=31536000; includeSubDomains'
+  );
+  const forwardedHttps = run({
+    headers: { 'x-forwarded-proto': 'https, http' },
+  });
+  assert.equal(
+    forwardedHttps.headers['Strict-Transport-Security'],
+    'max-age=31536000; includeSubDomains'
+  );
+  const forwardedArrayHttps = run({
+    headers: { 'x-forwarded-proto': ['https', 'http'] },
+  });
+  assert.equal(
+    forwardedArrayHttps.headers['Strict-Transport-Security'],
+    'max-age=31536000; includeSubDomains'
+  );
+  const forwardedArrayHttpFirst = run({
+    headers: { 'x-forwarded-proto': ['http', 'https'] },
+  });
+  assert.equal('Strict-Transport-Security' in forwardedArrayHttpFirst.headers, false);
+  const forwardedHttp = run({ headers: { 'x-forwarded-proto': 'http' } });
+  assert.equal('Strict-Transport-Security' in forwardedHttp.headers, false);
+  const forwardedUppercase = run({
+    headers: { 'x-forwarded-proto': 'HTTPS' },
+  });
+  assert.equal('Strict-Transport-Security' in forwardedUppercase.headers, false);
+  const forwardedPadded = run({
+    headers: { 'x-forwarded-proto': ' https ' },
+  });
+  assert.equal(
+    forwardedPadded.headers['Strict-Transport-Security'],
+    'max-age=31536000; includeSubDomains'
+  );
+});
+
+test('asyncRoute forwards promise rejections to next and propagates synchronous throws', async () => {
+  const req = {} as Parameters<ReturnType<typeof asyncRoute>>[0];
+  const res = {} as Parameters<ReturnType<typeof asyncRoute>>[1];
+  const nextCalls: unknown[][] = [];
+  const next = ((...args: unknown[]) => {
+    nextCalls.push(args);
+  }) as Parameters<ReturnType<typeof asyncRoute>>[2];
+
+  const okRoute = asyncRoute(async () => 'ok');
+  assert.equal(okRoute(req, res, next), undefined);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(nextCalls, []);
+
+  const failed = new Error('async failure');
+  const failRoute = asyncRoute(async () => {
+    throw failed;
+  });
+  failRoute(req, res, next);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(nextCalls, [[failed]]);
+
+  const syncError = new Error('sync boom');
+  const syncRoute = asyncRoute(() => {
+    throw syncError;
+  });
+  assert.throws(() => syncRoute(req, res, next), /sync boom/);
+  assert.deepEqual(nextCalls, [[failed]]);
+});
+
+test('wsRawDataToUtf8 decodes buffers, chunk arrays, and ArrayBuffers including split UTF-8', () => {
+  const thai = Buffer.from('สวัสดี', 'utf8');
+  assert.equal(wsRawDataToUtf8(thai), 'สวัสดี');
+  assert.equal(wsRawDataToUtf8(Buffer.alloc(0)), '');
+
+  const splitChunks = [
+    thai.subarray(0, 2),
+    thai.subarray(2, 5),
+    thai.subarray(5),
+  ];
+  assert.equal(wsRawDataToUtf8(splitChunks), 'สวัสดี');
+
+  const arrayBuffer = thai.buffer.slice(
+    thai.byteOffset,
+    thai.byteOffset + thai.byteLength
+  );
+  assert.equal(wsRawDataToUtf8(arrayBuffer), 'สวัสดี');
+
+  const view = new Uint8Array(thai);
+  assert.equal(
+    wsRawDataToUtf8(view as unknown as Buffer),
+    'สวัสดี'
+  );
+});
+
+test('getTrustedClientIpFromRequest resolves proxy/Cloudflare headers and req.ip fallback', async () => {
+  const keys = [
+    'TRUST_CLOUDFLARE',
+    'TRUST_PROXY',
+    'K_SERVICE',
+  ];
+  const previous = new Map<string, string | undefined>();
+  for (const key of keys) previous.set(key, process.env[key]);
+  const runWithEnv = <T>(
+    env: Record<string, string | undefined>,
+    run: () => T
+  ): T => {
+    for (const key of keys) delete process.env[key];
+    for (const [key, value] of Object.entries(env)) {
+      if (value !== undefined) process.env[key] = value;
+    }
+    return run();
+  };
+  const makeReq = (
+    headers: Record<string, string | string[] | undefined>,
+    options: { remoteAddress?: string; ip?: string } = {}
+  ): Parameters<typeof getTrustedClientIpFromRequest>[0] =>
+    ({
+      headers,
+      socket:
+        options.remoteAddress !== undefined
+          ? { remoteAddress: options.remoteAddress }
+          : undefined,
+      ...(options.ip !== undefined ? { ip: options.ip } : {}),
+    }) as unknown as Parameters<typeof getTrustedClientIpFromRequest>[0];
+
+  try {
+    assert.equal(
+      runWithEnv({}, () =>
+        getTrustedClientIpFromRequest(
+          makeReq({}, { remoteAddress: ' 203.0.113.5 ' })
+        )
+      ),
+      '203.0.113.5'
+    );
+    assert.equal(
+      runWithEnv({}, () =>
+        getTrustedClientIpFromRequest(
+          makeReq({ 'x-forwarded-for': '203.0.113.9' }, { remoteAddress: '127.0.0.1' }
+          )
+        )
+      ),
+      '203.0.113.9'
+    );
+    assert.equal(
+      runWithEnv({}, () =>
+        getTrustedClientIpFromRequest(
+          makeReq(
+            { 'x-forwarded-for': '203.0.113.9' },
+            { remoteAddress: '203.0.113.5' }
+          )
+        )
+      ),
+      '203.0.113.5'
+    );
+    assert.equal(
+      runWithEnv({ TRUST_PROXY: '1' }, () =>
+        getTrustedClientIpFromRequest(
+          makeReq(
+            {
+              'x-forwarded-for': [
+                '198.51.100.1',
+                ' 203.0.113.9 ',
+              ],
+            },
+            { remoteAddress: '203.0.113.5' }
+          )
+        )
+      ),
+      '203.0.113.9'
+    );
+    assert.equal(
+      runWithEnv({ TRUST_PROXY: '0' }, () =>
+        getTrustedClientIpFromRequest(
+          makeReq(
+            { 'x-forwarded-for': '203.0.113.9' },
+            { remoteAddress: '127.0.0.1' }
+          )
+        )
+      ),
+      '127.0.0.1'
+    );
+    assert.equal(
+      runWithEnv({ K_SERVICE: 'khuu-web' }, () =>
+        getTrustedClientIpFromRequest(
+          makeReq(
+            { 'x-forwarded-for': '203.0.113.9' },
+            { remoteAddress: '203.0.113.5' }
+          )
+        )
+      ),
+      '203.0.113.9'
+    );
+    assert.equal(
+      runWithEnv({ TRUST_CLOUDFLARE: '1' }, () =>
+        getTrustedClientIpFromRequest(
+          makeReq(
+            {
+              'cf-connecting-ip': ' 198.51.100.7 ',
+              'x-forwarded-for': '203.0.113.9',
+            },
+            { remoteAddress: '127.0.0.1' }
+          )
+        )
+      ),
+      '198.51.100.7'
+    );
+    assert.equal(
+      runWithEnv({ TRUST_CLOUDFLARE: '1' }, () =>
+        getTrustedClientIpFromRequest(
+          makeReq(
+            {
+              'cf-connecting-ip': '   ',
+              'x-forwarded-for': '203.0.113.9',
+            },
+            { remoteAddress: '127.0.0.1' }
+          )
+        )
+      ),
+      '203.0.113.9'
+    );
+    assert.equal(
+      runWithEnv({}, () =>
+        getTrustedClientIpFromRequest(makeReq({}, { ip: '10.0.0.7' }))
+      ),
+      '10.0.0.7'
+    );
+    assert.equal(
+      runWithEnv({}, () =>
+        getTrustedClientIpFromRequest(
+          makeReq({ 'x-forwarded-for': ' , ' }, { remoteAddress: '127.0.0.1' })
+        )
+      ),
+      '127.0.0.1'
+    );
+    assert.equal(
+      runWithEnv({}, () => getTrustedClientIpFromRequest(makeReq({}))),
+      'unknown'
+    );
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
 });

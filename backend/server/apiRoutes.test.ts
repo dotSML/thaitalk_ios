@@ -18,7 +18,11 @@ import {
 import { WalkieStore } from './walkieStore.ts';
 import { SavedVoicesStore } from './savedVoicesStore.ts';
 import type { synthesizeSonioxTtsWavBase64 } from './sonioxTtsClient.ts';
-import type { synthesizeNativeSpeech } from './translationService.ts';
+import {
+  resetGeminiTextCooldownForTesting,
+  TranslationGuardrailError,
+  type synthesizeNativeSpeech,
+} from './translationService.ts';
 
 async function withEnv<T>(
   overrides: Record<string, string | undefined>,
@@ -2199,4 +2203,1224 @@ test('POST /api/tts routes voiceAutoMatch presets, American gender-only defaults
       );
     }
   );
+});
+
+function geminiTextResponse(text: string): Response {
+  return new Response(
+    JSON.stringify({
+      candidates: [{ content: { parts: [{ text }] } }],
+    }),
+    {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }
+  );
+}
+
+async function waitUntil(
+  predicate: () => boolean,
+  timeoutMs = 2_000
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) {
+      throw new Error('Timed out waiting for condition');
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+function parseRestVoiceTelemetry(
+  lines: string[]
+): Array<Record<string, unknown>> {
+  return lines
+    .filter((line) => line.includes('"rest_voice_turn"'))
+    .map(
+      (line) =>
+        JSON.parse(line.slice('[KhuuTelemetry] '.length)) as Record<
+          string,
+          unknown
+        >
+    );
+}
+
+test('GET /api/ready reports 503 with walkieDb=false when the store is not healthy', async () => {
+  const store = new WalkieStore(':memory:');
+  store.close();
+  try {
+    await withEnv(
+      {
+        NODE_ENV: 'development',
+        npm_lifecycle_event: undefined,
+        KHUU_API_TOKEN: undefined,
+      },
+      async () => {
+        await withTestServer(
+          async (baseUrl) => {
+            const res = await fetch(`${baseUrl}/api/ready`);
+            assert.equal(res.status, 503);
+            const body = (await res.json()) as {
+              ok?: boolean;
+              providers?: Record<string, boolean>;
+              walkieDb?: boolean;
+              reason?: string;
+            };
+            assert.equal(body.ok, false);
+            assert.equal(body.walkieDb, false);
+            assert.equal('reason' in body, false);
+            assert.equal(typeof body.providers, 'object');
+            assert.equal(body.providers?.apple, true);
+          },
+          { walkieStore: store }
+        );
+      }
+    );
+  } finally {
+    store.close();
+  }
+});
+
+test('POST /api/voices/enroll maps creation failure to 502, cleans up on wait throw/abort, and rejects empty decoded audio', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'khuu-enroll-branches-'));
+  const store = new SavedVoicesStore(path.join(tmpDir, 'saved-voices.json'));
+  const prevWarn = console.warn;
+  console.warn = () => {};
+  try {
+    let createCalls = 0;
+    let waitCalls = 0;
+    const deleteCalls: string[] = [];
+
+    const createFailOps: SavedVoiceCloneApiOps = {
+      create: async () => {
+        createCalls += 1;
+        throw new Error('clone upstream failed');
+      },
+      waitForReady: async () => {
+        waitCalls += 1;
+        return true;
+      },
+      delete: async () => {
+        deleteCalls.push('unexpected');
+        return true;
+      },
+    };
+    await withEnv({ SONIOX_API_KEY: 'sx_enroll_fail_key' }, async () => {
+      await withTestServer(
+        async (baseUrl) => {
+          const res = await fetch(`${baseUrl}/api/voices/enroll`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              slot: 'partner',
+              audioBase64: makeEnrollmentWavBase64(),
+            }),
+          });
+          assert.equal(res.status, 502);
+          assert.deepEqual(await res.json(), {
+            error: 'Voice cloning failed. Please try again.',
+          });
+        },
+        { savedVoicesStore: store, voiceCloneOps: createFailOps }
+      );
+    });
+    assert.equal(createCalls, 1);
+    assert.equal(waitCalls, 0);
+    assert.equal(deleteCalls.length, 0);
+    assert.deepEqual(store.getAll(), { partner: null, th: null });
+
+    const waitThrowOps: SavedVoiceCloneApiOps = {
+      create: async (params) => ({
+        id: 'voice_poll_throw',
+        name: params.name,
+        models: [{ model: 'tts-rt-v2', status: 'processing' }],
+      }),
+      waitForReady: async () => {
+        throw new Error('poll failed');
+      },
+      delete: async (params) => {
+        deleteCalls.push(params.voiceId);
+        return false;
+      },
+    };
+    await withEnv({ SONIOX_API_KEY: 'sx_enroll_wait_key' }, async () => {
+      await withTestServer(
+        async (baseUrl) => {
+          const res = await fetch(`${baseUrl}/api/voices/enroll`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              slot: 'th',
+              audioBase64: makeEnrollmentWavBase64(),
+            }),
+          });
+          assert.equal(res.status, 502);
+          assert.deepEqual(await res.json(), {
+            error: 'Voice cloning did not finish in time. Please try again.',
+          });
+        },
+        { savedVoicesStore: store, voiceCloneOps: waitThrowOps }
+      );
+    });
+    assert.deepEqual(deleteCalls, ['voice_poll_throw']);
+    assert.deepEqual(store.getAll(), { partner: null, th: null });
+
+    let emptyDecodeCreates = 0;
+    const emptyDecodeOps: SavedVoiceCloneApiOps = {
+      create: async () => {
+        emptyDecodeCreates += 1;
+        return { id: 'voice_should_not_exist', name: 'n' };
+      },
+      waitForReady: async () => true,
+      delete: async () => true,
+    };
+    await withEnv({ SONIOX_API_KEY: 'sx_enroll_empty_key' }, async () => {
+      await withTestServer(
+        async (baseUrl) => {
+          const res = await fetch(`${baseUrl}/api/voices/enroll`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              slot: 'partner',
+              audioBase64: '!!!!',
+            }),
+          });
+          assert.equal(res.status, 400);
+          assert.deepEqual(await res.json(), {
+            error: 'Invalid audio recording. Please send a base64 WAV recording.',
+          });
+          const missingSlotDelete = await fetch(
+            `${baseUrl}/api/voices/%20`,
+            { method: 'DELETE' }
+          );
+          assert.equal(missingSlotDelete.status, 400);
+          assert.deepEqual(await missingSlotDelete.json(), {
+            error: 'Invalid voice slot. Expected "partner" or "th".',
+          });
+          const noSlotDelete = await fetch(`${baseUrl}/api/voices/`, {
+            method: 'DELETE',
+          });
+          assert.equal(noSlotDelete.status, 404);
+          assert.deepEqual(await noSlotDelete.json(), {
+            error: 'API route not found.',
+          });
+        },
+        { savedVoicesStore: store, voiceCloneOps: emptyDecodeOps }
+      );
+    });
+    assert.equal(emptyDecodeCreates, 0);
+
+    // Abort while polling readiness: created voice must still be deleted.
+    let rejectReady!: (err: Error) => void;
+    const readyPromise = new Promise<boolean>((_resolve, reject) => {
+      rejectReady = reject;
+    });
+    let readyStarted!: () => void;
+    const readyStartedPromise = new Promise<void>((resolve) => {
+      readyStarted = resolve;
+    });
+    const abortDeletes: string[] = [];
+    const abortOps: SavedVoiceCloneApiOps = {
+      create: async (params) => ({
+        id: 'voice_abort_cleanup',
+        name: params.name,
+        models: [{ model: 'tts-rt-v2', status: 'processing' }],
+      }),
+      waitForReady: async () => {
+        readyStarted();
+        return readyPromise;
+      },
+      delete: async (params) => {
+        abortDeletes.push(params.voiceId);
+        return true;
+      },
+    };
+    await withEnv({ SONIOX_API_KEY: 'sx_enroll_abort_key' }, async () => {
+      await withTestServer(
+        async (baseUrl) => {
+          const ac = new AbortController();
+          const request = fetch(`${baseUrl}/api/voices/enroll`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              slot: 'partner',
+              audioBase64: makeEnrollmentWavBase64(),
+            }),
+            signal: ac.signal,
+          });
+          await readyStartedPromise;
+          ac.abort();
+          await assert.rejects(request, (err: unknown) => err instanceof Error);
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          rejectReady(new Error('aborted while waiting'));
+          await waitUntil(() => abortDeletes.includes('voice_abort_cleanup'));
+          assert.deepEqual(abortDeletes, ['voice_abort_cleanup']);
+        },
+        { savedVoicesStore: store, voiceCloneOps: abortOps }
+      );
+    });
+    assert.deepEqual(store.getAll(), { partner: null, th: null });
+  } finally {
+    console.warn = prevWarn;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('POST /api/voices/enroll ignores old-voice delete failure when replacing a saved voice', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'khuu-enroll-replace-fail-'));
+  const store = new SavedVoicesStore(path.join(tmpDir, 'saved-voices.json'));
+  const prevWarn = console.warn;
+  console.warn = () => {};
+  try {
+    store.set({
+      slot: 'partner',
+      voiceId: 'voice_old_fail',
+      name: 'khuu-saved-partner-old',
+      createdAt: '2026-12-23T10:00:00.000Z',
+      region: 'eu',
+    });
+    const deleteAttempts: Array<{ voiceId: string; baseUrl: string }> = [];
+    const ops: SavedVoiceCloneApiOps = {
+      create: async (params) => ({
+        id: 'voice_new_replace',
+        name: params.name,
+        models: [{ model: 'tts-rt-v2', status: 'ready' }],
+      }),
+      waitForReady: async () => true,
+      delete: async (params) => {
+        deleteAttempts.push({
+          voiceId: params.voiceId,
+          baseUrl: params.baseUrl ?? '',
+        });
+        throw new Error('old delete failed');
+      },
+    };
+    await withEnv({ SONIOX_API_KEY: 'sx_enroll_replace_key' }, async () => {
+      await withTestServer(
+        async (baseUrl) => {
+          const res = await fetch(`${baseUrl}/api/voices/enroll`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              slot: 'partner',
+              audioBase64: makeEnrollmentWavBase64(),
+            }),
+          });
+          assert.equal(res.status, 200);
+          const body = (await res.json()) as {
+            voice: { voiceId: string };
+          };
+          assert.equal(body.voice.voiceId, 'voice_new_replace');
+        },
+        { savedVoicesStore: store, voiceCloneOps: ops }
+      );
+    });
+    assert.equal(store.get('partner')?.voiceId, 'voice_new_replace');
+    assert.deepEqual(deleteAttempts, [
+      {
+        voiceId: 'voice_old_fail',
+        baseUrl: 'https://api.eu.soniox.com',
+      },
+    ]);
+  } finally {
+    console.warn = prevWarn;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('POST /api/translate returns success with sanitized profile/context, maps guardrail 422 and provider 429', async () => {
+  const originalFetch = globalThis.fetch;
+  const upstreamBodies: string[] = [];
+  let mode: 'success' | 'guardrail' | 'error' = 'success';
+  globalThis.fetch = async (
+    input: string | URL | Request,
+    init?: RequestInit
+  ) => {
+    const url =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input.url;
+    if (url.includes('/api/')) {
+      return originalFetch(input, init);
+    }
+    upstreamBodies.push(typeof init?.body === 'string' ? init.body : '');
+    if (mode === 'guardrail') {
+      return geminiTextResponse(
+        JSON.stringify({
+          status: 'translated',
+          source_lang: 'en',
+          target_lang: 'th',
+          translation:
+            'สวัสดีครับ — This phrase carries a warm Thai nuance that softens the greeting.',
+        })
+      );
+    }
+    if (mode === 'error') {
+      return new Response(
+        JSON.stringify({
+          error: {
+            code: 429,
+            status: 'RESOURCE_EXHAUSTED',
+            message: 'Quota exceeded',
+          },
+        }),
+        {
+          status: 429,
+          headers: { 'Content-Type': 'application/json' },
+        }
+      );
+    }
+    return geminiTextResponse(
+      JSON.stringify({
+        status: 'translated',
+        source_lang: 'en',
+        target_lang: 'th',
+        translation: 'สวัสดีครับ',
+        phonetic: 'sa-wat-dii',
+        alternatives: ['Hello', 'Hi', 'Hey', 'Extra'],
+      })
+    );
+  };
+
+  try {
+    resetGeminiTextCooldownForTesting();
+    await withEnv(
+      {
+        NODE_ENV: 'development',
+        npm_lifecycle_event: undefined,
+        GEMINI_API_KEY: 'gm_translate_branches_w2',
+        ANTHROPIC_API_KEY: undefined,
+        OPENROUTER_API_KEY: undefined,
+        KHUU_TRANSLATION_MODEL: undefined,
+        KHUU_TRANSLATION_FALLBACK_MODEL: undefined,
+      },
+      async () => {
+        await withTestServer(async (baseUrl) => {
+          const contextHistory = [
+            ...Array.from({ length: 5 }, (_value, index) => ({
+              speaker: 'en',
+              originalText: `OLD_${index}`,
+              translatedText: `old_${index}`,
+            })),
+            {
+              speaker: 'fr',
+              originalText: 'INVALID_SPEAKER',
+              translatedText: 'INVALID_TEXT',
+            },
+            {
+              speaker: 'en',
+              originalText: `CTX_A ${'x'.repeat(450)}TAIL_A`,
+              translatedText: 'ctx_a',
+            },
+            {
+              speaker: 'th',
+              originalText: 'CTX_B',
+              translatedText: `ctx_b ${'T'.repeat(450)}TAIL_B`,
+            },
+          ];
+          const successRes = await fetch(`${baseUrl}/api/translate`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              text: 'Hello',
+              sourceLang: 'en',
+              targetLang: 'th',
+              partner_profile: {
+                register: 'formal',
+                politeParticle: 'kha',
+                customGlossary: {
+                  Hello: 'สวัสดี',
+                  '\u0000': 'skipvalue',
+                  numKey: 5,
+                },
+                relationshipPreset: 'invalid',
+              },
+              contextHistory,
+              speakerMemory: {
+                vocabulary: ['Khuu', 'Khuu', 'x', '1234', 'Hello'],
+                corrections: [
+                  { heard: 'khu', meant: 'Khuu', lang: 'en' },
+                  { heard: 'same', meant: 'same', lang: 'en' },
+                ],
+              },
+              speakerGender: 'female',
+            }),
+          });
+          assert.equal(successRes.status, 200);
+          const successBody = (await successRes.json()) as {
+            status?: string;
+            translation?: string;
+            phonetic?: string;
+            alternatives?: string[];
+            detectedSourceLang?: string;
+            targetLang?: string;
+          };
+          assert.equal(successBody.status, 'translated');
+          assert.equal(successBody.translation, 'สวัสดีครับ');
+          assert.equal(successBody.phonetic, 'sa-wat-dii');
+          assert.deepEqual(successBody.alternatives, ['Hello', 'Hi', 'Hey']);
+          assert.equal(successBody.detectedSourceLang, 'en');
+          assert.equal(successBody.targetLang, 'th');
+
+          assert.equal(upstreamBodies.length, 1);
+          const requestBody = upstreamBodies[0] ?? '';
+          assert.match(requestBody, /Register: formal/);
+          assert.match(requestBody, /Preferred glossary/);
+          assert.match(requestBody, /Preferred glossary: \\"Hello\\" -> \\"สวัสดี\\"/);
+          assert.equal(requestBody.includes('skipvalue'), false);
+          assert.equal(requestBody.includes('numKey'), false);
+          assert.equal(requestBody.includes('OLD_2'), false);
+          assert.equal(requestBody.includes('OLD_3'), false);
+          assert.equal(requestBody.includes('OLD_4'), true);
+          assert.equal(requestBody.includes('CTX_A'), true);
+          assert.equal(requestBody.includes('ctx_b'), true);
+          assert.equal(requestBody.includes('INVALID_SPEAKER'), false);
+          assert.equal(requestBody.includes('INVALID_TEXT'), false);
+          assert.equal(requestBody.includes('TAIL_A'), false);
+          assert.equal(requestBody.includes('TAIL_B'), false);
+          assert.equal(requestBody.includes('Khuu'), true);
+
+          mode = 'guardrail';
+          resetGeminiTextCooldownForTesting();
+          const guardrailRes = await fetch(`${baseUrl}/api/translate`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              text: 'Hello there',
+              sourceLang: 'en',
+              targetLang: 'th',
+            }),
+          });
+          assert.equal(guardrailRes.status, 422);
+          assert.deepEqual(await guardrailRes.json(), {
+            error:
+              'Translation was withheld because it failed deterministic safety validation.',
+          });
+
+          mode = 'error';
+          resetGeminiTextCooldownForTesting();
+          const providerRes = await fetch(`${baseUrl}/api/translate`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              text: 'Hello provider',
+              sourceLang: 'en',
+              targetLang: 'th',
+            }),
+          });
+          assert.equal(providerRes.status, 429);
+          assert.deepEqual(await providerRes.json(), {
+            error:
+              'Translation rate limit reached. Please wait a moment and try again.',
+          });
+        });
+      }
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetGeminiTextCooldownForTesting();
+  }
+});
+
+test('POST /api/translate aborts the upstream provider when the client disconnects', async () => {
+  const originalFetch = globalThis.fetch;
+  let started!: () => void;
+  const startedPromise = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  let upstreamSignal: AbortSignal | undefined;
+  globalThis.fetch = async (
+    input: string | URL | Request,
+    init?: RequestInit
+  ) => {
+    const url =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input.url;
+    if (url.includes('/api/')) {
+      return originalFetch(input, init);
+    }
+    upstreamSignal = init?.signal ?? undefined;
+    started();
+    return new Promise<Response>((_resolve, reject) => {
+      const signal = init?.signal;
+      const rejectAbort = () => {
+        const reason = signal?.reason;
+        reject(reason instanceof Error ? reason : new Error('aborted'));
+      };
+      if (signal?.aborted) {
+        rejectAbort();
+        return;
+      }
+      signal?.addEventListener('abort', rejectAbort, { once: true });
+    });
+  };
+  try {
+    resetGeminiTextCooldownForTesting();
+    await withEnv(
+      {
+        NODE_ENV: 'development',
+        npm_lifecycle_event: undefined,
+        GEMINI_API_KEY: 'gm_translate_abort_w2',
+        ANTHROPIC_API_KEY: undefined,
+        OPENROUTER_API_KEY: undefined,
+      },
+      async () => {
+        await withTestServer(async (baseUrl) => {
+          const ac = new AbortController();
+          const request = fetch(`${baseUrl}/api/translate`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              text: 'Abort me',
+              sourceLang: 'en',
+              targetLang: 'th',
+            }),
+            signal: ac.signal,
+          });
+          await startedPromise;
+          ac.abort();
+          await assert.rejects(request, (err: unknown) => err instanceof Error);
+          await waitUntil(() => upstreamSignal?.aborted === true);
+        });
+      }
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetGeminiTextCooldownForTesting();
+  }
+});
+
+test('POST /api/voice-turn emits telemetry for empty transcripts and invalid/oversized audio', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalInfo = console.info;
+  const telemetryLines: string[] = [];
+  console.info = (...args: unknown[]) => {
+    const line = args.map(String).join(' ');
+    if (line.startsWith('[KhuuTelemetry] ')) telemetryLines.push(line);
+  };
+  globalThis.fetch = async (
+    input: string | URL | Request,
+    init?: RequestInit
+  ) => {
+    const url =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input.url;
+    if (url.includes('/api/')) return originalFetch(input, init);
+    return geminiTextResponse('');
+  };
+  try {
+    resetGeminiTextCooldownForTesting();
+    await withEnv(
+      {
+        NODE_ENV: 'development',
+        npm_lifecycle_event: undefined,
+        GEMINI_API_KEY: 'gm_voice_empty_w2',
+        KHUU_TELEMETRY_LOGS: '1',
+      },
+      async () => {
+        await withTestServer(async (baseUrl) => {
+          const postVoiceTurn = (audioBase64: string) =>
+            fetch(`${baseUrl}/api/voice-turn`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                audioBase64,
+                mimeType: 'audio/wav',
+                sourceLang: 'en',
+                targetLang: 'th',
+              }),
+            });
+
+          telemetryLines.length = 0;
+          const emptyRes = await postVoiceTurn('A'.repeat(64));
+          assert.equal(emptyRes.status, 422);
+          const emptyBody = (await emptyRes.json()) as { error?: string };
+          assert.match(emptyBody.error ?? '', /Couldn't catch clear speech/);
+          let events = parseRestVoiceTelemetry(telemetryLines);
+          assert.equal(events.length, 1);
+          assert.equal(events[0]?.status, 'empty_transcript');
+          assert.equal(events[0]?.reason, 'empty_transcript');
+          assert.equal(events[0]?.src, 'en');
+          assert.equal(events[0]?.tgt, 'th');
+          assert.equal(events[0]?.hasAudio, false);
+
+          telemetryLines.length = 0;
+          const shortRes = await postVoiceTurn('short');
+          assert.equal(shortRes.status, 400);
+          const shortBody = (await shortRes.json()) as { error?: string };
+          assert.equal(
+            shortBody.error,
+            'No audio recording was captured. Please try speaking again.'
+          );
+          events = parseRestVoiceTelemetry(telemetryLines);
+          assert.equal(events.length, 1);
+          assert.equal(events[0]?.status, 'error');
+          assert.equal(events[0]?.reason, 'invalid_audio');
+          assert.equal(events[0]?.hasAudio, false);
+
+          telemetryLines.length = 0;
+          const oversizedRes = await postVoiceTurn('A'.repeat(16_000_001));
+          assert.equal(oversizedRes.status, 400);
+          const oversizedBody = (await oversizedRes.json()) as { error?: string };
+          assert.equal(
+            oversizedBody.error,
+            'Audio recording is too long. Please keep turns shorter and try again.'
+          );
+          events = parseRestVoiceTelemetry(telemetryLines);
+          assert.equal(events.length, 1);
+          assert.equal(events[0]?.status, 'error');
+          assert.equal(events[0]?.reason, 'invalid_audio');
+        });
+      }
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    console.info = originalInfo;
+  }
+});
+
+test('POST /api/voice-turn emits aborted telemetry when the client disconnects mid-transcription', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalInfo = console.info;
+  const telemetryLines: string[] = [];
+  console.info = (...args: unknown[]) => {
+    const line = args.map(String).join(' ');
+    if (line.startsWith('[KhuuTelemetry] ')) telemetryLines.push(line);
+  };
+  let started!: () => void;
+  const startedPromise = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  let upstreamSignal: AbortSignal | undefined;
+  globalThis.fetch = async (
+    input: string | URL | Request,
+    init?: RequestInit
+  ) => {
+    const url =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input.url;
+    if (url.includes('/api/')) return originalFetch(input, init);
+    upstreamSignal = init?.signal ?? undefined;
+    started();
+    return new Promise<Response>((_resolve, reject) => {
+      const signal = init?.signal;
+      const rejectAbort = () => {
+        const reason = signal?.reason;
+        reject(reason instanceof Error ? reason : new Error('aborted'));
+      };
+      if (signal?.aborted) {
+        rejectAbort();
+        return;
+      }
+      signal?.addEventListener('abort', rejectAbort, { once: true });
+    });
+  };
+  try {
+    resetGeminiTextCooldownForTesting();
+    await withEnv(
+      {
+        NODE_ENV: 'development',
+        npm_lifecycle_event: undefined,
+        GEMINI_API_KEY: 'gm_voice_abort_w2',
+        KHUU_TELEMETRY_LOGS: '1',
+      },
+      async () => {
+        await withTestServer(async (baseUrl) => {
+          const ac = new AbortController();
+          const request = fetch(`${baseUrl}/api/voice-turn`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              audioBase64: 'A'.repeat(64),
+              mimeType: 'audio/wav',
+              sourceLang: 'en',
+              targetLang: 'th',
+            }),
+            signal: ac.signal,
+          });
+          await startedPromise;
+          ac.abort();
+          await assert.rejects(request, (err: unknown) => err instanceof Error);
+          await waitUntil(
+            () =>
+              parseRestVoiceTelemetry(telemetryLines).some(
+                (event) => event.status === 'aborted'
+              )
+          );
+          assert.equal(upstreamSignal?.aborted, true);
+          const event = parseRestVoiceTelemetry(telemetryLines).find(
+            (entry) => entry.status === 'aborted'
+          );
+          assert.equal(event?.reason, 'client_aborted');
+          assert.equal(event?.hasAudio, false);
+          assert.equal(event?.src, 'en');
+          assert.equal(event?.tgt, 'th');
+          assert.equal('transcript' in (event ?? {}), false);
+          assert.equal('audioBase64' in (event ?? {}), false);
+        });
+      }
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    console.info = originalInfo;
+  }
+});
+
+test('POST /api/voice-turn returns text without audio when outer TTS synthesis fails', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalInfo = console.info;
+  const originalError = console.error;
+  const telemetryLines: string[] = [];
+  const errorLines: string[] = [];
+  console.info = (...args: unknown[]) => {
+    const line = args.map(String).join(' ');
+    if (line.startsWith('[KhuuTelemetry] ')) telemetryLines.push(line);
+  };
+  console.error = (...args: unknown[]) => {
+    errorLines.push(args.map(String).join(' '));
+  };
+  globalThis.fetch = async (
+    input: string | URL | Request,
+    init?: RequestInit
+  ) => {
+    const url =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input.url;
+    if (url.includes('/api/')) return originalFetch(input, init);
+    if (/transcribe/i.test(url)) {
+      return geminiTextResponse('Hello there');
+    }
+    return geminiTextResponse(
+      JSON.stringify({
+        status: 'translated',
+        source_lang: 'en',
+        target_lang: 'th',
+        translation: 'สวัสดีครับ',
+      })
+    );
+  };
+  try {
+    resetGeminiTextCooldownForTesting();
+    await withEnv(
+      {
+        NODE_ENV: 'development',
+        npm_lifecycle_event: undefined,
+        GEMINI_API_KEY: 'gm_voice_tts_fail_w2',
+        KHUU_TELEMETRY_LOGS: '1',
+      },
+      async () => {
+        await withTestServer(
+          async (baseUrl) => {
+            const res = await fetch(`${baseUrl}/api/voice-turn`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                audioBase64: 'A'.repeat(64),
+                mimeType: 'audio/wav',
+                sourceLang: 'en',
+                targetLang: 'th',
+                includeAudio: true,
+              }),
+            });
+            assert.equal(res.status, 200);
+            const body = (await res.json()) as Record<string, unknown>;
+            assert.equal(body.transcript, 'Hello there');
+            assert.equal(body.status, 'translated');
+            assert.equal(body.translation, 'สวัสดีครับ');
+            assert.equal(body.audioBase64, undefined);
+            assert.equal('audioBase64' in body, false);
+            assert.equal(body.audioMimeType, undefined);
+            const events = parseRestVoiceTelemetry(telemetryLines);
+            const event = events[events.length - 1];
+            assert.equal(event?.status, 'translated');
+            assert.equal(event?.hasAudio, false);
+            assert.ok(
+              errorLines.some((line) =>
+                line.includes(
+                  'TTS synthesis fallback (returning text without audio):'
+                )
+              )
+            );
+          },
+          {
+            synthesizeNativeSpeech: async () => {
+              throw new Error('tts down');
+            },
+          }
+        );
+      }
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    console.info = originalInfo;
+    console.error = originalError;
+  }
+});
+
+test('POST /api/voice-turn handles acoustic no-signal starter matching and Soniox auto-match fallback', async () => {
+  const originalFetch = globalThis.fetch;
+  const prevWarn = console.warn;
+  console.warn = () => {};
+  let mockTranscript = 'Hello there';
+  let mockTranslation = 'สวัสดีครับ';
+  globalThis.fetch = async (
+    input: string | URL | Request,
+    init?: RequestInit
+  ) => {
+    const url =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input.url;
+    if (url.includes('/api/')) return originalFetch(input, init);
+    if (/transcribe/i.test(url)) return geminiTextResponse(mockTranscript);
+    return geminiTextResponse(
+      JSON.stringify({
+        status: 'translated',
+        source_lang: 'en',
+        target_lang: 'th',
+        translation: mockTranslation,
+      })
+    );
+  };
+  const sonioxCalls: string[] = [];
+  let sonioxShouldThrow = false;
+  const geminiCalls: Array<{ hasSourceLang: boolean; sourceLang?: string }> = [];
+  try {
+    resetGeminiTextCooldownForTesting();
+    await withEnv(
+      {
+        NODE_ENV: 'development',
+        npm_lifecycle_event: undefined,
+        SONIOX_API_KEY: 'sx_acoustic_edge_w2',
+        GEMINI_API_KEY: 'gm_acoustic_edge_w2',
+      },
+      async () => {
+        await withTestServer(
+          async (baseUrl) => {
+            const postTurn = (body: Record<string, unknown>) =>
+              fetch(`${baseUrl}/api/voice-turn`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body),
+              });
+
+            // Silent WAV has no acoustic profile -> starter preset voice.
+            const starterRes = await postTurn({
+              audioBase64: makeEnrollmentWavBase64(1.5, 16_000, 0),
+              mimeType: 'audio/wav',
+              sourceLang: 'en',
+              targetLang: 'th',
+              speakerGender: 'male',
+              voiceAutoMatch: true,
+            });
+            assert.equal(starterRes.status, 200);
+            const starterBody = (await starterRes.json()) as Record<
+              string,
+              unknown
+            >;
+            assert.equal(starterBody.matchedVoiceId, 'Adrian');
+            assert.deepEqual(sonioxCalls, ['Adrian']);
+
+            // Auto-match Soniox failure falls back to Gemini with sourceLang.
+            sonioxShouldThrow = true;
+            mockTranscript = 'Hello there';
+            mockTranslation = 'สวัสดีครับ';
+            const fallbackRes = await postTurn({
+              audioBase64: makeEnrollmentWavBase64(0.5),
+              mimeType: 'audio/wav',
+              sourceLang: 'en',
+              targetLang: 'th',
+              speakerGender: 'male',
+              voiceAutoMatch: true,
+            });
+            assert.equal(fallbackRes.status, 200);
+            const fallbackBody = (await fallbackRes.json()) as Record<
+              string,
+              unknown
+            >;
+            assert.equal(
+              fallbackBody.audioBase64,
+              Buffer.from('GEMINI_EDGE_AUDIO').toString('base64')
+            );
+            assert.equal('matchedVoiceId' in fallbackBody, false);
+            assert.equal(geminiCalls.length, 1);
+            assert.equal(geminiCalls[0]?.hasSourceLang, true);
+            assert.equal(geminiCalls[0]?.sourceLang, 'en');
+          },
+          {
+            synthesizeSonioxTts: async (params) => {
+              sonioxCalls.push(params.voice);
+              if (sonioxShouldThrow) throw new Error('soniox auto outage');
+              return Buffer.from('SONIOX_EDGE_AUDIO').toString('base64');
+            },
+            synthesizeNativeSpeech: async (params) => {
+              geminiCalls.push({
+                hasSourceLang: Object.prototype.hasOwnProperty.call(
+                  params,
+                  'sourceLang'
+                ),
+                ...(params.sourceLang ? { sourceLang: params.sourceLang } : {}),
+              });
+              return Buffer.from('GEMINI_EDGE_AUDIO').toString('base64');
+            },
+          }
+        );
+      }
+    );
+  } finally {
+    console.warn = prevWarn;
+    globalThis.fetch = originalFetch;
+    resetGeminiTextCooldownForTesting();
+  }
+});
+
+test('POST /api/tts records guardrail 422 and degrades through Soniox->Gemini fallback/error mapping', async () => {
+  const prevWarn = console.warn;
+  console.warn = () => {};
+  const metrics = createMetricsRegistry();
+  let geminiMode: 'guardrail' | 'fallback' | 'fail' = 'guardrail';
+  let geminiCalls = 0;
+  let sonioxCalls = 0;
+  try {
+    await withEnv(
+      {
+        NODE_ENV: 'development',
+        npm_lifecycle_event: undefined,
+        SONIOX_API_KEY: 'sx_tts_branches_w2',
+        GEMINI_API_KEY: 'gm_tts_branches_w2',
+      },
+      async () => {
+        await withTestServer(
+          async (baseUrl) => {
+            const postTts = (body: Record<string, unknown>) =>
+              fetch(`${baseUrl}/api/tts`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body),
+              });
+
+            const guardrailRes = await postTts({
+              text: 'Hello there',
+              targetLang: 'th',
+            });
+            assert.equal(guardrailRes.status, 422);
+            assert.deepEqual(await guardrailRes.json(), {
+              error:
+                'Speech synthesis aborted: the requested text failed deterministic translation safety validation.',
+            });
+            assert.match(
+              metrics.render(),
+              /^khuu_guardrail_intervention_total\{action="rejected",provider="gemini",reason="meta_commentary"\} 1$/m
+            );
+            assert.equal(geminiCalls, 1);
+
+            geminiMode = 'fallback';
+            const fallbackRes = await postTts({
+              text: 'Hello there',
+              targetLang: 'th',
+              voiceId: 'voice_clone_fallback',
+            });
+            assert.equal(fallbackRes.status, 200);
+            assert.deepEqual(await fallbackRes.json(), {
+              audioBase64: Buffer.from('FALLBACK_TTS_AUDIO').toString('base64'),
+              mimeType: 'audio/wav',
+            });
+            assert.equal(sonioxCalls, 1);
+            assert.equal(geminiCalls, 2);
+
+            geminiMode = 'fail';
+            const failRes = await postTts({
+              text: 'Hello there',
+              targetLang: 'th',
+            });
+            assert.equal(failRes.status, 500);
+            assert.deepEqual(await failRes.json(), {
+              error:
+                'Translation service encountered an unexpected error. Please try again.',
+            });
+            assert.equal(geminiCalls, 3);
+          },
+          {
+            metrics,
+            synthesizeSonioxTts: async () => {
+              sonioxCalls += 1;
+              throw new Error('soniox tts failure');
+            },
+            synthesizeNativeSpeech: async () => {
+              geminiCalls += 1;
+              if (geminiMode === 'guardrail') {
+                throw new TranslationGuardrailError('meta_commentary', 'blocked');
+              }
+              if (geminiMode === 'fail') {
+                throw new Error('gemini tts failure');
+              }
+              return Buffer.from('FALLBACK_TTS_AUDIO').toString('base64');
+            },
+          }
+        );
+      }
+    );
+  } finally {
+    console.warn = prevWarn;
+  }
+});
+
+test('POST /api/phonetic-enrich handles empty input, success/normalization, and catch fallback', async () => {
+  const originalFetch = globalThis.fetch;
+  let fetchCalls = 0;
+  let mode: 'success' | 'throw' = 'success';
+  globalThis.fetch = async (
+    input: string | URL | Request,
+    init?: RequestInit
+  ) => {
+    const url =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input.url;
+    if (url.includes('/api/')) return originalFetch(input, init);
+    fetchCalls += 1;
+    if (mode === 'throw') throw new Error('phonetic network failure');
+    return geminiTextResponse(JSON.stringify({ phonetic: 'sà-wàt-dii' }));
+  };
+  try {
+    await withEnv(
+      {
+        NODE_ENV: 'development',
+        npm_lifecycle_event: undefined,
+        GEMINI_API_KEY: 'gm_phonetic_branches_w2',
+      },
+      async () => {
+        await withTestServer(async (baseUrl) => {
+          for (const body of [
+            {},
+            { thaiText: 123 },
+            { thaiText: '   ' },
+          ]) {
+            const res = await fetch(`${baseUrl}/api/phonetic-enrich`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(body),
+            });
+            assert.equal(res.status, 200);
+            assert.deepEqual(await res.json(), { phonetic: '' });
+          }
+          assert.equal(fetchCalls, 0);
+
+          const enRes = await fetch(`${baseUrl}/api/phonetic-enrich`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              thaiText: 'สวัสดี',
+              partnerLanguage: 'en',
+            }),
+          });
+          assert.equal(enRes.status, 200);
+          assert.deepEqual(await enRes.json(), { phonetic: 'sà-wàt-dii' });
+          assert.equal(fetchCalls, 1);
+
+          const etRes = await fetch(`${baseUrl}/api/phonetic-enrich`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              thaiText: 'สวัสดี',
+              partnerLanguage: 'et',
+            }),
+          });
+          assert.equal(etRes.status, 200);
+          assert.deepEqual(await etRes.json(), { phonetic: 'sa-wat-dii' });
+          assert.equal(fetchCalls, 2);
+
+          mode = 'throw';
+          const catchRes = await fetch(`${baseUrl}/api/phonetic-enrich`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ thaiText: 'สวัสดี' }),
+          });
+          assert.equal(catchRes.status, 200);
+          assert.deepEqual(await catchRes.json(), { phonetic: '' });
+          assert.equal(fetchCalls, 3);
+        });
+      }
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('POST /api/phonetic-enrich aborts upstream work when the client disconnects', async () => {
+  const originalFetch = globalThis.fetch;
+  let started!: () => void;
+  const startedPromise = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  let upstreamSignal: AbortSignal | undefined;
+  globalThis.fetch = async (
+    input: string | URL | Request,
+    init?: RequestInit
+  ) => {
+    const url =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input.url;
+    if (url.includes('/api/')) return originalFetch(input, init);
+    upstreamSignal = init?.signal ?? undefined;
+    started();
+    return new Promise<Response>((_resolve, reject) => {
+      const signal = init?.signal;
+      const rejectAbort = () => {
+        const reason = signal?.reason;
+        reject(reason instanceof Error ? reason : new Error('aborted'));
+      };
+      if (signal?.aborted) {
+        rejectAbort();
+        return;
+      }
+      signal?.addEventListener('abort', rejectAbort, { once: true });
+    });
+  };
+  try {
+    await withEnv(
+      {
+        NODE_ENV: 'development',
+        npm_lifecycle_event: undefined,
+        GEMINI_API_KEY: 'gm_phonetic_abort_w2',
+      },
+      async () => {
+        await withTestServer(async (baseUrl) => {
+          const ac = new AbortController();
+          const request = fetch(`${baseUrl}/api/phonetic-enrich`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ thaiText: 'สวัสดี' }),
+            signal: ac.signal,
+          });
+          await startedPromise;
+          ac.abort();
+          await assert.rejects(request, (err: unknown) => err instanceof Error);
+          await waitUntil(() => upstreamSignal?.aborted === true);
+        });
+      }
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
