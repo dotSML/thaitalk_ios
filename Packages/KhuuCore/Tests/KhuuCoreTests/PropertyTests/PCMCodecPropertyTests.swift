@@ -475,7 +475,8 @@ struct PCMCodecPropertyTests {
             if whole.contains(where: { !$0.isFinite }) {
                 problems.append("filter produced nonfinite output")
             }
-            // Reset returns a clean-state response.
+            // Reset is idempotent and returns a clean-state response.
+            wholeFilter.reset()
             wholeFilter.reset()
             var retried = samples
             wholeFilter.processInPlace(&retried)

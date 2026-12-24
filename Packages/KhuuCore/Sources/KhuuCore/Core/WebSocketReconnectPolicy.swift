@@ -23,13 +23,6 @@ public struct WebSocketReconnectPolicy: Sendable, Equatable {
     private static let defaultJitterRange = 0.8...1.2
     private static let jitterLowerClamp = 0.5
     private static let jitterUpperClamp = 1.5
-    private static let offlineURLErrorCodes: Set<URLError.Code> = [
-        .notConnectedToInternet,
-        .networkConnectionLost,
-        .dataNotAllowed,
-        .internationalRoamingOff,
-        .callIsActive,
-    ]
 
     public init() {}
 
@@ -116,8 +109,16 @@ public struct WebSocketReconnectPolicy: Sendable, Equatable {
     }
 
     public static func isOfflineURLErrorCode(_ rawValue: Int) -> Bool {
-        guard let code = URLError.Code(rawValue: rawValue) else { return false }
-        return offlineURLErrorCodes.contains(code)
+        switch URLError.Code(rawValue: rawValue) {
+        case .notConnectedToInternet,
+             .networkConnectionLost,
+             .dataNotAllowed,
+             .internationalRoamingOff,
+             .callIsActive:
+            return true
+        default:
+            return false
+        }
     }
 
     /// Pure reconnect-budget transition used by both clients. Attempts are 1-based; a failed

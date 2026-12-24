@@ -740,6 +740,7 @@ struct LiveTurnBufferPropertyTests {
                 }
                 if rng.chance(1, outOf: 5) {
                     ring.clear()
+                    ring.clear()
                     expected.removeAll()
                     if ring.count != 0 || !ring.snapshot().isEmpty {
                         problems.append("clear did not empty ring")
