@@ -1866,6 +1866,438 @@ struct WireSerializationPropertyTests {
         #expect(malformed.sttProcLagMs == nil)
         #expect(malformed.sttFinalLagMs == 48.25)
     }
+
+    // MARK: - Characterized Wave 2 server variants
+
+    private static func makeServerTurnProgress(
+        _ rng: inout SeededPRNG
+    ) throws -> (data: Data, expected: ServerLiveFrame) {
+        var payload: [String: Any] = ["type": "turnProgress"]
+        let turnId: Int? = rng.chance(3, outOf: 4) ? rng.int(in: -5...10_000) : nil
+        if let turnId { payload["turnId"] = turnId }
+        if rng.chance(1, outOf: 8) { payload["turnId"] = NSNull() }
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        let expectedTurnId: Int? = (payload["turnId"] is NSNull) ? nil : turnId
+        return (data, .turnProgress(turnId: expectedTurnId ?? 0))
+    }
+
+    private static func makeServerTurnComplete(
+        _ rng: inout SeededPRNG
+    ) throws -> (data: Data, expected: ServerLiveFrame) {
+        var payload: [String: Any] = ["type": "turnComplete"]
+        let empty: Bool? = rng.bool() ? rng.bool() : nil
+        if let empty { payload["empty"] = empty }
+        let turnId: Int? = rng.bool() ? rng.int(in: 0...50_000) : nil
+        if let turnId { payload["turnId"] = turnId }
+        func langField(_ key: String) -> LanguageCode? {
+            guard rng.chance(2, outOf: 3) else { return nil }
+            let raw = rng.pick(["en", "th", "et", "xx"])
+            payload[key] = raw
+            return LanguageCode(rawValue: raw)
+        }
+        let sourceLang = langField("sourceLang")
+        let targetLang = langField("targetLang")
+        let echoFiltered: Bool? = rng.bool() ? rng.bool() : nil
+        if let echoFiltered { payload["echoFiltered"] = echoFiltered }
+        let avgConfidence: Double? = rng.bool() ? rng.double(in: 0...1) : nil
+        if let avgConfidence { payload["avgConfidence"] = avgConfidence }
+        let spans: [UncertainSpan]? = rng.bool()
+            ? (0..<rng.nextInt(3)).map { _ in randomSpan(&rng) }
+            : nil
+        if let spans {
+            payload["uncertainSpans"] = try spans.map { try jsonObject($0) }
+        }
+        let speakingRateWpm: Double? = rng.bool() ? rng.double(in: 0...300) : nil
+        if let speakingRateWpm { payload["speakingRateWpm"] = speakingRateWpm }
+        let speakerId = PropGen.randomOptionalString(&rng, maxTokens: 2)
+        if let speakerId { payload["speakerId"] = speakerId }
+        let speakerLabel = PropGen.randomOptionalString(&rng, maxTokens: 2)
+        if let speakerLabel { payload["speakerLabel"] = speakerLabel }
+        let speakerColorIndex: Int? = rng.bool() ? rng.int(in: -2...20) : nil
+        if let speakerColorIndex { payload["speakerColorIndex"] = speakerColorIndex }
+        let rawStatus: String? = rng.chance(1, outOf: 3)
+            ? rng.pick(["preset", "cloning", "cloned", "failed", "bogus"])
+            : nil
+        if let rawStatus { payload["speakerVoiceStatus"] = rawStatus }
+        let telemetry: LiveTurnTelemetry? = rng.bool() ? randomTelemetry(&rng) : nil
+        if let telemetry { payload["telemetry"] = try jsonObject(telemetry) }
+        let turnSeq: Int? = rng.bool() ? rng.int(in: 0...100_000) : nil
+        if let turnSeq { payload["turn_seq"] = turnSeq }
+        let segmentId = PropGen.randomOptionalString(&rng, maxTokens: 2)
+        if let segmentId { payload["segment_id"] = segmentId }
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        let expected: ServerLiveFrame = .turnComplete(
+            empty: empty ?? false,
+            turnId: turnId ?? 0,
+            sourceLang: sourceLang,
+            targetLang: targetLang,
+            echoFiltered: echoFiltered ?? false,
+            avgConfidence: avgConfidence,
+            uncertainSpans: spans,
+            speakingRateWpm: speakingRateWpm,
+            speakerId: speakerId,
+            speakerLabel: speakerLabel,
+            speakerColorIndex: speakerColorIndex,
+            speakerVoiceStatus: rawStatus.flatMap(GatheringSpeakerVoiceStatus.init(rawValue:)),
+            telemetry: telemetry,
+            turnSeq: turnSeq,
+            segmentId: segmentId
+        )
+        return (data, expected)
+    }
+
+    private static func makeServerGuardrailEvent(
+        _ rng: inout SeededPRNG
+    ) throws -> (data: Data, expected: ServerLiveFrame) {
+        var payload: [String: Any] = ["type": "guardrail_event"]
+        let turnId: Int? = rng.bool() ? rng.int(in: -1...5_000) : nil
+        if let turnId { payload["turnId"] = turnId }
+        let reason: String? = rng.chance(2, outOf: 3) ? PropGen.randomText(&rng, maxTokens: 2) : nil
+        if let reason { payload["reason"] = reason }
+        let detail = PropGen.randomOptionalString(&rng, maxTokens: 3)
+        if let detail { payload["detail"] = detail }
+        let action: String? = rng.chance(2, outOf: 3) ? PropGen.randomText(&rng, maxTokens: 2) : nil
+        if let action { payload["action"] = action }
+        let rawTarget: String? = rng.chance(2, outOf: 3) ? rng.pick(["en", "th", "et", "xx"]) : nil
+        if let rawTarget { payload["targetLang"] = rawTarget }
+        let atMs: Double? = rng.bool() ? PropGen.randomTimestamp(&rng) : nil
+        if let atMs { payload["atMs"] = atMs }
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        let expected: ServerLiveFrame = .guardrailEvent(
+            turnId: turnId,
+            reason: reason ?? "meta_commentary",
+            detail: detail,
+            action: action ?? "rejected",
+            targetLang: rawTarget.flatMap(LanguageCode.init(rawValue:)),
+            atMs: atMs
+        )
+        return (data, expected)
+    }
+
+    private static func makeServerBargeIn(
+        _ rng: inout SeededPRNG
+    ) throws -> (data: Data, expected: ServerLiveFrame) {
+        var payload: [String: Any] = ["type": "bargeIn"]
+        let turnId: Int? = rng.bool() ? rng.int(in: 0...5_000) : nil
+        if let turnId { payload["turnId"] = turnId }
+        let rawSource: String? = rng.chance(2, outOf: 3) ? rng.pick(["en", "th", "et", "xx"]) : nil
+        if let rawSource { payload["sourceLang"] = rawSource }
+        let text = PropGen.randomOptionalString(&rng, maxTokens: 3)
+        if let text { payload["text"] = text }
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        let expected: ServerLiveFrame = .bargeIn(
+            turnId: turnId,
+            sourceLang: rawSource.flatMap(LanguageCode.init(rawValue:)),
+            text: text
+        )
+        return (data, expected)
+    }
+
+    private static func makeServerDevTelemetry(
+        _ rng: inout SeededPRNG
+    ) throws -> (data: Data, expected: ServerLiveFrame) {
+        var payload: [String: Any] = ["type": "devTelemetry"]
+        let telemetry: LiveTurnTelemetry? = rng.chance(4, outOf: 5) ? randomTelemetry(&rng) : nil
+        if let telemetry { payload["telemetry"] = try jsonObject(telemetry) }
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        return (data, .devTelemetry(telemetry ?? LiveTurnTelemetry()))
+    }
+
+    private static func makeServerGatheringSpeaker(
+        _ rng: inout SeededPRNG
+    ) throws -> (data: Data, expected: ServerLiveFrame) {
+        var payload: [String: Any] = ["type": "gatheringSpeaker"]
+        if rng.chance(3, outOf: 4) {
+            let profile = randomGatheringProfile(&rng)
+            payload["speaker"] = try jsonObject(profile)
+            return (try JSONSerialization.data(withJSONObject: payload), .gatheringSpeaker(profile))
+        }
+        return (try JSONSerialization.data(withJSONObject: payload), .unknown("gatheringSpeaker"))
+    }
+
+    private static func makeServerPong(
+        _ rng: inout SeededPRNG
+    ) throws -> (data: Data, expected: ServerLiveFrame) {
+        let payload: [String: Any] = ["type": "pong", "extra": Self.randomJSONValue(&rng)]
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        return (data, .pong)
+    }
+
+    @Test("Remaining ServerLiveFrame variants decode 700 seeded payloads to exact frames")
+    func serverFrameRemainingVariantsProperties() throws {
+        let seed: UInt64 = 0x5749_5245_0000_0006
+        var rng = SeededPRNG(seed: seed)
+        var failure: String?
+        let variants = 7
+
+        for step in 0..<700 {
+            let (data, expected): (Data, ServerLiveFrame)
+            switch step % variants {
+            case 0: (data, expected) = try Self.makeServerTurnProgress(&rng)
+            case 1: (data, expected) = try Self.makeServerTurnComplete(&rng)
+            case 2: (data, expected) = try Self.makeServerGuardrailEvent(&rng)
+            case 3: (data, expected) = try Self.makeServerBargeIn(&rng)
+            case 4: (data, expected) = try Self.makeServerDevTelemetry(&rng)
+            case 5: (data, expected) = try Self.makeServerGatheringSpeaker(&rng)
+            default: (data, expected) = try Self.makeServerPong(&rng)
+            }
+            do {
+                let decoded = try ServerLiveFrame.decode(from: data)
+                if decoded != expected {
+                    failure = PropCheck.message(
+                        seed: seed,
+                        step: step,
+                        "payload=\(String(decoding: data, as: UTF8.self)) decoded=\(PropGen.preview(decoded)) expected=\(PropGen.preview(expected))"
+                    )
+                    break
+                }
+            } catch {
+                failure = PropCheck.message(
+                    seed: seed,
+                    step: step,
+                    "decode threw \(error) payload=\(String(decoding: data, as: UTF8.self))"
+                )
+                break
+            }
+        }
+        PropCheck.expectNoFailure(failure)
+    }
+
+    @Test("Ready optional fields decode, legacy proModel maps, and invalid enum strings become nil")
+    func readyOptionalFieldsAndLegacyMapping() throws {
+        var config = ServerDevConfig()
+        config.sonioxRegion = "eu"
+        config.maxEndpointDelayMs = 1500
+        let fullJSON = #"{"type":"ready","model":"soniox-helium","liveModel":"gemini-4-live","liveTts":"soniox-tts-rt-v2","sttRegion":"eu","engine":"v2","engineSubMode":"duplex","appliedDevConfig":{"sonioxRegion":"eu","maxEndpointDelayMs":1500},"direction":"et-to-th","turnMode":"auto","tone":"polite","proModel":"gemini-4-live","proTts":"gemini-3.8-tts","liveStt":"gemini-transcribe-live-1"}"#
+        #expect(
+            try ServerLiveFrame.decode(from: Data(fullJSON.utf8))
+                == .ready(
+                    model: "soniox-helium",
+                    liveModel: .geminiLive1,
+                    liveTts: .sonioxTtsRtV2,
+                    sttRegion: "eu",
+                    engine: "v2",
+                    engineSubMode: "duplex",
+                    appliedDevConfig: config,
+                    direction: .etToTh,
+                    turnMode: "auto",
+                    tone: .polite,
+                    proModel: .geminiLive1,
+                    proTts: .gemini38Tts,
+                    liveStt: .geminiTranscribeLive1
+                )
+        )
+
+        let directions: [(String, LiveDirection)] = [
+            ("auto", .auto),
+            ("en-to-th", .enToTh),
+            ("th-to-en", .thToEn),
+            ("et-to-th", .etToTh),
+            ("th-to-et", .thToEt),
+        ]
+        for (raw, expected) in directions {
+            let json = #"{"type":"ready","direction":"\#(raw)"}"#
+            #expect(
+                try ServerLiveFrame.decode(from: Data(json.utf8))
+                    == .ready(
+                        model: "",
+                        liveModel: nil,
+                        liveTts: nil,
+                        sttRegion: nil,
+                        direction: expected
+                    )
+            )
+        }
+
+        let tones: [(String, ToneRegister)] = [
+            ("couple", .couple),
+            ("casual", .casual),
+            ("polite", .polite),
+        ]
+        for (raw, expected) in tones {
+            let json = #"{"type":"ready","tone":"\#(raw)"}"#
+            #expect(
+                try ServerLiveFrame.decode(from: Data(json.utf8))
+                    == .ready(
+                        model: "",
+                        liveModel: nil,
+                        liveTts: nil,
+                        sttRegion: nil,
+                        tone: expected
+                    )
+            )
+        }
+
+        let unknownJSON = #"{"type":"ready","model":"m","liveModel":"unknown","liveTts":"unknown","direction":"bad","turnMode":"manual","tone":"bad","proModel":"unknown","proTts":"unknown","liveStt":"unknown"}"#
+        #expect(
+            try ServerLiveFrame.decode(from: Data(unknownJSON.utf8))
+                == .ready(
+                    model: "m",
+                    liveModel: nil,
+                    liveTts: nil,
+                    sttRegion: nil,
+                    turnMode: "manual",
+                    proModel: nil,
+                    proTts: nil,
+                    liveStt: nil
+                )
+        )
+
+        let nullJSON = #"{"type":"ready","model":null,"liveModel":null,"liveTts":null,"direction":null,"tone":null,"proModel":null,"proTts":null,"liveStt":null}"#
+        #expect(
+            try ServerLiveFrame.decode(from: Data(nullJSON.utf8))
+                == .ready(model: "", liveModel: nil, liveTts: nil, sttRegion: nil)
+        )
+
+        // Wrong JSON types on optional ready fields throw instead of silently defaulting.
+        let malformed = [
+            #"{"type":"ready","direction":42}"#,
+            #"{"type":"ready","turnMode":42}"#,
+            #"{"type":"ready","appliedDevConfig":[]}"#,
+        ]
+        for json in malformed {
+            do {
+                _ = try ServerLiveFrame.decode(from: Data(json.utf8))
+                Issue.record("Expected decode error for \(json)")
+            } catch {
+                // Expected DecodingError.
+            }
+        }
+    }
+
+    @Test("turnProgress decodes ids/defaults and health missing atMs falls back to wall clock")
+    func turnProgressHealthAndDefaults() throws {
+        #expect(
+            try ServerLiveFrame.decode(from: Data(#"{"type":"turnProgress","turnId":7}"#.utf8))
+                == .turnProgress(turnId: 7)
+        )
+        #expect(
+            try ServerLiveFrame.decode(from: Data(#"{"type":"turnProgress"}"#.utf8))
+                == .turnProgress(turnId: 0)
+        )
+        #expect(
+            try ServerLiveFrame.decode(from: Data(#"{"type":"turnProgress","turnId":null}"#.utf8))
+                == .turnProgress(turnId: 0)
+        )
+        #expect(
+            try ServerLiveFrame.decode(from: Data(#"{"type":"turnProgress","turnId":-3,"extra":1}"#.utf8))
+                == .turnProgress(turnId: -3)
+        )
+        do {
+            _ = try ServerLiveFrame.decode(from: Data(#"{"type":"turnProgress","turnId":"7"}"#.utf8))
+            Issue.record("Expected type mismatch for string turnId")
+        } catch {
+            // Expected DecodingError.
+        }
+    }
+
+    @Test("health missing or null atMs falls back to wall clock and defaults severity")
+    func healthMissingAtMsFallback() throws {
+        for json in [
+            #"{"type":"health","code":"aec_off"}"#,
+            #"{"type":"health","code":"aec_off","atMs":null}"#,
+        ] {
+            let before = Date().timeIntervalSince1970 * 1000
+            let frame = try ServerLiveFrame.decode(from: Data(json.utf8))
+            let after = Date().timeIntervalSince1970 * 1000
+            guard case .health(let event) = frame else {
+                Issue.record("Expected health frame for \(json)")
+                continue
+            }
+            #expect(event.code == .aecOff)
+            #expect(event.severity == "info")
+            #expect(event.message == nil)
+            #expect(event.detail == nil)
+            let atMs = try #require(event.atMs)
+            #expect(atMs >= before)
+            #expect(atMs <= after)
+        }
+
+        // Explicit 0 is preserved and never replaced by wall clock.
+        #expect(
+            try ServerLiveFrame.decode(
+                from: Data(#"{"type":"health","code":"echo_leak","severity":"warning","message":"leak","detail":"d","atMs":0}"#.utf8)
+            ) == .health(
+                LiveHealthEvent(
+                    code: .echoLeak,
+                    severity: "warning",
+                    message: "leak",
+                    detail: "d",
+                    atMs: 0
+                )
+            )
+        )
+        // Explicit empty severity is preserved (only nil defaults to "info").
+        #expect(
+            try ServerLiveFrame.decode(
+                from: Data(#"{"type":"health","code":"mic_low","severity":"","atMs":7}"#.utf8)
+            ) == .health(
+                LiveHealthEvent(code: .micLow, severity: "", atMs: 7)
+            )
+        )
+        // Missing/null/unknown codes degrade to .unknown("health").
+        for json in [
+            #"{"type":"health"}"#,
+            #"{"type":"health","code":null,"atMs":500}"#,
+            #"{"type":"health","code":"future_health","atMs":500}"#,
+        ] {
+            #expect(try ServerLiveFrame.decode(from: Data(json.utf8)) == .unknown("health"))
+        }
+        // All known health codes map through.
+        for code in Self.healthCodes {
+            let frame = try ServerLiveFrame.decode(
+                from: Data(#"{"type":"health","code":"\#(code.rawValue)","atMs":1}"#.utf8)
+            )
+            guard case .health(let event) = frame else {
+                Issue.record("Expected health for \(code.rawValue)")
+                continue
+            }
+            #expect(event.code == code)
+        }
+        do {
+            _ = try ServerLiveFrame.decode(from: Data(#"{"type":"health","code":42}"#.utf8))
+            Issue.record("Expected type mismatch for numeric health code")
+        } catch {
+            // Expected DecodingError.
+        }
+    }
+
+    @Test("guardrail_event and bargeIn honor defaults and optional field shapes")
+    func guardrailAndBargeInDecoding() throws {
+        #expect(
+            try ServerLiveFrame.decode(
+                from: Data(#"{"type":"guardrail_event","turnId":4,"reason":"script_purity","detail":"d","action":"replaced","targetLang":"et","atMs":99}"#.utf8)
+            ) == .guardrailEvent(
+                turnId: 4,
+                reason: "script_purity",
+                detail: "d",
+                action: "replaced",
+                targetLang: .et,
+                atMs: 99
+            )
+        )
+        #expect(
+            try ServerLiveFrame.decode(
+                from: Data(#"{"type":"guardrail_event","turnId":null,"reason":null,"detail":null,"action":null,"targetLang":"xx","atMs":0}"#.utf8)
+            ) == .guardrailEvent(
+                turnId: nil,
+                reason: "meta_commentary",
+                detail: nil,
+                action: "rejected",
+                targetLang: nil,
+                atMs: 0
+            )
+        )
+        #expect(
+            try ServerLiveFrame.decode(from: Data(#"{"type":"bargeIn"}"#.utf8))
+                == .bargeIn(turnId: nil, sourceLang: nil, text: nil)
+        )
+        #expect(
+            try ServerLiveFrame.decode(
+                from: Data(#"{"type":"bargeIn","turnId":-1,"sourceLang":"xx","text":null}"#.utf8)
+            ) == .bargeIn(turnId: -1, sourceLang: nil, text: nil)
+        )
+    }
 }
 
 @Suite("Playback progress tracker Sprint 25 terminal safety")
