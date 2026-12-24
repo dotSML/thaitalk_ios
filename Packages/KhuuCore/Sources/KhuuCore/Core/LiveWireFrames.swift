@@ -1352,7 +1352,7 @@ public struct LiveBinaryTtsFrame: Sendable, Equatable {
 
     public static func hasMagicPrefix(_ data: Data) -> Bool {
         guard data.count >= 4 else { return false }
-        return data.withUnsafeBytes { raw in
+        return data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             raw[0] == magicBytes[0]
                 && raw[1] == magicBytes[1]
                 && raw[2] == magicBytes[2]
