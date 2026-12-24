@@ -181,16 +181,18 @@ struct SavedVoicesSectionView: View {
 
     @ViewBuilder
     private func slotRow(_ slot: SavedVoiceSlot) -> some View {
+        let slotTitle = title(for: slot)
+        let subtitleText = subtitle(for: slot)
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 8) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(title(for: slot))
+                    Text(slotTitle)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(KhuuTheme.primaryText(colorScheme))
-                    Text(subtitle(for: slot))
+                    Text(subtitleText)
                         .font(.caption)
                         .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                        .thaiTextIfNeeded(subtitle(for: slot), lineSpacing: 3)
+                        .thaiTextIfNeeded(subtitleText, lineSpacing: 3)
                 }
                 Spacer(minLength: 8)
                 if hasSavedVoice(for: slot) {
@@ -212,7 +214,7 @@ struct SavedVoicesSectionView: View {
                                 isLiveLocked: isLiveLocked,
                                 cloningEnabled: vm.settings.voiceCloningEnabled
                             ))
-                            .accessibilityLabel(sv.useSavedVoiceAria(title(for: slot)))
+                            .accessibilityLabel(sv.useSavedVoiceAria(slotTitle))
                     }
                 }
             }
@@ -536,18 +538,30 @@ struct SavedVoicesSectionView: View {
         return slot == .partner ? "Your Voice" : "Partner's Voice"
     }
 
-    private func isSlotActive(_ slot: SavedVoiceSlot) -> Bool {
-        let slotEnabled: Bool
+    private func slotEnabled(for slot: SavedVoiceSlot) -> Bool {
         switch slot {
         case .partner:
-            slotEnabled = vm.settings.useSavedEnVoice
+            return vm.settings.useSavedEnVoice
         case .th:
-            slotEnabled = vm.settings.useSavedThVoice
+            return vm.settings.useSavedThVoice
         }
+    }
+
+    private func setSlotEnabled(_ slot: SavedVoiceSlot, to enabled: Bool) {
+        switch slot {
+        case .partner:
+            vm.settings.useSavedEnVoice = enabled
+        case .th:
+            vm.settings.useSavedThVoice = enabled
+        }
+    }
+
+    private func isSlotActive(_ slot: SavedVoiceSlot) -> Bool {
+        let enabled = slotEnabled(for: slot)
         return SavedVoicesPresentation.isSlotActive(
             hasSavedVoice: hasSavedVoice(for: slot),
             cloningEnabled: vm.settings.voiceCloningEnabled,
-            slotEnabled: slotEnabled
+            slotEnabled: enabled
         )
     }
 
@@ -564,18 +578,12 @@ struct SavedVoicesSectionView: View {
     }
 
     private func subtitle(for slot: SavedVoiceSlot) -> String {
-        let slotEnabled: Bool
-        switch slot {
-        case .partner:
-            slotEnabled = vm.settings.useSavedEnVoice
-        case .th:
-            slotEnabled = vm.settings.useSavedThVoice
-        }
+        let enabled = slotEnabled(for: slot)
         return SavedVoicesPresentation.subtitle(
             slot: slot,
             hasSavedVoice: hasSavedVoice(for: slot),
             cloningEnabled: vm.settings.voiceCloningEnabled,
-            slotEnabled: slotEnabled,
+            slotEnabled: enabled,
             voiceAutoMatchEnabled: vm.settings.voiceAutoMatch,
             copy: copy
         )
@@ -596,22 +604,10 @@ struct SavedVoicesSectionView: View {
 
     private func savedVoiceEnabledBinding(for slot: SavedVoiceSlot) -> Binding<Bool> {
         Binding(
-            get: {
-                switch slot {
-                case .partner:
-                    return vm.settings.useSavedEnVoice
-                case .th:
-                    return vm.settings.useSavedThVoice
-                }
-            },
+            get: { slotEnabled(for: slot) },
             set: { newValue in
                 guard !isLiveLocked, vm.settings.voiceCloningEnabled else { return }
-                switch slot {
-                case .partner:
-                    vm.settings.useSavedEnVoice = newValue
-                case .th:
-                    vm.settings.useSavedThVoice = newValue
-                }
+                setSlotEnabled(slot, to: newValue)
                 vm.persistSettings()
             }
         )
