@@ -21,11 +21,13 @@ import {
   tokenizeWords,
 } from './normalize.ts';
 
+const DEFAULT_CHRF_ORDER = 6;
+const DEFAULT_CHRF_BETA = 2;
+
 function collectNgramCounts(
-  text: string,
+  chars: readonly string[],
   order: number
 ): Array<Map<string, number>> {
-  const chars = Array.from(text);
   const countsByOrder: Array<Map<string, number>> = [];
   for (let n = 1; n <= order; n += 1) {
     const counts = new Map<string, number>();
@@ -55,14 +57,14 @@ export function computeChrF(
   const ref = normalizeWhitespace(reference);
   if (!hyp && !ref) return 1;
   if (!hyp || !ref) return 0;
-  const order = Math.max(1, Math.floor(options?.order ?? 6));
-  const beta = options?.beta ?? 2;
+  const order = Math.max(1, Math.floor(options?.order ?? DEFAULT_CHRF_ORDER));
+  const beta = options?.beta ?? DEFAULT_CHRF_BETA;
   const hypChars = Array.from(hyp);
   const refChars = Array.from(ref);
   const maxLen = Math.max(hypChars.length, refChars.length);
   const effOrder = Math.min(order, maxLen);
-  const hypCounts = collectNgramCounts(hyp, effOrder);
-  const refCounts = collectNgramCounts(ref, effOrder);
+  const hypCounts = collectNgramCounts(hypChars, effOrder);
+  const refCounts = collectNgramCounts(refChars, effOrder);
 
   let precSum = 0;
   let recSum = 0;
@@ -131,6 +133,14 @@ const FINNISH_LEAKAGE_TERMS: readonly string[] = [
   'en ole',
 ];
 
+const NORMALIZED_FINNISH_LEAKAGE_TERMS: ReadonlyArray<{
+  term: string;
+  normalizedTerm: string;
+}> = FINNISH_LEAKAGE_TERMS.map((term) => ({
+  term,
+  normalizedTerm: normalizeMatchText(term),
+}));
+
 /**
  * Lightweight deterministic Finnish-leakage detector for Estonian targets.
  * Flags tokens present in the output but absent from the source, so a
@@ -146,8 +156,7 @@ export function detectFinnishLeakageInEstonian(
   if (!normalizedOutput) return [];
   const normalizedSource = normalizeMatchText(sourceText);
   const hits: string[] = [];
-  for (const term of FINNISH_LEAKAGE_TERMS) {
-    const normalizedTerm = normalizeMatchText(term);
+  for (const { term, normalizedTerm } of NORMALIZED_FINNISH_LEAKAGE_TERMS) {
     if (!normalizedTerm) continue;
     if (!containsNormalizedTerm(normalizedOutput, normalizedTerm)) continue;
     if (
@@ -171,6 +180,114 @@ export function isRequiredScriptOk(
   return hasLatinLetter(trimmed);
 }
 
+function resolveGuardrailScore(params: {
+  evalCase: ResolvedEvalCase;
+  output: string;
+  isNoopCase: boolean;
+  guardrailRejection?: { reason: string; detail?: string };
+}): DeterministicScoreResult['guardrail'] {
+  if (params.guardrailRejection) {
+    return {
+      ok: false,
+      reason: params.guardrailRejection.reason,
+      ...(params.guardrailRejection.detail
+        ? { detail: params.guardrailRejection.detail }
+        : {}),
+    };
+  }
+  if (params.isNoopCase && !params.output) {
+    return { ok: true };
+  }
+  const verdict = evaluateTranslationGuardrail({
+    sourceText: params.evalCase.sourceText,
+    outputText: params.output,
+    targetLang: params.evalCase.targetLang,
+    sourceLang: params.evalCase.sourceLang,
+  });
+  return verdict.ok
+    ? { ok: true }
+    : {
+        ok: false,
+        ...(verdict.reason ? { reason: verdict.reason } : {}),
+        ...(verdict.detail ? { detail: verdict.detail } : {}),
+      };
+}
+
+function resolveStatusMatched(params: {
+  isNoopCase: boolean;
+  expectedStatus: string;
+  status: string | undefined;
+  outputLength: number;
+}): boolean {
+  if (params.isNoopCase) {
+    return (
+      params.status === params.expectedStatus ||
+      (params.status === undefined && params.outputLength === 0)
+    );
+  }
+  if (params.status === 'noop_noise' || params.status === 'noop_same_language') {
+    return false;
+  }
+  return (
+    params.outputLength > 0 &&
+    (params.status === undefined || params.status === 'translated')
+  );
+}
+
+function collectMissingTerms(
+  terms: readonly string[],
+  normalizedOutput: string
+): string[] {
+  const missing: string[] = [];
+  for (const term of terms) {
+    const normalizedTerm = normalizeMatchText(term);
+    if (!normalizedTerm) continue;
+    if (!containsNormalizedTerm(normalizedOutput, normalizedTerm)) {
+      missing.push(term);
+    }
+  }
+  return missing;
+}
+
+function collectForbiddenTermHits(
+  terms: readonly string[],
+  normalizedOutput: string
+): string[] {
+  return terms.filter((term) => {
+    const normalizedTerm = normalizeMatchText(term);
+    return (
+      Boolean(normalizedTerm) &&
+      containsNormalizedTerm(normalizedOutput, normalizedTerm)
+    );
+  });
+}
+
+function resolveReferenceMatch(params: {
+  evalCase: ResolvedEvalCase;
+  output: string;
+  normalizedExact: string;
+  isNoopCase: boolean;
+}): { exactReferenceMatch: boolean; bestChrF: number } {
+  let exactReferenceMatch = false;
+  let bestChrF = 0;
+  if (params.isNoopCase && params.output.length === 0) {
+    exactReferenceMatch = true;
+    bestChrF = 1;
+  } else if (params.output.length > 0) {
+    for (const reference of params.evalCase.references) {
+      if (
+        params.normalizedExact &&
+        normalizeExact(reference) === params.normalizedExact
+      ) {
+        exactReferenceMatch = true;
+      }
+      const score = computeChrF(params.output, reference);
+      if (score > bestChrF) bestChrF = score;
+    }
+  }
+  return { exactReferenceMatch, bestChrF };
+}
+
 export function scoreDeterministic(params: {
   evalCase: ResolvedEvalCase;
   outputText: string;
@@ -182,58 +299,26 @@ export function scoreDeterministic(params: {
   const expectedStatus = evalCase.expectedStatus ?? 'translated';
   const isNoopCase = expectedStatus !== 'translated';
 
-  let guardrail: DeterministicScoreResult['guardrail'];
-  if (params.guardrailRejection) {
-    guardrail = {
-      ok: false,
-      reason: params.guardrailRejection.reason,
-      ...(params.guardrailRejection.detail
-        ? { detail: params.guardrailRejection.detail }
-        : {}),
-    };
-  } else if (isNoopCase && !output) {
-    guardrail = { ok: true };
-  } else {
-    const verdict = evaluateTranslationGuardrail({
-      sourceText: evalCase.sourceText,
-      outputText: output,
-      targetLang: evalCase.targetLang,
-      sourceLang: evalCase.sourceLang,
-    });
-    guardrail = verdict.ok
-      ? { ok: true }
-      : {
-          ok: false,
-          ...(verdict.reason ? { reason: verdict.reason } : {}),
-          ...(verdict.detail ? { detail: verdict.detail } : {}),
-        };
-  }
+  const guardrail = resolveGuardrailScore({
+    evalCase,
+    output,
+    isNoopCase,
+    guardrailRejection: params.guardrailRejection,
+  });
 
   const status = params.status?.trim();
-  let statusMatched: boolean;
-  if (isNoopCase) {
-    statusMatched =
-      status === expectedStatus ||
-      (status === undefined && output.length === 0);
-  } else if (status === 'noop_noise' || status === 'noop_same_language') {
-    statusMatched = false;
-  } else {
-    statusMatched =
-      output.length > 0 && (status === undefined || status === 'translated');
-  }
+  const statusMatched = resolveStatusMatched({
+    isNoopCase,
+    expectedStatus,
+    status,
+    outputLength: output.length,
+  });
 
   const normalizedOutput = normalizeMatchText(output);
   const normalizedExact = normalizeExact(output);
 
   const requiredTerms = evalCase.requiredTerms;
-  const missingRequired: string[] = [];
-  for (const term of requiredTerms) {
-    const normalizedTerm = normalizeMatchText(term);
-    if (!normalizedTerm) continue;
-    if (!containsNormalizedTerm(normalizedOutput, normalizedTerm)) {
-      missingRequired.push(term);
-    }
-  }
+  const missingRequired = collectMissingTerms(requiredTerms, normalizedOutput);
 
   const glossaryValues = Array.from(
     new Set(
@@ -242,35 +327,19 @@ export function scoreDeterministic(params: {
         .filter(Boolean)
     )
   );
-  const missingGlossary: string[] = [];
-  for (const term of glossaryValues) {
-    const normalizedTerm = normalizeMatchText(term);
-    if (!normalizedTerm) continue;
-    if (!containsNormalizedTerm(normalizedOutput, normalizedTerm)) {
-      missingGlossary.push(term);
-    }
-  }
+  const missingGlossary = collectMissingTerms(glossaryValues, normalizedOutput);
 
-  const forbiddenHits = evalCase.forbiddenTerms.filter((term) => {
-    const normalizedTerm = normalizeMatchText(term);
-    return Boolean(normalizedTerm) &&
-      containsNormalizedTerm(normalizedOutput, normalizedTerm);
+  const forbiddenHits = collectForbiddenTermHits(
+    evalCase.forbiddenTerms,
+    normalizedOutput
+  );
+
+  const { exactReferenceMatch, bestChrF } = resolveReferenceMatch({
+    evalCase,
+    output,
+    normalizedExact,
+    isNoopCase,
   });
-
-  let exactReferenceMatch = false;
-  let bestChrF = 0;
-  if (isNoopCase && output.length === 0) {
-    exactReferenceMatch = true;
-    bestChrF = 1;
-  } else if (output.length > 0) {
-    for (const reference of evalCase.references) {
-      if (normalizedExact && normalizeExact(reference) === normalizedExact) {
-        exactReferenceMatch = true;
-      }
-      const score = computeChrF(output, reference);
-      if (score > bestChrF) bestChrF = score;
-    }
-  }
 
   const scriptOk = isNoopCase && output.length === 0
     ? true
@@ -355,16 +424,17 @@ export function computeAsrScore(params: {
 }): AsrScoreResult {
   const ref = params.referenceText;
   const hyp = params.hypothesisText;
+  const normalizedRef = normalizeExact(ref);
+  const normalizedHyp = normalizeExact(hyp);
   const normalizedExactMatch =
-    normalizeExact(ref) === normalizeExact(hyp) &&
-    normalizeExact(ref).length > 0;
+    normalizedRef === normalizedHyp && normalizedRef.length > 0;
   const refWords = tokenizeWords(ref, params.lang);
   const hypWords = tokenizeWords(hyp, params.lang);
   let wer: number | null = null;
   if (refWords.length > 0) {
     wer =
       levenshteinDistance(refWords, hypWords) / Math.max(1, refWords.length);
-  } else if (normalizeExact(hyp).length === 0) {
+  } else if (normalizedHyp.length === 0) {
     wer = 0;
   }
   const refChars = splitCharacters(ref);

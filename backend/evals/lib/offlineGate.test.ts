@@ -29,6 +29,17 @@ function copyDatasetToTemp(): string {
   return dir;
 }
 
+async function withCopiedDataset<T>(
+  run: (dir: string) => Promise<T> | T
+): Promise<T> {
+  const dir = copyDatasetToTemp();
+  try {
+    return await run(dir);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 function rewriteFirstCase(
   filePath: string,
   mutate: (record: Record<string, unknown>) => void
@@ -66,9 +77,8 @@ test('offline gate passes deterministically on all three seed datasets', () => {
   assert.match(formatOfflineEvalGateResult(first), /^Offline eval gate PASS:/m);
 });
 
-test('offline gate fails on schema drift, missing dataset files, and duplicate ids in fixture copies', () => {
-  const schemaDir = copyDatasetToTemp();
-  try {
+test('offline gate fails on schema drift, missing dataset files, and duplicate ids in fixture copies', async () => {
+  await withCopiedDataset((schemaDir) => {
     rewriteFirstCase(path.join(schemaDir, 'cases', 'en-th.jsonl'), (record) => {
       record.unexpectedDriftField = true;
     });
@@ -85,12 +95,9 @@ test('offline gate fails on schema drift, missing dataset files, and duplicate i
     assert.ok(schemaResult.checks.some((check) => check.name === 'dataset-schema' && !check.ok));
     assert.equal(schemaResult.checks.length, 1);
     assert.match(formatOfflineEvalGateResult(schemaResult), /Offline eval gate FAILED/);
-  } finally {
-    fs.rmSync(schemaDir, { recursive: true, force: true });
-  }
+  });
 
-  const missingDir = copyDatasetToTemp();
-  try {
+  await withCopiedDataset((missingDir) => {
     fs.rmSync(path.join(missingDir, 'cases', 'personal.jsonl'));
     const missingResult = runOfflineEvalGate(missingDir);
     assert.equal(missingResult.ok, false);
@@ -100,12 +107,9 @@ test('offline gate fails on schema drift, missing dataset files, and duplicate i
       ),
       missingResult.errors.join('\n')
     );
-  } finally {
-    fs.rmSync(missingDir, { recursive: true, force: true });
-  }
+  });
 
-  const duplicateDir = copyDatasetToTemp();
-  try {
+  await withCopiedDataset((duplicateDir) => {
     const filePath = path.join(duplicateDir, 'cases', 'en-th.jsonl');
     const content = fs.readFileSync(filePath, 'utf8');
     const firstLine = content.split('\n').find((line) => line.trim().length > 0)!;
@@ -118,9 +122,7 @@ test('offline gate fails on schema drift, missing dataset files, and duplicate i
       ),
       duplicateResult.errors.join('\n')
     );
-  } finally {
-    fs.rmSync(duplicateDir, { recursive: true, force: true });
-  }
+  });
 });
 
 test('offline gate detects scorer regressions through injected scorers', () => {
@@ -222,9 +224,8 @@ test('offline gate detects guardrail false-positive and missed-rejection regress
   assert.equal(rejectionCheck?.summary, 'checked=8');
 });
 
-test('offline gate rejects SEA third-language script references injected into a dataset copy', () => {
-  const seaDir = copyDatasetToTemp();
-  try {
+test('offline gate rejects SEA third-language script references injected into a dataset copy', async () => {
+  await withCopiedDataset((seaDir) => {
     rewriteFirstCase(path.join(seaDir, 'cases', 'en-th.jsonl'), (record) => {
       record.references = ['ສະບາຍດີ'];
     });
@@ -238,9 +239,7 @@ test('offline gate rejects SEA third-language script references injected into a 
       ),
       result.errors.join('\n')
     );
-  } finally {
-    fs.rmSync(seaDir, { recursive: true, force: true });
-  }
+  });
 });
 
 test('offline gate catches permissive scorer overrides for wrong-script, Thai gender, and Finnish leakage invariants', () => {

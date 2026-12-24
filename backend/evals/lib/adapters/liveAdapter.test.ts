@@ -64,68 +64,79 @@ function createDatasetDir(): string {
   return dir;
 }
 
+async function withDatasetDir<T>(
+  run: (dir: string) => Promise<T>
+): Promise<T> {
+  const dir = createDatasetDir();
+  try {
+    return await run(dir);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 function variantInfo(id = 'soniox_gemini_polish') {
   const parsed = parseLiveVariant(id).variant!;
   return parsed.info;
 }
 
 test('runLiveCase drives sessionInit/audio/activityEnd, captures transcripts + telemetry, and passes query params', async () => {
-  const dir = createDatasetDir();
-  const receivedFrames: Array<Record<string, unknown>> = [];
-  let sessionInit: Record<string, unknown> | null = null;
-  const server = await startScriptedServer((ws) => {
-    ws.on('message', (raw) => {
-      const frame = parseFrame(raw);
-      receivedFrames.push(frame);
-      if (frame.type === 'sessionInit') {
-        sessionInit = frame;
-        ws.send(JSON.stringify({ type: 'ready', liveModel: 'soniox_gemini_polish' }));
-        return;
-      }
-      if (typeof frame.audio === 'string') return;
-      if (frame.type === 'activityEnd') {
-        ws.send(
-          JSON.stringify({
-            type: 'inputTranscript',
-            turnId: 1,
-            text: 'Hel',
-            provisional: true,
-          })
-        );
-        ws.send(
-          JSON.stringify({
-            type: 'inputTranscript',
-            turnId: 1,
-            text: 'Hello',
-            avgConfidence: 0.94,
-          })
-        );
-        ws.send(
-          JSON.stringify({ type: 'outputTranscript', turnId: 1, text: 'สวัสดี' })
-        );
-        ws.send(
-          JSON.stringify({ type: 'outputTranscript', turnId: 1, text: 'ครับ' })
-        );
-        ws.send(
-          JSON.stringify({
-            type: 'turnComplete',
-            turnId: 1,
-            sourceLang: 'en',
-            targetLang: 'th',
-            avgConfidence: 0.94,
-            telemetry: {
+  await withDatasetDir(async (dir) => {
+    const receivedFrames: Array<Record<string, unknown>> = [];
+    let sessionInit: Record<string, unknown> | null = null;
+    const server = await startScriptedServer((ws) => {
+      ws.on('message', (raw) => {
+        const frame = parseFrame(raw);
+        receivedFrames.push(frame);
+        if (frame.type === 'sessionInit') {
+          sessionInit = frame;
+          ws.send(JSON.stringify({ type: 'ready', liveModel: 'soniox_gemini_polish' }));
+          return;
+        }
+        if (typeof frame.audio === 'string') return;
+        if (frame.type === 'activityEnd') {
+          ws.send(
+            JSON.stringify({
+              type: 'inputTranscript',
               turnId: 1,
-              sttLagMs: 180,
-              mtModel: 'gemini-4-helium',
-              mtTtftMs: 310,
-              mtUsedFallback: false,
-              e2eMs: 720,
-              guardrailRejectCount: 0,
-            },
-          })
-        );
-      }
-    });
+              text: 'Hel',
+              provisional: true,
+            })
+          );
+          ws.send(
+            JSON.stringify({
+              type: 'inputTranscript',
+              turnId: 1,
+              text: 'Hello',
+              avgConfidence: 0.94,
+            })
+          );
+          ws.send(
+            JSON.stringify({ type: 'outputTranscript', turnId: 1, text: 'สวัสดี' })
+          );
+          ws.send(
+            JSON.stringify({ type: 'outputTranscript', turnId: 1, text: 'ครับ' })
+          );
+          ws.send(
+            JSON.stringify({
+              type: 'turnComplete',
+              turnId: 1,
+              sourceLang: 'en',
+              targetLang: 'th',
+              avgConfidence: 0.94,
+              telemetry: {
+                turnId: 1,
+                sttLagMs: 180,
+                mtModel: 'gemini-4-helium',
+                mtTtftMs: 310,
+                mtUsedFallback: false,
+                e2eMs: 720,
+                guardrailRejectCount: 0,
+              },
+            })
+          );
+        }
+      });
   });
   try {
     const evalCase = makeResolvedCase({
@@ -198,39 +209,39 @@ test('runLiveCase drives sessionInit/audio/activityEnd, captures transcripts + t
     assert.ok(!frameTypes.includes('audioStreamEnd'));
   } finally {
     await server.close();
-    fs.rmSync(dir, { recursive: true, force: true });
   }
+  });
 });
 
 test('runLiveCase auto mode streams trailing silence then audioStreamEnd and records TTS audio latency', async () => {
-  const dir = createDatasetDir();
-  const frameTypes: string[] = [];
-  const server = await startScriptedServer((ws) => {
-    ws.on('message', (raw) => {
-      const frame = parseFrame(raw);
-      const type =
-        typeof frame.type === 'string'
-          ? frame.type
-          : typeof frame.audio === 'string'
-          ? 'audio'
-          : 'unknown';
-      frameTypes.push(type);
-      if (type === 'sessionInit') {
-        ws.send(JSON.stringify({ type: 'ready' }));
-        return;
-      }
-      if (type === 'audioStreamEnd') {
-        ws.send(JSON.stringify({ type: 'outputTranscript', turnId: 3, text: 'สวัสดี' }));
-        ws.send(
-          JSON.stringify({
-            type: 'audio',
-            audio: 'AAAA',
-            turnId: 3,
-          })
-        );
-        ws.send(JSON.stringify({ type: 'turnComplete', turnId: 3 }));
-      }
-    });
+  await withDatasetDir(async (dir) => {
+    const frameTypes: string[] = [];
+    const server = await startScriptedServer((ws) => {
+      ws.on('message', (raw) => {
+        const frame = parseFrame(raw);
+        const type =
+          typeof frame.type === 'string'
+            ? frame.type
+            : typeof frame.audio === 'string'
+            ? 'audio'
+            : 'unknown';
+        frameTypes.push(type);
+        if (type === 'sessionInit') {
+          ws.send(JSON.stringify({ type: 'ready' }));
+          return;
+        }
+        if (type === 'audioStreamEnd') {
+          ws.send(JSON.stringify({ type: 'outputTranscript', turnId: 3, text: 'สวัสดี' }));
+          ws.send(
+            JSON.stringify({
+              type: 'audio',
+              audio: 'AAAA',
+              turnId: 3,
+            })
+          );
+          ws.send(JSON.stringify({ type: 'turnComplete', turnId: 3 }));
+        }
+      });
   });
   try {
     const result = await runLiveCase({
@@ -266,19 +277,19 @@ test('runLiveCase auto mode streams trailing silence then audioStreamEnd and rec
     assert.equal(query.searchParams.get('textOnly'), null);
   } finally {
     await server.close();
-    fs.rmSync(dir, { recursive: true, force: true });
   }
+  });
 });
 
 test('runLiveCase reports timeout when turnComplete never arrives', async () => {
-  const dir = createDatasetDir();
-  const server = await startScriptedServer((ws) => {
-    ws.on('message', (raw) => {
-      const frame = parseFrame(raw);
-      if (frame.type === 'sessionInit') {
-        ws.send(JSON.stringify({ type: 'ready' }));
-      }
-    });
+  await withDatasetDir(async (dir) => {
+    const server = await startScriptedServer((ws) => {
+      ws.on('message', (raw) => {
+        const frame = parseFrame(raw);
+        if (frame.type === 'sessionInit') {
+          ws.send(JSON.stringify({ type: 'ready' }));
+        }
+      });
   });
   try {
     const result = await runLiveCase({
@@ -292,44 +303,44 @@ test('runLiveCase reports timeout when turnComplete never arrives', async () => 
     assert.match(result.attempt.error?.message ?? '', /Timed out waiting for turnComplete/);
   } finally {
     await server.close();
-    fs.rmSync(dir, { recursive: true, force: true });
   }
+  });
 });
 
 test('runLiveCase reports timeout when ready frame never arrives', async () => {
-  const dir = createDatasetDir();
-  const server = await startScriptedServer(() => {});
-  try {
-    const result = await runLiveCase({
-      variant: variantInfo(),
-      evalCase: makeResolvedCase({ audio: 'audio/test.wav' }),
-      datasetDir: dir,
-      runtime: { baseWsUrl: server.baseWsUrl, close: async () => {} },
-      options: { timeoutMs: 500, readyTimeoutMs: 60, chunkIntervalMs: 5 },
-    });
-    assert.equal(result.attempt.error?.category, 'timeout');
-    assert.match(result.attempt.error?.message ?? '', /ready frame/);
-  } finally {
-    await server.close();
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
+  await withDatasetDir(async (dir) => {
+    const server = await startScriptedServer(() => {});
+    try {
+      const result = await runLiveCase({
+        variant: variantInfo(),
+        evalCase: makeResolvedCase({ audio: 'audio/test.wav' }),
+        datasetDir: dir,
+        runtime: { baseWsUrl: server.baseWsUrl, close: async () => {} },
+        options: { timeoutMs: 500, readyTimeoutMs: 60, chunkIntervalMs: 5 },
+      });
+      assert.equal(result.attempt.error?.category, 'timeout');
+      assert.match(result.attempt.error?.message ?? '', /ready frame/);
+    } finally {
+      await server.close();
+    }
+  });
 });
 
 test('runLiveCase classifies fatal config error frames from the server', async () => {
-  const dir = createDatasetDir();
-  const server = await startScriptedServer((ws) => {
-    ws.on('message', (raw) => {
-      const frame = parseFrame(raw);
-      if (frame.type === 'sessionInit') {
-        ws.send(
-          JSON.stringify({
-            type: 'error',
-            error: 'Live voice translation is not configured on this server (missing SONIOX_API_KEY).',
-            fatal: true,
-          })
-        );
-      }
-    });
+  await withDatasetDir(async (dir) => {
+    const server = await startScriptedServer((ws) => {
+      ws.on('message', (raw) => {
+        const frame = parseFrame(raw);
+        if (frame.type === 'sessionInit') {
+          ws.send(
+            JSON.stringify({
+              type: 'error',
+              error: 'Live voice translation is not configured on this server (missing SONIOX_API_KEY).',
+              fatal: true,
+            })
+          );
+        }
+      });
   });
   try {
     const result = await runLiveCase({
@@ -343,23 +354,23 @@ test('runLiveCase classifies fatal config error frames from the server', async (
     assert.ok((result.live.errorEvents ?? []).some((e) => e.fatal === true));
   } finally {
     await server.close();
-    fs.rmSync(dir, { recursive: true, force: true });
   }
+  });
 });
 
 test('runLiveCase returns missing_audio / invalid-audio config errors before connecting', async () => {
-  const dir = createDatasetDir();
-  fs.writeFileSync(
-    path.join(dir, 'audio', 'bad.wav'),
-    buildTestWav({ sampleRate: 44_100 })
-  );
-  const runtime = { baseWsUrl: 'ws://127.0.0.1:1', close: async () => {} };
-  const missing = await runLiveCase({
-    variant: variantInfo(),
-    evalCase: makeResolvedCase({ audio: 'audio/nope.wav' }),
-    datasetDir: dir,
-    runtime,
-    options: {},
+  await withDatasetDir(async (dir) => {
+    fs.writeFileSync(
+      path.join(dir, 'audio', 'bad.wav'),
+      buildTestWav({ sampleRate: 44_100 })
+    );
+    const runtime = { baseWsUrl: 'ws://127.0.0.1:1', close: async () => {} };
+    const missing = await runLiveCase({
+      variant: variantInfo(),
+      evalCase: makeResolvedCase({ audio: 'audio/nope.wav' }),
+      datasetDir: dir,
+      runtime,
+      options: {},
   });
   assert.equal(missing.attempt.error?.category, 'missing_audio');
 
@@ -381,7 +392,7 @@ test('runLiveCase returns missing_audio / invalid-audio config errors before con
   });
   assert.equal(bad.attempt.error?.category, 'config');
   assert.match(bad.attempt.error?.message ?? '', /ffmpeg -i input/);
-  fs.rmSync(dir, { recursive: true, force: true });
+  });
 });
 
 test('startLiveEvalServer binds an ephemeral local WebSocket endpoint and closes cleanly', async () => {
@@ -449,8 +460,7 @@ test('runLiveCase rejects missing/invalid liveModelId, apple_offline, and escapi
     /apple_offline runs on-device in the app/
   );
 
-  const dir = createDatasetDir();
-  try {
+  await withDatasetDir(async (dir) => {
     const escape = await runLiveCase({
       variant: variantInfo(),
       evalCase: makeResolvedCase({ audio: '../outside.wav' }),
@@ -460,133 +470,131 @@ test('runLiveCase rejects missing/invalid liveModelId, apple_offline, and escapi
     });
     assert.equal(escape.attempt.error?.category, 'config');
     assert.match(escape.attempt.error?.message ?? '', /escapes the dataset directory/);
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
+  });
 });
 
 test('runLiveCase ignores malformed frames and collects provisional, span, guardrail, health, and telemetry fields', async () => {
-  const dir = createDatasetDir();
-  const server = await startScriptedServer((ws) => {
-    ws.on('message', (raw) => {
-      const frame = parseFrame(raw);
-      if (frame.type === 'sessionInit') {
-        ws.send(JSON.stringify({ type: 'ready' }));
-        return;
-      }
-      if (typeof frame.audio === 'string') return;
-      if (frame.type === 'activityEnd') {
-        for (const malformed of ['not json', '[]', 'null', '42', '{}']) {
-          ws.send(malformed);
+  await withDatasetDir(async (dir) => {
+    const server = await startScriptedServer((ws) => {
+      ws.on('message', (raw) => {
+        const frame = parseFrame(raw);
+        if (frame.type === 'sessionInit') {
+          ws.send(JSON.stringify({ type: 'ready' }));
+          return;
         }
-        ws.send(
-          JSON.stringify({
-            type: 'inputTranscript',
-            turnId: 1,
-            text: 'Hel',
-            provisional: true,
-          })
-        );
-        ws.send(
-          JSON.stringify({
-            type: 'inputTranscript',
-            turnId: 1,
-            text: 'Hello',
-            avgConfidence: 0.91,
-            uncertainSpans: [{}, {}],
-          })
-        );
-        ws.send(
-          JSON.stringify({
-            type: 'inputTranscript',
-            turnId: 'bogus',
-            text: 'ZeroTurn',
-            avgConfidence: 'bad',
-            uncertainSpans: 'bad',
-          })
-        );
-        ws.send(
-          JSON.stringify({
-            type: 'outputTranscript',
-            turnId: 1,
-            text: '',
-          })
-        );
-        ws.send(
-          JSON.stringify({
-            type: 'outputTranscript',
-            turnId: 1,
-            text: 'สวัสดี',
-          })
-        );
-        ws.send(
-          JSON.stringify({
-            type: 'outputTranscript',
-            turnId: 1,
-            text: 123,
-          })
-        );
-        ws.send(
-          JSON.stringify({
-            type: 'outputTranscript',
-            turnId: 1,
-            text: 'ครับ',
-          })
-        );
-        ws.send(
-          JSON.stringify({
-            type: 'guardrail_event',
-            reason: 'meta_commentary',
-            detail: 'detail text',
-            action: 'rejected',
-            targetLang: 'th',
-          })
-        );
-        ws.send(JSON.stringify({ type: 'guardrail_event' }));
-        ws.send(
-          JSON.stringify({
-            type: 'health',
-            code: 'stt_stall',
-            severity: 'warning',
-            message: 'lag',
-            detail: 'more',
-          })
-        );
-        ws.send(JSON.stringify({ type: 'health', code: 123 }));
-        ws.send(
-          JSON.stringify({
-            type: 'error',
-            error: 'transient blip',
-          })
-        );
-        ws.send(JSON.stringify({ type: 'error', fatal: false }));
-        ws.send(JSON.stringify({ type: 'error', error: 123, fatal: 'yes' }));
-        ws.send(
-          JSON.stringify({
-            type: 'turnComplete',
-            turnId: 1,
-            sourceLang: 'fr',
-            targetLang: 'th',
-            avgConfidence: 0.5,
-            uncertainSpans: [{}, {}, {}],
-            telemetry: {
+        if (typeof frame.audio === 'string') return;
+        if (frame.type === 'activityEnd') {
+          for (const malformed of ['not json', '[]', 'null', '42', '{}']) {
+            ws.send(malformed);
+          }
+          ws.send(
+            JSON.stringify({
+              type: 'inputTranscript',
               turnId: 1,
-              sttLagMs: '180',
-              mtModel: 'gemini-4-helium',
-              mtTtftMs: 310,
-              mtUsedFallback: true,
-              shedLoad: true,
-              sttRegion: 'eu',
-              dropReason: '',
-              queueDepth: null,
-              e2eMs: 720,
-              guardrailRejectCount: 0,
-              timestamp: 12345,
-            },
-          })
-        );
-      }
-    });
+              text: 'Hel',
+              provisional: true,
+            })
+          );
+          ws.send(
+            JSON.stringify({
+              type: 'inputTranscript',
+              turnId: 1,
+              text: 'Hello',
+              avgConfidence: 0.91,
+              uncertainSpans: [{}, {}],
+            })
+          );
+          ws.send(
+            JSON.stringify({
+              type: 'inputTranscript',
+              turnId: 'bogus',
+              text: 'ZeroTurn',
+              avgConfidence: 'bad',
+              uncertainSpans: 'bad',
+            })
+          );
+          ws.send(
+            JSON.stringify({
+              type: 'outputTranscript',
+              turnId: 1,
+              text: '',
+            })
+          );
+          ws.send(
+            JSON.stringify({
+              type: 'outputTranscript',
+              turnId: 1,
+              text: 'สวัสดี',
+            })
+          );
+          ws.send(
+            JSON.stringify({
+              type: 'outputTranscript',
+              turnId: 1,
+              text: 123,
+            })
+          );
+          ws.send(
+            JSON.stringify({
+              type: 'outputTranscript',
+              turnId: 1,
+              text: 'ครับ',
+            })
+          );
+          ws.send(
+            JSON.stringify({
+              type: 'guardrail_event',
+              reason: 'meta_commentary',
+              detail: 'detail text',
+              action: 'rejected',
+              targetLang: 'th',
+            })
+          );
+          ws.send(JSON.stringify({ type: 'guardrail_event' }));
+          ws.send(
+            JSON.stringify({
+              type: 'health',
+              code: 'stt_stall',
+              severity: 'warning',
+              message: 'lag',
+              detail: 'more',
+            })
+          );
+          ws.send(JSON.stringify({ type: 'health', code: 123 }));
+          ws.send(
+            JSON.stringify({
+              type: 'error',
+              error: 'transient blip',
+            })
+          );
+          ws.send(JSON.stringify({ type: 'error', fatal: false }));
+          ws.send(JSON.stringify({ type: 'error', error: 123, fatal: 'yes' }));
+          ws.send(
+            JSON.stringify({
+              type: 'turnComplete',
+              turnId: 1,
+              sourceLang: 'fr',
+              targetLang: 'th',
+              avgConfidence: 0.5,
+              uncertainSpans: [{}, {}, {}],
+              telemetry: {
+                turnId: 1,
+                sttLagMs: '180',
+                mtModel: 'gemini-4-helium',
+                mtTtftMs: 310,
+                mtUsedFallback: true,
+                shedLoad: true,
+                sttRegion: 'eu',
+                dropReason: '',
+                queueDepth: null,
+                e2eMs: 720,
+                guardrailRejectCount: 0,
+                timestamp: 12345,
+              },
+            })
+          );
+        }
+      });
   });
   try {
     const result = await runLiveCase({
@@ -662,35 +670,35 @@ test('runLiveCase ignores malformed frames and collects provisional, span, guard
     );
   } finally {
     await server.close();
-    fs.rmSync(dir, { recursive: true, force: true });
   }
+  });
 });
 
 test('runLiveCase falls back to liveModelId metadata and omits optional sessionInit fields', async () => {
-  const dir = createDatasetDir();
-  let sessionInit: Record<string, unknown> | null = null;
-  const server = await startScriptedServer((ws) => {
-    ws.on('message', (raw) => {
-      const frame = parseFrame(raw);
-      if (frame.type === 'sessionInit') {
-        sessionInit = frame;
-        ws.send(JSON.stringify({ type: 'ready' }));
-        return;
-      }
-      if (typeof frame.audio === 'string') return;
-      if (frame.type === 'activityEnd') {
-        ws.send(
-          JSON.stringify({ type: 'outputTranscript', turnId: 1, text: 'สวัสดี' })
-        );
-        ws.send(
-          JSON.stringify({
-            type: 'turnComplete',
-            turnId: 1,
-            telemetry: { mtUsedFallback: true },
-          })
-        );
-      }
-    });
+  await withDatasetDir(async (dir) => {
+    let sessionInit: Record<string, unknown> | null = null;
+    const server = await startScriptedServer((ws) => {
+      ws.on('message', (raw) => {
+        const frame = parseFrame(raw);
+        if (frame.type === 'sessionInit') {
+          sessionInit = frame;
+          ws.send(JSON.stringify({ type: 'ready' }));
+          return;
+        }
+        if (typeof frame.audio === 'string') return;
+        if (frame.type === 'activityEnd') {
+          ws.send(
+            JSON.stringify({ type: 'outputTranscript', turnId: 1, text: 'สวัสดี' })
+          );
+          ws.send(
+            JSON.stringify({
+              type: 'turnComplete',
+              turnId: 1,
+              telemetry: { mtUsedFallback: true },
+            })
+          );
+        }
+      });
   });
   try {
     const result = await runLiveCase({
@@ -741,101 +749,97 @@ test('runLiveCase falls back to liveModelId metadata and omits optional sessionI
     assert.equal(init.thSpeakerName, 'Ploy');
   } finally {
     await server.close();
-    fs.rmSync(dir, { recursive: true, force: true });
   }
+  });
 });
 
 test('runLiveCase classifies WebSocket close, error, timeout, and fatal frames before turnComplete', async () => {
-  const dir = createDatasetDir();
-  const runtimeFor = (baseWsUrl: string) => ({ baseWsUrl, close: async () => {} });
-  try {
-    const closeServer = await startScriptedServer((ws) => {
-      ws.close(1011, 'boom');
-    });
-    try {
-      const closed = await runLiveCase({
-        variant: variantInfo(),
-        evalCase: makeResolvedCase({ audio: 'audio/test.wav' }),
-        datasetDir: dir,
-        runtime: runtimeFor(closeServer.baseWsUrl),
-        options: { timeoutMs: 500, readyTimeoutMs: 500, chunkIntervalMs: 5 },
+  await withDatasetDir(async (dir) => {
+    const runtimeFor = (baseWsUrl: string) => ({ baseWsUrl, close: async () => {} });
+      const closeServer = await startScriptedServer((ws) => {
+        ws.close(1011, 'boom');
       });
-      assert.equal(closed.attempt.error?.category, 'protocol_error');
-      assert.match(
-        closed.attempt.error?.message ?? '',
-        /Live WebSocket closed before turnComplete \(code=1011\) \(boom\)/
-      );
-    } finally {
-      await closeServer.close();
-    }
-
-    const refusedServer = await startScriptedServer(() => {});
-    const refusedUrl = refusedServer.baseWsUrl;
-    await refusedServer.close();
-    const refused = await runLiveCase({
-      variant: variantInfo(),
-      evalCase: makeResolvedCase({ audio: 'audio/test.wav' }),
-      datasetDir: dir,
-      runtime: runtimeFor(refusedUrl),
-      options: { timeoutMs: 500, readyTimeoutMs: 500, chunkIntervalMs: 5 },
-    });
-    assert.equal(refused.attempt.error?.category, 'protocol_error');
-    assert.match(
-      refused.attempt.error?.message ?? '',
-      /Live WebSocket (error|closed before turnComplete)/
-    );
-
-    await assert.rejects(
-      () =>
-        runLiveCase({
+      try {
+        const closed = await runLiveCase({
           variant: variantInfo(),
           evalCase: makeResolvedCase({ audio: 'audio/test.wav' }),
           datasetDir: dir,
-          runtime: runtimeFor('not a valid websocket url'),
-          options: { timeoutMs: 100, readyTimeoutMs: 100, chunkIntervalMs: 5 },
-        }),
-      /Invalid URL/
-    );
+          runtime: runtimeFor(closeServer.baseWsUrl),
+          options: { timeoutMs: 500, readyTimeoutMs: 500, chunkIntervalMs: 5 },
+        });
+        assert.equal(closed.attempt.error?.category, 'protocol_error');
+        assert.match(
+          closed.attempt.error?.message ?? '',
+          /Live WebSocket closed before turnComplete \(code=1011\) \(boom\)/
+        );
+      } finally {
+        await closeServer.close();
+      }
 
-    const fatalServer = await startScriptedServer((ws) => {
-      ws.on('message', (raw) => {
-        const frame = parseFrame(raw);
-        if (frame.type === 'sessionInit') {
-          ws.send(
-            JSON.stringify({
-              type: 'error',
-              error: 'upstream idle timeout detected',
-              fatal: true,
-            })
-          );
-        }
-      });
-    });
-    try {
-      const fatal = await runLiveCase({
+      const refusedServer = await startScriptedServer(() => {});
+      const refusedUrl = refusedServer.baseWsUrl;
+      await refusedServer.close();
+      const refused = await runLiveCase({
         variant: variantInfo(),
         evalCase: makeResolvedCase({ audio: 'audio/test.wav' }),
         datasetDir: dir,
-        runtime: runtimeFor(fatalServer.baseWsUrl),
+        runtime: runtimeFor(refusedUrl),
         options: { timeoutMs: 500, readyTimeoutMs: 500, chunkIntervalMs: 5 },
       });
-      assert.equal(fatal.attempt.error?.category, 'timeout');
-      assert.equal(fatal.attempt.error?.message, 'upstream idle timeout detected');
-      assert.deepEqual(fatal.live.errorEvents, [
-        { error: 'upstream idle timeout detected', fatal: true },
-      ]);
-      assert.equal(fatal.live.wallClock, undefined);
-    } finally {
-      await fatalServer.close();
-    }
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
+      assert.equal(refused.attempt.error?.category, 'protocol_error');
+      assert.match(
+        refused.attempt.error?.message ?? '',
+        /Live WebSocket (error|closed before turnComplete)/
+      );
+
+      await assert.rejects(
+        () =>
+          runLiveCase({
+            variant: variantInfo(),
+            evalCase: makeResolvedCase({ audio: 'audio/test.wav' }),
+            datasetDir: dir,
+            runtime: runtimeFor('not a valid websocket url'),
+            options: { timeoutMs: 100, readyTimeoutMs: 100, chunkIntervalMs: 5 },
+          }),
+        /Invalid URL/
+      );
+
+      const fatalServer = await startScriptedServer((ws) => {
+        ws.on('message', (raw) => {
+          const frame = parseFrame(raw);
+          if (frame.type === 'sessionInit') {
+            ws.send(
+              JSON.stringify({
+                type: 'error',
+                error: 'upstream idle timeout detected',
+                fatal: true,
+              })
+            );
+          }
+        });
+      });
+      try {
+        const fatal = await runLiveCase({
+          variant: variantInfo(),
+          evalCase: makeResolvedCase({ audio: 'audio/test.wav' }),
+          datasetDir: dir,
+          runtime: runtimeFor(fatalServer.baseWsUrl),
+          options: { timeoutMs: 500, readyTimeoutMs: 500, chunkIntervalMs: 5 },
+        });
+        assert.equal(fatal.attempt.error?.category, 'timeout');
+        assert.equal(fatal.attempt.error?.message, 'upstream idle timeout detected');
+        assert.deepEqual(fatal.live.errorEvents, [
+          { error: 'upstream idle timeout detected', fatal: true },
+        ]);
+        assert.equal(fatal.live.wallClock, undefined);
+      } finally {
+        await fatalServer.close();
+      }
+  });
 });
 
 test('runLiveCase wallClock branches cover timeout after speech and output-before-timeout', async () => {
-  const dir = createDatasetDir();
-  try {
+  await withDatasetDir(async (dir) => {
     const silentServer = await startScriptedServer((ws) => {
       ws.on('message', (raw) => {
         const frame = parseFrame(raw);
@@ -900,7 +904,5 @@ test('runLiveCase wallClock branches cover timeout after speech and output-befor
     } finally {
       await lateServer.close();
     }
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
+  });
 });

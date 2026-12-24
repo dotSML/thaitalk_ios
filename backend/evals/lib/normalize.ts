@@ -65,18 +65,18 @@ export function containsNormalizedTerm(
   normalizedHaystack: string,
   normalizedTerm: string
 ): boolean {
-  const haystack = normalizedHaystack;
-  const term = normalizedTerm;
-  if (!term) return false;
+  if (!normalizedTerm) return false;
   let from = 0;
-  while (from <= haystack.length - term.length) {
-    const idx = haystack.indexOf(term, from);
+  while (from <= normalizedHaystack.length - normalizedTerm.length) {
+    const idx = normalizedHaystack.indexOf(normalizedTerm, from);
     if (idx < 0) return false;
-    const before = idx > 0 ? haystack[idx - 1]! : '';
+    const before = idx > 0 ? normalizedHaystack[idx - 1]! : '';
     const after =
-      idx + term.length < haystack.length ? haystack[idx + term.length]! : '';
-    const first = term[0]!;
-    const last = term[term.length - 1]!;
+      idx + normalizedTerm.length < normalizedHaystack.length
+        ? normalizedHaystack[idx + normalizedTerm.length]!
+        : '';
+    const first = normalizedTerm[0]!;
+    const last = normalizedTerm[normalizedTerm.length - 1]!;
     const leftOk =
       !LATIN_OR_DIGIT_RE.test(first) || !before || !LATIN_OR_DIGIT_RE.test(before);
     const rightOk =

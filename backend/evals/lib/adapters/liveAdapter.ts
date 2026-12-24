@@ -107,40 +107,79 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
+const TELEMETRY_NUMBER_FIELDS: ReadonlyArray<keyof LiveTurnTelemetry> = [
+  'turnId',
+  'sttLagMs',
+  'turnDurationMs',
+  'rawAvgConfidence',
+  'calibratedConfidence',
+  'mtTtftMs',
+  'mtDurationMs',
+  'ttsFirstAudioMs',
+  'e2eMs',
+  'rtf',
+  'rollingMedianRtf',
+  'queueDepth',
+  'guardrailRejectCount',
+  'firstAudioLatencyMs',
+  'timestamp',
+];
+
+const TELEMETRY_STRING_FIELDS: ReadonlyArray<keyof LiveTurnTelemetry> = [
+  'sttRegion',
+  'mtModel',
+  'dropReason',
+  'engine',
+  'engineSubMode',
+];
+
+const VALID_EVAL_LANGS: ReadonlySet<string> = new Set(['en', 'th', 'et']);
+
+function finiteTurnId(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+}
+
+function isEvalLang(value: unknown): value is EvalLang {
+  return typeof value === 'string' && VALID_EVAL_LANGS.has(value);
+}
+
+function decodeWsMessageText(raw: unknown): string {
+  if (typeof raw === 'string') return raw;
+  if (Buffer.isBuffer(raw)) return raw.toString('utf8');
+  if (Array.isArray(raw)) return Buffer.concat(raw as Buffer[]).toString('utf8');
+  return String(raw);
+}
+
+function liveAttemptErrorResult(params: {
+  live: LiveExtras;
+  startedAt: number;
+  category: NonNullable<TranslationAttemptResult['error']>['category'];
+  message: string;
+}): LiveAttemptResult {
+  return {
+    attempt: {
+      outputText: '',
+      error: {
+        category: params.category,
+        message: params.message,
+      },
+      durationMs: Date.now() - params.startedAt,
+    },
+    live: params.live,
+    inputTranscript: '',
+  };
+}
+
 function asTelemetry(raw: unknown): LiveTurnTelemetry | undefined {
   if (!isPlainObject(raw)) return undefined;
   const out: LiveTurnTelemetry = {};
-  const numberFields: Array<keyof LiveTurnTelemetry> = [
-    'turnId',
-    'sttLagMs',
-    'turnDurationMs',
-    'rawAvgConfidence',
-    'calibratedConfidence',
-    'mtTtftMs',
-    'mtDurationMs',
-    'ttsFirstAudioMs',
-    'e2eMs',
-    'rtf',
-    'rollingMedianRtf',
-    'queueDepth',
-    'guardrailRejectCount',
-    'firstAudioLatencyMs',
-    'timestamp',
-  ];
-  for (const field of numberFields) {
+  for (const field of TELEMETRY_NUMBER_FIELDS) {
     const value = raw[field];
     if (typeof value === 'number' && Number.isFinite(value)) {
       (out[field] as number) = value;
     }
   }
-  const stringFields: Array<keyof LiveTurnTelemetry> = [
-    'sttRegion',
-    'mtModel',
-    'dropReason',
-    'engine',
-    'engineSubMode',
-  ];
-  for (const field of stringFields) {
+  for (const field of TELEMETRY_STRING_FIELDS) {
     const value = raw[field];
     if (typeof value === 'string') {
       (out[field] as string) = value;
@@ -196,48 +235,30 @@ export async function runLiveCase(params: {
 
   const liveModelId = variant.liveModelId;
   if (!liveModelId || !isLiveModelId(liveModelId)) {
-    return {
-      attempt: {
-        outputText: '',
-        error: {
-          category: 'config',
-          message: `Live variant "${variant.id}" is missing a valid liveModelId.`,
-        },
-        durationMs: Date.now() - startedAt,
-      },
+    return liveAttemptErrorResult({
       live,
-      inputTranscript: '',
-    };
+      startedAt,
+      category: 'config',
+      message: `Live variant "${variant.id}" is missing a valid liveModelId.`,
+    });
   }
   const spec = getLiveModelSpec(liveModelId);
   if (spec.pipeline === 'apple-offline') {
-    return {
-      attempt: {
-        outputText: '',
-        error: {
-          category: 'config',
-          message:
-            'apple_offline runs on-device in the app and cannot be evaluated by the server harness.',
-        },
-        durationMs: Date.now() - startedAt,
-      },
+    return liveAttemptErrorResult({
       live,
-      inputTranscript: '',
-    };
+      startedAt,
+      category: 'config',
+      message:
+        'apple_offline runs on-device in the app and cannot be evaluated by the server harness.',
+    });
   }
   if (!evalCase.audio) {
-    return {
-      attempt: {
-        outputText: '',
-        error: {
-          category: 'missing_audio',
-          message: `Case "${evalCase.id}" has no audio file configured.`,
-        },
-        durationMs: Date.now() - startedAt,
-      },
+    return liveAttemptErrorResult({
       live,
-      inputTranscript: '',
-    };
+      startedAt,
+      category: 'missing_audio',
+      message: `Case "${evalCase.id}" has no audio file configured.`,
+    });
   }
   const audioPath = path.resolve(params.datasetDir, evalCase.audio);
   const datasetRoot = path.resolve(params.datasetDir);
@@ -245,50 +266,32 @@ export async function runLiveCase(params: {
     audioPath !== datasetRoot &&
     !audioPath.startsWith(`${datasetRoot}${path.sep}`)
   ) {
-    return {
-      attempt: {
-        outputText: '',
-        error: {
-          category: 'config',
-          message: `Audio path for case "${evalCase.id}" escapes the dataset directory.`,
-        },
-        durationMs: Date.now() - startedAt,
-      },
+    return liveAttemptErrorResult({
       live,
-      inputTranscript: '',
-    };
+      startedAt,
+      category: 'config',
+      message: `Audio path for case "${evalCase.id}" escapes the dataset directory.`,
+    });
   }
   if (!fs.existsSync(audioPath)) {
-    return {
-      attempt: {
-        outputText: '',
-        error: {
-          category: 'missing_audio',
-          message: `Audio file not found: ${evalCase.audio}`,
-        },
-        durationMs: Date.now() - startedAt,
-      },
+    return liveAttemptErrorResult({
       live,
-      inputTranscript: '',
-    };
+      startedAt,
+      category: 'missing_audio',
+      message: `Audio file not found: ${evalCase.audio}`,
+    });
   }
 
   let pcm: Buffer;
   try {
     pcm = loadEvalWavBuffer(fs.readFileSync(audioPath)).pcm;
   } catch (err) {
-    return {
-      attempt: {
-        outputText: '',
-        error: {
-          category: 'config',
-          message: err instanceof Error ? err.message : String(err),
-        },
-        durationMs: Date.now() - startedAt,
-      },
+    return liveAttemptErrorResult({
       live,
-      inputTranscript: '',
-    };
+      startedAt,
+      category: 'config',
+      message: err instanceof Error ? err.message : String(err),
+    });
   }
 
   const url = new URL(params.runtime.baseWsUrl);
@@ -367,10 +370,10 @@ export async function runLiveCase(params: {
       if (settled) return;
       settled = true;
       cleanup();
-      let walkClock: LiveExtras['wallClock'];
+      let wallClock: LiveExtras['wallClock'];
       if (completedTurn && speechEndedAt !== null) {
         const completedAt = Date.now();
-        walkClock = {
+        wallClock = {
           endOfSpeechToFirstOutputMs:
             firstOutputAt !== null
               ? Math.max(0, firstOutputAt - speechEndedAt)
@@ -381,7 +384,7 @@ export async function runLiveCase(params: {
               : null,
         };
       } else if (speechEndedAt !== null) {
-        walkClock = {
+        wallClock = {
           endOfSpeechToFirstOutputMs:
             firstOutputAt !== null
               ? Math.max(0, firstOutputAt - speechEndedAt)
@@ -407,7 +410,7 @@ export async function runLiveCase(params: {
         ...(completedTurn
           ? { turnCompleteEmpty: completedTurn.empty === true }
           : {}),
-        ...(walkClock ? { wallClock: walkClock } : {}),
+        ...(wallClock ? { wallClock } : {}),
       };
       resolve({
         attempt,
@@ -523,15 +526,7 @@ export async function runLiveCase(params: {
     socket.on('message', (raw: unknown) => {
       let parsed: unknown;
       try {
-        const text =
-          typeof raw === 'string'
-            ? raw
-            : Buffer.isBuffer(raw)
-            ? raw.toString('utf8')
-            : Array.isArray(raw)
-            ? Buffer.concat(raw as Buffer[]).toString('utf8')
-            : String(raw);
-        parsed = JSON.parse(text);
+        parsed = JSON.parse(decodeWsMessageText(raw));
       } catch {
         return;
       }
@@ -547,10 +542,7 @@ export async function runLiveCase(params: {
       }
       if (type === 'inputTranscript') {
         const text = typeof parsed.text === 'string' ? parsed.text : '';
-        const turnId =
-          typeof parsed.turnId === 'number' && Number.isFinite(parsed.turnId)
-            ? parsed.turnId
-            : 0;
+        const turnId = finiteTurnId(parsed.turnId);
         const turn = getTurn(turnId);
         if (parsed.provisional !== true) {
           turn.inputText += text;
@@ -570,10 +562,7 @@ export async function runLiveCase(params: {
       }
       if (type === 'outputTranscript') {
         const text = typeof parsed.text === 'string' ? parsed.text : '';
-        const turnId =
-          typeof parsed.turnId === 'number' && Number.isFinite(parsed.turnId)
-            ? parsed.turnId
-            : 0;
+        const turnId = finiteTurnId(parsed.turnId);
         const turn = getTurn(turnId);
         if (text) {
           turn.outputText += text;
@@ -628,27 +617,14 @@ export async function runLiveCase(params: {
         return;
       }
       if (type === 'turnComplete') {
-        const turnId =
-          typeof parsed.turnId === 'number' && Number.isFinite(parsed.turnId)
-            ? parsed.turnId
-            : 0;
+        const turnId = finiteTurnId(parsed.turnId);
         const turn = getTurn(turnId);
         turn.completed = true;
         turn.empty = parsed.empty === true;
-        if (
-          typeof parsed.sourceLang === 'string' &&
-          (parsed.sourceLang === 'en' ||
-            parsed.sourceLang === 'th' ||
-            parsed.sourceLang === 'et')
-        ) {
+        if (isEvalLang(parsed.sourceLang)) {
           turn.sourceLang = parsed.sourceLang;
         }
-        if (
-          typeof parsed.targetLang === 'string' &&
-          (parsed.targetLang === 'en' ||
-            parsed.targetLang === 'th' ||
-            parsed.targetLang === 'et')
-        ) {
+        if (isEvalLang(parsed.targetLang)) {
           turn.targetLang = parsed.targetLang;
         }
         const telemetry = asTelemetry(parsed.telemetry);

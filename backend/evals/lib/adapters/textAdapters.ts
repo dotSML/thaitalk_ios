@@ -12,6 +12,7 @@ import {
   LIVE_MODELS,
   getLiveModelSpec,
   isLiveModelId,
+  type LiveModelSpec,
 } from '../../../server/shared/utils/liveModels.ts';
 import { parseGlossaryTerms } from '../../../server/shared/utils/liveProtocolLogic.ts';
 import { resolveSonioxFastSpeakerGender } from '../../../server/shared/utils/sonioxFastLiveLogic.ts';
@@ -55,7 +56,7 @@ export interface TextVariantSpec {
   info: EvalVariantInfo;
 }
 
-const LIVEMODELS_BY_ID = new Map(LIVE_MODELS.map((spec) => [spec.id, spec]));
+const LIVE_MODELS_BY_ID = new Map(LIVE_MODELS.map((spec) => [spec.id, spec]));
 
 export function allLlmTtsLiveModelIds(): LiveModelId[] {
   return LIVE_MODELS.filter((spec) => spec.pipeline === 'llm-tts').map(
@@ -144,8 +145,8 @@ export function parseTextVariant(rawId: string): {
   if (id === 'llm-tts') {
     return parseTextVariant('llm-tts:gemini-4-helium');
   }
-  if (LIVEMODELS_BY_ID.has(id as LiveModelId)) {
-    const spec = LIVEMODELS_BY_ID.get(id as LiveModelId)!;
+  if (LIVE_MODELS_BY_ID.has(id as LiveModelId)) {
+    const spec = LIVE_MODELS_BY_ID.get(id as LiveModelId)!;
     if (spec.pipeline === 'llm-tts') return parseTextVariant(`llm-tts:${id}`);
     if (spec.id === 'apple_offline') {
       return {
@@ -216,6 +217,27 @@ function mergeGlossaryIntoPartnerProfile(
   }
   if (!changed) return profile;
   return { ...base, customGlossary };
+}
+
+function resolveLlmProviders(spec: LiveModelSpec): {
+  primaryProvider: 'gemini' | 'anthropic' | 'openrouter';
+  fallbackProvider: 'gemini' | 'anthropic' | 'openrouter' | null;
+} {
+  const primaryProvider =
+    spec.provider === 'anthropic'
+      ? ('anthropic' as const)
+      : spec.provider === 'openrouter'
+      ? ('openrouter' as const)
+      : ('gemini' as const);
+  const fallbackProvider: 'gemini' | 'anthropic' | 'openrouter' | null =
+    spec.fallbackProvider === 'anthropic'
+      ? 'anthropic'
+      : spec.fallbackProvider === 'openrouter'
+      ? 'openrouter'
+      : spec.fallbackProvider === 'gemini'
+      ? 'gemini'
+      : null;
+  return { primaryProvider, fallbackProvider };
 }
 
 function classifyError(err: unknown): {
@@ -330,20 +352,7 @@ export async function runTextVariant(params: {
       recentContext: evalCase.context,
       maxContextTurns: 3,
     });
-    const primaryProvider =
-      spec.provider === 'anthropic'
-        ? ('anthropic' as const)
-        : spec.provider === 'openrouter'
-        ? ('openrouter' as const)
-        : ('gemini' as const);
-    const fallbackProvider: 'gemini' | 'anthropic' | 'openrouter' | null =
-      spec.fallbackProvider === 'anthropic'
-        ? 'anthropic'
-        : spec.fallbackProvider === 'openrouter'
-        ? 'openrouter'
-        : spec.fallbackProvider === 'gemini'
-        ? 'gemini'
-        : null;
+    const { primaryProvider, fallbackProvider } = resolveLlmProviders(spec);
     const result = await streamLiveTextTranslation({
       systemInstruction,
       turnPrompt,

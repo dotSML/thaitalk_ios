@@ -35,6 +35,35 @@ const LIVE_MODEL_IDS: readonly LiveModelId[] = LIVE_MODELS.map(
   (spec) => spec.id
 );
 
+function isProviderKeyName(value: string): value is ProviderKeyName {
+  return (
+    value === 'gemini' ||
+    value === 'soniox' ||
+    value === 'anthropic' ||
+    value === 'openrouter'
+  );
+}
+
+function collectRequiredProviderKeys(
+  requiredProviders: readonly string[],
+  provider: string
+): ProviderKeyName[] {
+  const requiresKeys: ProviderKeyName[] = [];
+  for (const candidate of requiredProviders) {
+    if (isProviderKeyName(candidate) && !requiresKeys.includes(candidate)) {
+      requiresKeys.push(candidate);
+    }
+  }
+  if (
+    requiresKeys.length === 0 &&
+    provider !== 'apple' &&
+    isProviderKeyName(provider)
+  ) {
+    requiresKeys.push(provider);
+  }
+  return requiresKeys;
+}
+
 export function parseLiveVariant(rawId: string): {
   variant?: ResolvedVariantSpec;
   error?: string;
@@ -53,27 +82,10 @@ export function parseLiveVariant(rawId: string): {
         'apple_offline runs on-device in the iOS app and cannot be evaluated in the backend harness',
     };
   }
-  const requiresKeys: ProviderKeyName[] = [];
-  for (const provider of spec.requiredProviders) {
-    if (
-      provider === 'gemini' ||
-      provider === 'soniox' ||
-      provider === 'anthropic' ||
-      provider === 'openrouter'
-    ) {
-      if (!requiresKeys.includes(provider)) requiresKeys.push(provider);
-    }
-  }
-  if (requiresKeys.length === 0 && spec.provider !== 'apple') {
-    if (
-      spec.provider === 'gemini' ||
-      spec.provider === 'soniox' ||
-      spec.provider === 'anthropic' ||
-      spec.provider === 'openrouter'
-    ) {
-      requiresKeys.push(spec.provider);
-    }
-  }
+  const requiresKeys = collectRequiredProviderKeys(
+    spec.requiredProviders,
+    spec.provider
+  );
   return {
     variant: {
       info: {
@@ -158,8 +170,7 @@ export function resolveVariantSelection(
 }
 
 export function listAllVariants(tier: EvalTier): EvalVariantInfo[] {
-  const tokens = tier === 'text' ? ['all'] : ['all'];
-  const { variants } = resolveVariantSelection(tier, tokens);
+  const { variants } = resolveVariantSelection(tier, ['all']);
   return variants.map((variant) => variant.info);
 }
 

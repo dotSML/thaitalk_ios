@@ -78,6 +78,22 @@ const POLITE_PARTICLES = new Set(['khrap', 'kha', 'none']);
 const REGISTERS = new Set(['polite', 'casual', 'formal']);
 const ID_RE = /^[a-z0-9][a-z0-9-]{1,63}$/;
 const AUDIO_RELATIVE_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]*\.wav$/;
+const DEFAULT_STRING_ARRAY_MAX_ITEMS = 200;
+const MAX_CONTEXT_TURNS = 8;
+const MAX_SOURCE_TEXT_CHARS = 4000;
+const MAX_REFERENCE_CHARS = 4000;
+const MAX_REFERENCE_COUNT = 5;
+const MAX_SPEAKER_MEMORY_ITEMS = 200;
+const MAX_VOCABULARY_TERM_CHARS = 80;
+const MAX_GLOSSARY_ENTRIES = 24;
+const MAX_GLOSSARY_KEY_CHARS = 48;
+const MAX_GLOSSARY_VALUE_CHARS = 80;
+const MAX_SPEAKER_NAME_CHARS = 24;
+const MAX_TAG_CHARS = 40;
+const MAX_TAG_COUNT = 32;
+const MAX_TERM_CHARS = 120;
+const MAX_TERM_COUNT = 64;
+const MAX_SESSION_GLOSSARY_CHARS = 2000;
 
 export interface DatasetLoadResult {
   cases: ResolvedEvalCase[];
@@ -113,7 +129,7 @@ function validateStringArray(
     errors.push(`${field}: expected an array of strings`);
     return undefined;
   }
-  const maxItems = options?.maxItems ?? 200;
+  const maxItems = options?.maxItems ?? DEFAULT_STRING_ARRAY_MAX_ITEMS;
   if (value.length > maxItems) {
     errors.push(`${field}: too many items (${value.length} > ${maxItems})`);
     return undefined;
@@ -146,8 +162,8 @@ function validateContext(
     errors.push('context: expected an array of context turns');
     return undefined;
   }
-  if (value.length > 8) {
-    errors.push('context: at most 8 recent turns are supported');
+  if (value.length > MAX_CONTEXT_TURNS) {
+    errors.push(`context: at most ${MAX_CONTEXT_TURNS} recent turns are supported`);
     return undefined;
   }
   const turns: ContextMessage[] = [];
@@ -209,16 +225,18 @@ function validateSpeakerMemory(
   if (value.vocabulary !== undefined) {
     vocabulary =
       validateStringArray(value.vocabulary, 'speakerMemory.vocabulary', errors, {
-        maxLength: 80,
-        maxItems: 200,
+        maxLength: MAX_VOCABULARY_TERM_CHARS,
+        maxItems: MAX_SPEAKER_MEMORY_ITEMS,
       }) ?? [];
   }
   const corrections: SpeakerMemory['corrections'] = [];
   if (value.corrections !== undefined) {
     if (!Array.isArray(value.corrections)) {
       errors.push('speakerMemory.corrections: expected an array');
-    } else if (value.corrections.length > 200) {
-      errors.push('speakerMemory.corrections: too many entries (max 200)');
+    } else if (value.corrections.length > MAX_SPEAKER_MEMORY_ITEMS) {
+      errors.push(
+        `speakerMemory.corrections: too many entries (max ${MAX_SPEAKER_MEMORY_ITEMS})`
+      );
     } else {
       value.corrections.forEach((raw, idx) => {
         const prefix = `speakerMemory.corrections[${idx}]`;
@@ -298,14 +316,16 @@ function validatePartnerProfile(
       errors.push('partnerProfile.customGlossary: expected an object');
     } else {
       const entries = Object.entries(value.customGlossary);
-      if (entries.length > 24) {
-        errors.push('partnerProfile.customGlossary: at most 24 entries');
+      if (entries.length > MAX_GLOSSARY_ENTRIES) {
+        errors.push(
+          `partnerProfile.customGlossary: at most ${MAX_GLOSSARY_ENTRIES} entries`
+        );
       } else {
         for (const [rawKey, rawValue] of entries) {
           const key = rawKey.trim();
-          if (!key || key.length > 48) {
+          if (!key || key.length > MAX_GLOSSARY_KEY_CHARS) {
             errors.push(
-              'partnerProfile.customGlossary: keys must be 1-48 characters'
+              `partnerProfile.customGlossary: keys must be 1-${MAX_GLOSSARY_KEY_CHARS} characters`
             );
             continue;
           }
@@ -316,9 +336,9 @@ function validatePartnerProfile(
             continue;
           }
           const val = rawValue.trim();
-          if (!val || val.length > 80) {
+          if (!val || val.length > MAX_GLOSSARY_VALUE_CHARS) {
             errors.push(
-              `partnerProfile.customGlossary["${key}"]: values must be 1-80 characters`
+              `partnerProfile.customGlossary["${key}"]: values must be 1-${MAX_GLOSSARY_VALUE_CHARS} characters`
             );
             continue;
           }
@@ -364,8 +384,8 @@ export function validateEvalCase(
   let sourceText = '';
   if (typeof raw.sourceText !== 'string' || !raw.sourceText.trim()) {
     errors.push('sourceText: must be a non-empty string');
-  } else if (raw.sourceText.length > 4000) {
-    errors.push('sourceText: exceeds 4000 characters');
+  } else if (raw.sourceText.length > MAX_SOURCE_TEXT_CHARS) {
+    errors.push(`sourceText: exceeds ${MAX_SOURCE_TEXT_CHARS} characters`);
   } else {
     sourceText = raw.sourceText.trim();
   }
@@ -391,8 +411,8 @@ export function validateEvalCase(
   } else {
     references =
       validateStringArray(raw.references, 'references', errors, {
-        maxLength: 4000,
-        maxItems: 5,
+        maxLength: MAX_REFERENCE_CHARS,
+        maxItems: MAX_REFERENCE_COUNT,
       }) ?? [];
     if (expectedStatus === 'translated' && references.length === 0) {
       errors.push('references: must contain at least one reference translation');
@@ -431,11 +451,6 @@ export function validateEvalCase(
       );
     } else if (sourceLang !== 'th' && targetLang && targetLang !== 'th') {
       errors.push(`targetLang: ${sourceLang} source requires targetLang "th"`);
-    } else if (
-      targetLang !== undefined &&
-      targetLang !== expectedTarget
-    ) {
-      errors.push(`targetLang: expected "${expectedTarget}"`);
     }
     if (targetLang === undefined) targetLang = expectedTarget;
     partnerLanguage = effectivePartner;
@@ -485,8 +500,8 @@ export function validateEvalCase(
       return '';
     }
     const trimmed = value.trim();
-    if (trimmed.length > 24) {
-      errors.push(`${field}: exceeds 24 characters`);
+    if (trimmed.length > MAX_SPEAKER_NAME_CHARS) {
+      errors.push(`${field}: exceeds ${MAX_SPEAKER_NAME_CHARS} characters`);
       return '';
     }
     return trimmed;
@@ -498,22 +513,22 @@ export function validateEvalCase(
   if (raw.tags !== undefined) {
     tags =
       validateStringArray(raw.tags, 'tags', errors, {
-        maxLength: 40,
-        maxItems: 32,
+        maxLength: MAX_TAG_CHARS,
+        maxItems: MAX_TAG_COUNT,
       }) ?? [];
   }
   const requiredTerms =
     raw.requiredTerms !== undefined
       ? validateStringArray(raw.requiredTerms, 'requiredTerms', errors, {
-          maxLength: 120,
-          maxItems: 64,
+          maxLength: MAX_TERM_CHARS,
+          maxItems: MAX_TERM_COUNT,
         }) ?? []
       : [];
   const forbiddenTerms =
     raw.forbiddenTerms !== undefined
       ? validateStringArray(raw.forbiddenTerms, 'forbiddenTerms', errors, {
-          maxLength: 120,
-          maxItems: 64,
+          maxLength: MAX_TERM_CHARS,
+          maxItems: MAX_TERM_COUNT,
         }) ?? []
       : [];
 
@@ -532,8 +547,10 @@ export function validateEvalCase(
   if (raw.sessionGlossary !== undefined) {
     if (typeof raw.sessionGlossary !== 'string') {
       errors.push('sessionGlossary: must be a string');
-    } else if (raw.sessionGlossary.length > 2000) {
-      errors.push('sessionGlossary: exceeds 2000 characters');
+    } else if (raw.sessionGlossary.length > MAX_SESSION_GLOSSARY_CHARS) {
+      errors.push(
+        `sessionGlossary: exceeds ${MAX_SESSION_GLOSSARY_CHARS} characters`
+      );
     } else {
       sessionGlossary = raw.sessionGlossary;
     }
@@ -717,8 +734,7 @@ export function languagePairLabel(
   sourceLang: LanguageCode,
   targetLang: LanguageCode
 ): string {
-  const pair = [sourceLang, targetLang].sort().join('-');
-  return pair;
+  return [sourceLang, targetLang].sort().join('-');
 }
 
 export function rawCaseToResolvedForTests(raw: EvalCase): ResolvedEvalCase {

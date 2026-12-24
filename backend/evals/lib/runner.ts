@@ -85,6 +85,71 @@ async function mapWithConcurrency<T, R>(
   return results;
 }
 
+async function judgeIfEligible(params: {
+  judge: JudgeRunConfig | undefined;
+  evalCase: ResolvedEvalCase;
+  expectedStatus: string;
+  attempt: TranslationAttemptResult;
+}): Promise<{
+  judgeResult?: CaseResult['judge'];
+  judgeError?: string;
+}> {
+  const { judge, evalCase, expectedStatus, attempt } = params;
+  if (
+    !judge ||
+    expectedStatus !== 'translated' ||
+    attempt.outputText.trim().length === 0 ||
+    attempt.error?.category === 'guardrail'
+  ) {
+    return {};
+  }
+  try {
+    const judgeResult = await judgeTranslation({
+      evalCase,
+      candidateText: attempt.outputText,
+      provider: judge.provider,
+      model: judge.model,
+      timeoutMs: judge.timeoutMs,
+      deps: {
+        aiClient: judge.aiClient,
+        anthropicStreamOpener: judge.anthropicStreamOpener,
+      },
+    });
+    return { judgeResult };
+  } catch (err) {
+    return { judgeError: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+function formatProgressMessage(params: {
+  completedCount: number;
+  totalCount: number;
+  variant: ResolvedVariantSpec;
+  evalCase: ResolvedEvalCase;
+  repeatIndex: number;
+  repeats: number;
+  attempt: TranslationAttemptResult;
+  score: CaseResult['score'];
+}): string {
+  const {
+    completedCount,
+    totalCount,
+    variant,
+    evalCase,
+    repeatIndex,
+    repeats,
+    attempt,
+    score,
+  } = params;
+  return `[${completedCount}/${totalCount}] ${variant.info.id} ${evalCase.id}${
+    repeats > 1 ? ` (repeat ${repeatIndex + 1})` : ''
+  } — ${attempt.error ? `error:${attempt.error.category}` : `chrF=${score.chrF.toFixed(2)}${score.passed ? ' pass' : ' fail'}`}${
+    attempt.durationMs !== undefined
+      ? ` ${Math.round(attempt.durationMs)}ms`
+      : ''
+  }`;
+}
+
 export async function runEvaluations(
   options: RunEvalOptions
 ): Promise<RunEvalOutput> {
@@ -98,7 +163,7 @@ export async function runEvaluations(
         const audioPath = evalCase.audio
           ? path.resolve(options.datasetDir, evalCase.audio)
           : null;
-        if (!evalCase.audio || !fs.existsSync(audioPath!)) {
+        if (audioPath === null || !fs.existsSync(audioPath)) {
           const key = `${variant.info.id}\0${evalCase.id}`;
           if (!skippedKeys.has(key)) {
             skippedKeys.add(key);
@@ -173,30 +238,12 @@ export async function runEvaluations(
     });
 
     const expectedStatus = evalCase.expectedStatus ?? 'translated';
-    let judgeResult: CaseResult['judge'];
-    let judgeError: string | undefined;
-    if (
-      options.judge &&
-      expectedStatus === 'translated' &&
-      attempt.outputText.trim().length > 0 &&
-      attempt.error?.category !== 'guardrail'
-    ) {
-      try {
-        judgeResult = await judgeTranslation({
-          evalCase,
-          candidateText: attempt.outputText,
-          provider: options.judge.provider,
-          model: options.judge.model,
-          timeoutMs: options.judge.timeoutMs,
-          deps: {
-            aiClient: options.judge.aiClient,
-            anthropicStreamOpener: options.judge.anthropicStreamOpener,
-          },
-        });
-      } catch (err) {
-        judgeError = err instanceof Error ? err.message : String(err);
-      }
-    }
+    const { judgeResult, judgeError } = await judgeIfEligible({
+      judge: options.judge,
+      evalCase,
+      expectedStatus,
+      attempt,
+    });
 
     let asr: CaseResult['asr'];
     if (options.tier === 'live' && expectedStatus === 'translated') {
@@ -228,13 +275,16 @@ export async function runEvaluations(
     };
     completedCount += 1;
     options.progress?.(
-      `[${completedCount}/${tasks.length}] ${variant.info.id} ${evalCase.id}${
-        options.repeats > 1 ? ` (repeat ${repeatIndex + 1})` : ''
-      } — ${attempt.error ? `error:${attempt.error.category}` : `chrF=${score.chrF.toFixed(2)}${score.passed ? ' pass' : ' fail'}`}${
-        attempt.durationMs !== undefined
-          ? ` ${Math.round(attempt.durationMs)}ms`
-          : ''
-      }`
+      formatProgressMessage({
+        completedCount,
+        totalCount: tasks.length,
+        variant,
+        evalCase,
+        repeatIndex,
+        repeats: options.repeats,
+        attempt,
+        score,
+      })
     );
     return result;
   };

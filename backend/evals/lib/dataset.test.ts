@@ -10,13 +10,20 @@ import {
 } from './dataset.ts';
 import { makeResolvedCase } from './testSupport.ts';
 
-test('validateEvalCase accepts a minimal translated case and resolveEvalCase fills defaults', () => {
-  const result = validateEvalCase({
+function minimalCase(
+  overrides: Record<string, unknown> = {}
+): Record<string, unknown> {
+  return {
     id: 'en-minimal',
     sourceLang: 'en',
     sourceText: 'Hello there',
     references: ['สวัสดี'],
-  });
+    ...overrides,
+  };
+}
+
+test('validateEvalCase accepts a minimal translated case and resolveEvalCase fills defaults', () => {
+  const result = validateEvalCase(minimalCase());
   assert.deepEqual(result.errors, []);
   assert.ok(result.case);
   const resolved = resolveEvalCase(result.case);
@@ -32,140 +39,150 @@ test('validateEvalCase accepts a minimal translated case and resolveEvalCase fil
 });
 
 test('validateEvalCase derives Estonian direction and rejects inconsistent target/partner settings', () => {
-  const et = validateEvalCase({
-    id: 'et-source',
-    sourceLang: 'et',
-    sourceText: 'Tere',
-    references: ['สวัสดี'],
-  });
+  const et = validateEvalCase(
+    minimalCase({
+      id: 'et-source',
+      sourceLang: 'et',
+      sourceText: 'Tere',
+    })
+  );
   assert.deepEqual(et.errors, []);
   const resolved = resolveEvalCase(et.case!);
   assert.equal(resolved.partnerLanguage, 'et');
   assert.equal(resolved.targetLang, 'th');
 
-  const thToEt = validateEvalCase({
-    id: 'th-to-et',
-    sourceLang: 'th',
-    sourceText: 'สวัสดี',
-    partnerLanguage: 'et',
-    references: ['Tere'],
-  });
+  const thToEt = validateEvalCase(
+    minimalCase({
+      id: 'th-to-et',
+      sourceLang: 'th',
+      sourceText: 'สวัสดี',
+      partnerLanguage: 'et',
+      references: ['Tere'],
+    })
+  );
   assert.deepEqual(thToEt.errors, []);
   assert.equal(resolveEvalCase(thToEt.case!).targetLang, 'et');
 
-  const badPair = validateEvalCase({
-    id: 'bad-pair',
-    sourceLang: 'en',
-    sourceText: 'Hello',
-    partnerLanguage: 'et',
-    references: ['สวัสดี'],
-  });
+  const badPair = validateEvalCase(
+    minimalCase({
+      id: 'bad-pair',
+      sourceText: 'Hello',
+      partnerLanguage: 'et',
+    })
+  );
   assert.ok(badPair.errors.some((e) => e.includes('English source requires partnerLanguage "en"')));
 
-  const badTarget = validateEvalCase({
-    id: 'bad-target',
-    sourceLang: 'th',
-    sourceText: 'สวัสดี',
-    targetLang: 'en',
-    partnerLanguage: 'et',
-    references: ['Tere'],
-  });
+  const badTarget = validateEvalCase(
+    minimalCase({
+      id: 'bad-target',
+      sourceLang: 'th',
+      sourceText: 'สวัสดี',
+      targetLang: 'en',
+      partnerLanguage: 'et',
+      references: ['Tere'],
+    })
+  );
   assert.ok(badTarget.errors.some((e) => e.includes('targetLang')));
 });
 
 test('validateEvalCase rejects unknown fields, bad ids, missing references, and path traversal audio', () => {
-  const unknown = validateEvalCase({
-    id: 'en-unknown',
-    sourceLang: 'en',
-    sourceText: 'Hello',
-    references: ['สวัสดี'],
-    typoField: true,
-  });
+  const unknown = validateEvalCase(
+    minimalCase({
+      id: 'en-unknown',
+      sourceText: 'Hello',
+      typoField: true,
+    })
+  );
   assert.ok(unknown.errors.some((e) => e.includes('unknown field "typoField"')));
 
-  const badId = validateEvalCase({
-    id: 'Bad ID!',
-    sourceLang: 'en',
-    sourceText: 'Hello',
-    references: ['สวัสดี'],
-  });
+  const badId = validateEvalCase(
+    minimalCase({
+      id: 'Bad ID!',
+      sourceText: 'Hello',
+    })
+  );
   assert.ok(badId.errors.some((e) => e.includes('id:')));
 
-  const noRefs = validateEvalCase({
-    id: 'en-no-refs',
-    sourceLang: 'en',
-    sourceText: 'Hello',
-    references: [],
-  });
+  const noRefs = validateEvalCase(
+    minimalCase({
+      id: 'en-no-refs',
+      sourceText: 'Hello',
+      references: [],
+    })
+  );
   assert.ok(noRefs.errors.some((e) => e.includes('references')));
 
-  const noop = validateEvalCase({
-    id: 'noise-no-refs',
-    sourceLang: 'en',
-    sourceText: '...',
-    expectedStatus: 'noop_noise',
-  });
+  const noop = validateEvalCase(
+    minimalCase({
+      id: 'noise-no-refs',
+      sourceText: '...',
+      references: undefined,
+      expectedStatus: 'noop_noise',
+    })
+  );
   assert.deepEqual(noop.errors, []);
   assert.deepEqual(noop.case?.references, []);
 
-  const traversal = validateEvalCase({
-    id: 'en-audio',
-    sourceLang: 'en',
-    sourceText: 'Hello',
-    references: ['สวัสดี'],
-    audio: '../secret.wav',
-  });
+  const traversal = validateEvalCase(
+    minimalCase({
+      id: 'en-audio',
+      sourceText: 'Hello',
+      audio: '../secret.wav',
+    })
+  );
   assert.ok(traversal.errors.some((e) => e.includes('audio:')));
 });
 
 test('validateEvalCase validates nested context, speakerMemory, and partnerProfile strictly', () => {
-  const good = validateEvalCase({
-    id: 'en-nested',
-    sourceLang: 'en',
-    sourceText: 'Hello',
-    references: ['สวัสดี'],
-    context: [
-      {
-        speaker: 'th',
-        originalText: 'สวัสดี',
-        translatedText: 'Hello',
+  const good = validateEvalCase(
+    minimalCase({
+      id: 'en-nested',
+      sourceText: 'Hello',
+      context: [
+        {
+          speaker: 'th',
+          originalText: 'สวัสดี',
+          translatedText: 'Hello',
+        },
+      ],
+      speakerMemory: {
+        vocabulary: ['Ploy'],
+        corrections: [{ heard: 'ตัง', meant: 'ตังค์', lang: 'th' }],
       },
-    ],
-    speakerMemory: {
-      vocabulary: ['Ploy'],
-      corrections: [{ heard: 'ตัง', meant: 'ตังค์', lang: 'th' }],
-    },
-    partnerProfile: {
-      politeParticle: 'kha',
-      register: 'polite',
-      customGlossary: { mom: 'แม่' },
-    },
-  });
+      partnerProfile: {
+        politeParticle: 'kha',
+        register: 'polite',
+        customGlossary: { mom: 'แม่' },
+      },
+    })
+  );
   assert.deepEqual(good.errors, []);
   assert.equal(good.case?.speakerMemory?.corrections[0]?.id, 'corr-1');
   assert.equal(good.case?.partnerProfile?.customGlossary.mom, 'แม่');
 
-  const badContext = validateEvalCase({
-    id: 'en-bad-context',
-    sourceLang: 'en',
-    sourceText: 'Hello',
-    references: ['สวัสดี'],
-    context: [{ speaker: 'fr', originalText: '', translatedText: 'x', extra: 1 }],
-  });
+  const badContext = validateEvalCase(
+    minimalCase({
+      id: 'en-bad-context',
+      sourceText: 'Hello',
+      context: [
+        { speaker: 'fr', originalText: '', translatedText: 'x', extra: 1 },
+      ],
+    })
+  );
   assert.ok(badContext.errors.some((e) => e.includes('unknown field "extra"')));
   assert.ok(badContext.errors.some((e) => e.includes('context[0].speaker')));
 
-  const badProfile = validateEvalCase({
-    id: 'en-bad-profile',
-    sourceLang: 'en',
-    sourceText: 'Hello',
-    references: ['สวัสดี'],
-    partnerProfile: {
-      politeParticle: 'wrong',
-      register: 'casual',
-      customGlossary: { a: 123 },
-    },
-  });
+  const badProfile = validateEvalCase(
+    minimalCase({
+      id: 'en-bad-profile',
+      sourceText: 'Hello',
+      partnerProfile: {
+        politeParticle: 'wrong',
+        register: 'casual',
+        customGlossary: { a: 123 },
+      },
+    })
+  );
   assert.ok(badProfile.errors.some((e) => e.includes('politeParticle')));
   assert.ok(badProfile.errors.some((e) => e.includes('customGlossary')));
 });

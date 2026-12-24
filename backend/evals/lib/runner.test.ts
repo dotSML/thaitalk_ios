@@ -10,9 +10,71 @@ import {
   runEvaluations,
   type JudgeRunConfig,
 } from './runner.ts';
-import { parseTextVariant } from './adapters/textAdapters.ts';
+import {
+  parseTextVariant,
+  type TextAdapterDeps,
+} from './adapters/textAdapters.ts';
 import { resolveVariantSelection } from './adapters/index.ts';
 import { buildTestWav, makeResolvedCase } from './testSupport.ts';
+
+function translationResponseJson(translation = 'สวัสดี'): string {
+  return JSON.stringify({
+    status: 'translated',
+    source_lang: 'en',
+    target_lang: 'th',
+    translation,
+  });
+}
+
+function judgeResponseJson(): string {
+  return JSON.stringify({
+    accuracy: 5,
+    naturalness: 5,
+    toneFit: 5,
+    meaningPreserved: true,
+    criticalError: false,
+    issues: [],
+    rationale: 'ok',
+  });
+}
+
+function makeMockTextDeps(
+  options: {
+    generateContent?: (req: unknown) => Promise<{ text?: string }>;
+    generateContentStream?: (
+      req: unknown
+    ) => Promise<AsyncIterable<unknown>>;
+  } = {}
+): TextAdapterDeps {
+  return {
+    aiClient: {
+      models: {
+        generateContent:
+          options.generateContent ??
+          (async () => ({ text: translationResponseJson() })),
+        generateContentStream:
+          options.generateContentStream ??
+          (async () => {
+            throw new Error('unused');
+          }),
+      },
+    },
+  };
+}
+
+function makeJudgeConfig(
+  generateContent: (req: unknown) => Promise<{ text?: string }> = async () => ({
+    text: judgeResponseJson(),
+  })
+): JudgeRunConfig {
+  return {
+    provider: 'gemini',
+    model: 'judge-model',
+    aiClient: {
+      models: { generateContent },
+    },
+  };
+}
 
 test('runEvaluations text tier runs repeats with mock client and judge', async () => {
   const variants = resolveVariantSelection('text', ['native']).variants;
@@ -22,46 +84,14 @@ test('runEvaluations text tier runs repeats with mock client and judge', async (
   ];
   const modelCalls: string[] = [];
   const progress: string[] = [];
-  const textDeps = {
-    aiClient: {
-      models: {
-        generateContent: async (req: unknown) => {
-          const r = req as { model: string };
-          modelCalls.push(r.model);
-          return {
-            text: JSON.stringify({
-              status: 'translated',
-              source_lang: 'en',
-              target_lang: 'th',
-              translation: 'สวัสดี',
-            }),
-          };
-        },
-        generateContentStream: async () => {
-          throw new Error('not used in native variant');
-        },
-      },
+  const textDeps = makeMockTextDeps({
+    generateContent: async (req: unknown) => {
+      const r = req as { model: string };
+      modelCalls.push(r.model);
+      return { text: translationResponseJson() };
     },
-  };
-  const judgeConfig: JudgeRunConfig = {
-    provider: 'gemini',
-    model: 'judge-model',
-    aiClient: {
-      models: {
-        generateContent: async () => ({
-          text: JSON.stringify({
-            accuracy: 5,
-            naturalness: 5,
-            toneFit: 5,
-            meaningPreserved: true,
-            criticalError: false,
-            issues: [],
-            rationale: 'ok',
-          }),
-        }),
-      },
-    },
-  };
+  });
+  const judgeConfig: JudgeRunConfig = makeJudgeConfig();
   const output = await runEvaluations({
     tier: 'text',
     variants,
@@ -100,32 +130,8 @@ test('runEvaluations records judge errors without failing the case and skips jud
     cases,
     datasetDir: '/tmp/none',
     repeats: 1,
-    judge: {
-      provider: 'gemini',
-      model: 'judge-model',
-      aiClient: {
-        models: {
-          generateContent: async () => ({ text: 'not json' }),
-        },
-      },
-    },
-    textDeps: {
-      aiClient: {
-        models: {
-          generateContent: async () => ({
-            text: JSON.stringify({
-              status: 'translated',
-              source_lang: 'en',
-              target_lang: 'th',
-              translation: 'สวัสดี',
-            }),
-          }),
-          generateContentStream: async () => {
-            throw new Error('unused');
-          },
-        },
-      },
-    },
+    judge: makeJudgeConfig(async () => ({ text: 'not json' })),
+    textDeps: makeMockTextDeps(),
   });
   assert.equal(output.results.length, 1);
   assert.equal(output.results[0]!.judge, undefined);
@@ -137,27 +143,12 @@ test('runEvaluations records judge errors without failing the case and skips jud
     cases,
     datasetDir: '/tmp/none',
     repeats: 1,
-    judge: {
-      provider: 'gemini',
-      model: 'judge-model',
-      aiClient: {
-        models: {
-          generateContent: async () => ({ text: '{}' }),
-        },
+    judge: makeJudgeConfig(async () => ({ text: '{}' })),
+    textDeps: makeMockTextDeps({
+      generateContent: async () => {
+        throw new Error('401 permission denied');
       },
-    },
-    textDeps: {
-      aiClient: {
-        models: {
-          generateContent: async () => {
-            throw new Error('401 permission denied');
-          },
-          generateContentStream: async () => {
-            throw new Error('unused');
-          },
-        },
-      },
-    },
+    }),
   });
   assert.equal(failing.results[0]!.attempt.error?.category, 'config');
   assert.equal(failing.results[0]!.judge, undefined);
@@ -174,18 +165,11 @@ test('runEvaluations failFast aborts on the first attempt error', async () => {
       datasetDir: '/tmp/none',
       repeats: 1,
       failFast: true,
-      textDeps: {
-        aiClient: {
-          models: {
-            generateContent: async () => {
-              throw new Error('timeout boom');
-            },
-            generateContentStream: async () => {
-              throw new Error('unused');
-            },
-          },
+      textDeps: makeMockTextDeps({
+        generateContent: async () => {
+          throw new Error('timeout boom');
         },
-      },
+      }),
     }),
     /Fail-fast:/
   );
@@ -224,34 +208,20 @@ test('runEvaluations with concurrency > 1 runs parallel work while preserving ta
   let active = 0;
   let maxActive = 0;
   let calls = 0;
-  const textDeps = {
-    aiClient: {
-      models: {
-        generateContent: async (req: unknown) => {
-          active += 1;
-          maxActive = Math.max(maxActive, active);
-          calls += 1;
-          const rawContents = (req as { contents?: unknown }).contents;
-          const contents = typeof rawContents === 'string' ? rawContents : '';
-          const match = /Hello (\d)/.exec(contents);
-          const marker = match?.[1] ?? '?';
-          await new Promise<void>((resolve) => setTimeout(resolve, 15));
-          active -= 1;
-          return {
-            text: JSON.stringify({
-              status: 'translated',
-              source_lang: 'en',
-              target_lang: 'th',
-              translation: `สวัสดี ${marker}`,
-            }),
-          };
-        },
-        generateContentStream: async () => {
-          throw new Error('unused');
-        },
-      },
+  const textDeps = makeMockTextDeps({
+    generateContent: async (req: unknown) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      calls += 1;
+      const rawContents = (req as { contents?: unknown }).contents;
+      const contents = typeof rawContents === 'string' ? rawContents : '';
+      const match = /Hello (\d)/.exec(contents);
+      const marker = match?.[1] ?? '?';
+      await new Promise<void>((resolve) => setTimeout(resolve, 15));
+      active -= 1;
+      return { text: translationResponseJson(`สวัสดี ${marker}`) };
     },
-  };
+  });
   const output = await runEvaluations({
     tier: 'text',
     variants,
@@ -307,28 +277,10 @@ test('runEvaluations reports config error for non-text variant in text tier and 
 
 test('runEvaluations skips judge for noop, empty, and guardrail-rejected text outputs', async () => {
   let judgeCalls = 0;
-  const judgeConfig: JudgeRunConfig = {
-    provider: 'gemini',
-    model: 'judge-model',
-    aiClient: {
-      models: {
-        generateContent: async () => {
-          judgeCalls += 1;
-          return {
-            text: JSON.stringify({
-              accuracy: 5,
-              naturalness: 5,
-              toneFit: 5,
-              meaningPreserved: true,
-              criticalError: false,
-              issues: [],
-              rationale: 'ok',
-            }),
-          };
-        },
-      },
-    },
-  };
+  const judgeConfig: JudgeRunConfig = makeJudgeConfig(async () => {
+    judgeCalls += 1;
+    return { text: judgeResponseJson() };
+  });
   const nativeVariants = resolveVariantSelection('text', ['native']).variants;
   const caseOutputs: string[] = [];
 
@@ -345,26 +297,12 @@ test('runEvaluations skips judge for noop, empty, and guardrail-rejected text ou
     datasetDir: '/tmp/none',
     repeats: 1,
     judge: judgeConfig,
-    textDeps: {
-      aiClient: {
-        models: {
-          generateContent: async () => {
-            caseOutputs.push('noop');
-            return {
-              text: JSON.stringify({
-                status: 'translated',
-                source_lang: 'en',
-                target_lang: 'th',
-                translation: 'สวัสดีครับ',
-              }),
-            };
-          },
-          generateContentStream: async () => {
-            throw new Error('unused');
-          },
-        },
+    textDeps: makeMockTextDeps({
+      generateContent: async () => {
+        caseOutputs.push('noop');
+        return { text: translationResponseJson('สวัสดีครับ') };
       },
-    },
+    }),
   });
   assert.equal(noop.results[0]?.attempt.outputText, 'สวัสดีครับ');
   assert.equal(noop.results[0]?.judge, undefined);
@@ -377,19 +315,15 @@ test('runEvaluations skips judge for noop, empty, and guardrail-rejected text ou
     datasetDir: '/tmp/none',
     repeats: 1,
     judge: judgeConfig,
-    textDeps: {
-      aiClient: {
-        models: {
-          generateContent: async () => {
-            throw new Error('unused');
-          },
-          generateContentStream: async () =>
-            (async function* () {
-              // produce no deltas
-            })(),
-        },
+    textDeps: makeMockTextDeps({
+      generateContent: async () => {
+        throw new Error('unused');
       },
-    },
+      generateContentStream: async () =>
+        (async function* () {
+          // produce no deltas
+        })(),
+    }),
   });
   assert.equal(empty.results[0]?.attempt.outputText, '');
   assert.equal(empty.results[0]?.judge, undefined);
@@ -409,26 +343,19 @@ test('runEvaluations skips judge for noop, empty, and guardrail-rejected text ou
     datasetDir: '/tmp/none',
     repeats: 1,
     judge: judgeConfig,
-    textDeps: {
-      aiClient: {
-        models: {
-          generateContent: async () => {
-            caseOutputs.push('guardrail');
-            return {
-              text: JSON.stringify({
-                status: 'translated',
-                source_lang: 'th',
-                target_lang: 'en',
-                translation: 'Here is the translation: Hello',
-              }),
-            };
-          },
-          generateContentStream: async () => {
-            throw new Error('unused');
-          },
-        },
+    textDeps: makeMockTextDeps({
+      generateContent: async () => {
+        caseOutputs.push('guardrail');
+        return {
+          text: JSON.stringify({
+            status: 'translated',
+            source_lang: 'th',
+            target_lang: 'en',
+            translation: 'Here is the translation: Hello',
+          }),
+        };
       },
-    },
+    }),
   });
   assert.equal(guardrail.results[0]?.attempt.error?.category, 'guardrail');
   assert.equal(guardrail.results[0]?.judge, undefined);
@@ -454,29 +381,15 @@ test('runEvaluations failFast aborts after partial progress on the first attempt
       repeats: 1,
       failFast: true,
       progress: (message) => progress.push(message),
-      textDeps: {
-        aiClient: {
-          models: {
-            generateContent: async () => {
-              calls += 1;
-              if (calls === 1) {
-                return {
-                  text: JSON.stringify({
-                    status: 'translated',
-                    source_lang: 'en',
-                    target_lang: 'th',
-                    translation: 'สวัสดี',
-                  }),
-                };
-              }
-              throw new Error('timeout failure');
-            },
-            generateContentStream: async () => {
-              throw new Error('unused');
-            },
-          },
+      textDeps: makeMockTextDeps({
+        generateContent: async () => {
+          calls += 1;
+          if (calls === 1) {
+            return { text: translationResponseJson() };
+          }
+          throw new Error('timeout failure');
         },
-      },
+      }),
     }),
     /Fail-fast: native:gemini-3\.5-flash-lite c2 failed with timeout: timeout failure/
   );

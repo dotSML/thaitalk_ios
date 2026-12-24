@@ -96,6 +96,8 @@ export function splitCommaTokens(values: readonly string[]): string[] {
   return out;
 }
 
+const INTEGER_FLAG_RE = /^-?\d+$/;
+
 export function parseIntFlag(
   parsed: ParsedCli,
   name: string,
@@ -103,7 +105,7 @@ export function parseIntFlag(
 ): { value: number; error?: string } {
   const raw = cliGetOne(parsed, name);
   if (raw === undefined) return { value: options.fallback };
-  if (!/^-?\d+$/.test(raw.trim())) {
+  if (!INTEGER_FLAG_RE.test(raw.trim())) {
     return {
       value: options.fallback,
       error: `--${name} must be an integer (got "${raw}")`,
