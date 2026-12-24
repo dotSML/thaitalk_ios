@@ -19,22 +19,26 @@ export interface ConnectLiveSttSessionParams {
   getAsrStallTimeoutMs: () => number;
 }
 
+const THAI_LANGUAGE_CODE = 'th-TH';
+
 export function resolveGeminiTranscribeLanguageCodes(
   direction: LiveDirection,
   partnerLang: PartnerLanguage
 ): string[] {
   const partnerCode = partnerLang === 'et' ? 'et-EE' : 'en-US';
-  if (direction === 'auto') return [partnerCode, 'th-TH'];
+  if (direction === 'auto') return [partnerCode, THAI_LANGUAGE_CODE];
   if (direction === 'en-to-th' || direction === 'et-to-th') {
     return [partnerCode];
   }
-  return ['th-TH'];
+  return [THAI_LANGUAGE_CODE];
 }
 
 export async function connectLiveSttSession(
   params: ConnectLiveSttSessionParams
 ): Promise<LiveSttSession> {
   const { backend, options, isAborted } = params;
+  const inputSampleRate =
+    options.params.inputSampleRate === 8000 ? 8000 : 16000;
 
   if (backend === 'gemini-transcribe-live-1') {
     const geminiKey =
@@ -46,7 +50,7 @@ export async function connectLiveSttSession(
     }
     return GeminiTranscribeSttSession.connect({
       apiKey: geminiKey,
-      inputSampleRate: options.params.inputSampleRate === 8000 ? 8000 : 16000,
+      inputSampleRate,
       turnMode: options.params.turnMode,
       isAborted,
       buildSessionHints: params.buildGeminiSessionHints,
@@ -68,7 +72,7 @@ export async function connectLiveSttSession(
 
   return SonioxSttSession.connect({
     apiKey: options.apiKey,
-    inputSampleRate: options.params.inputSampleRate === 8000 ? 8000 : 16000,
+    inputSampleRate,
     ambientNoisy: Boolean(options.params.ambientNoisy),
     isAborted,
     buildStartConfig: params.buildSonioxStartConfig,
