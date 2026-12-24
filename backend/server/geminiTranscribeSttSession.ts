@@ -15,13 +15,17 @@ import type {
   LiveSttSessionHandlers,
 } from './liveBridgeTypes.ts';
 
-const GEMINI_TRANSCRIBE_MODEL = 'gemini-transcribe-live-1';
+export const GEMINI_TRANSCRIBE_MODEL = 'gemini-transcribe-live-1';
 const GEMINI_TRANSCRIBE_CONNECT_TIMEOUT_MS = 7000;
 const GEMINI_TRANSCRIBE_DEFAULT_ROTATION_LEAD_MS = 60_000;
 const GEMINI_TRANSCRIBE_ROTATION_POLL_MS = 250;
 const GEMINI_TRANSCRIBE_RECONNECT_DELAYS_MS = [250, 750] as const;
 const GEMINI_TRANSCRIBE_AUTO_FINAL_FALLBACK_MS = 80;
 const MAX_AUDIO_BASE64_LENGTH = 262_144;
+const MAX_DEFERRED_AUDIO_FRAMES = 250;
+const MAX_CUSTOM_VOCABULARY_ENTRIES = 1000;
+const MAX_ROTATING_QUEUED_MESSAGES = 128;
+const MIN_SESSION_ROTATION_DELAY_MS = 1000;
 export const GEMINI_TRANSCRIBE_MAX_SESSION_MS = 10 * 60 * 1000;
 
 interface DeferredGeminiAudioFrame {
@@ -173,7 +177,6 @@ export class GeminiTranscribeSttSession implements LiveSttSession {
 
   private readonly options: GeminiTranscribeSttSessionOptions;
   private readonly openSession: OpenGeminiTranscribeSessionFn;
-  private readonly connectTimeoutMs: number;
   private readonly rotationLeadMs: number;
   private readonly maxSessionMs: number;
   private readonly bytesPerMs: number;
@@ -210,8 +213,6 @@ export class GeminiTranscribeSttSession implements LiveSttSession {
   private constructor(options: GeminiTranscribeSttSessionOptions) {
     this.options = options;
     this.openSession = options.openSession ?? defaultOpenGeminiTranscribeSession;
-    this.connectTimeoutMs =
-      options.connectTimeoutMs ?? GEMINI_TRANSCRIBE_CONNECT_TIMEOUT_MS;
     this.maxSessionMs = options.maxSessionMs ?? GEMINI_TRANSCRIBE_MAX_SESSION_MS;
     this.rotationLeadMs =
       options.rotationLeadMs ?? GEMINI_TRANSCRIBE_DEFAULT_ROTATION_LEAD_MS;
@@ -277,6 +278,44 @@ export class GeminiTranscribeSttSession implements LiveSttSession {
     return Math.max(0, sentMs - this.lastFinalAudioProcMs);
   }
 
+  private isBusyOrClosed(): boolean {
+    return (
+      this.closed ||
+      this.options.isAborted() ||
+      this.rotating ||
+      this.reconnecting
+    );
+  }
+
+  private trimDeferredAudioQueue(): void {
+    while (
+      this.deferredAudioQueue.length > MAX_DEFERRED_AUDIO_FRAMES ||
+      this.deferredAudioBytes > MAX_PENDING_BASE64_AUDIO_BYTES
+    ) {
+      const removed = this.deferredAudioQueue.shift();
+      if (removed === undefined) {
+        this.deferredAudioBytes = 0;
+        break;
+      }
+      this.deferredAudioBytes = Math.max(
+        0,
+        this.deferredAudioBytes - decodedBase64ByteLength(removed.base64Pcm)
+      );
+    }
+  }
+
+  private deferAudioFrame(
+    base64Pcm: string,
+    onPcmSent?: (pcm: Buffer, now: number) => void
+  ): void {
+    this.deferredAudioQueue.push({
+      base64Pcm,
+      ...(onPcmSent ? { onPcmSent } : {}),
+    });
+    this.deferredAudioBytes += decodedBase64ByteLength(base64Pcm);
+    this.trimDeferredAudioQueue();
+  }
+
   sendAudioBase64(
     base64Pcm: string,
     onPcmSent?: (pcm: Buffer, now: number) => void
@@ -294,25 +333,7 @@ export class GeminiTranscribeSttSession implements LiveSttSession {
       // Buffer recent live audio (including its onPcmSent callback) across the brief
       // session swap/reconnect window so the new Gemini Transcribe session does not
       // start with missing speech or lose the downstream PCM ring-buffer feed.
-      this.deferredAudioQueue.push({
-        base64Pcm,
-        ...(onPcmSent ? { onPcmSent } : {}),
-      });
-      this.deferredAudioBytes += decodedBase64ByteLength(base64Pcm);
-      while (
-        this.deferredAudioQueue.length > 250 ||
-        this.deferredAudioBytes > MAX_PENDING_BASE64_AUDIO_BYTES
-      ) {
-        const removed = this.deferredAudioQueue.shift();
-        if (removed === undefined) {
-          this.deferredAudioBytes = 0;
-          break;
-        }
-        this.deferredAudioBytes = Math.max(
-          0,
-          this.deferredAudioBytes - decodedBase64ByteLength(removed.base64Pcm)
-        );
-      }
+      this.deferAudioFrame(base64Pcm, onPcmSent);
       return;
     }
 
@@ -344,24 +365,11 @@ export class GeminiTranscribeSttSession implements LiveSttSession {
   }
 
   private flushDeferredAudio(): void {
-    if (
-      this.closed ||
-      this.options.isAborted() ||
-      this.rotating ||
-      this.reconnecting ||
-      !this.session ||
-      this.deferredAudioQueue.length === 0
-    ) {
+    if (this.isBusyOrClosed() || !this.session || this.deferredAudioQueue.length === 0) {
       return;
     }
     while (this.deferredAudioQueue.length > 0) {
-      if (
-        this.closed ||
-        this.options.isAborted() ||
-        this.rotating ||
-        this.reconnecting ||
-        !this.session
-      ) {
+      if (this.isBusyOrClosed() || !this.session) {
         return;
       }
       const frame = this.deferredAudioQueue.shift()!;
@@ -454,7 +462,7 @@ export class GeminiTranscribeSttSession implements LiveSttSession {
         if (seenTerms.has(key)) continue;
         seenTerms.add(key);
         customVocabulary.push(trimmed);
-        if (customVocabulary.length >= 1000) break;
+        if (customVocabulary.length >= MAX_CUSTOM_VOCABULARY_ENTRIES) break;
       }
     }
     return { languageCodes, customVocabulary };
@@ -481,6 +489,14 @@ export class GeminiTranscribeSttSession implements LiveSttSession {
     };
   }
 
+  private transportErrorMessage(err: unknown): string {
+    return err instanceof Error
+      ? err.message
+      : typeof (err as { message?: unknown })?.message === 'string'
+      ? String((err as { message?: unknown }).message)
+      : 'Gemini Transcribe Live runtime error.';
+  }
+
   private async openFreshSession(): Promise<GeminiTranscribeSessionLike> {
     let session: GeminiTranscribeSessionLike | null = null;
     let earlyMessages: LiveServerMessage[] = [];
@@ -499,13 +515,7 @@ export class GeminiTranscribeSttSession implements LiveSttSession {
         },
         onerror: (err) => {
           if (!handedOff) return;
-          this.handleTransportFailure(
-            err instanceof Error
-              ? err.message
-              : typeof (err as { message?: unknown })?.message === 'string'
-              ? String((err as { message?: unknown }).message)
-              : 'Gemini Transcribe Live runtime error.'
-          );
+          this.handleTransportFailure(this.transportErrorMessage(err));
         },
         onclose: (ev) => {
           if (!handedOff) return;
@@ -546,7 +556,7 @@ export class GeminiTranscribeSttSession implements LiveSttSession {
     if (this.rotating || this.reconnecting) {
       // Queue messages delivered by the fresh session while rotation/reconnect is
       // still unwinding; they are replayed AFTER deferred audio is restored.
-      if (this.rotatingQueuedMessages.length < 128) {
+      if (this.rotatingQueuedMessages.length < MAX_ROTATING_QUEUED_MESSAGES) {
         this.rotatingQueuedMessages.push(message);
       }
       return;
@@ -684,7 +694,7 @@ export class GeminiTranscribeSttSession implements LiveSttSession {
   private armSessionRotationTimer(): void {
     this.clearRotationTimer();
     const delay = Math.max(
-      1000,
+      MIN_SESSION_ROTATION_DELAY_MS,
       this.maxSessionMs - Math.min(this.rotationLeadMs, this.maxSessionMs - 1)
     );
     this.rotationTimer = setTimeout(() => {
@@ -739,12 +749,7 @@ export class GeminiTranscribeSttSession implements LiveSttSession {
   private async rotateSession(
     reason: 'max_session' | 'memory_refresh'
   ): Promise<void> {
-    if (
-      this.closed ||
-      this.options.isAborted() ||
-      this.rotating ||
-      this.reconnecting
-    ) {
+    if (this.isBusyOrClosed()) {
       return;
     }
     this.rotating = true;
@@ -796,13 +801,7 @@ export class GeminiTranscribeSttSession implements LiveSttSession {
   }
 
   private scheduleReconnect(message: string): void {
-    if (
-      this.closed ||
-      this.options.isAborted() ||
-      this.reconnecting ||
-      this.rotating ||
-      this.reconnectTimer
-    ) {
+    if (this.isBusyOrClosed() || this.reconnectTimer) {
       return;
     }
     if (this.reconnectAttempt >= GEMINI_TRANSCRIBE_RECONNECT_DELAYS_MS.length) {
@@ -822,7 +821,10 @@ export class GeminiTranscribeSttSession implements LiveSttSession {
       this.memoryRefreshPollTimer = null;
     }
     const delay =
-      GEMINI_TRANSCRIBE_RECONNECT_DELAYS_MS[this.reconnectAttempt] ?? 750;
+      GEMINI_TRANSCRIBE_RECONNECT_DELAYS_MS[this.reconnectAttempt] ??
+      GEMINI_TRANSCRIBE_RECONNECT_DELAYS_MS[
+        GEMINI_TRANSCRIBE_RECONNECT_DELAYS_MS.length - 1
+      ];
     this.reconnectAttempt += 1;
     this.reconnecting = true;
     this.closeCurrentSession();
@@ -921,4 +923,3 @@ export class GeminiTranscribeSttSession implements LiveSttSession {
   }
 }
 
-export { GEMINI_TRANSCRIBE_MODEL };

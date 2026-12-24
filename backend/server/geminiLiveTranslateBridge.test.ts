@@ -36,6 +36,16 @@ function makeParams(
   };
 }
 
+function fakeTranslateSession(
+  overrides: Partial<GeminiLiveTranslateSessionLike> = {}
+): GeminiLiveTranslateSessionLike {
+  return {
+    sendRealtimeInput: () => {},
+    close: () => {},
+    ...overrides,
+  };
+}
+
 function createBaseOptions(
   params: SonioxLiveSessionParams,
   overrides: Partial<Parameters<typeof connectGeminiLiveTranslateBridge>[0]> = {}
@@ -134,10 +144,6 @@ test('Gemini Live Translate opens setup-only 3.5 preview session with echo disab
 
 test('Gemini Live Translate auto mode opens two direction-locked sessions and supports opt-in 4-live-translate without temperature', async () => {
   const opens: OpenGeminiLiveTranslateSessionParams[] = [];
-  const fakeSession = (): GeminiLiveTranslateSessionLike => ({
-    sendRealtimeInput: () => {},
-    close: () => {},
-  });
   const { options } = createBaseOptions(
     makeParams({
       direction: 'auto',
@@ -146,7 +152,7 @@ test('Gemini Live Translate auto mode opens two direction-locked sessions and su
     {
       openLiveTranslateSession: async (params) => {
         opens.push(params);
-        return fakeSession();
+        return fakeTranslateSession();
       },
     }
   );
@@ -182,10 +188,7 @@ test('Gemini Live Translate guardrail quarantines meta-commentary output and aud
   const { options, events } = createBaseOptions(makeParams(), {
     openLiveTranslateSession: async (params) => {
       callbacks = params.callbacks;
-      return {
-        sendRealtimeInput: () => {},
-        close: () => {},
-      } satisfies GeminiLiveTranslateSessionLike;
+      return fakeTranslateSession();
     },
   });
 
@@ -260,10 +263,11 @@ test('Gemini Live Translate routes Estonian target sessions and applies mid-sess
       openLiveTranslateSession: async (params) => {
         opens.push(params);
         const idx = opens.length;
-        return {
-          sendRealtimeInput: () => {},
-          close: () => sessionCloses.push(idx),
-        } satisfies GeminiLiveTranslateSessionLike;
+        return fakeTranslateSession({
+          close: () => {
+            sessionCloses.push(idx);
+          },
+        });
       },
     }
   );
@@ -348,10 +352,7 @@ test('Gemini Live Translate calls onRuntimeClose after reconnect exhaustion', as
       opened += 1;
       if (opened === 1) {
         firstCallbacks = params.callbacks;
-        return {
-          sendRealtimeInput: () => {},
-          close: () => {},
-        } satisfies GeminiLiveTranslateSessionLike;
+        return fakeTranslateSession();
       }
       throw new Error('reconnect failed');
     },
@@ -373,10 +374,7 @@ test('Gemini Live Translate holds audio until transcript validates and suppresse
     {
       openLiveTranslateSession: async (params) => {
         callbacks = params.callbacks;
-        return {
-          sendRealtimeInput: () => {},
-          close: () => {},
-        } satisfies GeminiLiveTranslateSessionLike;
+        return fakeTranslateSession();
       },
     }
   );
@@ -441,10 +439,7 @@ test('Gemini Live Translate defers periodic rotate while a turn is active and ro
     rotateSessionMs: 40,
     openLiveTranslateSession: async (params) => {
       opens.push(params);
-      return {
-        sendRealtimeInput: () => {},
-        close: () => {},
-      } satisfies GeminiLiveTranslateSessionLike;
+      return fakeTranslateSession();
     },
   });
   const controller = await connectGeminiLiveTranslateBridge(options);
@@ -472,12 +467,11 @@ test('Gemini Live Translate idle teardown completes an active turn before closin
     idleTeardownMs: 50,
     openLiveTranslateSession: async (params) => {
       callbacks = params.callbacks;
-      return {
-        sendRealtimeInput: () => {},
+      return fakeTranslateSession({
         close: () => {
           closedSessions += 1;
         },
-      } satisfies GeminiLiveTranslateSessionLike;
+      });
     },
   });
 
@@ -505,10 +499,7 @@ test('Gemini Live Translate rejects third-language input captions/output, keeps 
   const { options, events } = createBaseOptions(makeParams({ direction: 'en-to-th' }), {
     openLiveTranslateSession: async (params) => {
       callbacks = params.callbacks;
-      return {
-        sendRealtimeInput: () => {},
-        close: () => {},
-      } satisfies GeminiLiveTranslateSessionLike;
+      return fakeTranslateSession();
     },
   });
   const controller = await connectGeminiLiveTranslateBridge(options);
@@ -566,10 +557,7 @@ test('Gemini Live Translate rejects third-language input captions/output, keeps 
     {
       openLiveTranslateSession: async (params) => {
         etCallbacks = params.callbacks;
-        return {
-          sendRealtimeInput: () => {},
-          close: () => {},
-        } satisfies GeminiLiveTranslateSessionLike;
+        return fakeTranslateSession();
       },
     }
   );
@@ -593,10 +581,7 @@ test('Gemini Live Translate auto mode emits each input caption only from the slo
     {
       openLiveTranslateSession: async (params) => {
         opens.push(params);
-        return {
-          sendRealtimeInput: () => {},
-          close: () => {},
-        } satisfies GeminiLiveTranslateSessionLike;
+        return fakeTranslateSession();
       },
     }
   );
@@ -663,10 +648,7 @@ test('Gemini Live Translate resolves voice by speaker gender and safely handles 
     {
       openLiveTranslateSession: async (params) => {
         opens.push(params);
-        return {
-          sendRealtimeInput: () => {},
-          close: () => {},
-        } satisfies GeminiLiveTranslateSessionLike;
+        return fakeTranslateSession();
       },
     }
   );
@@ -729,10 +711,11 @@ test('Gemini Live Translate reconnect backoff increments per attempt, ignores st
       openLiveTranslateSession: async (params) => {
         opens.push(params);
         const index = opens.length;
-        return {
-          sendRealtimeInput: () => {},
-          close: () => closedSessions.push(index),
-        } satisfies GeminiLiveTranslateSessionLike;
+        return fakeTranslateSession({
+          close: () => {
+            closedSessions.push(index);
+          },
+        });
       },
     }
   );
@@ -789,10 +772,7 @@ test('Gemini Live Translate reconnect backoff increments per attempt, ignores st
     openLiveTranslateSession: async (params) => {
       pendingOpens.push(params);
       pendingCallbacks.push(params.callbacks);
-      return {
-        sendRealtimeInput: () => {},
-        close: () => {},
-      } satisfies GeminiLiveTranslateSessionLike;
+      return fakeTranslateSession();
     },
   });
   const pendingController = await connectGeminiLiveTranslateBridge(pending.options);
@@ -819,10 +799,7 @@ test('Gemini Live Translate reconnect exhaustion calls backoff for attempts 1..6
       opened += 1;
       if (opened === 1) {
         firstCallbacks = params.callbacks;
-        return {
-          sendRealtimeInput: () => {},
-          close: () => {},
-        } satisfies GeminiLiveTranslateSessionLike;
+        return fakeTranslateSession();
       }
       throw new Error('still down');
     },
@@ -875,12 +852,12 @@ test('Gemini Live Translate paused silent frames still refresh lastAudioAt for i
   let closedCount = 0;
   const { options } = createBaseOptions(makeParams({ direction: 'en-to-th' }), {
     idleTeardownMs: 30,
-    openLiveTranslateSession: async () => ({
-      sendRealtimeInput: () => {},
-      close: () => {
-        closedCount += 1;
-      },
-    }),
+    openLiveTranslateSession: async () =>
+      fakeTranslateSession({
+        close: () => {
+          closedCount += 1;
+        },
+      }),
   });
   const controller = await connectGeminiLiveTranslateBridge(options);
   const silentOneSecond = Buffer.alloc(32_000, 0).toString('base64');
@@ -902,10 +879,7 @@ test('Gemini Live Translate scoped cancel and playback-ended select only the mat
     {
       openLiveTranslateSession: async (params) => {
         opens.push(params);
-        return {
-          sendRealtimeInput: () => {},
-          close: () => {},
-        } satisfies GeminiLiveTranslateSessionLike;
+        return fakeTranslateSession();
       },
     }
   );
@@ -994,10 +968,7 @@ test('Gemini Live Translate emits a pre-turn foreign-language guardrail event on
     {
       openLiveTranslateSession: async (params) => {
         callbacks = params.callbacks;
-        return {
-          sendRealtimeInput: () => {},
-          close: () => {},
-        } satisfies GeminiLiveTranslateSessionLike;
+        return fakeTranslateSession();
       },
     }
   );
@@ -1057,10 +1028,7 @@ test('Gemini Live Translate gender/memory updates are no-ops and later rebind st
   const { options } = createBaseOptions(params, {
     openLiveTranslateSession: async (openParams) => {
       opens.push(openParams);
-      return {
-        sendRealtimeInput: () => {},
-        close: () => {},
-      } satisfies GeminiLiveTranslateSessionLike;
+      return fakeTranslateSession();
     },
   });
   const controller = await connectGeminiLiveTranslateBridge(options);

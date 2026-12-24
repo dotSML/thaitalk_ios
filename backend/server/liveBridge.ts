@@ -93,6 +93,26 @@ const SESSION_INIT_WAIT_MS = 1_500;
 const CLIENT_PING_INTERVAL_MS = 25_000;
 const BINARY_AUDIO_REJECT_LOG_THROTTLE_MS = 5_000;
 const MAX_TRACKED_TURN_METRICS = 256;
+const LIVE_UPGRADE_RATE_LIMIT_PER_IP = 180;
+const LIVE_UPGRADE_RATE_WINDOW_MS = 60_000;
+const MAX_PENDING_GATHERING_SPEAKER_UPDATES = 32;
+const MAX_PENDING_PRE_READY_CONTROL_FRAMES = 64;
+const LIVE_PARAM_WARNING_TRUNCATE_CHARS = 48;
+const WS_CLOSE_NORMAL = 1000;
+const WS_CLOSE_GOING_AWAY = 1001;
+const WS_CLOSE_POLICY_VIOLATION = 1008;
+const PRE_READY_CONTROL_TYPES = new Set<string>([
+  'toneUpdate',
+  'genderUpdate',
+  'voiceOutputUpdate',
+  'contextSeed',
+  'memoryUpdate',
+  'ambientUpdate',
+  'partner_profile',
+  'cancelPlayback',
+  'playbackState',
+  'playback_progress',
+]);
 
 function parsePositiveMsEnv(raw: string | undefined): number {
   if (typeof raw !== 'string') return 0;
@@ -524,8 +544,12 @@ function safeParseRequestUrl(req: http.IncomingMessage): URL {
   }
 }
 
-function parseLiveSessionParams(req: http.IncomingMessage): ParsedLiveParams {
-  const url = safeParseRequestUrl(req);
+function parseLiveRoutingParams(url: URL): {
+  direction: LiveDirection;
+  partnerLang: PartnerLanguage;
+  turnMode: 'manual' | 'auto';
+  tone: ToneRegister;
+} {
   const directionParam = url.searchParams.get('direction');
   const direction: LiveDirection =
     directionParam === 'en-to-th' ||
@@ -549,9 +573,14 @@ function parseLiveSessionParams(req: http.IncomingMessage): ParsedLiveParams {
   const tone: ToneRegister =
     toneParam === 'casual' || toneParam === 'polite' ? toneParam : 'couple';
 
-  const parseGender = (raw: string | null): SpeakerGender =>
-    raw === 'male' || raw === 'female' ? raw : 'neutral';
+  return { direction, partnerLang, turnMode, tone };
+}
 
+function parseLiveProviderParams(url: URL): {
+  liveModel: LiveModelId;
+  liveTts: LiveTtsBackend;
+  liveStt: LiveSttBackend;
+} {
   // Canonical native-app query params only; dead PWA aliases (engine/model/
   // proModel/tts/proTts/stt) are intentionally ignored.
   const rawModel = (url.searchParams.get('liveModel') ?? '').trim();
@@ -559,8 +588,6 @@ function parseLiveSessionParams(req: http.IncomingMessage): ParsedLiveParams {
   const rawStt = (url.searchParams.get('liveStt') ?? '').trim();
 
   let liveModel: LiveModelId;
-  let liveTts: LiveTtsBackend;
-
   if (rawModel) {
     const normalizedModel = rawModel.toLowerCase();
     liveModel = parseLiveModel(rawModel);
@@ -569,15 +596,14 @@ function parseLiveSessionParams(req: http.IncomingMessage): ParsedLiveParams {
       !KNOWN_LIVE_MODEL_ALIASES.has(normalizedModel)
     ) {
       console.warn(
-        `[LiveBridge] Unknown liveModel "${rawModel.slice(0, 48)}"; falling back to ${DEFAULT_LIVE_MODEL}.`
+        `[LiveBridge] Unknown liveModel "${rawModel.slice(0, LIVE_PARAM_WARNING_TRUNCATE_CHARS)}"; falling back to ${DEFAULT_LIVE_MODEL}.`
       );
     }
-    liveTts = parseLiveTts(rawTts || undefined);
   } else {
     // Default to the zero-drift Soniox + optional schema-locked register polish spine.
     liveModel = DEFAULT_LIVE_MODEL;
-    liveTts = parseLiveTts(rawTts || undefined);
   }
+  const liveTts = parseLiveTts(rawTts || undefined);
 
   const normalizedTts = rawTts.toLowerCase();
   if (
@@ -586,7 +612,7 @@ function parseLiveSessionParams(req: http.IncomingMessage): ParsedLiveParams {
     !KNOWN_LIVE_TTS_ALIASES.has(normalizedTts)
   ) {
     console.warn(
-      `[LiveBridge] Unknown liveTts "${rawTts.slice(0, 48)}"; falling back to ${DEFAULT_LIVE_TTS}.`
+      `[LiveBridge] Unknown liveTts "${rawTts.slice(0, LIVE_PARAM_WARNING_TRUNCATE_CHARS)}"; falling back to ${DEFAULT_LIVE_TTS}.`
     );
   }
 
@@ -596,9 +622,16 @@ function parseLiveSessionParams(req: http.IncomingMessage): ParsedLiveParams {
     !isLiveSttBackendNormalized(rawStt)
   ) {
     console.warn(
-      `[LiveBridge] Unknown liveStt "${rawStt.slice(0, 48)}"; falling back to ${DEFAULT_LIVE_STT}.`
+      `[LiveBridge] Unknown liveStt "${rawStt.slice(0, LIVE_PARAM_WARNING_TRUNCATE_CHARS)}"; falling back to ${DEFAULT_LIVE_STT}.`
     );
   }
+
+  return { liveModel, liveTts, liveStt };
+}
+
+function parseLiveQueryFields(url: URL) {
+  const parseGender = (raw: string | null): SpeakerGender =>
+    raw === 'male' || raw === 'female' ? raw : 'neutral';
 
   const inputSampleRate: 8000 | 16000 =
     (url.searchParams.get('inputSampleRate') ?? '').trim() === '8000'
@@ -618,13 +651,6 @@ function parseLiveSessionParams(req: http.IncomingMessage): ParsedLiveParams {
   );
 
   return {
-    liveModel,
-    liveTts,
-    liveStt,
-    direction,
-    partnerLang,
-    turnMode,
-    tone,
     inputSampleRate,
     scenePreset,
     sessionGlossary: '',
@@ -638,7 +664,7 @@ function parseLiveSessionParams(req: http.IncomingMessage): ParsedLiveParams {
     thSpeakerName: (url.searchParams.get('thName') ?? '').trim().slice(0, 24),
     ...(enVoiceId ? { enVoiceId } : {}),
     ...(thVoiceId ? { thVoiceId } : {}),
-    recentContext: [],
+    recentContext: [] as ContextMessage[],
     speakerMemory: parseSpeakerMemoryFromQuery(
       url.searchParams.get('mem') ?? ''
     ),
@@ -656,18 +682,30 @@ function parseLiveSessionParams(req: http.IncomingMessage): ParsedLiveParams {
   };
 }
 
-function mapSonioxBridgeError(err: unknown): {
+function parseLiveSessionParams(req: http.IncomingMessage): ParsedLiveParams {
+  const url = safeParseRequestUrl(req);
+  const { direction, partnerLang, turnMode, tone } =
+    parseLiveRoutingParams(url);
+  const { liveModel, liveTts, liveStt } = parseLiveProviderParams(url);
+  const queryFields = parseLiveQueryFields(url);
+  return {
+    liveModel,
+    liveTts,
+    liveStt,
+    direction,
+    partnerLang,
+    turnMode,
+    tone,
+    ...queryFields,
+  };
+}
+
+interface MappedBridgeError {
   message: string;
   fatal: boolean;
-} {
-  const raw = err instanceof Error ? err.message : String(err);
-  if (/SONIOX_API_KEY/i.test(raw)) {
-    return {
-      message:
-        'Live voice translation is not configured on this server (missing SONIOX_API_KEY).',
-      fatal: true,
-    };
-  }
+}
+
+function mapOpenRouterBridgeError(raw: string): MappedBridgeError | null {
   if (/OPENROUTER_API_KEY/i.test(raw)) {
     return {
       message:
@@ -702,6 +740,10 @@ function mapSonioxBridgeError(err: unknown): {
       fatal: true,
     };
   }
+  return null;
+}
+
+function mapAnthropicBridgeError(raw: string): MappedBridgeError | null {
   if (/ANTHROPIC_API_KEY/i.test(raw)) {
     return {
       message:
@@ -736,6 +778,10 @@ function mapSonioxBridgeError(err: unknown): {
       fatal: true,
     };
   }
+  return null;
+}
+
+function mapGeminiBridgeError(raw: string): MappedBridgeError | null {
   if (/GEMINI_API_KEY/i.test(raw)) {
     return {
       message:
@@ -758,23 +804,10 @@ function mapSonioxBridgeError(err: unknown): {
       fatal: true,
     };
   }
-  if (
-    /API_KEY_INVALID|PERMISSION_DENIED|\b401\b|\b403\b|unauthorized|invalid api key|API access was rejected/i.test(
-      raw
-    )
-  ) {
-    return {
-      message:
-        'Soniox API access was rejected. Please verify SONIOX_API_KEY in Settings > Secrets.',
-      fatal: true,
-    };
-  }
-  if (/not configured on this server/i.test(raw)) {
-    return {
-      message: raw,
-      fatal: true,
-    };
-  }
+  return null;
+}
+
+function mapGenericRateTimeoutError(raw: string): MappedBridgeError | null {
   if (/429|rate limit|rate_limit_error|quota/i.test(raw)) {
     return {
       message:
@@ -799,6 +832,43 @@ function mapSonioxBridgeError(err: unknown): {
       fatal: false,
     };
   }
+  return null;
+}
+
+function mapSonioxBridgeError(err: unknown): MappedBridgeError {
+  const raw = err instanceof Error ? err.message : String(err);
+  if (/SONIOX_API_KEY/i.test(raw)) {
+    return {
+      message:
+        'Live voice translation is not configured on this server (missing SONIOX_API_KEY).',
+      fatal: true,
+    };
+  }
+  const openRouterResult = mapOpenRouterBridgeError(raw);
+  if (openRouterResult) return openRouterResult;
+  const anthropicResult = mapAnthropicBridgeError(raw);
+  if (anthropicResult) return anthropicResult;
+  const geminiResult = mapGeminiBridgeError(raw);
+  if (geminiResult) return geminiResult;
+  if (
+    /API_KEY_INVALID|PERMISSION_DENIED|\b401\b|\b403\b|unauthorized|invalid api key|API access was rejected/i.test(
+      raw
+    )
+  ) {
+    return {
+      message:
+        'Soniox API access was rejected. Please verify SONIOX_API_KEY in Settings > Secrets.',
+      fatal: true,
+    };
+  }
+  if (/not configured on this server/i.test(raw)) {
+    return {
+      message: raw,
+      fatal: true,
+    };
+  }
+  const rateTimeoutResult = mapGenericRateTimeoutError(raw);
+  if (rateTimeoutResult) return rateTimeoutResult;
   return {
     message: 'Could not connect to live voice service. Please try again.',
     fatal: false,
@@ -822,8 +892,8 @@ export function attachLiveTranslateWebSocket(
   const wsConnectionGuard = new WebSocketConnectionGuard({
     maxTotalConnections: MAX_CONCURRENT_LIVE_SESSIONS,
     maxConnectionsPerIp: MAX_CONCURRENT_LIVE_SESSIONS_PER_IP,
-    upgradeRateLimitPerIp: 180,
-    upgradeRateWindowMs: 60_000,
+    upgradeRateLimitPerIp: LIVE_UPGRADE_RATE_LIMIT_PER_IP,
+    upgradeRateWindowMs: LIVE_UPGRADE_RATE_WINDOW_MS,
   });
   const isProduction = isServerProduction();
   const readSonioxKey =
@@ -937,7 +1007,7 @@ export function attachLiveTranslateWebSocket(
     for (const client of wss.clients) {
       try {
         if (client.readyState === WebSocket.OPEN) {
-          client.close(1001, 'Server restarting');
+          client.close(WS_CLOSE_GOING_AWAY, 'Server restarting');
         } else {
           client.terminate();
         }
@@ -1093,18 +1163,6 @@ async function handleClientConnection(
   >();
   let pendingPreReadyDevConfigUpdate: Partial<ServerDevConfig> | null = null;
   const pendingPreReadyControlFrames: ClientLiveFrame[] = [];
-  const PRE_READY_CONTROL_TYPES = new Set<string>([
-    'toneUpdate',
-    'genderUpdate',
-    'voiceOutputUpdate',
-    'contextSeed',
-    'memoryUpdate',
-    'ambientUpdate',
-    'partner_profile',
-    'cancelPlayback',
-    'playbackState',
-    'playback_progress',
-  ]);
 
   const sessionStartedAt = Date.now();
   let lastActivityAt = sessionStartedAt;
@@ -1174,6 +1232,33 @@ async function handleClientConnection(
     } catch {
       return false;
     }
+  };
+
+  const resolveEngineSubMode = (
+    model: LiveModelId,
+    simultaneousSpeech: boolean
+  ): string => {
+    const supportsSimultaneousSubMode =
+      model === 'soniox_sts_v6' ||
+      model === 'soniox_gemini_polish' ||
+      model === 'soniox-direct';
+    return simultaneousSpeech && supportsSimultaneousSubMode
+      ? 'simultaneous'
+      : model === 'soniox_gemini_polish'
+      ? 'register_polished'
+      : model === 'soniox_sts_v6'
+      ? 'fast_direct'
+      : model === 'gemini_live_translate'
+      ? 'expressive_s2s'
+      : model === 'gemini-live-duplex-1'
+      ? 'full_duplex_beta'
+      : model === 'apple_offline'
+      ? 'apple_offline'
+      : model === 'gemini-live-1'
+      ? 'native_voice'
+      : model === 'gemini-live-1-full'
+      ? 'native_full_s2s'
+      : 'legacy';
   };
 
   const sendDevConfigAck = (
@@ -1329,7 +1414,7 @@ async function handleClientConnection(
       });
       closeBridge();
       try {
-        clientWs.close(1000, 'Idle timeout');
+        clientWs.close(WS_CLOSE_NORMAL, 'Idle timeout');
       } catch {
         // Ignore close race
       }
@@ -1349,7 +1434,7 @@ async function handleClientConnection(
       });
       closeBridge();
       try {
-        clientWs.close(1000, 'Max session age');
+        clientWs.close(WS_CLOSE_NORMAL, 'Max session age');
       } catch {
         // Ignore close race
       }
@@ -1404,9 +1489,7 @@ async function handleClientConnection(
     teardownClient();
   });
 
-  clientWs.on('message', (raw, isBinary) => {
-    missedClientPongs = 0;
-    if (isBinary) {
+  const handleBinaryClientFrame = (raw: WebSocket.RawData) => {
       try {
         if (!protocolGuard.isSetupComplete()) {
           logBinaryFrameRejected('setup not complete');
@@ -1437,7 +1520,9 @@ async function handleClientConnection(
         );
       }
       return;
-    }
+  };
+
+  const handleJsonClientFrame = (raw: WebSocket.RawData) => {
     try {
       const parsed: unknown = JSON.parse(wsRawDataToUtf8(raw));
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
@@ -1510,7 +1595,11 @@ async function handleClientConnection(
           const existing = pendingGatheringSpeakerUpdates.get(
             sanitized.speakerId
           );
-          if (existing || pendingGatheringSpeakerUpdates.size < 32) {
+          if (
+            existing ||
+            pendingGatheringSpeakerUpdates.size <
+              MAX_PENDING_GATHERING_SPEAKER_UPDATES
+          ) {
             pendingGatheringSpeakerUpdates.set(sanitized.speakerId, {
               speakerId: sanitized.speakerId,
               ...(existing?.customName !== undefined
@@ -1537,7 +1626,10 @@ async function handleClientConnection(
         PRE_READY_CONTROL_TYPES.has(msg.type)
       ) {
         // Buffer control frames sent between sessionInit and ready instead of blackholing them.
-        if (pendingPreReadyControlFrames.length < 64) {
+        if (
+          pendingPreReadyControlFrames.length <
+          MAX_PENDING_PRE_READY_CONTROL_FRAMES
+        ) {
           pendingPreReadyControlFrames.push(msg);
         }
         return;
@@ -1674,6 +1766,15 @@ async function handleClientConnection(
         err instanceof Error ? err.message : err
       );
     }
+  };
+
+  clientWs.on('message', (raw, isBinary) => {
+    missedClientPongs = 0;
+    if (isBinary) {
+      handleBinaryClientFrame(raw);
+      return;
+    }
+    handleJsonClientFrame(raw);
   });
 
   const handleBridgeClose = (code: number, reason: string) => {
@@ -1711,6 +1812,61 @@ async function handleClientConnection(
     }
   };
 
+  const flushPreReadyBuffers = () => {
+    if (
+      !clientClosed &&
+      clientWs.readyState === WebSocket.OPEN &&
+      pendingPreReadyControlFrames.length > 0
+    ) {
+      const queuedControls = pendingPreReadyControlFrames.splice(0);
+      for (const queued of queuedControls) {
+        try {
+          clientWs.emit('message', Buffer.from(JSON.stringify(queued)));
+        } catch {
+          // Ignore malformed buffered control frame
+        }
+      }
+    }
+    if (
+      !clientClosed &&
+      clientWs.readyState === WebSocket.OPEN &&
+      pendingPreReadyDevConfigUpdate !== null
+    ) {
+      const queuedDevConfig = pendingPreReadyDevConfigUpdate;
+      pendingPreReadyDevConfigUpdate = null;
+      if (!isClientDevConfigEnabled()) {
+        sendJson({
+          type: 'devConfigAck',
+          appliedDevConfig: {},
+          pendingRestartKeys: [],
+        });
+      } else {
+        params.devConfig =
+          Object.keys(queuedDevConfig).length > 0 ? queuedDevConfig : undefined;
+        const ack = activeBridge?.updateDevConfig?.(queuedDevConfig) ?? {
+          appliedDevConfig: queuedDevConfig,
+          pendingRestartKeys: [],
+        };
+        sendJson({
+          type: 'devConfigAck',
+          appliedDevConfig: ack.appliedDevConfig,
+          pendingRestartKeys: ack.pendingRestartKeys,
+        });
+      }
+    }
+    if (
+      !clientClosed &&
+      clientWs.readyState === WebSocket.OPEN &&
+      pendingGatheringSpeakerUpdates.size > 0
+    ) {
+      const queuedUpdates = Array.from(pendingGatheringSpeakerUpdates.values());
+      pendingGatheringSpeakerUpdates.clear();
+      for (const update of queuedUpdates) {
+        activeBridge?.updateGatheringSpeaker?.(update);
+      }
+    }
+  };
+
   try {
     if (
       params.awaitInit &&
@@ -1743,7 +1899,7 @@ async function handleClientConnection(
         fatal: true,
       });
       if (clientWs.readyState === WebSocket.OPEN) {
-        clientWs.close(1008, keyValidation.closeReason);
+        clientWs.close(WS_CLOSE_POLICY_VIOLATION, keyValidation.closeReason);
       }
       return;
     }
@@ -2006,58 +2162,48 @@ async function handleClientConnection(
       applySessionInitToActiveBridge(bridge, lateInit);
     }
     protocolGuard.markSetupComplete();
+    const buildReadyFrame = (
+      bridgeController: SonioxLiveBridgeController,
+      engineSubMode: string,
+      sttRegion: string | null,
+      appliedDevConfig: Partial<ServerDevConfig> | undefined
+    ): Record<string, unknown> => ({
+      type: 'ready',
+      sid: usageSid,
+      direction,
+      turnMode,
+      tone,
+      model: bridgeController.model,
+      engine: activeLiveModel,
+      engineSubMode,
+      liveModel: activeLiveModel,
+      liveTts: effectiveLiveTts,
+      ...(effectiveLiveStt ? { liveStt: effectiveLiveStt } : {}),
+      proModel: activeLiveModel,
+      proTts: effectiveLiveTts,
+      binaryAudio: bridgeController.binaryAudio === true,
+      ...(params.binaryTts ? { binaryTts: true } : {}),
+      ...(bridgeController.binaryAudioCapability
+        ? { binaryAudioCapability: bridgeController.binaryAudioCapability }
+        : {}),
+      ...(sttRegion ? { sttRegion } : {}),
+      ...(appliedDevConfig && Object.keys(appliedDevConfig).length > 0
+        ? { appliedDevConfig }
+        : {}),
+    });
     if (!readySent && clientWs.readyState === WebSocket.OPEN) {
       readySent = true;
       const sttRegion = bridge.getSttRegion?.() ?? null;
       const appliedDevConfig = isClientDevConfigEnabled()
         ? bridge.getAppliedDevConfig?.() ?? params.devConfig
         : undefined;
-      const supportsSimultaneousSubMode =
-        activeLiveModel === 'soniox_sts_v6' ||
-        activeLiveModel === 'soniox_gemini_polish' ||
-        activeLiveModel === 'soniox-direct';
-      const engineSubMode =
-        params.simultaneousSpeech && supportsSimultaneousSubMode
-          ? 'simultaneous'
-          : activeLiveModel === 'soniox_gemini_polish'
-          ? 'register_polished'
-          : activeLiveModel === 'soniox_sts_v6'
-          ? 'fast_direct'
-          : activeLiveModel === 'gemini_live_translate'
-          ? 'expressive_s2s'
-          : activeLiveModel === 'gemini-live-duplex-1'
-          ? 'full_duplex_beta'
-          : activeLiveModel === 'apple_offline'
-          ? 'apple_offline'
-          : activeLiveModel === 'gemini-live-1'
-          ? 'native_voice'
-          : activeLiveModel === 'gemini-live-1-full'
-          ? 'native_full_s2s'
-          : 'legacy';
-      sendJson({
-        type: 'ready',
-        sid: usageSid,
-        direction,
-        turnMode,
-        tone,
-        model: bridge.model,
-        engine: activeLiveModel,
-        engineSubMode,
-        liveModel: activeLiveModel,
-        liveTts: effectiveLiveTts,
-        ...(effectiveLiveStt ? { liveStt: effectiveLiveStt } : {}),
-        proModel: activeLiveModel,
-        proTts: effectiveLiveTts,
-        binaryAudio: bridge.binaryAudio === true,
-        ...(params.binaryTts ? { binaryTts: true } : {}),
-        ...(bridge.binaryAudioCapability
-          ? { binaryAudioCapability: bridge.binaryAudioCapability }
-          : {}),
-        ...(sttRegion ? { sttRegion } : {}),
-        ...(appliedDevConfig && Object.keys(appliedDevConfig).length > 0
-          ? { appliedDevConfig }
-          : {}),
-      });
+      const engineSubMode = resolveEngineSubMode(
+        activeLiveModel,
+        params.simultaneousSpeech
+      );
+      sendJson(
+        buildReadyFrame(bridge, engineSubMode, sttRegion, appliedDevConfig)
+      );
       emitUsageTelemetry('session_start', {
         sid: usageSid,
         mode: turnMode,
@@ -2073,58 +2219,7 @@ async function handleClientConnection(
         handshakeMs: Math.max(0, Date.now() - connectionStartedAt),
       });
     }
-    if (
-      !clientClosed &&
-      clientWs.readyState === WebSocket.OPEN &&
-      pendingPreReadyControlFrames.length > 0
-    ) {
-      const queuedControls = pendingPreReadyControlFrames.splice(0);
-      for (const queued of queuedControls) {
-        try {
-          clientWs.emit('message', Buffer.from(JSON.stringify(queued)));
-        } catch {
-          // Ignore malformed buffered control frame
-        }
-      }
-    }
-    if (
-      !clientClosed &&
-      clientWs.readyState === WebSocket.OPEN &&
-      pendingPreReadyDevConfigUpdate !== null
-    ) {
-      const queuedDevConfig = pendingPreReadyDevConfigUpdate;
-      pendingPreReadyDevConfigUpdate = null;
-      if (!isClientDevConfigEnabled()) {
-        sendJson({
-          type: 'devConfigAck',
-          appliedDevConfig: {},
-          pendingRestartKeys: [],
-        });
-      } else {
-        params.devConfig =
-          Object.keys(queuedDevConfig).length > 0 ? queuedDevConfig : undefined;
-        const ack = activeBridge?.updateDevConfig?.(queuedDevConfig) ?? {
-          appliedDevConfig: queuedDevConfig,
-          pendingRestartKeys: [],
-        };
-        sendJson({
-          type: 'devConfigAck',
-          appliedDevConfig: ack.appliedDevConfig,
-          pendingRestartKeys: ack.pendingRestartKeys,
-        });
-      }
-    }
-    if (
-      !clientClosed &&
-      clientWs.readyState === WebSocket.OPEN &&
-      pendingGatheringSpeakerUpdates.size > 0
-    ) {
-      const queuedUpdates = Array.from(pendingGatheringSpeakerUpdates.values());
-      pendingGatheringSpeakerUpdates.clear();
-      for (const update of queuedUpdates) {
-        activeBridge?.updateGatheringSpeaker?.(update);
-      }
-    }
+    flushPreReadyBuffers();
   } catch (err) {
     clearInterval(keepaliveInterval);
     closeBridge();

@@ -4,6 +4,7 @@ import type { LiveServerMessage } from '@google/genai';
 import {
   GeminiTranscribeSttSession,
   type GeminiTranscribeSessionLike,
+  type GeminiTranscribeSttSessionOptions,
   type OpenGeminiTranscribeSessionParams,
 } from './geminiTranscribeSttSession.ts';
 import type {
@@ -64,15 +65,39 @@ function emitServerContent(
   } as unknown as LiveServerMessage);
 }
 
+function connectAdapter(
+  overrides: Partial<GeminiTranscribeSttSessionOptions> &
+    Pick<GeminiTranscribeSttSessionOptions, 'openSession'>
+): Promise<GeminiTranscribeSttSession> {
+  return GeminiTranscribeSttSession.connect({
+    inputSampleRate: 16000,
+    turnMode: 'auto',
+    isAborted: () => false,
+    buildSessionHints: () => ({ languageCodes: ['en-US'], customVocabulary: [] }),
+    ...overrides,
+  });
+}
+
+async function waitForCondition(
+  predicate: () => boolean,
+  timeoutMs = 1_500,
+  label = 'condition'
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  if (predicate()) return;
+  throw new Error(`Timed out waiting for ${label}`);
+}
+
 test('Gemini Transcribe Live 1 auto mode config, audio forwarding, interim/final token mapping, and finalize', async () => {
   const opened: Array<{
     params: OpenGeminiTranscribeSessionParams;
     session: FakeRealtimeSession;
   }> = [];
-  const adapter = await GeminiTranscribeSttSession.connect({
-    inputSampleRate: 16000,
-    turnMode: 'auto',
-    isAborted: () => false,
+  const adapter = await connectAdapter({
     buildSessionHints: () => ({
       languageCodes: ['en-US', 'th-TH'],
       customVocabulary: ['Somchai', 'Somchai', '  ', 'penicillin'],
@@ -162,10 +187,9 @@ test('Gemini Transcribe Live 1 manual mode uses manual VAD activity signals and 
     params: OpenGeminiTranscribeSessionParams;
     session: FakeRealtimeSession;
   }> = [];
-  const adapter = await GeminiTranscribeSttSession.connect({
+  const adapter = await connectAdapter({
     inputSampleRate: 8000,
     turnMode: 'manual',
-    isAborted: () => false,
     buildSessionHints: () => ({ languageCodes: [], customVocabulary: [] }),
     openSession: async (params) => {
       const session = makeFakeSession();
@@ -223,10 +247,7 @@ test('Gemini Transcribe Live 1 memory refresh rotates the underlying session at 
   const sessions: FakeRealtimeSession[] = [];
   const configs: OpenGeminiTranscribeSessionParams[] = [];
   let vocabulary = ['first'];
-  const adapter = await GeminiTranscribeSttSession.connect({
-    inputSampleRate: 16000,
-    turnMode: 'auto',
-    isAborted: () => false,
+  const adapter = await connectAdapter({
     buildSessionHints: () => ({ customVocabulary: vocabulary }),
     openSession: async (params) => {
       const session = makeFakeSession();
@@ -239,7 +260,11 @@ test('Gemini Transcribe Live 1 memory refresh rotates the underlying session at 
   adapter.start(handlers);
   vocabulary = ['second'];
   adapter.scheduleMemoryRefresh();
-  await new Promise((resolve) => setTimeout(resolve, 350));
+  await waitForCondition(
+    () => sessions.length === 2,
+    1_500,
+    'memory refresh rotation'
+  );
   assert.equal(sessions.length, 2);
   assert.equal(sessions[0]?.closed, true);
   const firstConfig = configs[0]?.config as unknown as {
@@ -256,11 +281,7 @@ test('Gemini Transcribe Live 1 memory refresh rotates the underlying session at 
 test('Gemini Transcribe Live 1 replays messages delivered by the fresh session during rotation instead of dropping them', async () => {
   const sessions: FakeRealtimeSession[] = [];
   let openCount = 0;
-  const adapter = await GeminiTranscribeSttSession.connect({
-    inputSampleRate: 16000,
-    turnMode: 'auto',
-    isAborted: () => false,
-    buildSessionHints: () => ({ languageCodes: ['en-US'], customVocabulary: [] }),
+  const adapter = await connectAdapter({
     openSession: async (params) => {
       const session = makeFakeSession();
       sessions.push(session);
@@ -277,7 +298,20 @@ test('Gemini Transcribe Live 1 replays messages delivered by the fresh session d
   const { handlers, messages } = makeHandlers();
   adapter.start(handlers);
   adapter.scheduleMemoryRefresh();
-  await new Promise((resolve) => setTimeout(resolve, 380));
+  await waitForCondition(
+    () =>
+      sessions.length === 2 &&
+      messages.some((msg) =>
+        Array.isArray(msg.tokens)
+          ? msg.tokens.some(
+              (token) =>
+                token.text === 'During rotation' && token.is_final === true
+            )
+          : false
+      ),
+    1_500,
+    'rotation replay'
+  );
   assert.equal(sessions.length, 2);
   assert.ok(
     messages.some((msg) =>
@@ -295,11 +329,7 @@ test('Gemini Transcribe Live 1 replays messages delivered by the fresh session d
 
 test('Gemini Transcribe Live 1 bounds deferred audio by decoded bytes across rotation/reconnect', async () => {
   const sentBySession: FakeRealtimeSession[] = [];
-  const adapter = await GeminiTranscribeSttSession.connect({
-    inputSampleRate: 16000,
-    turnMode: 'auto',
-    isAborted: () => false,
-    buildSessionHints: () => ({ languageCodes: ['en-US'], customVocabulary: [] }),
+  const adapter = await connectAdapter({
     openSession: async () => {
       const session = makeFakeSession();
       sentBySession.push(session);
@@ -317,7 +347,11 @@ test('Gemini Transcribe Live 1 bounds deferred audio by decoded bytes across rot
   adapter.sendAudioBase64(large);
   adapter.sendAudioBase64(large);
   adapter.sendAudioBase64(large);
-  await new Promise((resolve) => setTimeout(resolve, 350));
+  await waitForCondition(
+    () => sentBySession.length === 2,
+    1_500,
+    'reconnect session open'
+  );
   assert.equal(sentBySession.length, 2);
   const forwardBytes = sentBySession[1]!.sent.reduce((sum, entry) => {
     const audio = entry.audio as { data?: string } | undefined;
@@ -332,11 +366,7 @@ test('Gemini Transcribe Live 1 bounds deferred audio by decoded bytes across rot
 
 test('Gemini Transcribe Live 1 preserves onPcmSent callbacks through deferred audio replay and replays deferred audio before queued messages', async () => {
   const sessions: FakeRealtimeSession[] = [];
-  const adapter = await GeminiTranscribeSttSession.connect({
-    inputSampleRate: 16000,
-    turnMode: 'auto',
-    isAborted: () => false,
-    buildSessionHints: () => ({ languageCodes: ['en-US'], customVocabulary: [] }),
+  const adapter = await connectAdapter({
     openSession: async (params) => {
       const session = makeFakeSession();
       sessions.push(session);
@@ -354,13 +384,21 @@ test('Gemini Transcribe Live 1 preserves onPcmSent callbacks through deferred au
   adapter.start(handlers);
   adapter.scheduleMemoryRefresh();
   // Rotation starts on the 250ms poll; send audio while rotating/reconnecting.
-  await new Promise((resolve) => setTimeout(resolve, 270));
+  await waitForCondition(
+    () => sessions.length === 2,
+    1_500,
+    'rotation window'
+  );
   const pcm = Buffer.alloc(320, 2);
   const callbacks: Array<{ length: number; at: number }> = [];
   adapter.sendAudioBase64(pcm.toString('base64'), (buf, now) =>
     callbacks.push({ length: buf.length, at: now })
   );
-  await new Promise((resolve) => setTimeout(resolve, 150));
+  await waitForCondition(
+    () => callbacks.length === 1,
+    1_500,
+    'deferred audio replay'
+  );
   assert.equal(sessions.length, 2);
   assert.equal(callbacks.length, 1, 'deferred audio replay must preserve onPcmSent');
   assert.equal(callbacks[0]?.length, pcm.length);
@@ -382,10 +420,7 @@ test('Gemini Transcribe Live 1 preserves onPcmSent callbacks through deferred au
 
 test('Gemini Transcribe Live 1 buffers multi-chunk final transcription and emits one combined final token at turnComplete', async () => {
   let callbacks: OpenGeminiTranscribeSessionParams['callbacks'] | null = null;
-  const adapter = await GeminiTranscribeSttSession.connect({
-    inputSampleRate: 16000,
-    turnMode: 'auto',
-    isAborted: () => false,
+  const adapter = await connectAdapter({
     buildSessionHints: () => ({ languageCodes: ['en-US', 'th-TH'], customVocabulary: [] }),
     openSession: async (params) => {
       callbacks = params.callbacks;
@@ -416,11 +451,7 @@ async function flushImmediate(): Promise<void> {
 
 test('Gemini Transcribe Live abortBeforeStart stops a connected adapter before start and reports unavailable/aborted health', async () => {
   const opened: Array<{ params: OpenGeminiTranscribeSessionParams; session: FakeRealtimeSession }> = [];
-  const adapter = await GeminiTranscribeSttSession.connect({
-    inputSampleRate: 16000,
-    turnMode: 'auto',
-    isAborted: () => false,
-    buildSessionHints: () => ({ languageCodes: ['en-US'], customVocabulary: [] }),
+  const adapter = await connectAdapter({
     openSession: async (params) => {
       const session = makeFakeSession();
       opened.push({ params, session });
@@ -446,9 +477,7 @@ test('Gemini Transcribe Live abortBeforeStart stops a connected adapter before s
   // When isAborted() flips true, the post-handshake error names client disconnect and closes the session.
   const abortedOpened: FakeRealtimeSession[] = [];
   let aborted = false;
-  const abortedAdapter = await GeminiTranscribeSttSession.connect({
-    inputSampleRate: 16000,
-    turnMode: 'auto',
+  const abortedAdapter = await connectAdapter({
     isAborted: () => aborted,
     buildSessionHints: () => ({ languageCodes: [], customVocabulary: [] }),
     openSession: async () => {
@@ -467,10 +496,8 @@ test('Gemini Transcribe Live abortBeforeStart stops a connected adapter before s
 
 test('Gemini Transcribe Live manual pending finals coalesce with language precedence and send activityEnd only when activity is open', async () => {
   const opened: Array<{ params: OpenGeminiTranscribeSessionParams; session: FakeRealtimeSession }> = [];
-  const adapter = await GeminiTranscribeSttSession.connect({
-    inputSampleRate: 16000,
+  const adapter = await connectAdapter({
     turnMode: 'manual',
-    isAborted: () => false,
     buildSessionHints: () => ({ languageCodes: [], customVocabulary: [] }),
     openSession: async (params) => {
       const session = makeFakeSession();
@@ -536,11 +563,7 @@ test('Gemini Transcribe Live manual pending finals coalesce with language preced
 test('Gemini Transcribe Live auto final fallback emits after 80ms, resets on new chunks, and turnComplete flushes immediately', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let callbacks: OpenGeminiTranscribeSessionParams['callbacks'] | null = null;
-  const adapter = await GeminiTranscribeSttSession.connect({
-    inputSampleRate: 16000,
-    turnMode: 'auto',
-    isAborted: () => false,
-    buildSessionHints: () => ({ languageCodes: ['en-US'], customVocabulary: [] }),
+  const adapter = await connectAdapter({
     openSession: async (params) => {
       callbacks = params.callbacks;
       return makeFakeSession();
@@ -582,11 +605,7 @@ test('Gemini Transcribe Live caps deferred audio at 250 frames during rotation a
   const sessions: FakeRealtimeSession[] = [];
   const commits: string[] = [];
   let rotatedCount = 0;
-  const adapter = await GeminiTranscribeSttSession.connect({
-    inputSampleRate: 16000,
-    turnMode: 'auto',
-    isAborted: () => false,
-    buildSessionHints: () => ({ languageCodes: ['en-US'], customVocabulary: [] }),
+  const adapter = await connectAdapter({
     openSession: async () => {
       const session = makeFakeSession();
       sessions.push(session);
@@ -628,11 +647,7 @@ test('Gemini Transcribe Live caps deferred audio at 250 frames during rotation a
 test('Gemini Transcribe Live defers audio during reconnect, drops oldest over 250 frames, and replays in order after reconnect', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const sessions: FakeRealtimeSession[] = [];
-  const adapter = await GeminiTranscribeSttSession.connect({
-    inputSampleRate: 16000,
-    turnMode: 'auto',
-    isAborted: () => false,
-    buildSessionHints: () => ({ languageCodes: ['en-US'], customVocabulary: [] }),
+  const adapter = await connectAdapter({
     openSession: async () => {
       const session = makeFakeSession();
       sessions.push(session);
@@ -673,11 +688,7 @@ test('Gemini Transcribe Live reconnect exhaustion reports runtime error and 1011
   let openCalls = 0;
   const errors: string[] = [];
   const closes: Array<{ code: number; reason: string }> = [];
-  const adapter = await GeminiTranscribeSttSession.connect({
-    inputSampleRate: 16000,
-    turnMode: 'auto',
-    isAborted: () => false,
-    buildSessionHints: () => ({ languageCodes: ['en-US'], customVocabulary: [] }),
+  const adapter = await connectAdapter({
     openSession: async () => {
       openCalls += 1;
       if (openCalls === 1) return makeFakeSession();
@@ -717,11 +728,7 @@ test('Gemini Transcribe Live idle memory-refresh polls every 250ms until router 
   const commits: string[] = [];
   let rotatedCount = 0;
   let routerIdle = false;
-  const adapter = await GeminiTranscribeSttSession.connect({
-    inputSampleRate: 16000,
-    turnMode: 'auto',
-    isAborted: () => false,
-    buildSessionHints: () => ({ languageCodes: ['en-US'], customVocabulary: [] }),
+  const adapter = await connectAdapter({
     openSession: async () => {
       const session = makeFakeSession();
       sessions.push(session);
@@ -763,11 +770,7 @@ test('Gemini Transcribe Live idle memory-refresh polls every 250ms until router 
 
 test('Gemini Transcribe Live ignores invalid/oversized audio, truncates odd PCM16 bytes, and computes STT lag', async () => {
   const opened: Array<{ params: OpenGeminiTranscribeSessionParams; session: FakeRealtimeSession }> = [];
-  const adapter = await GeminiTranscribeSttSession.connect({
-    inputSampleRate: 16000,
-    turnMode: 'auto',
-    isAborted: () => false,
-    buildSessionHints: () => ({ languageCodes: ['en-US'], customVocabulary: [] }),
+  const adapter = await connectAdapter({
     openSession: async (params) => {
       const session = makeFakeSession();
       opened.push({ params, session });
@@ -813,10 +816,8 @@ test('Gemini Transcribe Live manual memory-refresh poll waits until manual activ
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const sessions: FakeRealtimeSession[] = [];
   const commits: string[] = [];
-  const adapter = await GeminiTranscribeSttSession.connect({
-    inputSampleRate: 16000,
+  const adapter = await connectAdapter({
     turnMode: 'manual',
-    isAborted: () => false,
     buildSessionHints: () => ({ languageCodes: [], customVocabulary: [] }),
     openSession: async () => {
       const session = makeFakeSession();

@@ -70,6 +70,15 @@ const GEMINI_SESSION_MAX_TURNS = 4;
 const MAX_BUFFERED_GEMINI_AUDIO_CHUNKS = 400;
 const MAX_PENDING_TURNS_PER_LANE = 6;
 const FALLBACK_HTTP_TTS_TIMEOUT_MS = 10_500;
+const GEMINI_TURN_SPEECH_RMS_THRESHOLD = 0.0015;
+const GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ = 24000;
+const GEMINI_GLITCH_AUDIO_MIN_CHARS = 12;
+const GEMINI_GLITCH_AUDIO_MAX_DURATION_MS = 150;
+const DEFAULT_GEMINI_SLOT_CONTEXT_TURNS = 2;
+const DEFAULT_GEMINI_TURN_CONTEXT_TURNS = 4;
+const GEMINI_CONTEXT_ENTRY_MAX_CHARS = 80;
+const MAX_GEMINI_LIVE_ATTEMPTS = 2;
+const DEFAULT_GEMINI_FALLBACK_MODEL = 'gemini-4-helium';
 
 export async function openGeminiLiveTranslator(
   params: OpenGeminiLiveSessionParams
@@ -277,9 +286,30 @@ export async function openGeminiLiveTranslator(
     : new Error('Unable to open Gemini Live 1 translation session.');
 }
 
+interface GeminiTurnOutcome {
+  producedOutput: boolean;
+  failed: boolean;
+  rejectedMeta: boolean;
+  emittedAnyOutput: boolean;
+  hadSpeech: boolean;
+  audioDurationMs: number;
+  outputText: string;
+  firstOutputAt: number | null;
+  firstAudioAt: number | null;
+}
+
+interface StreamingTextTranslationOutcome {
+  producedOutput: boolean;
+  fullText: string;
+  rejectedMeta: boolean;
+  emittedAnyOutput: boolean;
+  model?: string;
+  ttftMs?: number | null;
+  durationMs?: number;
+}
+
 interface PendingGeminiTurn {
   turnId: number;
-  slotId: SonioxGeminiSlotId;
   targetLang: LanguageCode;
   sourceText: string;
   recentContext: ContextMessage[];
@@ -300,17 +330,7 @@ interface PendingGeminiTurn {
   firstAudioAt: number | null;
   timer: ReturnType<typeof setTimeout> | null;
   refreshTimer: () => void;
-  finish: (result: {
-    producedOutput: boolean;
-    failed: boolean;
-    rejectedMeta: boolean;
-    emittedAnyOutput: boolean;
-    hadSpeech: boolean;
-    audioDurationMs: number;
-    outputText: string;
-    firstOutputAt: number | null;
-    firstAudioAt: number | null;
-  }) => void;
+  finish: (result: GeminiTurnOutcome) => void;
 }
 
 interface GeminiTranslatorSlotState {
@@ -415,6 +435,15 @@ export function createGeminiLiveSlotTranslator(
     host.audioSequencer.pushAudio(turnId, chunk);
   };
 
+  const resetSlotSessionState = (slot: GeminiTranslatorSlotState) => {
+    slot.sessionGen += 1;
+    slot.session = null;
+    slot.connectInFlight = null;
+    slot.openedAt = 0;
+    slot.turnCount = 0;
+    slot.needsRotation = false;
+  };
+
   const invalidateSlot = (
     slot: GeminiTranslatorSlotState,
     targetSession?: GeminiLiveSession | null
@@ -422,12 +451,7 @@ export function createGeminiLiveSlotTranslator(
     const isCurrent = !targetSession || slot.session === targetSession;
     const toClose = targetSession ?? slot.session;
     if (isCurrent) {
-      slot.sessionGen += 1;
-      slot.session = null;
-      slot.connectInFlight = null;
-      slot.openedAt = 0;
-      slot.turnCount = 0;
-      slot.needsRotation = false;
+      resetSlotSessionState(slot);
     }
     if (toClose) {
       try {
@@ -447,6 +471,25 @@ export function createGeminiLiveSlotTranslator(
     }
   };
 
+  const buildGeminiTurnOutcome = (
+    turn: PendingGeminiTurn,
+    failed: boolean
+  ): GeminiTurnOutcome => ({
+    producedOutput: turn.rejectedMeta
+      ? false
+      : turn.openingBufferOpen
+      ? turn.emittedAnyOutput
+      : turn.producedOutput,
+    failed,
+    rejectedMeta: turn.rejectedMeta,
+    emittedAnyOutput: turn.emittedAnyOutput,
+    hadSpeech: turn.hadSpeech,
+    audioDurationMs: turn.audioDurationMs,
+    outputText: turn.outputText.trim(),
+    firstOutputAt: turn.firstOutputAt,
+    firstAudioAt: turn.firstAudioAt,
+  });
+
   const settleActiveGeminiTurn = (
     slotId: SonioxGeminiSlotId,
     failed: boolean
@@ -458,21 +501,7 @@ export function createGeminiLiveSlotTranslator(
       clearTimeout(active.timer);
       active.timer = null;
     }
-    active.finish({
-      producedOutput: active.rejectedMeta
-        ? false
-        : active.openingBufferOpen
-        ? active.emittedAnyOutput
-        : active.producedOutput,
-      failed,
-      rejectedMeta: active.rejectedMeta,
-      emittedAnyOutput: active.emittedAnyOutput,
-      hadSpeech: active.hadSpeech,
-      audioDurationMs: active.audioDurationMs,
-      outputText: active.outputText.trim(),
-      firstOutputAt: active.firstOutputAt,
-      firstAudioAt: active.firstAudioAt,
-    });
+    active.finish(buildGeminiTurnOutcome(active, failed));
   };
 
   const settleAllActiveGeminiTurns = (failed: boolean) => {
@@ -512,6 +541,15 @@ export function createGeminiLiveSlotTranslator(
     let sawActivity = false;
     const isTextOnly = host.getIsTextOnly();
 
+    const clearBufferedOpeningOutput = (
+      turn: PendingGeminiTurn,
+      clearTranscripts = true
+    ) => {
+      if (clearTranscripts) turn.bufferedTranscripts = [];
+      turn.bufferedAudioChunks = [];
+      turn.bufferedAudioBytes = 0;
+    };
+
     const flushOpeningBuffer = () => {
       active.openingBufferOpen = false;
       for (const chunk of active.bufferedTranscripts) {
@@ -524,9 +562,7 @@ export function createGeminiLiveSlotTranslator(
           emitAudioChunk(audioChunk, active.turnId);
         }
       }
-      active.bufferedTranscripts = [];
-      active.bufferedAudioChunks = [];
-      active.bufferedAudioBytes = 0;
+      clearBufferedOpeningOutput(active);
     };
 
     if (content.outputTranscription?.text) {
@@ -554,9 +590,7 @@ export function createGeminiLiveSlotTranslator(
           action: 'rejected',
         });
         active.rejectedMeta = true;
-        active.bufferedTranscripts = [];
-        active.bufferedAudioChunks = [];
-        active.bufferedAudioBytes = 0;
+        clearBufferedOpeningOutput(active);
         if (active.emittedAnyOutput) {
           host.markTurnAudioCancelled(active.turnId);
         }
@@ -601,8 +635,11 @@ export function createGeminiLiveSlotTranslator(
       if (part.inlineData?.data) {
         sawActivity = true;
         const rms = computePcm16Base64Rms(part.inlineData.data);
-        if (rms >= 0.0015 || active.hadSpeech) {
-          if (rms >= 0.0015) {
+        if (
+          rms >= GEMINI_TURN_SPEECH_RMS_THRESHOLD ||
+          active.hadSpeech
+        ) {
+          if (rms >= GEMINI_TURN_SPEECH_RMS_THRESHOLD) {
             active.hadSpeech = true;
             if (active.firstAudioAt === null) {
               active.firstAudioAt = Date.now();
@@ -610,7 +647,7 @@ export function createGeminiLiveSlotTranslator(
           }
           active.audioDurationMs += estimatePcm16ChunksDurationMs(
             [part.inlineData.data],
-            24000
+            GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ
           );
           active.producedOutput = true;
           if (!isTextOnly) {
@@ -663,9 +700,7 @@ export function createGeminiLiveSlotTranslator(
           });
         }
         active.rejectedMeta = true;
-        active.bufferedTranscripts = [];
-        active.bufferedAudioChunks = [];
-        active.bufferedAudioBytes = 0;
+        clearBufferedOpeningOutput(active);
         if (active.emittedAnyOutput) {
           host.markTurnAudioCancelled(active.turnId);
         }
@@ -673,10 +708,10 @@ export function createGeminiLiveSlotTranslator(
       } else if (active.openingBufferOpen && !active.rejectedMeta) {
         if (
           !active.hadSpeech ||
-          (trimmedFinal.length >= 12 && active.audioDurationMs < 150)
+          (trimmedFinal.length >= GEMINI_GLITCH_AUDIO_MIN_CHARS &&
+            active.audioDurationMs < GEMINI_GLITCH_AUDIO_MAX_DURATION_MS)
         ) {
-          active.bufferedAudioChunks = [];
-          active.bufferedAudioBytes = 0;
+          clearBufferedOpeningOutput(active, false);
           active.hadSpeech = false;
           active.audioDurationMs = 0;
         }
@@ -727,12 +762,7 @@ export function createGeminiLiveSlotTranslator(
     sessionGen: number
   ) => {
     if (sessionGen !== slot.sessionGen) return;
-    slot.sessionGen += 1;
-    slot.session = null;
-    slot.connectInFlight = null;
-    slot.openedAt = 0;
-    slot.turnCount = 0;
-    slot.needsRotation = false;
+    resetSlotSessionState(slot);
     if (slot.retireAfterTurn && geminiSlots.get(slot.config.id) === slot) {
       geminiSlots.delete(slot.config.id);
     }
@@ -770,7 +800,7 @@ export function createGeminiLiveSlotTranslator(
         const slotCtxLimit =
           host.getDevOverrides().maxContextTurns !== undefined
             ? host.getDevConfig().maxContextTurns
-            : 2;
+            : DEFAULT_GEMINI_SLOT_CONTEXT_TURNS;
         const reopened = await openGeminiSessionFn({
           sessionParams: host.params,
           slotConfig: slotConfigSnapshot,
@@ -784,8 +814,14 @@ export function createGeminiLiveSlotTranslator(
             host.params.turnMode === 'manual' && slotCtxLimit > 0
               ? host.contextTracker.getRecent(slotCtxLimit).map((entry) => ({
                   speaker: entry.speaker,
-                  originalText: entry.originalText.slice(0, 80),
-                  translatedText: entry.translatedText.slice(0, 80),
+                  originalText: entry.originalText.slice(
+                    0,
+                    GEMINI_CONTEXT_ENTRY_MAX_CHARS
+                  ),
+                  translatedText: entry.translatedText.slice(
+                    0,
+                    GEMINI_CONTEXT_ENTRY_MAX_CHARS
+                  ),
                 }))
               : undefined,
           isAborted: () => host.isClosedOrAborted(),
@@ -841,30 +877,10 @@ export function createGeminiLiveSlotTranslator(
     holdUntilTurnComplete: boolean,
     recentContext: ContextMessage[],
     hasRetryRemaining: boolean
-  ): Promise<{
-    producedOutput: boolean;
-    failed: boolean;
-    rejectedMeta: boolean;
-    emittedAnyOutput: boolean;
-    hadSpeech: boolean;
-    audioDurationMs: number;
-    outputText: string;
-    firstOutputAt: number | null;
-    firstAudioAt: number | null;
-  }> =>
+  ): Promise<GeminiTurnOutcome> =>
     new Promise((resolve) => {
       let done = false;
-      const finish = (result: {
-        producedOutput: boolean;
-        failed: boolean;
-        rejectedMeta: boolean;
-        emittedAnyOutput: boolean;
-        hadSpeech: boolean;
-        audioDurationMs: number;
-        outputText: string;
-        firstOutputAt: number | null;
-        firstAudioAt: number | null;
-      }) => {
+      const finish = (result: GeminiTurnOutcome) => {
         if (done) return;
         done = true;
         resolve(result);
@@ -872,7 +888,6 @@ export function createGeminiLiveSlotTranslator(
 
       const pendingTurn: PendingGeminiTurn = {
         turnId,
-        slotId: slot.config.id,
         targetLang,
         sourceText,
         recentContext,
@@ -918,21 +933,7 @@ export function createGeminiLiveSlotTranslator(
             if (activeGeminiTurns.get(slot.config.id) === pendingTurn) {
               settleActiveGeminiTurn(slot.config.id, true);
             } else {
-              finish({
-                producedOutput: pendingTurn.rejectedMeta
-                  ? false
-                  : pendingTurn.openingBufferOpen
-                  ? pendingTurn.emittedAnyOutput
-                  : pendingTurn.producedOutput,
-                failed: true,
-                rejectedMeta: pendingTurn.rejectedMeta,
-                emittedAnyOutput: pendingTurn.emittedAnyOutput,
-                hadSpeech: pendingTurn.hadSpeech,
-                audioDurationMs: pendingTurn.audioDurationMs,
-                outputText: pendingTurn.outputText.trim(),
-                firstOutputAt: pendingTurn.firstOutputAt,
-                firstAudioAt: pendingTurn.firstAudioAt,
-              });
+              finish(buildGeminiTurnOutcome(pendingTurn, true));
             }
             return;
           }
@@ -946,21 +947,7 @@ export function createGeminiLiveSlotTranslator(
             if (activeGeminiTurns.get(slot.config.id) === pendingTurn) {
               settleActiveGeminiTurn(slot.config.id, true);
             } else {
-              finish({
-                producedOutput: pendingTurn.rejectedMeta
-                  ? false
-                  : pendingTurn.openingBufferOpen
-                  ? pendingTurn.emittedAnyOutput
-                  : pendingTurn.producedOutput,
-                failed: true,
-                rejectedMeta: pendingTurn.rejectedMeta,
-                emittedAnyOutput: pendingTurn.emittedAnyOutput,
-                hadSpeech: pendingTurn.hadSpeech,
-                audioDurationMs: pendingTurn.audioDurationMs,
-                outputText: pendingTurn.outputText.trim(),
-                firstOutputAt: pendingTurn.firstOutputAt,
-                firstAudioAt: pendingTurn.firstAudioAt,
-              });
+              finish(buildGeminiTurnOutcome(pendingTurn, true));
             }
           }, nextMs);
         },
@@ -985,6 +972,15 @@ export function createGeminiLiveSlotTranslator(
       }
     });
 
+  const rejectedStreamResult = (
+    emittedAnyOutput: boolean
+  ): StreamingTextTranslationOutcome => ({
+    producedOutput: false,
+    fullText: '',
+    rejectedMeta: true,
+    emittedAnyOutput,
+  });
+
   const runStreamingTextTranslation = async (
     prompt: string,
     turnId: number,
@@ -992,15 +988,7 @@ export function createGeminiLiveSlotTranslator(
     targetLang: LanguageCode,
     holdUntilTurnComplete: boolean,
     recentContext: ContextMessage[]
-  ): Promise<{
-    producedOutput: boolean;
-    fullText: string;
-    rejectedMeta: boolean;
-    emittedAnyOutput: boolean;
-    model?: string;
-    ttftMs?: number | null;
-    durationMs?: number;
-  }> => {
+  ): Promise<StreamingTextTranslationOutcome> => {
     const devCfg = host.getDevConfig();
     const devOverrides = host.getDevOverrides();
     const knownTerms = host.getKnownCopyThroughTerms();
@@ -1144,23 +1132,13 @@ export function createGeminiLiveSlotTranslator(
         rejectedEarly = true;
       }
       if (rejectedEarly) {
-        return {
-          producedOutput: false,
-          fullText: '',
-          rejectedMeta: true,
-          emittedAnyOutput,
-        };
+        return rejectedStreamResult(emittedAnyOutput);
       }
       throw err;
     }
 
     if (rejectedEarly) {
-      return {
-        producedOutput: false,
-        fullText: '',
-        rejectedMeta: true,
-        emittedAnyOutput,
-      };
+      return rejectedStreamResult(emittedAnyOutput);
     }
 
     const finalText = (res.fullText || accumulatedText).trim();
@@ -1185,12 +1163,7 @@ export function createGeminiLiveSlotTranslator(
           finalGate.detail
         );
       }
-      return {
-        producedOutput: false,
-        fullText: '',
-        rejectedMeta: true,
-        emittedAnyOutput,
-      };
+      return rejectedStreamResult(emittedAnyOutput);
     }
 
     if (openingBufferOpen && res.producedOutput && !host.isClosedOrAborted()) {
@@ -1232,7 +1205,9 @@ export function createGeminiLiveSlotTranslator(
       targetLang === 'th' ? currentEnGender : currentThGender;
     const bufferShortTurn = shouldBufferShortTurnOutput(mtInputText);
     const turnCtxLimit =
-      devOverrides.maxContextTurns !== undefined ? devCfg.maxContextTurns : 4;
+      devOverrides.maxContextTurns !== undefined
+        ? devCfg.maxContextTurns
+        : DEFAULT_GEMINI_TURN_CONTEXT_TURNS;
     const recentContextSnapshot =
       turnCtxLimit > 0 ? host.contextTracker.getRecent(turnCtxLimit) : [];
 
@@ -1272,7 +1247,7 @@ export function createGeminiLiveSlotTranslator(
           });
           host.setFinalOutputText(turnId, res.fullText, false);
           host.attachTurnTelemetry(turnId, {
-            mtModel: res.model ?? 'gemini-4-helium',
+            mtModel: res.model ?? DEFAULT_GEMINI_FALLBACK_MODEL,
             mtUsedFallback: false,
             ...(typeof res.ttftMs === 'number' && Number.isFinite(res.ttftMs)
               ? { mtTtftMs: Math.round(res.ttftMs) }
@@ -1323,7 +1298,6 @@ export function createGeminiLiveSlotTranslator(
       }
       return;
     }
-
     let producedOutput = false;
     let producedText = '';
     let producedIncomplete = false;
@@ -1336,7 +1310,7 @@ export function createGeminiLiveSlotTranslator(
     let telemetryFirstAudioMs: number | undefined;
     let telemetryMtDurationMs: number | undefined;
 
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < MAX_GEMINI_LIVE_ATTEMPTS; attempt++) {
       if (host.isClosedOrAborted()) return;
       if (attempt > 0) {
         emitProgressForTurnAndQueue(targetLang, turnId);
@@ -1401,7 +1375,10 @@ export function createGeminiLiveSlotTranslator(
         }
         hadAudibleAudio =
           outcome.hadSpeech &&
-          !(outcome.outputText.length >= 12 && outcome.audioDurationMs < 150);
+          !(
+            outcome.outputText.length >= GEMINI_GLITCH_AUDIO_MIN_CHARS &&
+            outcome.audioDurationMs < GEMINI_GLITCH_AUDIO_MAX_DURATION_MS
+          );
         break;
       }
       if (!outcome.failed) {
@@ -1444,7 +1421,7 @@ export function createGeminiLiveSlotTranslator(
           producedOutput = true;
           producedText = fallbackRes.fullText;
           telemetryUsedFallback = true;
-          telemetryModel = fallbackRes.model ?? 'gemini-4-helium';
+          telemetryModel = fallbackRes.model ?? DEFAULT_GEMINI_FALLBACK_MODEL;
           if (
             typeof fallbackRes.ttftMs === 'number' &&
             Number.isFinite(fallbackRes.ttftMs)
@@ -1594,34 +1571,38 @@ export function createGeminiLiveSlotTranslator(
       }
     }
 
-    if (host.isClosedOrAborted()) return;
-    if (producedOutput && producedText) {
-      host.setFinalOutputText(turnId, producedText, hadAudibleAudio);
-      if (!producedIncomplete) {
-        host.contextTracker.push({
-          speaker: sourceLang,
-          originalText: mtInputText,
-          translatedText: producedText,
+    const finishCompletedTurn = () => {
+      if (host.isClosedOrAborted()) return;
+      if (producedOutput && producedText) {
+        host.setFinalOutputText(turnId, producedText, hadAudibleAudio);
+        if (!producedIncomplete) {
+          host.contextTracker.push({
+            speaker: sourceLang,
+            originalText: mtInputText,
+            translatedText: producedText,
+          });
+        }
+        host.attachTurnTelemetry(turnId, {
+          mtModel: telemetryModel,
+          mtUsedFallback: telemetryUsedFallback,
+          ...(telemetryTtftMs !== undefined ? { mtTtftMs: telemetryTtftMs } : {}),
+          ...(telemetryMtDurationMs !== undefined
+            ? { mtDurationMs: telemetryMtDurationMs }
+            : {}),
+          ...(telemetryFirstAudioMs !== undefined
+            ? { ttsFirstAudioMs: telemetryFirstAudioMs }
+            : {}),
+          e2eMs: Math.max(0, Date.now() - task.enqueuedAt),
+          timestamp: Date.now(),
         });
       }
-      host.attachTurnTelemetry(turnId, {
-        mtModel: telemetryModel,
-        mtUsedFallback: telemetryUsedFallback,
-        ...(telemetryTtftMs !== undefined ? { mtTtftMs: telemetryTtftMs } : {}),
-        ...(telemetryMtDurationMs !== undefined
-          ? { mtDurationMs: telemetryMtDurationMs }
-          : {}),
-        ...(telemetryFirstAudioMs !== undefined
-          ? { ttsFirstAudioMs: telemetryFirstAudioMs }
-          : {}),
-        e2eMs: Math.max(0, Date.now() - task.enqueuedAt),
-        timestamp: Date.now(),
-      });
-    }
-    console.info(
-      `[UnifiedLiveBridge][GeminiLive] Turn ${turnId} done (${lane ?? 'all'}, ${sourceLang}->${targetLang}, in=${cleanedOriginal.length}c, out=${producedText.length}c, conf=${confLabel}, ok=${producedOutput}, audio=${hadAudibleAudio}).`
-    );
-    host.emitTurnComplete(!producedOutput, turnId);
+      console.info(
+        `[UnifiedLiveBridge][GeminiLive] Turn ${turnId} done (${lane ?? 'all'}, ${sourceLang}->${targetLang}, in=${cleanedOriginal.length}c, out=${producedText.length}c, conf=${confLabel}, ok=${producedOutput}, audio=${hadAudibleAudio}).`
+      );
+      host.emitTurnComplete(!producedOutput, turnId);
+    };
+
+    finishCompletedTurn();
   };
 
   const rotateSlotsForConfigChange = () => {

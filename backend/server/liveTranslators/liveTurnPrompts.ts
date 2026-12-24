@@ -22,6 +22,10 @@ import {
   resolveEffectiveThaiPoliteParticle,
 } from '../shared/utils/translationPrompts.ts';
 
+const LIVE_PARTNER_GLOSSARY_MAX_ENTRIES = 24;
+const LIVE_PARTNER_GLOSSARY_MAX_TERM_CHARS = 48;
+const LIVE_PARTNER_GLOSSARY_MIN_LINE_CHARS = 8;
+
 export function toGeminiThinkingLevel(level: LiveThinkingLevel): ThinkingLevel {
   switch (level) {
     case 'minimal':
@@ -108,63 +112,77 @@ export function formatLivePartnerProfilePromptBlock(
   if (profile.register) {
     lines.push(`Register: ${effectiveRegister}.`);
   }
-  if (
-    isThaiTargetForPromptContext(context) &&
-    profile.politeParticle !== undefined
-  ) {
+  const resolvePromptPoliteParticle = (
+    promptProfile: LivePartnerProfileInput,
+    promptContext?: LivePartnerProfilePromptContext
+  ): string | undefined => {
     const isUntouchedDefaultProfile =
-      profile.register === 'casual' &&
-      profile.politeParticle === 'none';
+      promptProfile.register === 'casual' &&
+      promptProfile.politeParticle === 'none';
     const mandatesPoliteEndings =
       effectiveRegister === 'polite' ||
       effectiveRegister === 'formal' ||
-      profile.relationshipPreset === 'elder' ||
-      profile.relationshipPreset === 'service';
-    let resolvedParticle = resolveEffectiveThaiPoliteParticle({
-      speakerGender: context?.speakerGender,
-      profile,
-    });
+      promptProfile.relationshipPreset === 'elder' ||
+      promptProfile.relationshipPreset === 'service';
+    let resolvedParticle: string | undefined =
+      resolveEffectiveThaiPoliteParticle({
+        speakerGender: promptContext?.speakerGender,
+        profile: promptProfile,
+      });
     if (resolvedParticle === 'none' && mandatesPoliteEndings) {
       // Elder/service presets and polite/formal registers mandate polite
       // endings: derive the particle from the active speaker's gender instead
       // of emitting "Polite particle: none.".
       resolvedParticle =
-        context?.speakerGender === 'male'
+        promptContext?.speakerGender === 'male'
           ? 'khrap'
-          : context?.speakerGender === 'female'
+          : promptContext?.speakerGender === 'female'
           ? 'kha'
           : undefined;
     } else if (
       isUntouchedDefaultProfile &&
       resolvedParticle === 'none' &&
       (effectiveRegister === 'couple' ||
-        (context?.tone && context.tone !== 'casual'))
+        (promptContext?.tone && promptContext.tone !== 'casual'))
     ) {
       // Couple tone from an untouched default profile: omit the profile's
       // default "none" so it does not contradict affectionate couple Thai.
       resolvedParticle = undefined;
     }
+    return resolvedParticle;
+  };
+
+  if (
+    isThaiTargetForPromptContext(context) &&
+    profile.politeParticle !== undefined
+  ) {
+    const resolvedParticle = resolvePromptPoliteParticle(profile, context);
     if (resolvedParticle !== undefined) {
-      const rawParticle = resolvedParticle as string;
       const particleLabel =
-        rawParticle === 'khrap'
+        resolvedParticle === 'khrap'
           ? 'ครับ'
-          : rawParticle === 'kha'
+          : resolvedParticle === 'kha'
           ? 'ค่ะ'
-          : rawParticle === 'na'
+          : resolvedParticle === 'na'
           ? 'นะ'
           : 'none';
       lines.push(`Polite particle: ${particleLabel}.`);
     }
   }
   const glossary = Object.entries(profile.customGlossary ?? {})
-    .slice(0, 24)
+    .slice(0, LIVE_PARTNER_GLOSSARY_MAX_ENTRIES)
     .map(([source, target]) => {
-      const cleanSource = String(source).slice(0, 48);
-      const cleanTarget = String(target).slice(0, 48);
+      const cleanSource = String(source).slice(
+        0,
+        LIVE_PARTNER_GLOSSARY_MAX_TERM_CHARS
+      );
+      const cleanTarget = String(target).slice(
+        0,
+        LIVE_PARTNER_GLOSSARY_MAX_TERM_CHARS
+      );
       return `"${cleanSource}" -> "${cleanTarget}"`;
     })
-    .filter((line) => line.length > 8);
+    .filter((line) => line.length > LIVE_PARTNER_GLOSSARY_MIN_LINE_CHARS);
   if (glossary.length > 0) {
     lines.push(`Preferred glossary: ${glossary.join('; ')}.`);
   }

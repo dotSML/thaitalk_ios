@@ -148,6 +148,36 @@ function emit(
   callbacks.onmessage({ serverContent: content } as unknown as LiveServerMessage);
 }
 
+type NativeSessionCallbacks = OpenGeminiLiveNativeSessionParams['callbacks'];
+
+function emitInterimInput(
+  callbacks: NativeSessionCallbacks,
+  text: string
+): void {
+  emit(callbacks, { interimInputTranscription: { text } });
+}
+
+function emitInputTranscript(
+  callbacks: NativeSessionCallbacks,
+  text: string
+): void {
+  emit(callbacks, { inputTranscription: { text } });
+}
+
+function emitOutputTranscript(
+  callbacks: NativeSessionCallbacks,
+  text: string
+): void {
+  emit(callbacks, { outputTranscription: { text } });
+}
+
+function emitModelAudio(
+  callbacks: NativeSessionCallbacks,
+  data: string
+): void {
+  emit(callbacks, { modelTurn: { parts: [{ inlineData: { data } }] } });
+}
+
 async function waitForCondition(
   predicate: () => boolean,
   timeoutMs = 3_000,
@@ -188,20 +218,10 @@ test('Live 1 Full bridge config, audio forwarding, transcripts, audio, and turn 
     audio: { data: pcm, mimeType: 'audio/pcm;rate=16000' },
   });
 
-  emit(openedParams.callbacks, {
-    interimInputTranscription: { text: 'สวัสดี' },
-  });
-  emit(openedParams.callbacks, {
-    inputTranscription: { text: 'สวัสดีครับ' },
-  });
-  emit(openedParams.callbacks, {
-    outputTranscription: { text: 'Hello' },
-  });
-  emit(openedParams.callbacks, {
-    modelTurn: {
-      parts: [{ inlineData: { data: 'QUJD' } }],
-    },
-  });
+  emitInterimInput(openedParams.callbacks, 'สวัสดี');
+  emitInputTranscript(openedParams.callbacks, 'สวัสดีครับ');
+  emitOutputTranscript(openedParams.callbacks, 'Hello');
+  emitModelAudio(openedParams.callbacks, 'QUJD');
   emit(openedParams.callbacks, { turnComplete: true });
 
   assert.ok(
@@ -266,19 +286,13 @@ test('Live 1 Full bridge holds audio until matching output transcript validates,
   assert.equal(forwarded.readInt16LE(4), 2000);
 
   // Output audio arrives before input/output transcript: held, never emitted unvalidated.
-  emit(openedParams.callbacks, {
-    modelTurn: { parts: [{ inlineData: { data: 'RUFSTFk=' } }] },
-  });
+  emitModelAudio(openedParams.callbacks, 'RUFSTFk=');
   assert.equal(captured.audio.length, 0);
-  emit(openedParams.callbacks, {
-    inputTranscription: { text: 'Hello there' },
-  });
+  emitInputTranscript(openedParams.callbacks, 'Hello there');
   assert.equal(captured.audio.length, 0);
 
   // Matching validated output transcript releases the held audio for the turn.
-  emit(openedParams.callbacks, {
-    outputTranscription: { text: 'สวัสดีครับ' },
-  });
+  emitOutputTranscript(openedParams.callbacks, 'สวัสดีครับ');
   assert.equal(captured.audio.length, 1);
   assert.equal(captured.audio[0]?.targetLang, 'th');
   assert.ok(
@@ -287,9 +301,7 @@ test('Live 1 Full bridge holds audio until matching output transcript validates,
 
   // Audio arriving with no transcript is dropped after the bounded hold budget.
   emit(openedParams.callbacks, { turnComplete: true });
-  emit(openedParams.callbacks, {
-    modelTurn: { parts: [{ inlineData: { data: 'T1JPVw==' } }] },
-  });
+  emitModelAudio(openedParams.callbacks, 'T1JPVw==');
   t.mock.timers.tick(LIVE_AUDIO_HOLD_BUDGET_MS);
   assert.equal(captured.audio.length, 1);
   controller.close();
@@ -304,9 +316,7 @@ test('Live 1 Full bridge rejects meta-commentary, echo, and guardrail-violating 
   const controller = await connectGeminiLiveNativeBridge(options);
   const openedParams = opened[0]!;
 
-  emit(openedParams.callbacks, {
-    inputTranscription: { text: 'Hello' },
-  });
+  emitInputTranscript(openedParams.callbacks, 'Hello');
   emit(openedParams.callbacks, {
     outputTranscription: {
       text: 'Sure, I can help you translate that! This phrase carries a warm nuance.',
@@ -321,9 +331,7 @@ test('Live 1 Full bridge rejects meta-commentary, echo, and guardrail-violating 
   assert.equal(captured.completes.at(-1)?.empty, true);
 
   // Same-language echo of the source speech is rejected (no echo audio/text).
-  emit(openedParams.callbacks, {
-    inputTranscription: { text: 'Good morning' },
-  });
+  emitInputTranscript(openedParams.callbacks, 'Good morning');
   emit(openedParams.callbacks, {
     outputTranscription: { text: 'Good morning' },
     modelTurn: { parts: [{ inlineData: { data: 'QkFE' } }] },
@@ -335,9 +343,7 @@ test('Live 1 Full bridge rejects meta-commentary, echo, and guardrail-violating 
   assert.equal(captured.guardrail[1]?.reason, 'echo');
 
   // Long guardrail-violating Thai output is rejected with no leaked output.
-  emit(openedParams.callbacks, {
-    inputTranscription: { text: 'Hi' },
-  });
+  emitInputTranscript(openedParams.callbacks, 'Hi');
   emit(openedParams.callbacks, {
     outputTranscription: {
       text: 'สวัสดีครับ '.repeat(4) + 'This phrase carries a warm Thai nuance and explanation.',
@@ -383,12 +389,8 @@ test('Live 1 Full bridge returns config restart acks and rotates session in plac
   assert.ok(memoryAck.pendingRestartKeys.includes('memory'));
 
   // Start a turn on the first upstream session, then receive goAway mid-turn.
-  emit(opened[0]!.callbacks, {
-    inputTranscription: { text: 'Hello' },
-  });
-  emit(opened[0]!.callbacks, {
-    outputTranscription: { text: 'สวัสดีครับ' },
-  });
+  emitInputTranscript(opened[0]!.callbacks, 'Hello');
+  emitOutputTranscript(opened[0]!.callbacks, 'สวัสดีครับ');
   opened[0]!.callbacks.onmessage({
     goAway: { timeLeft: '10s' },
   } as unknown as import('@google/genai').LiveServerMessage);
@@ -411,12 +413,8 @@ test('Live 1 Full bridge returns config restart acks and rotates session in plac
   assert.deepEqual(secondSession.sent[0], {
     audio: { data: pcm, mimeType: 'audio/pcm;rate=16000' },
   });
-  emit(opened[1]!.callbacks, {
-    inputTranscription: { text: 'Good morning' },
-  });
-  emit(opened[1]!.callbacks, {
-    outputTranscription: { text: 'อรุณสวัสดิ์ครับ' },
-  });
+  emitInputTranscript(opened[1]!.callbacks, 'Good morning');
+  emitOutputTranscript(opened[1]!.callbacks, 'อรุณสวัสดิ์ครับ');
   emit(opened[1]!.callbacks, {
     turnComplete: true,
   });
@@ -462,9 +460,7 @@ test('Live 1 Full bridge drops audio after client cancel and emits an empty comp
   const openedParams = opened[0]!;
 
   // Input-only turn settles after timeout with empty=true.
-  emit(openedParams.callbacks, {
-    inputTranscription: { text: 'Noise' },
-  });
+  emitInputTranscript(openedParams.callbacks, 'Noise');
   await waitForCondition(
     () => captured.completes.length === 1,
     2_500,
@@ -474,21 +470,13 @@ test('Live 1 Full bridge drops audio after client cancel and emits an empty comp
   assert.equal(captured.completes[0]?.empty, true);
 
   // Normal model turn, then client cancels playback; remaining audio is dropped.
-  emit(openedParams.callbacks, {
-    interimInputTranscription: { text: 'Hello' },
-  });
-  emit(openedParams.callbacks, {
-    outputTranscription: { text: 'สวัสดีครับ' },
-  });
-  emit(openedParams.callbacks, {
-    modelTurn: { parts: [{ inlineData: { data: 'T25F' } }] },
-  });
+  emitInterimInput(openedParams.callbacks, 'Hello');
+  emitOutputTranscript(openedParams.callbacks, 'สวัสดีครับ');
+  emitModelAudio(openedParams.callbacks, 'T25F');
   assert.equal(captured.audio.length, 1);
   const activeTurnId = captured.audio[0]!.turnId;
   controller.onCancelPlayback?.(activeTurnId);
-  emit(openedParams.callbacks, {
-    modelTurn: { parts: [{ inlineData: { data: 'VFdP' } }] },
-  });
+  emitModelAudio(openedParams.callbacks, 'VFdP');
   assert.equal(captured.audio.length, 1);
   emit(openedParams.callbacks, { turnComplete: true });
   controller.close();
@@ -503,12 +491,12 @@ test('Live 1 Full bridge interrupted content cancels the active turn, drops pend
   const callbacks = opened[0]!.callbacks;
 
   // Audio arriving before output text is held; interrupted clears it and cancels the turn.
-  emit(callbacks, { inputTranscription: { text: 'Hello' } });
-  emit(callbacks, { modelTurn: { parts: [{ inlineData: { data: 'QkFE' } }] } });
+  emitInputTranscript(callbacks, 'Hello');
+  emitModelAudio(callbacks, 'QkFE');
   assert.equal(captured.audio.length, 0);
   emit(callbacks, { interrupted: true });
-  emit(callbacks, { outputTranscription: { text: 'สวัสดีครับ' } });
-  emit(callbacks, { modelTurn: { parts: [{ inlineData: { data: 'TURE' } }] } });
+  emitOutputTranscript(callbacks, 'สวัสดีครับ');
+  emitModelAudio(callbacks, 'TURE');
   assert.equal(captured.output.length, 0);
   assert.equal(captured.audio.length, 0);
   assert.equal(captured.completes.length, 0);
@@ -521,20 +509,20 @@ test('Live 1 Full bridge interrupted content cancels the active turn, drops pend
   assert.equal(captured.completes[0]?.empty, false, 'held audio marks model activity even though it is dropped');
 
   // Interrupted after validated output settles with empty=false preserving emitted turn.
-  emit(callbacks, { inputTranscription: { text: 'Again' } });
-  emit(callbacks, { outputTranscription: { text: 'อีกครั้งครับ' } });
-  emit(callbacks, { modelTurn: { parts: [{ inlineData: { data: 'QUJD' } }] } });
+  emitInputTranscript(callbacks, 'Again');
+  emitOutputTranscript(callbacks, 'อีกครั้งครับ');
+  emitModelAudio(callbacks, 'QUJD');
   const audioBefore = captured.audio.length;
   assert.equal(captured.audio.length, audioBefore);
   emit(callbacks, { interrupted: true });
-  emit(callbacks, { modelTurn: { parts: [{ inlineData: { data: 'TkVX' } }] } });
+  emitModelAudio(callbacks, 'TkVX');
   assert.equal(captured.audio.length, audioBefore, 'post-interrupt audio must be dropped');
   t.mock.timers.tick(500);
   assert.equal(captured.completes.length, 2);
   assert.equal(captured.completes[1]?.empty, false);
 
   // Interrupted input-only turn with no model activity settles empty after 500ms.
-  emit(callbacks, { inputTranscription: { text: 'Third input' } });
+  emitInputTranscript(callbacks, 'Third input');
   emit(callbacks, { interrupted: true });
   t.mock.timers.tick(500);
   assert.equal(captured.completes.length, 3);
@@ -551,8 +539,8 @@ test('Live 1 Full bridge input-only settle timer fires after 1500ms and is cance
   const callbacks = opened[0]!.callbacks;
 
   // Final input without model activity arms the 1500ms input-only settle.
-  emit(callbacks, { interimInputTranscription: { text: 'Only' } });
-  emit(callbacks, { inputTranscription: { text: 'Only input' } });
+  emitInterimInput(callbacks, 'Only');
+  emitInputTranscript(callbacks, 'Only input');
   t.mock.timers.tick(1499);
   assert.equal(captured.completes.length, 0);
   t.mock.timers.tick(1);
@@ -560,9 +548,9 @@ test('Live 1 Full bridge input-only settle timer fires after 1500ms and is cance
   assert.equal(captured.completes[0]?.empty, true);
 
   // A provisional interim input clears the pending input-only settle timer.
-  emit(callbacks, { inputTranscription: { text: 'Second input' } });
+  emitInputTranscript(callbacks, 'Second input');
   t.mock.timers.tick(1000);
-  emit(callbacks, { interimInputTranscription: { text: 'partial' } });
+  emitInterimInput(callbacks, 'partial');
   t.mock.timers.tick(2000);
   assert.equal(captured.completes.length, 1, 'interim input must clear input-only settle timer');
   emit(callbacks, { turnComplete: true });
@@ -570,9 +558,9 @@ test('Live 1 Full bridge input-only settle timer fires after 1500ms and is cance
   assert.equal(captured.completes[1]?.empty, true);
 
   // Model activity cancels the input-only settle and later finalizes normally.
-  emit(callbacks, { inputTranscription: { text: 'Third input' } });
+  emitInputTranscript(callbacks, 'Third input');
   t.mock.timers.tick(1000);
-  emit(callbacks, { outputTranscription: { text: 'สวัสดีครับ' } });
+  emitOutputTranscript(callbacks, 'สวัสดีครับ');
   t.mock.timers.tick(500);
   assert.equal(captured.completes.length, 2, 'input-only timer must be cancelled by output activity');
   t.mock.timers.tick(1500);
@@ -598,12 +586,12 @@ test('Live 1 Full bridge rotates after 10 completed turns and after 8 minutes id
 
   // 9 completed turns does not rotate; the 10th triggers an idle rotation.
   for (let i = 0; i < 9; i += 1) {
-    emit(callbacks, { inputTranscription: { text: `Turn ${i + 1}` } });
+    emitInputTranscript(callbacks, `Turn ${i + 1}`);
     emit(callbacks, { turnComplete: true });
   }
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(opened.length, 1);
-  emit(callbacks, { inputTranscription: { text: 'Turn 10' } });
+  emitInputTranscript(callbacks, 'Turn 10');
   emit(opened[0]!.callbacks, { turnComplete: true });
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(opened.length, 2);
@@ -612,7 +600,7 @@ test('Live 1 Full bridge rotates after 10 completed turns and after 8 minutes id
 
   // Active turn blocks the 8-minute idle rotation until it completes.
   const secondCallbacks = opened[1]!.callbacks;
-  emit(secondCallbacks, { interimInputTranscription: { text: 'Still speaking' } });
+  emitInterimInput(secondCallbacks, 'Still speaking');
   t.mock.timers.tick(8 * 60 * 1000);
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(opened.length, 2, 'active currentTurn must defer idle rotation');
@@ -639,15 +627,15 @@ test('Live 1 Full bridge voice mute clears held pending audio and unmute resumes
   const controller = await connectGeminiLiveNativeBridge(options);
   const callbacks = opened[0]!.callbacks;
 
-  emit(callbacks, { inputTranscription: { text: 'Hello' } });
-  emit(callbacks, { modelTurn: { parts: [{ inlineData: { data: 'QkFE' } }] } });
+  emitInputTranscript(callbacks, 'Hello');
+  emitModelAudio(callbacks, 'QkFE');
   assert.equal(captured.audio.length, 0);
 
   controller.onVoiceOutputUpdate(true);
-  emit(callbacks, { outputTranscription: { text: 'สวัสดีครับ' } });
+  emitOutputTranscript(callbacks, 'สวัสดีครับ');
   assert.equal(captured.audio.length, 0, 'muted turn must not flush pre-mute held audio');
   controller.onVoiceOutputUpdate(false);
-  emit(callbacks, { modelTurn: { parts: [{ inlineData: { data: 'TkVX' } }] } });
+  emitModelAudio(callbacks, 'TkVX');
   assert.equal(captured.audio.length, 1);
   assert.equal(captured.audio[0]?.data, 'TkVX');
   controller.close();
@@ -716,14 +704,14 @@ test('Live 1 Full bridge onclose defaults missing code/reason to 1006 cleanup an
   const controller = await connectGeminiLiveNativeBridge(options);
   const callbacks = opened[0]!.callbacks;
 
-  emit(callbacks, { inputTranscription: { text: 'Pending input' } });
+  emitInputTranscript(callbacks, 'Pending input');
   callbacks.onclose?.({});
   assert.deepEqual(captured.closes, [
     { code: 1006, reason: 'Gemini Live 1 Full closed.' },
   ]);
   t.mock.timers.tick(3000);
   assert.equal(captured.completes.length, 0, 'onclose must clear active turn timers');
-  emit(callbacks, { inputTranscription: { text: 'After close' } });
+  emitInputTranscript(callbacks, 'After close');
   assert.equal(captured.input.length, 1);
   controller.close();
 });

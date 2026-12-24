@@ -82,7 +82,6 @@ interface HostHarness {
   pruneCalls: number;
   ttsCancelTurnCalls: number[];
   getTtsCancelAllCalls: () => number;
-  setClosed: (closed: boolean) => void;
 }
 
 function createHostHarness(params: SonioxLiveSessionParams): HostHarness {
@@ -228,9 +227,6 @@ function createHostHarness(params: SonioxLiveSessionParams): HostHarness {
     },
     ttsCancelTurnCalls,
     getTtsCancelAllCalls: () => ttsCancelAllCalls,
-    setClosed: (value: boolean) => {
-      closed = value;
-    },
   };
 }
 
@@ -260,15 +256,22 @@ const TRANSLATORS: Array<{
   },
 ];
 
+function setupTwoTurnHarness(entry: {
+  create: TranslatorFactory;
+  liveModel: SonioxLiveSessionParams['liveModel'];
+}): { harness: HostHarness; translator: LiveTurnTranslator } {
+  const params = makeParams({ liveModel: entry.liveModel });
+  const harness = createHostHarness(params);
+  const translator = entry.create(harness.host, makeOptions(params));
+  harness.sequencer.pushAudio(1, 'chunk-1');
+  harness.sequencer.pushAudio(2, 'chunk-2');
+  return { harness, translator };
+}
+
 for (const entry of TRANSLATORS) {
   test(`${entry.name}: scoped onCancelPlayback(turnId) cancels only that turn and preserves other queued/active turns`, () => {
-    const params = makeParams({ liveModel: entry.liveModel });
-    const harness = createHostHarness(params);
-    const translator = entry.create(harness.host, makeOptions(params));
-
+    const { harness, translator } = setupTwoTurnHarness(entry);
     // Turn 1 owns the speaker, Turn 2 is queued behind it.
-    harness.sequencer.pushAudio(1, 'chunk-1');
-    harness.sequencer.pushAudio(2, 'chunk-2');
     assert.equal(harness.sequencer.speakingTurnId, 1);
     assert.deepEqual(harness.emittedAudio, [{ turnId: 1, chunk: 'chunk-1' }]);
 
@@ -294,12 +297,7 @@ for (const entry of TRANSLATORS) {
   });
 
   test(`${entry.name}: scoped onCancelPlayback(turnId) on the speaking turn advances to the queued survivor without clearing deadline`, () => {
-    const params = makeParams({ liveModel: entry.liveModel });
-    const harness = createHostHarness(params);
-    const translator = entry.create(harness.host, makeOptions(params));
-
-    harness.sequencer.pushAudio(1, 'chunk-1');
-    harness.sequencer.pushAudio(2, 'chunk-2');
+    const { harness, translator } = setupTwoTurnHarness(entry);
 
     translator.onCancelPlayback?.(1);
 
@@ -326,12 +324,7 @@ for (const entry of TRANSLATORS) {
   });
 
   test(`${entry.name}: unscoped onCancelPlayback() cancels all turns, aborts all audio and clears the global deadline`, () => {
-    const params = makeParams({ liveModel: entry.liveModel });
-    const harness = createHostHarness(params);
-    const translator = entry.create(harness.host, makeOptions(params));
-
-    harness.sequencer.pushAudio(1, 'chunk-1');
-    harness.sequencer.pushAudio(2, 'chunk-2');
+    const { harness, translator } = setupTwoTurnHarness(entry);
 
     translator.onCancelPlayback?.();
 
@@ -349,12 +342,7 @@ for (const entry of TRANSLATORS) {
 
   test(`${entry.name}: scoped onCancelPlayback(0|negative) is treated as unscoped global cancel`, () => {
     for (const invalidTurnId of [0, -1]) {
-      const params = makeParams({ liveModel: entry.liveModel });
-      const harness = createHostHarness(params);
-      const translator = entry.create(harness.host, makeOptions(params));
-
-      harness.sequencer.pushAudio(1, 'chunk-1');
-      harness.sequencer.pushAudio(2, 'chunk-2');
+      const { harness, translator } = setupTwoTurnHarness(entry);
 
       translator.onCancelPlayback?.(invalidTurnId);
 
@@ -372,12 +360,7 @@ for (const entry of TRANSLATORS) {
   });
 
   test(`${entry.name}: scoped onCancelPlayback(positive non-existent turnId) cancels only the target id and preserves the active speaker`, () => {
-    const params = makeParams({ liveModel: entry.liveModel });
-    const harness = createHostHarness(params);
-    const translator = entry.create(harness.host, makeOptions(params));
-
-    harness.sequencer.pushAudio(1, 'chunk-1');
-    harness.sequencer.pushAudio(2, 'chunk-2');
+    const { harness, translator } = setupTwoTurnHarness(entry);
 
     translator.onCancelPlayback?.(999);
 
