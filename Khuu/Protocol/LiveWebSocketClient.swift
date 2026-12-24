@@ -972,15 +972,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         if case .audio(let base64) = frame {
             if snapshot.binaryNegotiated,
                let pcm = PCMCodec.pcm16Data(fromBase64: base64),
-               let template = Self.binaryAudioTemplate(
-                   pcm16LE: pcm,
-                   sampleRate: snapshot.sampleRate
-               ),
-               enqueueNegotiatedAudioTemplate(
-                   template,
-                   pcmByteCount: pcm.count,
-                   expectedSampleRate: snapshot.sampleRate
-               ) {
+               enqueueNegotiatedPCM(pcm16LE: pcm, snapshot: snapshot) {
                 return
             }
             guard let text = try? frame.encodeJSON(), !text.isEmpty else { return }
@@ -1009,19 +1001,31 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         guard pcm16LE.count >= 2, pcm16LE.count % 2 == 0 else { return }
         let snapshot = sendPathSnapshot()
         guard !snapshot.isClosed, snapshot.canBuffer else { return }
-        if snapshot.binaryNegotiated,
-           let template = Self.binaryAudioTemplate(pcm16LE: pcm16LE, sampleRate: snapshot.sampleRate),
-           enqueueNegotiatedAudioTemplate(
-               template,
-               pcmByteCount: pcm16LE.count,
-               expectedSampleRate: snapshot.sampleRate
-           ) {
+        if enqueueNegotiatedPCM(pcm16LE: pcm16LE, snapshot: snapshot) {
             return
         }
         // Binary negotiation or sample rate changed concurrently with framing: fall back
         // to the JSON v1 audio frame instead of silently dropping this PCM chunk.
         guard let base64 = PCMCodec.base64PCM16(fromPCM16Data: pcm16LE) else { return }
         send(.audio(base64Pcm: base64))
+    }
+
+    private func enqueueNegotiatedPCM(
+        pcm16LE: Data,
+        snapshot: SendPathSnapshot
+    ) -> Bool {
+        guard snapshot.binaryNegotiated,
+              let template = Self.binaryAudioTemplate(
+                  pcm16LE: pcm16LE,
+                  sampleRate: snapshot.sampleRate
+              ) else {
+            return false
+        }
+        return enqueueNegotiatedAudioTemplate(
+            template,
+            pcmByteCount: pcm16LE.count,
+            expectedSampleRate: snapshot.sampleRate
+        )
     }
 
     /// Returns `true` when the KPA1 template was accepted into the outbound buffer;
@@ -1286,7 +1290,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
 
     private func openSocket(options: LiveSessionStartOptions, generation: UInt64) {
         let baseURL = keychain.readString(for: .serverBaseURL)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveBase = (baseURL?.isEmpty == false) ? baseURL! : LocalPersistence.defaultServerURL
+        let effectiveBase = baseURL.flatMap { $0.isEmpty ? nil : $0 } ?? LocalPersistence.defaultServerURL
         guard let url = Self.buildWebSocketURL(baseURLString: effectiveBase, options: options) else {
             let (cb, snapshot): ((@Sendable (String?) -> Void)?, WebSocketRecoverySnapshot?) = lock.withLock { state in
                 guard state.activeGeneration == generation, !state.isExplicitlyClosed else {

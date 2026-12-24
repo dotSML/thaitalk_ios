@@ -457,25 +457,19 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
     }
 
     public func sendPresence(_ status: WalkieMemberStatus) {
-        guard let data = try? JSONEncoder().encode(PresencePayload(status: status)),
-              let text = String(data: data, encoding: .utf8) else { return }
+        guard let text = Self.presenceText(status) else { return }
         let target: (TaskBox, UInt64)? = lock.withLock { state in
             state.pendingPresence = status
             guard !state.isClosed, let task = state.task else { return nil }
             return (TaskBox(task), state.generation)
         }
         guard let (box, gen) = target else { return }
-        box.task.send(.string(text)) { [weak self] err in
-            if let err {
-                self?.handleSendError(err, task: box.task, generation: gen)
-            }
-        }
+        sendText(text, task: box.task, generation: gen)
     }
 
     /// Sends a presence update and awaits completion up to `timeoutMs` (useful for graceful `.offline` flush).
     public func sendPresenceAndWait(_ status: WalkieMemberStatus, timeoutMs: Int) async {
-        guard let data = try? JSONEncoder().encode(PresencePayload(status: status)),
-              let text = String(data: data, encoding: .utf8) else { return }
+        guard let text = Self.presenceText(status) else { return }
         let task: URLSessionWebSocketTask? = lock.withLock { state in
             state.pendingPresence = status
             guard !state.isClosed else { return nil }
@@ -506,9 +500,24 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
         }
     }
 
+    private static func presenceText(_ status: WalkieMemberStatus) -> String? {
+        guard let data = try? JSONEncoder().encode(PresencePayload(status: status)),
+              let text = String(data: data, encoding: .utf8) else { return nil }
+        return text
+    }
+
+    private func sendText(_ text: String, task: URLSessionWebSocketTask, generation: UInt64) {
+        let box = TaskBox(task)
+        task.send(.string(text)) { [weak self] err in
+            if let err {
+                self?.handleSendError(err, task: box.task, generation: generation)
+            }
+        }
+    }
+
     private func openSocket(roomCode: String, memberToken: String, generation: UInt64) {
         let rawBase = keychain.readString(for: .serverBaseURL)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let base = (rawBase?.isEmpty == false) ? rawBase! : LocalPersistence.defaultServerURL
+        let base = rawBase.flatMap { $0.isEmpty ? nil : $0 } ?? LocalPersistence.defaultServerURL
         guard let url = Self.buildWebSocketURL(baseURLString: base, roomCode: roomCode) else {
             let message = "Invalid server URL."
             let (stateCb, eventCb, snapshot) = lock.withLock {
@@ -703,14 +712,8 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
                 // never sees a stale status; any presence sent in response to the snapshot event
                 // below lands after this and wins.
                 if let pending = decision.pendingPresenceToFlush,
-                   let payloadData = try? JSONEncoder().encode(PresencePayload(status: pending)),
-                   let payloadText = String(data: payloadData, encoding: .utf8) {
-                    let box = TaskBox(task)
-                    task.send(.string(payloadText)) { [weak self] err in
-                        if let err {
-                            self?.handleSendError(err, task: box.task, generation: generation)
-                        }
-                    }
+                   let payloadText = Self.presenceText(pending) {
+                    sendText(payloadText, task: task, generation: generation)
                 }
                 if decision.emitEvent, isGenerationCurrent(generation, requireOpen: false) {
                     decision.eventCb?(event)
@@ -759,12 +762,7 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
             }
             guard let activeTask else { return }
 
-            let activeBox = TaskBox(activeTask)
-            activeTask.send(.string(#"{"type":"ping"}"#)) { [weak self] err in
-                if let err {
-                    self?.handleSendError(err, task: activeBox.task, generation: generation)
-                }
-            }
+            sendText(#"{"type":"ping"}"#, task: activeTask, generation: generation)
 
             try? await Task.sleep(for: .seconds(Self.pongTimeoutSeconds))
             if Task.isCancelled { return }

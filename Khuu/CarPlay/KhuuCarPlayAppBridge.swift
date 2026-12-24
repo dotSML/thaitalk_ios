@@ -25,11 +25,15 @@ struct KhuuCarPlayAppState: Equatable, Sendable {
               lhs.isSessionActive == rhs.isSessionActive else {
             return false
         }
-        if lhs.turnsRevision != 0 || rhs.turnsRevision != 0 {
-            return lhs.turnsRevision == rhs.turnsRevision
+        return lhs.turnsEqual(to: rhs)
+    }
+
+    fileprivate func turnsEqual(to other: KhuuCarPlayAppState) -> Bool {
+        if turnsRevision != 0 || other.turnsRevision != 0 {
+            return turnsRevision == other.turnsRevision
         }
         // Preserve deep-equality ergonomics for callers/tests that omit turnsRevision.
-        return lhs.recentTurns == rhs.recentTurns
+        return recentTurns == other.recentTurns
     }
 
     static let idle = KhuuCarPlayAppState()
@@ -89,12 +93,7 @@ final class KhuuCarPlayAppBridge {
 
     private func scheduleDelivery(for next: KhuuCarPlayAppState) {
         let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
-        let turnsChanged: Bool
-        if next.turnsRevision != 0 || lastDeliveredState.turnsRevision != 0 {
-            turnsChanged = next.turnsRevision != lastDeliveredState.turnsRevision
-        } else {
-            turnsChanged = next.recentTurns != lastDeliveredState.recentTurns
-        }
+        let turnsChanged = !next.turnsEqual(to: lastDeliveredState)
         let isStreamingPartial = next.isSessionActive
             && next.snapshot?.isStreamingPartial == true
             && !turnsChanged

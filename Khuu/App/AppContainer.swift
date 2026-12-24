@@ -75,16 +75,20 @@ public final class AppContainer {
     public var activeSheet: AppRootSheet? = nil
     private var pendingSheet: AppRootSheet? = nil
     public var showServerSetupSheet: Bool {
-        get { activeSheet == .serverSetup || pendingSheet == .serverSetup }
+        get { isSheetActive(.serverSetup) }
         set { requestSheet(.serverSetup, presented: newValue) }
     }
     public var showLiveSettingsSheet: Bool {
-        get { activeSheet == .liveSettings || pendingSheet == .liveSettings }
+        get { isSheetActive(.liveSettings) }
         set { requestSheet(.liveSettings, presented: newValue) }
     }
     public var showDevSettingsSheet: Bool {
-        get { activeSheet == .devSettings || pendingSheet == .devSettings }
+        get { isSheetActive(.devSettings) }
         set { requestSheet(.devSettings, presented: newValue) }
+    }
+
+    private func isSheetActive(_ sheet: AppRootSheet) -> Bool {
+        activeSheet == sheet || pendingSheet == sheet
     }
 
     private func requestSheet(_ sheet: AppRootSheet, presented: Bool) {
@@ -253,10 +257,7 @@ public final class AppContainer {
                 sessionConnection.syncAudioConfig()
                 return
             }
-            if let code = QRScannerSheet.extractRoomCode(from: url.absoluteString) {
-                openWalkieMode()
-                Task { await walkieRoom.joinRoom(code: code) }
-            }
+            openWalkieRoom(from: url)
             return
         }
         // Cross-server https invite links are only honored when their host matches the
@@ -264,10 +265,13 @@ public final class AppContainer {
         guard let currentHost = URL(string: api.currentBaseURLString())?.host?.lowercased(),
               let linkHost = host,
               currentHost == linkHost else { return }
-        if let code = QRScannerSheet.extractRoomCode(from: url.absoluteString) {
-            openWalkieMode()
-            Task { await walkieRoom.joinRoom(code: code) }
-        }
+        openWalkieRoom(from: url)
+    }
+
+    private func openWalkieRoom(from url: URL) {
+        guard let code = QRScannerSheet.extractRoomCode(from: url.absoluteString) else { return }
+        openWalkieMode()
+        Task { await walkieRoom.joinRoom(code: code) }
     }
 
     public func handleSceneDidBecomeActive() {
@@ -296,6 +300,13 @@ public final class AppContainer {
     }
 
     private func wireSystemIntegrations() {
+        wireAudioRouteIntegrations()
+        wireNetworkIntegrations()
+        wireWalkieAndIntentIntegrations()
+        wireLifecycleObservers()
+    }
+
+    private func wireAudioRouteIntegrations() {
         // Unified AudioRouteController ownership: forward route/interruption/media-reset to whichever mode owns audio.
         audioRoute.onRouteDidChange = { [weak self] in
             guard let self else { return }
@@ -332,7 +343,9 @@ public final class AppContainer {
                 self.sessionConnection.handleMediaServicesReset()
             }
         }
+    }
 
+    private func wireNetworkIntegrations() {
         // Network recovery & interface transition wiring
         networkMonitor.onBecameOnline = { [weak self] in
             guard let self else { return }
@@ -354,7 +367,9 @@ public final class AppContainer {
             self.sessionConnection.handleForegroundNetworkResume()
             self.walkieRoom.handleNetworkInterfaceChanged()
         }
+    }
 
+    private func wireWalkieAndIntentIntegrations() {
         // Only toast genuinely new incoming Walkie messages while outside Walkie screen (never on snapshot loads).
         walkieRoom.onIncomingPartnerMessage = { [weak self] msg in
             guard let self, self.screenMode != .walkie else { return }
@@ -414,7 +429,9 @@ public final class AppContainer {
                 previousTurn: self.transcriptStage.turns.last
             )
         }
+    }
 
+    private func wireLifecycleObservers() {
         lifecycleTokens.add(
             NotificationCenter.default.addObserver(
                 forName: UIApplication.willTerminateNotification,

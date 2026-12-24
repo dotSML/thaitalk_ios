@@ -40,14 +40,8 @@ enum KhuuCarPlayTemplateBuilder {
             let item = CPListItem(text: summary.listTitle, detailText: summary.listDetail)
             item.handler = { _, completion in
                 completion()
-                if Thread.isMainThread {
-                    MainActor.assumeIsolated {
-                        onSelect(summary)
-                    }
-                } else {
-                    Task { @MainActor in
-                        onSelect(summary)
-                    }
+                Self.runOnMainActor {
+                    onSelect(summary)
                 }
             }
             return item
@@ -63,7 +57,7 @@ enum KhuuCarPlayTemplateBuilder {
         var items: [CPInformationItem] = [
             CPInformationItem(
                 title: summary.directionBadge,
-                detail: summary.translatedText.isEmpty ? summary.originalText : summary.translatedText
+                detail: summary.listTitle
             )
         ]
         if !summary.originalText.isEmpty && !summary.translatedText.isEmpty {
@@ -88,15 +82,21 @@ enum KhuuCarPlayTemplateBuilder {
         buttons.map { spec in
             let action = spec.action.liveActivityAction
             return CPTextButton(title: spec.title, textStyle: spec.style.textButtonStyle) { _ in
-                if Thread.isMainThread {
-                    MainActor.assumeIsolated {
-                        _ = KhuuLiveActivityActionBus.shared.dispatch(action)
-                    }
-                } else {
-                    Task { @MainActor in
-                        _ = KhuuLiveActivityActionBus.shared.dispatch(action)
-                    }
+                Self.runOnMainActor {
+                    _ = KhuuLiveActivityActionBus.shared.dispatch(action)
                 }
+            }
+        }
+    }
+
+    private static func runOnMainActor(_ work: @escaping @MainActor () -> Void) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                work()
+            }
+        } else {
+            Task { @MainActor in
+                work()
             }
         }
     }

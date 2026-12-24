@@ -38,6 +38,8 @@ public final class LocalPersistence: @unchecked Sendable {
 
     public static let defaultServerURL = "https://khuu.sml.ee"
     internal static let quarantineRetentionLimit = 5
+    private static let maxStoredTurns = 50
+    private static let maxStoredSpeakerVocabulary = 200
 
     private static let logger = Logger(subsystem: "ee.personal.khuu", category: "LocalPersistence")
     private static let deviceIdLock = OSAllocatedUnfairLock<Void>(initialState: ())
@@ -120,14 +122,14 @@ public final class LocalPersistence: @unchecked Sendable {
             return cached
         }
         if let disk = readProtectedCodable([ConversationTurn].self, fileName: FileNames.turns) {
-            let bounded = Array(disk.suffix(50))
+            let bounded = Array(disk.suffix(Self.maxStoredTurns))
             cacheLock.withLock { $0.turns = bounded }
             defaults.removeObject(forKey: Keys.turns)
             return bounded
         }
         if let legacyData = defaults.data(forKey: Keys.turns),
            let legacy = try? JSONDecoder().decode([ConversationTurn].self, from: legacyData) {
-            let bounded = Array(legacy.suffix(50))
+            let bounded = Array(legacy.suffix(Self.maxStoredTurns))
             if persistCodableSync(bounded, fileName: FileNames.turns) {
                 defaults.removeObject(forKey: Keys.turns)
             }
@@ -139,7 +141,7 @@ public final class LocalPersistence: @unchecked Sendable {
     }
 
     public func saveTurns(_ turns: [ConversationTurn]) {
-        let bounded = Array(turns.suffix(50))
+        let bounded = Array(turns.suffix(Self.maxStoredTurns))
         cacheLock.withLock { $0.turns = bounded }
         guard let directory = storageDirectory else {
             clearPendingTurns()
@@ -184,8 +186,12 @@ public final class LocalPersistence: @unchecked Sendable {
             return pending
         }
         guard let snapshot else { return }
-        let url = directory.appendingPathComponent(FileNames.turns)
+        let url = turnsURL(in: directory)
         writeTurnsSync(snapshot, to: url, directory: directory)
+    }
+
+    private func turnsURL(in directory: URL) -> URL {
+        directory.appendingPathComponent(FileNames.turns)
     }
 
     private func flushPendingTurnsOnStorageQueue() {
@@ -198,7 +204,7 @@ public final class LocalPersistence: @unchecked Sendable {
             return pending
         }
         guard let snapshot, let directory = storageDirectory else { return }
-        let url = directory.appendingPathComponent(FileNames.turns)
+        let url = turnsURL(in: directory)
         writeTurnsSync(snapshot, to: url, directory: directory)
     }
 
@@ -347,9 +353,9 @@ public final class LocalPersistence: @unchecked Sendable {
     }
 
     private static func boundedSpeakerMemory(_ memory: SpeakerMemory) -> SpeakerMemory {
-        guard memory.vocabulary.count > 200 else { return memory }
+        guard memory.vocabulary.count > Self.maxStoredSpeakerVocabulary else { return memory }
         var bounded = memory
-        bounded.vocabulary = Array(memory.vocabulary.suffix(200))
+        bounded.vocabulary = Array(memory.vocabulary.suffix(Self.maxStoredSpeakerVocabulary))
         return bounded
     }
 

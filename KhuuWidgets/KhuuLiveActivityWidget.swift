@@ -3,13 +3,15 @@ import AppIntents
 import SwiftUI
 import WidgetKit
 
+fileprivate let khuuLiveWidgetURL = URL(string: "khuu://live")
+
 /// iOS 26 CarPlay Dashboard (`.small`), Lock Screen, StandBy, and Dynamic Island Live Activity
 /// rendering a simplified, glanceable carified version of Khuu's live bilingual UI.
 struct KhuuLiveActivityWidget: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: KhuuLiveActivityAttributes.self) { context in
             KhuuLiveActivityEntryView(context: context)
-                .widgetURL(URL(string: "khuu://live"))
+                .widgetURL(khuuLiveWidgetURL)
                 .activityBackgroundTint(KhuuCarPalette.canvas.opacity(0.92))
                 .activitySystemActionForegroundColor(.white)
         } dynamicIsland: { context in
@@ -17,7 +19,7 @@ struct KhuuLiveActivityWidget: Widget {
                 DynamicIslandExpandedRegion(.leading) {
                     HStack(spacing: 5) {
                         Circle()
-                            .fill(context.isStale ? KhuuCarPalette.mutedText : KhuuCarPalette.accent(for: context.state))
+                            .fill(KhuuCarPalette.accent(for: context.state, isStale: context.isStale))
                             .frame(width: 8, height: 8)
                         Text(context.state.directionBadge)
                             .font(KhuuWidgetType.font(for: context.state.directionBadge, size: 12, weight: .bold))
@@ -40,7 +42,7 @@ struct KhuuLiveActivityWidget: Widget {
                         }
                         Text(context.isStale ? "Ended" : context.state.statusLabel)
                             .font(.caption2.weight(.bold))
-                            .foregroundStyle(context.isStale ? KhuuCarPalette.mutedText : KhuuCarPalette.accent(for: context.state))
+                            .foregroundStyle(KhuuCarPalette.accent(for: context.state, isStale: context.isStale))
                             .lineLimit(1)
                     }
                 }
@@ -90,7 +92,7 @@ struct KhuuLiveActivityWidget: Widget {
             } compactLeading: {
                 HStack(spacing: 3) {
                     Circle()
-                        .fill(context.isStale ? KhuuCarPalette.mutedText : KhuuCarPalette.accent(for: context.state))
+                        .fill(KhuuCarPalette.accent(for: context.state, isStale: context.isStale))
                         .frame(width: 6, height: 6)
                     Text(context.state.compactDirectionBadge)
                         .font(.system(size: 11, weight: .bold))
@@ -101,14 +103,14 @@ struct KhuuLiveActivityWidget: Widget {
             } compactTrailing: {
                 Image(systemName: context.isStale ? "pause.circle.fill" : KhuuCarPalette.statusIcon(for: context.state))
                     .font(.caption.weight(.bold))
-                    .foregroundStyle(context.isStale ? KhuuCarPalette.mutedText : KhuuCarPalette.accent(for: context.state))
+                    .foregroundStyle(KhuuCarPalette.accent(for: context.state, isStale: context.isStale))
             } minimal: {
                 Image(systemName: context.isStale ? "pause.circle.fill" : KhuuCarPalette.statusIcon(for: context.state))
                     .font(.caption2.weight(.bold))
-                    .foregroundStyle(context.isStale ? KhuuCarPalette.mutedText : KhuuCarPalette.accent(for: context.state))
+                    .foregroundStyle(KhuuCarPalette.accent(for: context.state, isStale: context.isStale))
             }
-            .widgetURL(URL(string: "khuu://live"))
-            .keylineTint(context.isStale ? KhuuCarPalette.mutedText : KhuuCarPalette.accent(for: context.state))
+            .widgetURL(khuuLiveWidgetURL)
+            .keylineTint(KhuuCarPalette.accent(for: context.state, isStale: context.isStale))
         }
         .supplementalActivityFamilies([.small])
     }
@@ -147,7 +149,7 @@ private struct CarPlayCompactLiveActivityView: View {
     let isLuminanceReduced: Bool
 
     var body: some View {
-        let baseAccent = isStale ? KhuuCarPalette.mutedText : KhuuCarPalette.accent(for: state)
+        let baseAccent = KhuuCarPalette.accent(for: state, isStale: isStale)
         let accent = isLuminanceReduced ? baseAccent.opacity(0.65) : baseAccent
 
         VStack(alignment: .leading, spacing: 3) {
@@ -280,7 +282,7 @@ private struct LockScreenLiveActivityView: View {
     }
 
     var body: some View {
-        let baseAccent = isStale ? KhuuCarPalette.mutedText : KhuuCarPalette.accent(for: state)
+        let baseAccent = KhuuCarPalette.accent(for: state, isStale: isStale)
         let accent = isLuminanceReduced ? baseAccent.opacity(0.65) : baseAccent
 
         VStack(alignment: .leading, spacing: 8) {
@@ -699,6 +701,10 @@ enum KhuuCarPalette {
             return state.targetLangRaw == "th" ? teal : sapphire
         }
         return teal
+    }
+
+    static func accent(for state: KhuuLiveActivityAttributes.ContentState, isStale: Bool) -> Color {
+        isStale ? mutedText : accent(for: state)
     }
 
     static func toneAccent(_ toneRaw: String) -> Color {

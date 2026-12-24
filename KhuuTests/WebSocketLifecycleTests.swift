@@ -95,6 +95,18 @@ final class WebSocketLifecycleTests: XCTestCase {
         )
     }
 
+    private func makeInvalidBaseURLKeychain(
+        servicePrefix: String
+    ) -> (keychain: KeychainStore, cleanup: () -> Void) {
+        let service = "ee.personal.khuu.tests.\(servicePrefix).\(UUID().uuidString)"
+        let keychain = KeychainStore.inMemory(service: service)
+        try? keychain.saveString("ftp://invalid-scheme.example", for: .serverBaseURL)
+        return (
+            keychain: keychain,
+            cleanup: { keychain.delete(for: .serverBaseURL) }
+        )
+    }
+
     func testFaceToFaceAutoLiveAppendsSavedVoiceIdsOnlyWhenTrimmedNonEmpty() throws {
         func queryValues(_ options: LiveSessionStartOptions) throws -> [String: String] {
             let url = try XCTUnwrap(
@@ -210,10 +222,9 @@ final class WebSocketLifecycleTests: XCTestCase {
     }
 
     func testWalkieWebSocketInvalidURLEmitsConnectingThenDisconnectedAndError() {
-        let svc = "ee.personal.khuu.tests.ws.\(UUID().uuidString)"
-        let keychain = KeychainStore.inMemory(service: svc)
-        defer { keychain.delete(for: .serverBaseURL) }
-        try? keychain.saveString("ftp://invalid-scheme.example", for: .serverBaseURL)
+        let invalidKeychain = makeInvalidBaseURLKeychain(servicePrefix: "ws")
+        defer { invalidKeychain.cleanup() }
+        let keychain = invalidKeychain.keychain
 
         let client = WalkieWebSocketClient(keychain: keychain)
         let states = OSAllocatedUnfairLock<[WalkieWSConnectionState]>(initialState: [])
@@ -235,10 +246,9 @@ final class WebSocketLifecycleTests: XCTestCase {
     }
 
     func testLiveWebSocketInvalidURLEmitsDisconnectedReason() {
-        let svc = "ee.personal.khuu.tests.livews.\(UUID().uuidString)"
-        let keychain = KeychainStore.inMemory(service: svc)
-        defer { keychain.delete(for: .serverBaseURL) }
-        try? keychain.saveString("ftp://invalid-scheme.example", for: .serverBaseURL)
+        let invalidKeychain = makeInvalidBaseURLKeychain(servicePrefix: "livews")
+        defer { invalidKeychain.cleanup() }
+        let keychain = invalidKeychain.keychain
 
         let client = LiveWebSocketClient(keychain: keychain)
         let reasonBox = OSAllocatedUnfairLock<String?>(initialState: nil)
@@ -660,10 +670,9 @@ final class WebSocketLifecycleTests: XCTestCase {
     }
 
     func testClientsEmitDegradedAndIdleRecoverySnapshotsWithoutRealSockets() {
-        let liveService = "ee.personal.khuu.tests.livews.recovery.\(UUID().uuidString)"
-        let liveKeychain = KeychainStore.inMemory(service: liveService)
-        defer { liveKeychain.delete(for: .serverBaseURL) }
-        try? liveKeychain.saveString("ftp://invalid-scheme.example", for: .serverBaseURL)
+        let liveInvalidKeychain = makeInvalidBaseURLKeychain(servicePrefix: "livews.recovery")
+        defer { liveInvalidKeychain.cleanup() }
+        let liveKeychain = liveInvalidKeychain.keychain
 
         let live = LiveWebSocketClient(keychain: liveKeychain)
         let liveSnapshots = OSAllocatedUnfairLock<[WebSocketRecoverySnapshot]>(initialState: [])
@@ -697,10 +706,9 @@ final class WebSocketLifecycleTests: XCTestCase {
         XCTAssertGreaterThan(liveBufferHealth.maxFrames, 0)
         XCTAssertGreaterThan(liveBufferHealth.maxBytes, 0)
 
-        let walkieService = "ee.personal.khuu.tests.ws.recovery.\(UUID().uuidString)"
-        let walkieKeychain = KeychainStore.inMemory(service: walkieService)
-        defer { walkieKeychain.delete(for: .serverBaseURL) }
-        try? walkieKeychain.saveString("ftp://invalid-scheme.example", for: .serverBaseURL)
+        let walkieInvalidKeychain = makeInvalidBaseURLKeychain(servicePrefix: "ws.recovery")
+        defer { walkieInvalidKeychain.cleanup() }
+        let walkieKeychain = walkieInvalidKeychain.keychain
 
         let walkie = WalkieWebSocketClient(keychain: walkieKeychain)
         let walkieStates = OSAllocatedUnfairLock<[WalkieWSConnectionState]>(initialState: [])

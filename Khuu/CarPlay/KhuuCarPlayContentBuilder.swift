@@ -60,6 +60,12 @@ struct KhuuCarPlayTurnSummary: Equatable, Sendable, Identifiable {
 /// Pure content mapping from session snapshots to CarPlay template data.
 enum KhuuCarPlayContentBuilder {
     static let historyLimit = 20
+    private static let translatedMaxLength = 180
+    private static let translatedMaxUTF8Bytes = 900
+    private static let originalMaxLength = 140
+    private static let originalMaxUTF8Bytes = 600
+    private static let phoneticMaxLength = 140
+    private static let phoneticMaxUTF8Bytes = 420
 
     static func liveContent(
         snapshot: CarPlaySurfaceSnapshot?,
@@ -81,39 +87,65 @@ enum KhuuCarPlayContentBuilder {
         let direction = state.directionBadge
         let primary = state.primaryDisplayText
         let secondary = state.secondaryDisplayText
+        let items = isSessionActive
+            ? activeItems(state: state, direction: direction, primary: primary, secondary: secondary)
+            : endedItems(state: state, direction: direction, primary: primary)
+        let buttons = liveButtons(snapshot: snapshot, state: state, isSessionActive: isSessionActive)
+        return KhuuCarPlayLiveContent(title: "Khuu Live", items: items, buttons: buttons)
+    }
 
+    private static func activeItems(
+        state: KhuuLiveActivityAttributes.ContentState,
+        direction: String,
+        primary: String,
+        secondary: String
+    ) -> [KhuuCarPlayLiveItem] {
         var items: [KhuuCarPlayLiveItem] = []
-        if isSessionActive {
-            if state.hasTranslationContent {
-                // Direction/status live in the CPInformationItem title so the full
-                // translation wraps in the detail slot instead of being truncated.
-                items.append(KhuuCarPlayLiveItem(
-                    title: "\(direction) · \(state.statusLabel)",
-                    detail: primary
-                ))
-                if !secondary.isEmpty {
-                    items.append(KhuuCarPlayLiveItem(title: "Original", detail: secondary))
-                }
-                if !state.phoneticText.isEmpty {
-                    items.append(KhuuCarPlayLiveItem(title: "Pronunciation", detail: state.phoneticText))
-                }
-            } else {
-                items.append(KhuuCarPlayLiveItem(
-                    title: "\(state.statusLabel) · \(direction)",
-                    detail: primary
-                ))
-                items.append(KhuuCarPlayLiveItem(title: "Tone", detail: state.toneLabel))
-            }
-        } else {
+        if state.hasTranslationContent {
+            // Direction/status live in the CPInformationItem title so the full
+            // translation wraps in the detail slot instead of being truncated.
             items.append(KhuuCarPlayLiveItem(
-                title: "Session ended · \(direction)",
+                title: "\(direction) · \(state.statusLabel)",
                 detail: primary
             ))
+            if !secondary.isEmpty {
+                items.append(KhuuCarPlayLiveItem(title: "Original", detail: secondary))
+            }
             if !state.phoneticText.isEmpty {
                 items.append(KhuuCarPlayLiveItem(title: "Pronunciation", detail: state.phoneticText))
             }
+        } else {
+            items.append(KhuuCarPlayLiveItem(
+                title: "\(state.statusLabel) · \(direction)",
+                detail: primary
+            ))
+            items.append(KhuuCarPlayLiveItem(title: "Tone", detail: state.toneLabel))
         }
+        return items
+    }
 
+    private static func endedItems(
+        state: KhuuLiveActivityAttributes.ContentState,
+        direction: String,
+        primary: String
+    ) -> [KhuuCarPlayLiveItem] {
+        var items: [KhuuCarPlayLiveItem] = [
+            KhuuCarPlayLiveItem(
+                title: "Session ended · \(direction)",
+                detail: primary
+            )
+        ]
+        if !state.phoneticText.isEmpty {
+            items.append(KhuuCarPlayLiveItem(title: "Pronunciation", detail: state.phoneticText))
+        }
+        return items
+    }
+
+    private static func liveButtons(
+        snapshot: CarPlaySurfaceSnapshot,
+        state: KhuuLiveActivityAttributes.ContentState,
+        isSessionActive: Bool
+    ) -> [KhuuCarPlayButtonSpec] {
         var buttons: [KhuuCarPlayButtonSpec] = []
         if isSessionActive {
             buttons.append(KhuuCarPlayButtonSpec(
@@ -128,8 +160,7 @@ enum KhuuCarPlayContentBuilder {
         } else {
             buttons.append(KhuuCarPlayButtonSpec(action: .start, title: "Start Live", style: .confirm))
         }
-
-        return KhuuCarPlayLiveContent(title: "Khuu Live", items: items, buttons: buttons)
+        return buttons
     }
 
     static func historySummaries(
@@ -141,10 +172,22 @@ enum KhuuCarPlayContentBuilder {
         summaries.reserveCapacity(min(safeLimit, turns.count))
         for turn in turns.reversed() {
             if summaries.count >= safeLimit { break }
-            let translated = CarPlaySurfaceSnapshot.sanitize(turn.translatedText, maxLength: 180, maxUTF8Bytes: 900)
-            let original = CarPlaySurfaceSnapshot.sanitize(turn.originalText, maxLength: 140, maxUTF8Bytes: 600)
+            let translated = CarPlaySurfaceSnapshot.sanitize(
+                turn.translatedText,
+                maxLength: Self.translatedMaxLength,
+                maxUTF8Bytes: Self.translatedMaxUTF8Bytes
+            )
+            let original = CarPlaySurfaceSnapshot.sanitize(
+                turn.originalText,
+                maxLength: Self.originalMaxLength,
+                maxUTF8Bytes: Self.originalMaxUTF8Bytes
+            )
             guard !translated.isEmpty || !original.isEmpty else { continue }
-            let phonetic = CarPlaySurfaceSnapshot.sanitize(turn.phonetic, maxLength: 140, maxUTF8Bytes: 420)
+            let phonetic = CarPlaySurfaceSnapshot.sanitize(
+                turn.phonetic,
+                maxLength: Self.phoneticMaxLength,
+                maxUTF8Bytes: Self.phoneticMaxUTF8Bytes
+            )
             summaries.append(KhuuCarPlayTurnSummary(
                 id: turn.id,
                 translatedText: translated,

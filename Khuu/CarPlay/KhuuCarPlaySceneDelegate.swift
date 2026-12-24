@@ -136,13 +136,7 @@ final class KhuuCarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDel
 
         // History only changes when a turn commits; avoid re-sanitizing the full recent
         // list on every streaming partial update while keeping the live card fast.
-        let recentTurnsChanged: Bool
-        if state.turnsRevision != 0 || lastAppliedTurnsRevision != 0 {
-            recentTurnsChanged = state.turnsRevision != lastAppliedTurnsRevision
-        } else {
-            recentTurnsChanged = lastAppliedRecentTurns.map { $0 != state.recentTurns } ?? true
-        }
-        if recentTurnsChanged {
+        if historyTurnsChanged(for: state) {
             lastAppliedRecentTurns = state.recentTurns
             lastAppliedTurnsRevision = state.turnsRevision
             let summaries = KhuuCarPlayContentBuilder.historySummaries(from: state.recentTurns)
@@ -155,6 +149,13 @@ final class KhuuCarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDel
                 ])
             }
         }
+    }
+
+    private func historyTurnsChanged(for state: KhuuCarPlayAppState) -> Bool {
+        if state.turnsRevision != 0 || lastAppliedTurnsRevision != 0 {
+            return state.turnsRevision != lastAppliedTurnsRevision
+        }
+        return lastAppliedRecentTurns.map { $0 != state.recentTurns } ?? true
     }
 
     private func pushHistoryDetail(_ summary: KhuuCarPlayTurnSummary) {

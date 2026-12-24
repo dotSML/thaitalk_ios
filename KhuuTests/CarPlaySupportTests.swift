@@ -6,6 +6,19 @@ import UIKit
 import XCTest
 @testable import Khuu
 
+private struct LiveActivityHarness {
+    let controller: LiveActivityController
+    let deliveries: OSAllocatedUnfairLock<[KhuuLiveActivityAttributes.ContentState]>
+    let foreground: OSAllocatedUnfairLock<Bool>
+}
+
+private struct WidgetSyncHarness {
+    let controller: CarPlayWidgetSyncController
+    let written: OSAllocatedUnfairLock<[KhuuSharedWidgetPayload]>
+    let reloads: OSAllocatedUnfairLock<Int>
+    let stored: OSAllocatedUnfairLock<KhuuSharedWidgetPayload?>
+}
+
 final class CarPlaySupportTests: XCTestCase {
     @MainActor
     func testColdCarPlayBootstrapSharesContainerAndIsGatedUnderXCTest() {
@@ -430,15 +443,10 @@ final class CarPlaySupportTests: XCTestCase {
 
     @MainActor
     func testLiveActivityControllerFastLocalCarPlayCadenceIgnoresFrequentPushesDisabled() {
-        let controller = LiveActivityController()
-        controller.activitiesEnabledProviderForTesting = { true }
-        controller.frequentPushesEnabledProviderForTesting = { false }
-        let foreground = OSAllocatedUnfairLock<Bool>(initialState: true)
-        controller.isAppInForegroundProviderForTesting = { foreground.withLock { $0 } }
-        let deliveries = OSAllocatedUnfairLock<[KhuuLiveActivityAttributes.ContentState]>(initialState: [])
-        controller.onUpdateSentForTesting = { state, _ in
-            deliveries.withLock { $0.append(state) }
-        }
+        let harness = makeLiveActivityHarness(frequentPushesEnabled: false)
+        let controller = harness.controller
+        let foreground = harness.foreground
+        let deliveries = harness.deliveries
 
         let carSnapshot = makeKhuuCarPlaySnapshot(isCarAudio: true)
         controller.seedActiveActivityForTesting(
@@ -586,15 +594,10 @@ final class CarPlaySupportTests: XCTestCase {
 
     @MainActor
     func testLiveActivityControllerTracksUpdatesAndRotatesAtForegroundThreshold() {
-        let controller = LiveActivityController()
-        controller.activitiesEnabledProviderForTesting = { true }
-        controller.frequentPushesEnabledProviderForTesting = { true }
-        let foreground = OSAllocatedUnfairLock<Bool>(initialState: true)
-        controller.isAppInForegroundProviderForTesting = { foreground.withLock { $0 } }
-        let deliveries = OSAllocatedUnfairLock<[KhuuLiveActivityAttributes.ContentState]>(initialState: [])
-        controller.onUpdateSentForTesting = { state, _ in
-            deliveries.withLock { $0.append(state) }
-        }
+        let harness = makeLiveActivityHarness()
+        let controller = harness.controller
+        let foreground = harness.foreground
+        let deliveries = harness.deliveries
 
         let base = makeKhuuCarPlaySnapshot(isCarAudio: true)
         controller.seedActiveActivityForTesting(
@@ -662,13 +665,9 @@ final class CarPlaySupportTests: XCTestCase {
 
     @MainActor
     func testLiveActivitySkipDuplicateCancelsPendingTrailingFlush() {
-        let controller = LiveActivityController()
-        controller.activitiesEnabledProviderForTesting = { true }
-        controller.frequentPushesEnabledProviderForTesting = { true }
-        let deliveries = OSAllocatedUnfairLock<[KhuuLiveActivityAttributes.ContentState]>(initialState: [])
-        controller.onUpdateSentForTesting = { state, _ in
-            deliveries.withLock { $0.append(state) }
-        }
+        let harness = makeLiveActivityHarness(tracksForeground: false)
+        let controller = harness.controller
+        let deliveries = harness.deliveries
 
         let baseSnapshot = makeKhuuCarPlaySnapshot(isStreamingPartial: true)
         let initialState = LiveActivityController.makeContentState(from: baseSnapshot)
@@ -904,19 +903,10 @@ final class CarPlaySupportTests: XCTestCase {
 
     @MainActor
     func testCarPlayWidgetSyncControllerThrottlesNonCarFinalizedReloadsButStillWritesJSON() async {
-        let written = OSAllocatedUnfairLock<[KhuuSharedWidgetPayload]>(initialState: [])
-        let reloads = OSAllocatedUnfairLock<Int>(initialState: 0)
-        let stored = OSAllocatedUnfairLock<KhuuSharedWidgetPayload?>(initialState: nil)
-        let controller = CarPlayWidgetSyncController(
-            writeHandler: { payload in
-                written.withLock { $0.append(payload) }
-                stored.withLock { $0 = payload }
-                return true
-            },
-            readHandler: { stored.withLock { $0 } },
-            reloadHandler: { reloads.withLock { $0 += 1 } },
-            nonCarFinalizedMinIntervalMs: 15_000
-        )
+        let harness = makeWidgetSyncHarness(nonCarFinalizedMinIntervalMs: 15_000)
+        let controller = harness.controller
+        let written = harness.written
+        let reloads = harness.reloads
 
         let base = makeKhuuCarPlaySnapshot(
             originalText: "Where is the station?",
@@ -1375,18 +1365,10 @@ final class CarPlaySupportTests: XCTestCase {
 
     @MainActor
     func testCarPlayWidgetSyncControllerThrottlesAndClearsStaleLaunchState() async {
-        let written = OSAllocatedUnfairLock<[KhuuSharedWidgetPayload]>(initialState: [])
-        let reloads = OSAllocatedUnfairLock<Int>(initialState: 0)
-        let stored = OSAllocatedUnfairLock<KhuuSharedWidgetPayload?>(initialState: nil)
-        let controller = CarPlayWidgetSyncController(
-            writeHandler: { payload in
-                written.withLock { $0.append(payload) }
-                stored.withLock { $0 = payload }
-                return true
-            },
-            readHandler: { stored.withLock { $0 } },
-            reloadHandler: { reloads.withLock { $0 += 1 } }
-        )
+        let harness = makeWidgetSyncHarness()
+        let controller = harness.controller
+        let written = harness.written
+        let reloads = harness.reloads
 
         let baseSnapshot = makeKhuuCarPlaySnapshot()
         controller.sync(snapshot: baseSnapshot, previousTurn: nil, isSessionActive: true, immediate: true)
@@ -1451,18 +1433,11 @@ final class CarPlaySupportTests: XCTestCase {
             isSessionActive: true,
             state: makeWidgetContentState()
         )
-        let staleStore = OSAllocatedUnfairLock<KhuuSharedWidgetPayload?>(initialState: stalePayload)
-        let staleWrites = OSAllocatedUnfairLock<[KhuuSharedWidgetPayload]>(initialState: [])
-        let staleReloads = OSAllocatedUnfairLock<Int>(initialState: 0)
-        let cleanupController = CarPlayWidgetSyncController(
-            writeHandler: { payload in
-                staleWrites.withLock { $0.append(payload) }
-                staleStore.withLock { $0 = payload }
-                return true
-            },
-            readHandler: { staleStore.withLock { $0 } },
-            reloadHandler: { staleReloads.withLock { $0 += 1 } }
-        )
+        let cleanupHarness = makeWidgetSyncHarness(initialStored: stalePayload)
+        let staleStore = cleanupHarness.stored
+        let staleWrites = cleanupHarness.written
+        let staleReloads = cleanupHarness.reloads
+        let cleanupController = cleanupHarness.controller
 
         cleanupController.markSessionEndedIfIdle()
         await waitUntil { staleWrites.withLock { $0 }.count == 1 && staleReloads.withLock { $0 } == 1 }
@@ -1523,10 +1498,37 @@ final class CarPlaySupportTests: XCTestCase {
     }
 
     @MainActor
-    func testCarPlayWidgetSyncControllerSkipsNonCarStreamingPartialsButDeliversFinalAndLifecycle() async {
+    private func makeLiveActivityHarness(
+        frequentPushesEnabled: Bool = true,
+        tracksForeground: Bool = true
+    ) -> LiveActivityHarness {
+        let controller = LiveActivityController()
+        controller.activitiesEnabledProviderForTesting = { true }
+        controller.frequentPushesEnabledProviderForTesting = { frequentPushesEnabled }
+        let foreground = OSAllocatedUnfairLock<Bool>(initialState: true)
+        if tracksForeground {
+            controller.isAppInForegroundProviderForTesting = { foreground.withLock { $0 } }
+        }
+        let deliveries = OSAllocatedUnfairLock<[KhuuLiveActivityAttributes.ContentState]>(initialState: [])
+        controller.onUpdateSentForTesting = { state, _ in
+            deliveries.withLock { $0.append(state) }
+        }
+        return LiveActivityHarness(
+            controller: controller,
+            deliveries: deliveries,
+            foreground: foreground
+        )
+    }
+
+    @MainActor
+    private func makeWidgetSyncHarness(
+        initialStored: KhuuSharedWidgetPayload? = nil,
+        nonCarFinalizedMinIntervalMs: Double? = nil,
+        carFinalizedMinIntervalMs: Double? = nil
+    ) -> WidgetSyncHarness {
         let written = OSAllocatedUnfairLock<[KhuuSharedWidgetPayload]>(initialState: [])
         let reloads = OSAllocatedUnfairLock<Int>(initialState: 0)
-        let stored = OSAllocatedUnfairLock<KhuuSharedWidgetPayload?>(initialState: nil)
+        let stored = OSAllocatedUnfairLock<KhuuSharedWidgetPayload?>(initialState: initialStored)
         let controller = CarPlayWidgetSyncController(
             writeHandler: { payload in
                 written.withLock { $0.append(payload) }
@@ -1534,8 +1536,24 @@ final class CarPlaySupportTests: XCTestCase {
                 return true
             },
             readHandler: { stored.withLock { $0 } },
-            reloadHandler: { reloads.withLock { $0 += 1 } }
+            reloadHandler: { reloads.withLock { $0 += 1 } },
+            nonCarFinalizedMinIntervalMs: nonCarFinalizedMinIntervalMs,
+            carFinalizedMinIntervalMs: carFinalizedMinIntervalMs
         )
+        return WidgetSyncHarness(
+            controller: controller,
+            written: written,
+            reloads: reloads,
+            stored: stored
+        )
+    }
+
+    @MainActor
+    func testCarPlayWidgetSyncControllerSkipsNonCarStreamingPartialsButDeliversFinalAndLifecycle() async {
+        let harness = makeWidgetSyncHarness()
+        let controller = harness.controller
+        let written = harness.written
+        let reloads = harness.reloads
 
         let base = makeKhuuCarPlaySnapshot(isStreamingPartial: false, isCarAudio: false)
         controller.sync(snapshot: base, previousTurn: nil, isSessionActive: true, immediate: true)
@@ -1583,15 +1601,10 @@ final class CarPlaySupportTests: XCTestCase {
 
     @MainActor
     func testLiveActivityControllerSkipsForegroundNonCarStreamingPartials() {
-        let controller = LiveActivityController()
-        controller.activitiesEnabledProviderForTesting = { true }
-        controller.frequentPushesEnabledProviderForTesting = { true }
-        let foreground = OSAllocatedUnfairLock<Bool>(initialState: true)
-        controller.isAppInForegroundProviderForTesting = { foreground.withLock { $0 } }
-        let deliveries = OSAllocatedUnfairLock<[KhuuLiveActivityAttributes.ContentState]>(initialState: [])
-        controller.onUpdateSentForTesting = { state, _ in
-            deliveries.withLock { $0.append(state) }
-        }
+        let harness = makeLiveActivityHarness()
+        let controller = harness.controller
+        let foreground = harness.foreground
+        let deliveries = harness.deliveries
 
         let base = makeKhuuCarPlaySnapshot(isStreamingPartial: false, isCarAudio: false)
         controller.seedActiveActivityForTesting(
@@ -1675,15 +1688,10 @@ final class CarPlaySupportTests: XCTestCase {
 
     @MainActor
     func testLiveActivityControllerSkipsForegroundNonCarActiveFlowStatusBouncesButDeliversSignificantChanges() {
-        let controller = LiveActivityController()
-        controller.activitiesEnabledProviderForTesting = { true }
-        controller.frequentPushesEnabledProviderForTesting = { true }
-        let foreground = OSAllocatedUnfairLock<Bool>(initialState: true)
-        controller.isAppInForegroundProviderForTesting = { foreground.withLock { $0 } }
-        let deliveries = OSAllocatedUnfairLock<[KhuuLiveActivityAttributes.ContentState]>(initialState: [])
-        controller.onUpdateSentForTesting = { state, _ in
-            deliveries.withLock { $0.append(state) }
-        }
+        let harness = makeLiveActivityHarness()
+        let controller = harness.controller
+        let foreground = harness.foreground
+        let deliveries = harness.deliveries
 
         let base = makeKhuuCarPlaySnapshot(
             originalText: "Where is the station?",
@@ -1798,18 +1806,10 @@ final class CarPlaySupportTests: XCTestCase {
 
     @MainActor
     func testCarPlayWidgetSyncControllerSkipsNonCarActiveFlowStatusBouncesButDeliversMuteFinalAndEnd() async {
-        let written = OSAllocatedUnfairLock<[KhuuSharedWidgetPayload]>(initialState: [])
-        let reloads = OSAllocatedUnfairLock<Int>(initialState: 0)
-        let stored = OSAllocatedUnfairLock<KhuuSharedWidgetPayload?>(initialState: nil)
-        let controller = CarPlayWidgetSyncController(
-            writeHandler: { payload in
-                written.withLock { $0.append(payload) }
-                stored.withLock { $0 = payload }
-                return true
-            },
-            readHandler: { stored.withLock { $0 } },
-            reloadHandler: { reloads.withLock { $0 += 1 } }
-        )
+        let harness = makeWidgetSyncHarness()
+        let controller = harness.controller
+        let written = harness.written
+        let reloads = harness.reloads
 
         let base = makeKhuuCarPlaySnapshot(
             originalText: "Where is the station?",
@@ -1875,19 +1875,10 @@ final class CarPlaySupportTests: XCTestCase {
 
     @MainActor
     func testCarPlayWidgetSyncControllerSkipsCarPlayStreamingPartialsAndShieldsCarFinalizedBudget() async {
-        let written = OSAllocatedUnfairLock<[KhuuSharedWidgetPayload]>(initialState: [])
-        let reloads = OSAllocatedUnfairLock<Int>(initialState: 0)
-        let stored = OSAllocatedUnfairLock<KhuuSharedWidgetPayload?>(initialState: nil)
-        let controller = CarPlayWidgetSyncController(
-            writeHandler: { payload in
-                written.withLock { $0.append(payload) }
-                stored.withLock { $0 = payload }
-                return true
-            },
-            readHandler: { stored.withLock { $0 } },
-            reloadHandler: { reloads.withLock { $0 += 1 } },
-            carFinalizedMinIntervalMs: 5_000
-        )
+        let harness = makeWidgetSyncHarness(carFinalizedMinIntervalMs: 5_000)
+        let controller = harness.controller
+        let written = harness.written
+        let reloads = harness.reloads
 
         let base = makeKhuuCarPlaySnapshot(
             translatedText: "สถานีอยู่ที่ไหน",
@@ -1964,19 +1955,10 @@ final class CarPlaySupportTests: XCTestCase {
 
     @MainActor
     func testCarPlayWidgetSyncControllerCarFinalizedFloorReloadsAfterInterval() async {
-        let written = OSAllocatedUnfairLock<[KhuuSharedWidgetPayload]>(initialState: [])
-        let reloads = OSAllocatedUnfairLock<Int>(initialState: 0)
-        let stored = OSAllocatedUnfairLock<KhuuSharedWidgetPayload?>(initialState: nil)
-        let controller = CarPlayWidgetSyncController(
-            writeHandler: { payload in
-                written.withLock { $0.append(payload) }
-                stored.withLock { $0 = payload }
-                return true
-            },
-            readHandler: { stored.withLock { $0 } },
-            reloadHandler: { reloads.withLock { $0 += 1 } },
-            carFinalizedMinIntervalMs: 750
-        )
+        let harness = makeWidgetSyncHarness(carFinalizedMinIntervalMs: 750)
+        let controller = harness.controller
+        let written = harness.written
+        let reloads = harness.reloads
 
         let base = makeKhuuCarPlaySnapshot(
             translatedText: "สถานีอยู่ที่ไหน",
@@ -2066,15 +2048,9 @@ final class CarPlaySupportTests: XCTestCase {
 
     @MainActor
     func testLiveActivityControllerDefersLatePhoneticOnlyUpdateAndCoalescesAfterFinalizedTurn() {
-        let controller = LiveActivityController()
-        controller.activitiesEnabledProviderForTesting = { true }
-        controller.frequentPushesEnabledProviderForTesting = { true }
-        let foreground = OSAllocatedUnfairLock<Bool>(initialState: true)
-        controller.isAppInForegroundProviderForTesting = { foreground.withLock { $0 } }
-        let deliveries = OSAllocatedUnfairLock<[KhuuLiveActivityAttributes.ContentState]>(initialState: [])
-        controller.onUpdateSentForTesting = { state, _ in
-            deliveries.withLock { $0.append(state) }
-        }
+        let harness = makeLiveActivityHarness()
+        let controller = harness.controller
+        let deliveries = harness.deliveries
 
         let base = makeKhuuCarPlaySnapshot(
             originalText: "Where is the station?",
