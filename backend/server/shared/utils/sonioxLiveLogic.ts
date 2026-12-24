@@ -3591,14 +3591,6 @@ const SCENE_PROMPT_GUIDANCE: Record<LiveScenePreset, string> = {
     'Scene context: Workplace / meetings (schedules, projects, deliverables, and professional terminology).',
 };
 
-/**
- * Builds a cache-stable system instruction for translating finalized Soniox `stt-rt-v6`
- * utterances—used both by `gemini-4-live` (voice-on single-hop spoken output) and
- * by streaming text translation (`gemini-4-helium` / `gemini-4-neon` / `claude-haiku-5-5`).
- *
- * Intentionally omits dynamic per-turn `recentContext` so provider prompt-prefix caching
- * hits across turns; pass `recentContext` into `buildSonioxToGeminiLiveTurnPrompt` instead.
- */
 function buildGatheringOrCoupleToneGuide(
   params: {
     partnerLang: PartnerLanguage;
@@ -3716,6 +3708,7 @@ function buildRule5Line(
       : params.thSpeakerGender === 'female'
       ? 'female Thai partner'
       : 'Thai partner';
+
   return isGathering
     ? params.directionLock === 'to-th'
       ? `5. Each turn names the active ${partnerName} speaker and gender. Match Thai particles to that speaker (ครับ/นะครับ male, ค่ะ/คะ/นะคะ female, natural Bangkok Thai when neutral). NEVER mix genders or assume a 2-person romantic relationship.`
@@ -3733,6 +3726,14 @@ function buildRule5Line(
     : '5. Use natural Bangkok Thai matching tone and speaker gender (polite: male ครับ/นะครับ, female ค่ะ/คะ/นะคะ; couple: เค้า/เธอ + นะ/จัง/เลย without stiff ครับ/ค่ะ; casual: นะ/เลย/อะ).';
 }
 
+/**
+ * Builds a cache-stable system instruction for translating finalized Soniox `stt-rt-v6`
+ * utterances—used both by `gemini-4-live` (voice-on single-hop spoken output) and
+ * by streaming text translation (`gemini-4-helium` / `gemini-4-neon` / `claude-haiku-5-5`).
+ *
+ * Intentionally omits dynamic per-turn `recentContext` so provider prompt-prefix caching
+ * hits across turns; pass `recentContext` into `buildSonioxToGeminiLiveTurnPrompt` instead.
+ */
 export function buildSonioxToGeminiLiveSystemInstruction(params: {
   partnerLang: PartnerLanguage;
   tone: ToneRegister;

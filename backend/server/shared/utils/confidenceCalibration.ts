@@ -253,15 +253,6 @@ interface PositionedToken {
   hasSpeech: boolean;
 }
 
-/**
- * Extracts merged uncertain character spans from a sequence of streaming ASR tokens.
- * Uses calibrated probabilities averaged at the word-group level and applies a stricter
- * threshold (`entityThreshold`, default `0.68`) to numbers, currencies, times/dates,
- * and proper nouns compared to ordinary words (`threshold`, default `0.58`).
- *
- * All returned `{ start, end }` offsets slice cleanly into the concatenated token string
- * (`tokens.map((t) => t.text).join('').slice(span.start, span.end) === span.text`).
- */
 interface UncertainWordGroup {
   start: number;
   end: number;

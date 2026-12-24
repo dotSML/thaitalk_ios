@@ -379,12 +379,12 @@ export function assembleWavFromAudioParts(
   return pcmBytePartsToWavBase64(pcmParts, sampleRate);
 }
 
+const DEFAULT_PCM_CHUNK_BYTES = 9600;
+
 /**
  * Extracts raw 16-bit mono PCM base64 chunks from a WAV (or raw PCM) base64 payload,
  * enabling fallback TTS clips to stream smoothly over `/ws/live-translate` 24kHz PCM audio frames.
  */
-const DEFAULT_PCM_CHUNK_BYTES = 9600;
-
 export function extractPcmChunksFromWavBase64(
   wavBase64: string,
   chunkBytes = DEFAULT_PCM_CHUNK_BYTES
@@ -411,15 +411,15 @@ export function extractPcmChunksFromWavBase64(
   return chunks;
 }
 
-/**
- * Generates a silent 16-bit mono PCM base64 frame of the requested duration
- * for trailing ASR end-of-word padding before sending manual `activityEnd`.
- */
 const MIN_SILENCE_DURATION_MS = 20;
 const MAX_SILENCE_DURATION_MS = 1000;
 const MIN_SILENCE_SAMPLE_COUNT = 160;
 const DEFAULT_SILENCE_SAMPLE_RATE = 16000;
 
+/**
+ * Generates a silent 16-bit mono PCM base64 frame of the requested duration
+ * for trailing ASR end-of-word padding before sending manual `activityEnd`.
+ */
 export function createSilencePcm16Base64(
   durationMs: number,
   sampleRate = DEFAULT_SILENCE_SAMPLE_RATE
