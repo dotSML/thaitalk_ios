@@ -6,9 +6,10 @@ import Testing
 struct GuardrailPlatformTests {
     @Test("Deterministic compression guard rejects compressible loops on every platform")
     func deterministicCompressionRejection() {
+        let source = "Today I woke up early and walked to the station before breakfast while the city was quiet and the air was cool and fresh enough for a long morning walk."
         let repeated = String(repeating: "a,", count: 100)
         let result = TranslationGuardrail.evaluate(
-            sourceText: "Today I woke up early and walked to the station before breakfast while the city was quiet and the air was cool and fresh enough for a long morning walk.",
+            sourceText: source,
             outputText: repeated,
             targetLang: "en"
         )
@@ -17,7 +18,7 @@ struct GuardrailPlatformTests {
 
         // Same decision on repeated calls (no platform-gated compression path).
         let second = TranslationGuardrail.evaluate(
-            sourceText: "Today I woke up early and walked to the station before breakfast while the city was quiet and the air was cool and fresh enough for a long morning walk.",
+            sourceText: source,
             outputText: repeated,
             targetLang: "en"
         )

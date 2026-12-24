@@ -10,6 +10,11 @@ struct PCMCodecPropertyTests {
     private static let fadeSeed: UInt64 = 0x5043_4D31_0000_0004
     private static let filterSeed: UInt64 = 0x5043_4D31_0000_0005
 
+    private static func appendInt16LE(_ value: Int16, to data: inout Data) {
+        var little = value.littleEndian
+        withUnsafeBytes(of: &little) { data.append(contentsOf: $0) }
+    }
+
     @Test("Float32 -> PCM16/base64 encode keeps length, metrics, determinism, and decode tolerance")
     func encodeFloatRoundTripProperties() {
         let seed = Self.encodeSeed
@@ -119,8 +124,7 @@ struct PCMCodecPropertyTests {
                 default: value = Int16(clamping: rng.int(in: -32768...32767))
                 }
                 original.append(value)
-                var little = value.littleEndian
-                withUnsafeBytes(of: &little) { pcm.append(contentsOf: $0) }
+                Self.appendInt16LE(value, to: &pcm)
             }
             if rng.bool() {
                 pcm.append(UInt8(rng.nextInt(256))) // odd trailing byte must be ignored
@@ -330,8 +334,7 @@ struct PCMCodecPropertyTests {
             for _ in 0..<sampleCount {
                 let sample = Int16(clamping: rng.int(in: -32768...32767))
                 original.append(sample)
-                var little = sample.littleEndian
-                withUnsafeBytes(of: &little) { data.append(contentsOf: $0) }
+                Self.appendInt16LE(sample, to: &data)
             }
             let inputBase64 = data.base64EncodedString()
 
@@ -472,8 +475,7 @@ struct PCMCodecPropertyTests {
             if whole.contains(where: { !$0.isFinite }) {
                 problems.append("filter produced nonfinite output")
             }
-            // Reset is idempotent and returns a clean-state response.
-            wholeFilter.reset()
+            // Reset returns a clean-state response.
             wholeFilter.reset()
             var retried = samples
             wholeFilter.processInPlace(&retried)

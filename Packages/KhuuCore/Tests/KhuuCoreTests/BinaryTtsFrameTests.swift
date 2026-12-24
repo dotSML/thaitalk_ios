@@ -32,6 +32,13 @@ struct BinaryTtsFrameTests {
         ).encode()
     }
 
+    private func setUInt32LE(_ value: UInt32, in bytes: inout [UInt8], at offset: Int) {
+        bytes[offset] = UInt8(truncatingIfNeeded: value)
+        bytes[offset + 1] = UInt8(truncatingIfNeeded: value >> 8)
+        bytes[offset + 2] = UInt8(truncatingIfNeeded: value >> 16)
+        bytes[offset + 3] = UInt8(truncatingIfNeeded: value >> 24)
+    }
+
     @Test("KPT1 constants match the locked wire specification")
     func constants() {
         #expect(LiveBinaryTtsFrame.magicBytes == [0x4B, 0x50, 0x54, 0x31])
@@ -176,28 +183,19 @@ struct BinaryTtsFrameTests {
     func decodePayloadRejections() throws {
         // Zero payload length in header.
         var zeroLength = Array(try validFrameData())
-        zeroLength[16] = 0
-        zeroLength[17] = 0
-        zeroLength[18] = 0
-        zeroLength[19] = 0
+        setUInt32LE(0, in: &zeroLength, at: 16)
         expectDecodeError(Data(zeroLength), .invalidPayloadLength(0))
 
         // Odd payload length (3 bytes).
         var oddFrame = Array(try validFrameData(pcm16LE: Data([1, 2])))
-        oddFrame[16] = 3
-        oddFrame[17] = 0
-        oddFrame[18] = 0
-        oddFrame[19] = 0
+        setUInt32LE(3, in: &oddFrame, at: 16)
         oddFrame.append(3)
         expectDecodeError(Data(oddFrame), .oddPayloadLength(3))
 
         // Declared payload larger than protocol max.
         var oversizedDeclared = Array(try validFrameData())
         let tooLarge = UInt32(LiveBinaryTtsFrame.maxPayloadBytes + 2)
-        oversizedDeclared[16] = UInt8(truncatingIfNeeded: tooLarge)
-        oversizedDeclared[17] = UInt8(truncatingIfNeeded: tooLarge >> 8)
-        oversizedDeclared[18] = UInt8(truncatingIfNeeded: tooLarge >> 16)
-        oversizedDeclared[19] = UInt8(truncatingIfNeeded: tooLarge >> 24)
+        setUInt32LE(tooLarge, in: &oversizedDeclared, at: 16)
         expectDecodeError(
             Data(oversizedDeclared),
             .oversizedPayload(LiveBinaryTtsFrame.maxPayloadBytes + 2, max: LiveBinaryTtsFrame.maxPayloadBytes)
@@ -211,7 +209,7 @@ struct BinaryTtsFrameTests {
 
         // Declared 4-byte payload but only 2 bytes follow.
         var mismatch = Array(try validFrameData(pcm16LE: Data([1, 2])))
-        mismatch[16] = 4
+        setUInt32LE(4, in: &mismatch, at: 16)
         expectDecodeError(Data(mismatch), .payloadLengthMismatch(expected: 4, actual: 2))
     }
 

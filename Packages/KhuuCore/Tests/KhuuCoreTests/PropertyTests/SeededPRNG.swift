@@ -5,16 +5,16 @@ import Testing
 /// Every property test stores the literal seed in the test and includes it in
 /// the failure message, so re-running the same test reproduces the sequence.
 struct SeededPRNG: RandomNumberGenerator, Sendable {
+    private static let splitMix64Gamma: UInt64 = 0x9E37_79B9_7F4A_7C15
+
     private var state: UInt64
-    let seed: UInt64
 
     init(seed: UInt64) {
-        self.seed = seed
-        self.state = seed &+ 0x9E37_79B9_7F4A_7C15
+        self.state = seed &+ Self.splitMix64Gamma
     }
 
     mutating func next() -> UInt64 {
-        state &+= 0x9E37_79B9_7F4A_7C15
+        state &+= Self.splitMix64Gamma
         var z = state
         z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
         z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
@@ -31,7 +31,7 @@ struct SeededPRNG: RandomNumberGenerator, Sendable {
         return range.lowerBound + Int(next() % UInt64(span + 1))
     }
 
-    mutating func double01() -> Double {
+    private mutating func double01() -> Double {
         Double(next() >> 11) * (1.0 / Double(UInt64(1) << 53))
     }
 
@@ -49,10 +49,6 @@ struct SeededPRNG: RandomNumberGenerator, Sendable {
 
     mutating func pick<T>(_ values: [T]) -> T {
         values[nextInt(values.count)]
-    }
-
-    mutating func optional<T>(_ probabilityNumerator: Int, outOf denominator: Int = 2, _ make: () -> T) -> T? {
-        chance(probabilityNumerator, outOf: denominator) ? make() : nil
     }
 
     mutating func shuffled<T>(_ values: [T]) -> [T] {
@@ -114,11 +110,6 @@ enum PropGen {
             out.append(rng.pick(alphabet))
         }
         return out
-    }
-
-    static func randomFiniteDouble(_ rng: inout SeededPRNG) -> Double {
-        // Quarter-step bounded values keep JSON round-trips exact and deterministic.
-        Double(rng.int(in: -40_000...40_000)) / 4.0
     }
 
     static func randomTimestamp(_ rng: inout SeededPRNG) -> Double {
