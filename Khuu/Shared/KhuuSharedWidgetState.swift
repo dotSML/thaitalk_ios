@@ -37,19 +37,23 @@ public enum KhuuAppGroupConfig: Sendable {
             if let parentID = Bundle(url: parentURL)?.bundleIdentifier, !parentID.isEmpty {
                 return parentID
             }
-            if let bundleIdentifier, bundleIdentifier.hasSuffix(".widgets") {
-                let stripped = String(bundleIdentifier.dropLast(".widgets".count))
-                if !stripped.isEmpty { return stripped }
+            if let bundleIdentifier, let stripped = widgetsStrippedBundleID(bundleIdentifier) {
+                return stripped
             }
         }
         if let bundleIdentifier, !bundleIdentifier.isEmpty {
-            if bundleIdentifier.hasSuffix(".widgets") {
-                let stripped = String(bundleIdentifier.dropLast(".widgets".count))
-                if !stripped.isEmpty { return stripped }
+            if let stripped = widgetsStrippedBundleID(bundleIdentifier) {
+                return stripped
             }
             return bundleIdentifier
         }
         return nil
+    }
+
+    private static func widgetsStrippedBundleID(_ bundleIdentifier: String) -> String? {
+        guard bundleIdentifier.hasSuffix(".widgets") else { return nil }
+        let stripped = String(bundleIdentifier.dropLast(".widgets".count))
+        return stripped.isEmpty ? nil : stripped
     }
 
     /// Ordered, deduplicated App Group candidates:
@@ -154,6 +158,7 @@ public enum KhuuSharedWidgetStore {
     private static let teamPrefixState = OSAllocatedUnfairLock<TeamPrefixProbeState>(initialState: .unknown)
     private static let probeService = "ee.personal.khuu.team-prefix-probe"
     private static let probeAccount = "probe"
+    private static let invalidProbeStatus = OSStatus(-1)
 
     // MARK: Public API
 
@@ -223,12 +228,7 @@ public enum KhuuSharedWidgetStore {
         }
 
         guard allowKeychainFallback, let accessGroup = resolveKeychainAccessGroup() else { return }
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: KhuuAppGroupConfig.keychainService,
-            kSecAttrAccount as String: KhuuAppGroupConfig.keychainAccount,
-            kSecAttrAccessGroup as String: accessGroup
-        ]
+        let query = keychainBaseQuery(accessGroup: accessGroup)
         _ = SecItemDelete(query as CFDictionary)
     }
 
@@ -258,7 +258,7 @@ public enum KhuuSharedWidgetStore {
         let cached = teamPrefixState.withLock { $0 }
         switch cached {
         case .resolved(let prefix):
-            return "\(prefix).\(KhuuAppGroupConfig.keychainGroupSuffix)"
+            return accessGroupString(prefix: prefix)
         case .unavailable:
             return nil
         case .unknown:
@@ -280,9 +280,22 @@ public enum KhuuSharedWidgetStore {
         }
 
         if case .resolved(let prefix) = settled {
-            return "\(prefix).\(KhuuAppGroupConfig.keychainGroupSuffix)"
+            return accessGroupString(prefix: prefix)
         }
         return nil
+    }
+
+    private static func accessGroupString(prefix: String) -> String {
+        "\(prefix).\(KhuuAppGroupConfig.keychainGroupSuffix)"
+    }
+
+    private static func keychainBaseQuery(accessGroup: String) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: KhuuAppGroupConfig.keychainService,
+            kSecAttrAccount as String: KhuuAppGroupConfig.keychainAccount,
+            kSecAttrAccessGroup as String: accessGroup
+        ]
     }
 
     /// Discovers the signing Team ID prefix without ever passing a wildcard `kSecAttrAccessGroup`.
@@ -329,21 +342,23 @@ public enum KhuuSharedWidgetStore {
         guard let attributes = result as? [String: Any],
               let accessGroup = attributes[kSecAttrAccessGroup as String] as? String,
               let dotIndex = accessGroup.firstIndex(of: ".") else {
-            return (OSStatus(-1), nil)
+            return (Self.invalidProbeStatus, nil)
         }
         let prefix = String(accessGroup[..<dotIndex])
-        guard !prefix.isEmpty else { return (OSStatus(-1), nil) }
+        guard !prefix.isEmpty else { return (Self.invalidProbeStatus, nil) }
         return (status, prefix)
+    }
+
+    private static func updateKeychainItem(
+        query: [String: Any],
+        attributes: [String: Any]
+    ) -> Bool {
+        SecItemUpdate(query as CFDictionary, attributes as CFDictionary) == errSecSuccess
     }
 
     private static func keychainWrite(_ data: Data) -> Bool {
         guard let accessGroup = resolveKeychainAccessGroup() else { return false }
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: KhuuAppGroupConfig.keychainService,
-            kSecAttrAccount as String: KhuuAppGroupConfig.keychainAccount,
-            kSecAttrAccessGroup as String: accessGroup
-        ]
+        let query = keychainBaseQuery(accessGroup: accessGroup)
         let updateAttributes: [String: Any] = [
             kSecValueData as String: data
         ]
@@ -356,7 +371,7 @@ public enum KhuuSharedWidgetStore {
             return true
         }
         if updateStatus == errSecDuplicateItem {
-            return SecItemUpdate(query as CFDictionary, updateAttributes as CFDictionary) == errSecSuccess
+            return updateKeychainItem(query: query, attributes: updateAttributes)
         }
         guard updateStatus == errSecItemNotFound else { return false }
 
@@ -368,21 +383,16 @@ public enum KhuuSharedWidgetStore {
             return true
         }
         if addStatus == errSecDuplicateItem {
-            return SecItemUpdate(query as CFDictionary, updateAttributes as CFDictionary) == errSecSuccess
+            return updateKeychainItem(query: query, attributes: updateAttributes)
         }
         return false
     }
 
     private static func keychainRead() -> KhuuSharedWidgetPayload? {
         guard let accessGroup = resolveKeychainAccessGroup() else { return nil }
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: KhuuAppGroupConfig.keychainService,
-            kSecAttrAccount as String: KhuuAppGroupConfig.keychainAccount,
-            kSecAttrAccessGroup as String: accessGroup,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
+        var query = keychainBaseQuery(accessGroup: accessGroup)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         guard status == errSecSuccess, let data = result as? Data else { return nil }

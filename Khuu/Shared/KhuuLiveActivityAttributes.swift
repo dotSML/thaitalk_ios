@@ -255,11 +255,7 @@ public final class KhuuLiveActivityActionBus {
         if handled && action != .stopLive {
             return
         }
-        if let onUnhandledAction {
-            await onUnhandledAction(action)
-        } else {
-            await Self.endOrphanedActivities()
-        }
+        await performUnhandledAction(action)
     }
 
     /// Routes an `AudioPlaybackIntent` from the big CarPlay Widget. `.startLive` awaits the
@@ -277,6 +273,10 @@ public final class KhuuLiveActivityActionBus {
         if handled && action != .stopLive {
             return
         }
+        await performUnhandledAction(action)
+    }
+
+    private func performUnhandledAction(_ action: KhuuLiveActivityAction) async {
         if let onUnhandledAction {
             await onUnhandledAction(action)
         } else {

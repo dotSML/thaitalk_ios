@@ -176,13 +176,16 @@ public final class KeychainStore: Sendable {
             }
         }
 
+        private static let fnvOffsetBasis: UInt64 = 0xcbf29ce484222325
+        private static let fnvPrime: UInt64 = 0x100000001b3
+
         /// Stable non-reversible fingerprint so credentials are scoped to one configured server
         /// and the account name does not expose the full server URL in diagnostics/logs.
         private static func scopeDigest(_ scope: String) -> String {
-            var hash: UInt64 = 0xcbf29ce484222325
+            var hash = fnvOffsetBasis
             for byte in scope.utf8 {
                 hash ^= UInt64(byte)
-                hash = hash &* 0x100000001b3
+                hash = hash &* fnvPrime
             }
             return String(hash, radix: 16)
         }
