@@ -74,6 +74,7 @@ export function formatUsageCountersForTelemetry(
   };
 }
 
+const MAX_PENDING_SESSION_COUNTERS = 64;
 const pendingSessionCounters = new Map<string, UsageSessionStats>();
 
 /**
@@ -91,7 +92,7 @@ export function recordUsageSessionCounters(
     ...(stats.sttLangHist ? { sttLangHist: { ...stats.sttLangHist } } : {}),
     ...(stats.dropBreakdown ? { dropBreakdown: { ...stats.dropBreakdown } } : {}),
   });
-  while (pendingSessionCounters.size > 64) {
+  while (pendingSessionCounters.size > MAX_PENDING_SESSION_COUNTERS) {
     const oldest = pendingSessionCounters.keys().next().value;
     if (oldest === undefined) break;
     pendingSessionCounters.delete(oldest);

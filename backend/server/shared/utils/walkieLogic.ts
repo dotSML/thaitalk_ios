@@ -95,6 +95,10 @@ export function buildWalkieInviteUrl(origin: string, roomCode: string): string {
   return `${cleanOrigin}/?mode=walkie&room=${encodeURIComponent(cleanCode)}`;
 }
 
+function normalizePartnerLanguage(lang: LanguageCode): PartnerLanguage {
+  return lang === 'et' ? 'et' : 'en';
+}
+
 export function resolveWalkieLanguages(
   myLang: LanguageCode,
   partnerNonThaiLang: PartnerLanguage
@@ -102,11 +106,11 @@ export function resolveWalkieLanguages(
   if (myLang === 'th') {
     return {
       sourceLang: 'th',
-      targetLang: partnerNonThaiLang === 'et' ? 'et' : 'en',
+      targetLang: normalizePartnerLanguage(partnerNonThaiLang),
     };
   }
   return {
-    sourceLang: myLang === 'et' ? 'et' : 'en',
+    sourceLang: normalizePartnerLanguage(myLang),
     targetLang: 'th',
   };
 }
@@ -124,7 +128,7 @@ export function resolveWalkieTextDirection(params: {
   partnerNonThaiLang: PartnerLanguage;
 }): { sourceLang: LanguageCode; targetLang: LanguageCode } {
   const { text, myLang, partnerNonThaiLang } = params;
-  const nonThai: PartnerLanguage = partnerNonThaiLang === 'et' ? 'et' : 'en';
+  const nonThai: PartnerLanguage = normalizePartnerLanguage(partnerNonThaiLang);
   const clean = (text || '').trim();
   if (clean && SCRIPT_LETTER_REGEX.test(clean)) {
     const detected = detectPrimaryLanguage(clean, nonThai);
@@ -177,14 +181,14 @@ export function isPartnerOnlineRecently(
 }
 
 const DEVICE_ID_REGEX = /^dev_[a-z0-9]{10}$/;
+const DEVICE_ID_ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
 
 export function isValidDeviceId(id: string): boolean {
   return DEVICE_ID_REGEX.test(id || '');
 }
 
 export function generateDeviceId(randomBytesFn?: (length: number) => Uint8Array): string {
-  const alphabet = 'abcdefghjkmnpqrstuvwxyz23456789';
-  return `dev_${sampleUniformAlphabet(alphabet, 10, randomBytesFn)}`;
+  return `dev_${sampleUniformAlphabet(DEVICE_ID_ALPHABET, 10, randomBytesFn)}`;
 }
 
 /**
@@ -234,6 +238,36 @@ export function resolveMyWalkieSlot(params: {
   }
 
   // Same Google account on 1 or 2 phones (or partner hasn't joined yet)
+  return resolveSameAccountWalkieSlot({
+    myUid,
+    myDeviceId,
+    creatorUid,
+    partnerUid,
+    creatorDeviceId,
+    partnerDeviceId,
+    savedSlotHint,
+  });
+}
+
+function resolveSameAccountWalkieSlot(params: {
+  myUid: string;
+  myDeviceId: string;
+  creatorUid: string;
+  partnerUid: string;
+  creatorDeviceId: string;
+  partnerDeviceId: string;
+  savedSlotHint: 'creator' | 'partner' | null;
+}): 'creator' | 'partner' | null {
+  const {
+    myUid,
+    myDeviceId,
+    creatorUid,
+    partnerUid,
+    creatorDeviceId,
+    partnerDeviceId,
+    savedSlotHint,
+  } = params;
+
   if (myUid !== creatorUid && myUid !== partnerUid) {
     return null;
   }

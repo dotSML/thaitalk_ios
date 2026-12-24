@@ -11,8 +11,27 @@ const MAX_VOCABULARY = 40;
 const MAX_CORRECTIONS = 12;
 const MAX_VOCAB_TERM_LEN = 48;
 const MAX_ASR_VOCAB_TERMS = 40;
+const MAX_CORRECTION_INPUT_CHARS = 160;
+const MAX_CORRECTION_TERM_CHARS = 40;
+const MAX_CORRECTION_ID_CHARS = 64;
+const MAX_PROMOTABLE_VOCAB_TERM_CHARS = 28;
+const MAX_MEMORY_PROMPT_VOCAB_TERMS = 12;
+const MAX_MEMORY_PROMPT_CORRECTIONS = 6;
+const MAX_QUERY_VOCAB_TERMS = 10;
+const MAX_QUERY_CORRECTIONS = 6;
+const MAX_QUERY_VOCAB_TERM_CHARS = 32;
+const MAX_QUERY_CORRECTION_CHARS = 28;
+const MAX_QUERY_TRIM_ITERATIONS = 20;
+const MAX_QUERY_MEMORY_JSON_CHARS = 950;
+const MAX_QUERY_MEMORY_ENCODED_CHARS = 1500;
+const DEFAULT_RECENT_CONTEXT_MAX_BYTES = 1100;
+const MAX_QUERY_CONTEXT_TURNS = 4;
+const MAX_QUERY_CONTEXT_TEXT_CHARS = 100;
+const MAX_QUERY_MEMORY_RAW_CHARS = 1200;
 const THAI_SCRIPT_RE = /[\u0E00-\u0E7F]/;
 const THAI_COMBINING_RE = /[\u0E31\u0E34-\u0E3A\u0E47-\u0E4E]/;
+const HAS_WORD_CHAR_RE = /[\p{L}\p{N}]/u;
+const EDGE_PUNCTUATION_RE = /^[.,!?;:"'“”‘’()]+|[.,!?;:"'“”‘’()]+$/g;
 
 const GENERIC_SKIP_WORDS = new Set([
   'you',
@@ -69,6 +88,26 @@ function cleanShortTerm(raw: string, maxLen = MAX_VOCAB_TERM_LEN): string {
     .slice(0, maxLen);
 }
 
+function hasWordChar(value: string): boolean {
+  return HAS_WORD_CHAR_RE.test(value);
+}
+
+function stripPunct(word: string): string {
+  return word.replace(EDGE_PUNCTUATION_RE, '');
+}
+
+function isValidCorrectionPair(heard: string, meant: string): boolean {
+  return (
+    Boolean(heard) &&
+    Boolean(meant) &&
+    hasWordChar(heard) &&
+    hasWordChar(meant) &&
+    heard.length <= MAX_CORRECTION_TERM_CHARS &&
+    meant.length <= MAX_CORRECTION_TERM_CHARS &&
+    heard.toLowerCase() !== meant.toLowerCase()
+  );
+}
+
 function isUsefulVocabTerm(term: string): boolean {
   const cleaned = cleanShortTerm(term, MAX_VOCAB_TERM_LEN);
   if (cleaned.length < 2) return false;
@@ -105,9 +144,13 @@ export function sanitizeSpeakerMemory(raw: unknown): SpeakerMemory {
       if (!item || typeof item !== 'object') continue;
       const rec = item as Record<string, unknown>;
       const heard =
-        typeof rec.heard === 'string' ? cleanShortTerm(rec.heard, 40) : '';
+        typeof rec.heard === 'string'
+          ? cleanShortTerm(rec.heard, MAX_CORRECTION_TERM_CHARS)
+          : '';
       const meant =
-        typeof rec.meant === 'string' ? cleanShortTerm(rec.meant, 40) : '';
+        typeof rec.meant === 'string'
+          ? cleanShortTerm(rec.meant, MAX_CORRECTION_TERM_CHARS)
+          : '';
       const lang: LanguageCode =
         rec.lang === 'th' ? 'th' : rec.lang === 'et' ? 'et' : 'en';
       if (!heard || !meant || heard.toLowerCase() === meant.toLowerCase()) {
@@ -116,7 +159,10 @@ export function sanitizeSpeakerMemory(raw: unknown): SpeakerMemory {
       const key = `${lang}:${heard.toLowerCase()}`;
       if (corrSeen.has(key)) continue;
       corrSeen.add(key);
-      const rawId = typeof rec.id === 'string' ? cleanShortTerm(rec.id, 64) : '';
+      const rawId =
+        typeof rec.id === 'string'
+          ? cleanShortTerm(rec.id, MAX_CORRECTION_ID_CHARS)
+          : '';
       corrections.push({
         id: rawId || `corr-${corrections.length + 1}`,
         heard,
@@ -193,15 +239,12 @@ export function extractCorrectionPair(
   originalText: string,
   correctedText: string
 ): { heard: string; meant: string } | null {
-  const orig = cleanShortTerm(originalText, 160);
-  const next = cleanShortTerm(correctedText, 160);
+  const orig = cleanShortTerm(originalText, MAX_CORRECTION_INPUT_CHARS);
+  const next = cleanShortTerm(correctedText, MAX_CORRECTION_INPUT_CHARS);
   if (!orig || !next || orig.toLowerCase() === next.toLowerCase()) {
     return null;
   }
 
-  const hasWordChar = (s: string) => /[\p{L}\p{N}]/u.test(s);
-  const stripPunct = (w: string) =>
-    w.replace(/^[.,!?;:"'“”‘’()]+|[.,!?;:"'“”‘’()]+$/g, '');
   const origWords = orig.split(/\s+/).filter(Boolean);
   const nextWords = next.split(/\s+/).filter(Boolean);
 
@@ -245,15 +288,7 @@ export function extractCorrectionPair(
       .map(stripPunct)
       .filter(Boolean)
       .join(' ');
-    if (
-      heardDiff &&
-      meantDiff &&
-      hasWordChar(heardDiff) &&
-      hasWordChar(meantDiff) &&
-      heardDiff.length <= 40 &&
-      meantDiff.length <= 40 &&
-      heardDiff.toLowerCase() !== meantDiff.toLowerCase()
-    ) {
+    if (isValidCorrectionPair(heardDiff, meantDiff)) {
       return { heard: heardDiff, meant: meantDiff };
     }
   }
@@ -314,15 +349,7 @@ export function extractCorrectionPair(
       }
       const heardDiff = stripPunct(heardSlice.trim());
       const meantDiff = stripPunct(meantRem.join('').trim());
-      if (
-        heardDiff &&
-        meantDiff &&
-        hasWordChar(heardDiff) &&
-        hasWordChar(meantDiff) &&
-        heardDiff.length <= 40 &&
-        meantDiff.length <= 40 &&
-        heardDiff.toLowerCase() !== meantDiff.toLowerCase()
-      ) {
+      if (isValidCorrectionPair(heardDiff, meantDiff)) {
         return { heard: heardDiff, meant: meantDiff };
       }
     }
@@ -331,30 +358,19 @@ export function extractCorrectionPair(
     if (charDiff) {
       const heardDiff = stripPunct(charDiff.heard);
       const meantDiff = stripPunct(charDiff.meant);
-      if (
-        heardDiff &&
-        meantDiff &&
-        hasWordChar(heardDiff) &&
-        hasWordChar(meantDiff) &&
-        heardDiff.length <= 40 &&
-        meantDiff.length <= 40 &&
-        heardDiff.toLowerCase() !== meantDiff.toLowerCase()
-      ) {
+      if (isValidCorrectionPair(heardDiff, meantDiff)) {
         return { heard: heardDiff, meant: meantDiff };
       }
     }
   }
 
-  if (orig.length <= 40 && next.length <= 40) {
+  if (
+    orig.length <= MAX_CORRECTION_TERM_CHARS &&
+    next.length <= MAX_CORRECTION_TERM_CHARS
+  ) {
     const heard = stripPunct(orig);
     const meant = stripPunct(next);
-    if (
-      heard &&
-      meant &&
-      hasWordChar(heard) &&
-      hasWordChar(meant) &&
-      heard.toLowerCase() !== meant.toLowerCase()
-    ) {
+    if (isValidCorrectionPair(heard, meant)) {
       return { heard, meant };
     }
   }
@@ -404,7 +420,9 @@ function countSegmentedWords(text: string): number {
 
 function isPromotableVocabularyTerm(term: string): boolean {
   const cleaned = cleanShortTerm(term, MAX_VOCAB_TERM_LEN);
-  if (!cleaned || cleaned.length > 28) return false;
+  if (!cleaned || cleaned.length > MAX_PROMOTABLE_VOCAB_TERM_CHARS) {
+    return false;
+  }
   if (!isUsefulVocabTerm(cleaned)) return false;
   if (cleaned.split(/\s+/).filter(Boolean).length > 3) return false;
   return countSegmentedWords(cleaned) <= 3;
@@ -417,8 +435,8 @@ export function recordCorrection(
   // Resolve the narrow changed word/phrase BEFORE truncating long unspaced Thai
   // sentences to 40 chars.
   const correctionPair = extractCorrectionPair(params.heard, params.meant);
-  const heard = cleanShortTerm(params.heard, 40);
-  const meant = cleanShortTerm(params.meant, 40);
+  const heard = cleanShortTerm(params.heard, MAX_CORRECTION_TERM_CHARS);
+  const meant = cleanShortTerm(params.meant, MAX_CORRECTION_TERM_CHARS);
   if (!heard || !meant || heard.toLowerCase() === meant.toLowerCase()) {
     return memory;
   }
@@ -444,7 +462,10 @@ export function recordCorrection(
   // Promote only the narrow corrected proper noun/short phrase (never a full
   // unspaced Thai sentence that splits as "one word" on whitespace).
   const vocabCandidateRaw = correctionPair?.meant ?? params.meant;
-  const vocabCandidate = cleanShortTerm(vocabCandidateRaw, 40);
+  const vocabCandidate = cleanShortTerm(
+    vocabCandidateRaw,
+    MAX_CORRECTION_TERM_CHARS
+  );
   if (isPromotableVocabularyTerm(vocabCandidate)) {
     updated = addVocabularyTerm(updated, vocabCandidate);
   }
@@ -518,13 +539,13 @@ export function buildSpeakerMemoryPromptBlock(
   if (memory.vocabulary.length > 0) {
     lines.push(
       `- Known names, nicknames & favorite terms: ${memory.vocabulary
-        .slice(0, 12)
+        .slice(0, MAX_MEMORY_PROMPT_VOCAB_TERMS)
         .join(', ')}`
     );
   }
   if (memory.corrections.length > 0) {
     const pairs = memory.corrections
-      .slice(0, 6)
+      .slice(0, MAX_MEMORY_PROMPT_CORRECTIONS)
       .map((c) => `"${c.heard}" → "${c.meant}"`)
       .join('; ');
     lines.push(`- Frequent speech mishearings to auto-fix: ${pairs}`);
@@ -541,18 +562,30 @@ export function serializeSpeakerMemoryForQuery(
   memory?: SpeakerMemory | null
 ): string {
   if (!memory) return '';
-  const nextVocab = memory.vocabulary.slice(0, 10).map((v) => v.slice(0, 32));
+  const nextVocab = memory.vocabulary
+    .slice(0, MAX_QUERY_VOCAB_TERMS)
+    .map((v) => v.slice(0, MAX_QUERY_VOCAB_TERM_CHARS));
   const nextCorr = memory.corrections
-    .slice(0, 6)
-    .map((c) => [c.heard.slice(0, 28), c.meant.slice(0, 28), c.lang] as const);
+    .slice(0, MAX_QUERY_CORRECTIONS)
+    .map(
+      (c) =>
+        [
+          c.heard.slice(0, MAX_QUERY_CORRECTION_CHARS),
+          c.meant.slice(0, MAX_QUERY_CORRECTION_CHARS),
+          c.lang,
+        ] as const
+    );
 
   if (nextVocab.length === 0 && nextCorr.length === 0) {
     return '';
   }
 
-  for (let guard = 0; guard < 20; guard++) {
+  for (let guard = 0; guard < MAX_QUERY_TRIM_ITERATIONS; guard++) {
     const encoded = JSON.stringify({ v: nextVocab, c: nextCorr });
-    if (encoded.length <= 950 && encodeURIComponent(encoded).length <= 1500) {
+    if (
+      encoded.length <= MAX_QUERY_MEMORY_JSON_CHARS &&
+      encodeURIComponent(encoded).length <= MAX_QUERY_MEMORY_ENCODED_CHARS
+    ) {
       return encoded;
     }
     if (nextCorr.length > 0) {
@@ -568,7 +601,7 @@ export function serializeSpeakerMemoryForQuery(
 
 export function serializeRecentContextForQuery(
   recentContext?: ContextMessage[] | null,
-  maxBytes = 1100
+  maxBytes = DEFAULT_RECENT_CONTEXT_MAX_BYTES
 ): string {
   if (!Array.isArray(recentContext) || recentContext.length === 0) {
     return '';
@@ -584,11 +617,15 @@ export function serializeRecentContextForQuery(
         item.originalText.trim() !== '(Spoken turn)' &&
         item.translatedText.trim().length > 0
     )
-    .slice(-4)
+    .slice(-MAX_QUERY_CONTEXT_TURNS)
     .map((item) => ({
       speaker: item.speaker,
-      originalText: item.originalText.trim().slice(0, 100),
-      translatedText: item.translatedText.trim().slice(0, 100),
+      originalText: item.originalText
+        .trim()
+        .slice(0, MAX_QUERY_CONTEXT_TEXT_CHARS),
+      translatedText: item.translatedText
+        .trim()
+        .slice(0, MAX_QUERY_CONTEXT_TEXT_CHARS),
     }));
 
   while (normalized.length > 0) {
@@ -605,7 +642,9 @@ export function serializeRecentContextForQuery(
 }
 
 export function parseSpeakerMemoryFromQuery(raw: string): SpeakerMemory {
-  if (!raw || raw.length > 1200) return createEmptySpeakerMemory();
+  if (!raw || raw.length > MAX_QUERY_MEMORY_RAW_CHARS) {
+    return createEmptySpeakerMemory();
+  }
   try {
     const parsed = JSON.parse(raw) as { v?: unknown; c?: unknown };
     const corrections: LearnedCorrection[] = Array.isArray(parsed.c)

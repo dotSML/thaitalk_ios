@@ -180,6 +180,30 @@ const MAX_PROTOCOL_BINARY_AUDIO_BYTES = Math.max(
   262_144
 );
 const STRICT_BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
+const MAX_SPEAKER_NAME_CHARS = 24;
+const MAX_SPEAKER_LABEL_CHARS = 32;
+const MAX_GATHERING_SPEAKER_ID_CHARS = 24;
+const MAX_GATHERING_SPEAKER_NAME_CHARS = 32;
+const MAX_PARTNER_GLOSSARY_ENTRIES = 24;
+const MAX_PARTNER_GLOSSARY_KEY_CHARS = 48;
+const MAX_PARTNER_GLOSSARY_VALUE_CHARS = 80;
+const MAX_PLAYBACK_PROGRESS_MS = 120_000;
+const MAX_PLAYBACK_CHARACTER_INDEX = 4000;
+const MAX_PLAYBACK_PROGRESS_TEXT_CHARS = 2000;
+const MAX_PLAYBACK_REMAINING_MS = 60_000;
+const MAX_PLAYBACK_HARDWARE_TAIL_MS = 1200;
+const MAX_PLAYBACK_STARTS_IN_MS = 30_000;
+
+function asRecord(raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  return raw as Record<string, unknown>;
+}
+
+function sanitizePositiveTurnId(raw: unknown): number | undefined {
+  return typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0
+    ? raw
+    : undefined;
+}
 
 /**
  * Validates and trims a client-provided conversation context seed for live sessions,
@@ -219,7 +243,7 @@ export function sanitizeContextSeedTurns(raw: unknown): ContextMessage[] {
     }
     const speakerLabel =
       typeof candidate.speakerLabel === 'string'
-        ? stripControlCharsSingleLine(candidate.speakerLabel, 32)
+        ? stripControlCharsSingleLine(candidate.speakerLabel, MAX_SPEAKER_LABEL_CHARS)
         : '';
     valid.push({
       speaker: candidate.speaker,
@@ -325,15 +349,14 @@ export function parseGlossaryTerms(raw?: string): string[] {
 }
 
 /**
- * Sanitizes the post-connect `sessionInit` control frame carrying speaker names,
- * private SpeakerMemory, recent turns, scene preset, session glossary, and pause pacing
- * over WebSocket instead of URL query strings.
+ * Sanitizes a partner profile update payload (polite particle, register,
+ * custom glossary, and optional relationship preset).
  */
 export function sanitizePartnerProfile(
   raw: unknown
 ): PartnerProfile | undefined {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const obj = raw as Record<string, unknown>;
+  const obj = asRecord(raw);
+  if (!obj) return undefined;
   const particle: ThaiPoliteParticle =
     obj.politeParticle === 'khrap' ||
     obj.politeParticle === 'kha' ||
@@ -356,10 +379,13 @@ export function sanitizePartnerProfile(
     for (const [rawKey, rawValue] of Object.entries(
       obj.customGlossary as Record<string, unknown>
     )) {
-      if (count >= 24) break;
+      if (count >= MAX_PARTNER_GLOSSARY_ENTRIES) break;
       if (typeof rawValue !== 'string') continue;
-      const key = stripControlCharsSingleLine(rawKey, 48);
-      const value = stripControlCharsSingleLine(rawValue, 80);
+      const key = stripControlCharsSingleLine(rawKey, MAX_PARTNER_GLOSSARY_KEY_CHARS);
+      const value = stripControlCharsSingleLine(
+        rawValue,
+        MAX_PARTNER_GLOSSARY_VALUE_CHARS
+      );
       if (!key || !value) continue;
       customGlossary[key] = value;
       count += 1;
@@ -383,30 +409,34 @@ export function sanitizePartnerProfile(
 function sanitizePlaybackProgressFrame(
   raw: unknown
 ): ClientPlaybackProgressEvent | undefined {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const obj = raw as Record<string, unknown>;
-  const turnId =
-    typeof obj.turnId === 'number' &&
-    Number.isSafeInteger(obj.turnId) &&
-    obj.turnId > 0
-      ? obj.turnId
-      : undefined;
+  const obj = asRecord(raw);
+  if (!obj) return undefined;
+  const turnId = sanitizePositiveTurnId(obj.turnId);
   const playedMs =
     typeof obj.playedMs === 'number' && Number.isFinite(obj.playedMs)
-      ? Math.max(0, Math.min(120_000, Math.round(obj.playedMs)))
+      ? Math.max(0, Math.min(MAX_PLAYBACK_PROGRESS_MS, Math.round(obj.playedMs)))
       : undefined;
   const durationMs =
     typeof obj.durationMs === 'number' && Number.isFinite(obj.durationMs)
-      ? Math.max(0, Math.min(120_000, Math.round(obj.durationMs)))
+      ? Math.max(
+          0,
+          Math.min(MAX_PLAYBACK_PROGRESS_MS, Math.round(obj.durationMs))
+        )
       : undefined;
   const characterIndex =
     typeof obj.characterIndex === 'number' &&
     Number.isFinite(obj.characterIndex)
-      ? Math.max(0, Math.min(4000, Math.round(obj.characterIndex)))
+      ? Math.max(
+          0,
+          Math.min(MAX_PLAYBACK_CHARACTER_INDEX, Math.round(obj.characterIndex))
+        )
       : undefined;
   const text =
     typeof obj.text === 'string'
-      ? replaceAsciiControlChars(obj.text, false).slice(0, 2000)
+      ? replaceAsciiControlChars(obj.text, false).slice(
+          0,
+          MAX_PLAYBACK_PROGRESS_TEXT_CHARS
+        )
       : undefined;
   const audioEnded = obj.audioEnded === true || obj.audio_end === true;
   if (
@@ -429,6 +459,11 @@ function sanitizePlaybackProgressFrame(
   };
 }
 
+/**
+ * Sanitizes the post-connect `sessionInit` control frame carrying speaker names,
+ * private SpeakerMemory, recent turns, scene preset, session glossary, and pause pacing
+ * over WebSocket instead of URL query strings.
+ */
 export function sanitizeSessionInitFrame(raw: unknown): {
   enSpeakerName: string;
   thSpeakerName: string;
@@ -441,17 +476,23 @@ export function sanitizeSessionInitFrame(raw: unknown): {
   partnerProfile?: PartnerProfile;
   devConfig?: Partial<ServerDevConfig>;
 } {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+  const obj = asRecord(raw);
+  if (!obj) {
     return { enSpeakerName: '', thSpeakerName: '', recentContext: [] };
   }
-  const obj = raw as Record<string, unknown>;
   const enSpeakerName =
     typeof obj.enSpeakerName === 'string'
-      ? obj.enSpeakerName.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 24)
+      ? obj.enSpeakerName
+          .replace(/[\r\n\t]+/g, ' ')
+          .trim()
+          .slice(0, MAX_SPEAKER_NAME_CHARS)
       : '';
   const thSpeakerName =
     typeof obj.thSpeakerName === 'string'
-      ? obj.thSpeakerName.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 24)
+      ? obj.thSpeakerName
+          .replace(/[\r\n\t]+/g, ' ')
+          .trim()
+          .slice(0, MAX_SPEAKER_NAME_CHARS)
       : '';
   const speakerMemory =
     obj.speakerMemory &&
@@ -501,8 +542,8 @@ export function sanitizeSessionInitFrame(raw: unknown): {
 export function sanitizeMemoryUpdateFrame(
   raw: unknown
 ): SanitizedMemoryUpdate | undefined {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const obj = raw as Record<string, unknown>;
+  const obj = asRecord(raw);
+  if (!obj) return undefined;
   const speakerMemory =
     obj.speakerMemory &&
     typeof obj.speakerMemory === 'object' &&
@@ -541,8 +582,8 @@ export function sanitizeMemoryUpdateFrame(
 export function sanitizeAmbientUpdateFrame(
   raw: unknown
 ): SanitizedAmbientUpdate | undefined {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const obj = raw as Record<string, unknown>;
+  const obj = asRecord(raw);
+  if (!obj) return undefined;
   const ambientNoisy =
     typeof obj.ambientNoisy === 'boolean' ? obj.ambientNoisy : undefined;
   const aecActive =
@@ -570,15 +611,21 @@ export function sanitizeAmbientUpdateFrame(
 export function sanitizeGatheringSpeakerUpdateFrame(
   raw: unknown
 ): SanitizedGatheringSpeakerUpdate | undefined {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const obj = raw as Record<string, unknown>;
+  const obj = asRecord(raw);
+  if (!obj) return undefined;
   if (typeof obj.speakerId !== 'string') return undefined;
-  const speakerId = stripControlCharsSingleLine(obj.speakerId, 24);
+  const speakerId = stripControlCharsSingleLine(
+    obj.speakerId,
+    MAX_GATHERING_SPEAKER_ID_CHARS
+  );
   if (!speakerId) return undefined;
 
   const customName =
     typeof obj.customName === 'string'
-      ? stripControlCharsSingleLine(obj.customName, 32)
+      ? stripControlCharsSingleLine(
+          obj.customName,
+          MAX_GATHERING_SPEAKER_NAME_CHARS
+        )
       : undefined;
   const gender: SpeakerGender | undefined =
     obj.gender === 'male' || obj.gender === 'female' || obj.gender === 'neutral'
@@ -603,8 +650,8 @@ export function sanitizeGatheringSpeakerUpdateFrame(
 export function sanitizeDevConfigUpdateFrame(
   raw: unknown
 ): Partial<ServerDevConfig> | undefined {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const obj = raw as Record<string, unknown>;
+  const obj = asRecord(raw);
+  if (!obj) return undefined;
   if (obj.devConfig === null) {
     return {};
   }
@@ -760,22 +807,71 @@ export class LiveSessionProtocolGuard {
   }
 
   handleClientFrame(frame: ClientLiveFrame): LiveGuardResult {
-    if (!frame || typeof frame !== 'object' || Array.isArray(frame)) {
+    if (asRecord(frame) === null) {
       return { inputs: [] };
-    }
-    if ('type' in frame && frame.type === 'ping') {
-      return { inputs: [], emitPong: true };
     }
 
-    if ('type' in frame && frame.type === 'sessionInit') {
-      return { inputs: [] };
-    }
+    const pingResult = this.handlePingFrame(frame);
+    if (pingResult) return pingResult;
+    const sessionInitResult = this.handleSessionInitClientFrame(frame);
+    if (sessionInitResult) return sessionInitResult;
 
     // Never forward realtime audio, control, or context updates before setupComplete
     if (!this.setupComplete) {
       return { inputs: [] };
     }
 
+    const toneResult = this.handleToneUpdateFrame(frame);
+    if (toneResult) return toneResult;
+    const genderResult = this.handleGenderUpdateFrame(frame);
+    if (genderResult) return genderResult;
+    const voiceOutputResult = this.handleVoiceOutputUpdateFrame(frame);
+    if (voiceOutputResult) return voiceOutputResult;
+    const contextSeedResult = this.handleContextSeedFrame(frame);
+    if (contextSeedResult) return contextSeedResult;
+    const memoryUpdateResult = this.handleMemoryUpdateFrame(frame);
+    if (memoryUpdateResult) return memoryUpdateResult;
+    const ambientUpdateResult = this.handleAmbientUpdateFrame(frame);
+    if (ambientUpdateResult) return ambientUpdateResult;
+    const gatheringResult = this.handleGatheringSpeakerUpdateFrame(frame);
+    if (gatheringResult) return gatheringResult;
+    const devConfigResult = this.handleDevConfigUpdateFrame(frame);
+    if (devConfigResult) return devConfigResult;
+    const partnerProfileResult = this.handlePartnerProfileFrame(frame);
+    if (partnerProfileResult) return partnerProfileResult;
+    const playbackProgressResult = this.handlePlaybackProgressFrame(frame);
+    if (playbackProgressResult) return playbackProgressResult;
+    const cancelPlaybackResult = this.handleCancelPlaybackFrame(frame);
+    if (cancelPlaybackResult) return cancelPlaybackResult;
+    const playbackStateResult = this.handlePlaybackStateFrame(frame);
+    if (playbackStateResult) return playbackStateResult;
+    const activityStartResult = this.handleActivityStartFrame(frame);
+    if (activityStartResult) return activityStartResult;
+    const activityEndResult = this.handleActivityEndFrame(frame);
+    if (activityEndResult) return activityEndResult;
+    const audioResult = this.handleAudioFrame(frame);
+    if (audioResult) return audioResult;
+
+    return { inputs: [] };
+  }
+
+  private handlePingFrame(frame: ClientLiveFrame): LiveGuardResult | null {
+    if ('type' in frame && frame.type === 'ping') {
+      return { inputs: [], emitPong: true };
+    }
+    return null;
+  }
+
+  private handleSessionInitClientFrame(
+    frame: ClientLiveFrame
+  ): LiveGuardResult | null {
+    if ('type' in frame && frame.type === 'sessionInit') {
+      return { inputs: [] };
+    }
+    return null;
+  }
+
+  private handleToneUpdateFrame(frame: ClientLiveFrame): LiveGuardResult | null {
     if (
       'type' in frame &&
       frame.type === 'toneUpdate' &&
@@ -783,7 +879,12 @@ export class LiveSessionProtocolGuard {
     ) {
       return { inputs: [], toneUpdate: frame.tone };
     }
+    return null;
+  }
 
+  private handleGenderUpdateFrame(
+    frame: ClientLiveFrame
+  ): LiveGuardResult | null {
     if (
       'type' in frame &&
       frame.type === 'genderUpdate' &&
@@ -802,7 +903,12 @@ export class LiveSessionProtocolGuard {
         },
       };
     }
+    return null;
+  }
 
+  private handleVoiceOutputUpdateFrame(
+    frame: ClientLiveFrame
+  ): LiveGuardResult | null {
     if (
       'type' in frame &&
       frame.type === 'voiceOutputUpdate' &&
@@ -810,7 +916,12 @@ export class LiveSessionProtocolGuard {
     ) {
       return { inputs: [], voiceOutputMuted: frame.muted };
     }
+    return null;
+  }
 
+  private handleContextSeedFrame(
+    frame: ClientLiveFrame
+  ): LiveGuardResult | null {
     if ('type' in frame && frame.type === 'contextSeed') {
       const turns = sanitizeContextSeedTurns(frame.turns);
       if (turns.length > 0) {
@@ -818,7 +929,12 @@ export class LiveSessionProtocolGuard {
       }
       return { inputs: [] };
     }
+    return null;
+  }
 
+  private handleMemoryUpdateFrame(
+    frame: ClientLiveFrame
+  ): LiveGuardResult | null {
     if ('type' in frame && frame.type === 'memoryUpdate') {
       const memoryUpdate = sanitizeMemoryUpdateFrame(frame);
       if (memoryUpdate) {
@@ -826,7 +942,12 @@ export class LiveSessionProtocolGuard {
       }
       return { inputs: [] };
     }
+    return null;
+  }
 
+  private handleAmbientUpdateFrame(
+    frame: ClientLiveFrame
+  ): LiveGuardResult | null {
     if ('type' in frame && frame.type === 'ambientUpdate') {
       const ambientUpdate = sanitizeAmbientUpdateFrame(frame);
       if (ambientUpdate) {
@@ -834,7 +955,12 @@ export class LiveSessionProtocolGuard {
       }
       return { inputs: [] };
     }
+    return null;
+  }
 
+  private handleGatheringSpeakerUpdateFrame(
+    frame: ClientLiveFrame
+  ): LiveGuardResult | null {
     if ('type' in frame && frame.type === 'gatheringSpeakerUpdate') {
       const gatheringSpeakerUpdate = sanitizeGatheringSpeakerUpdateFrame(frame);
       if (gatheringSpeakerUpdate) {
@@ -842,7 +968,12 @@ export class LiveSessionProtocolGuard {
       }
       return { inputs: [] };
     }
+    return null;
+  }
 
+  private handleDevConfigUpdateFrame(
+    frame: ClientLiveFrame
+  ): LiveGuardResult | null {
     if ('type' in frame && frame.type === 'devConfigUpdate') {
       const nowMs = this.now();
       while (
@@ -865,22 +996,26 @@ export class LiveSessionProtocolGuard {
       this.devConfigUpdateTimestamps.push(nowMs);
       return { inputs: [], devConfigUpdate };
     }
+    return null;
+  }
 
+  private handlePartnerProfileFrame(
+    frame: ClientLiveFrame
+  ): LiveGuardResult | null {
     if ('type' in frame && frame.type === 'partner_profile') {
-      const merged: Record<string, unknown> = {};
       if (frame.partnerProfile === null) {
         return { inputs: [], partnerProfileUpdate: null };
       }
-      const base = sanitizePartnerProfile(
-        frame.partnerProfile ?? frame
-      );
+      const base = sanitizePartnerProfile(frame.partnerProfile ?? frame);
       if (!base) return { inputs: [] };
-      merged.politeParticle = base.politeParticle;
-      merged.register = base.register;
-      merged.customGlossary = base.customGlossary;
       return { inputs: [], partnerProfileUpdate: base };
     }
+    return null;
+  }
 
+  private handlePlaybackProgressFrame(
+    frame: ClientLiveFrame
+  ): LiveGuardResult | null {
     if ('type' in frame && frame.type === 'playback_progress') {
       const playbackProgress = sanitizePlaybackProgressFrame(frame);
       if (playbackProgress) {
@@ -888,41 +1023,55 @@ export class LiveSessionProtocolGuard {
       }
       return { inputs: [] };
     }
+    return null;
+  }
 
+  private handleCancelPlaybackFrame(
+    frame: ClientLiveFrame
+  ): LiveGuardResult | null {
     if ('type' in frame && frame.type === 'cancelPlayback') {
-      const turnId =
-        typeof frame.turnId === 'number' &&
-        Number.isSafeInteger(frame.turnId) &&
-        frame.turnId > 0
-          ? frame.turnId
-          : undefined;
-      return { inputs: [], cancelPlayback: { turnId } };
+      return {
+        inputs: [],
+        cancelPlayback: { turnId: sanitizePositiveTurnId(frame.turnId) },
+      };
     }
+    return null;
+  }
 
+  private handlePlaybackStateFrame(
+    frame: ClientLiveFrame
+  ): LiveGuardResult | null {
     if (
       'type' in frame &&
       frame.type === 'playbackState' &&
       (frame.state === 'started' || frame.state === 'ended')
     ) {
-      const turnId =
-        typeof frame.turnId === 'number' &&
-        Number.isSafeInteger(frame.turnId) &&
-        frame.turnId > 0
-          ? frame.turnId
-          : undefined;
+      const turnId = sanitizePositiveTurnId(frame.turnId);
       const remainingMs =
         typeof frame.remainingMs === 'number' &&
         Number.isFinite(frame.remainingMs)
-          ? Math.max(0, Math.min(60_000, Math.round(frame.remainingMs)))
+          ? Math.max(
+              0,
+              Math.min(MAX_PLAYBACK_REMAINING_MS, Math.round(frame.remainingMs))
+            )
           : undefined;
       const hardwareTailMs =
         typeof frame.hardwareTailMs === 'number' &&
         Number.isFinite(frame.hardwareTailMs)
-          ? Math.max(0, Math.min(1200, Math.round(frame.hardwareTailMs)))
+          ? Math.max(
+              0,
+              Math.min(
+                MAX_PLAYBACK_HARDWARE_TAIL_MS,
+                Math.round(frame.hardwareTailMs)
+              )
+            )
           : undefined;
       const startsInMs =
         typeof frame.startsInMs === 'number' && Number.isFinite(frame.startsInMs)
-          ? Math.max(0, Math.min(30_000, Math.round(frame.startsInMs)))
+          ? Math.max(
+              0,
+              Math.min(MAX_PLAYBACK_STARTS_IN_MS, Math.round(frame.startsInMs))
+            )
           : undefined;
       return {
         inputs: [],
@@ -935,13 +1084,23 @@ export class LiveSessionProtocolGuard {
         },
       };
     }
+    return null;
+  }
 
+  private handleActivityStartFrame(
+    frame: ClientLiveFrame
+  ): LiveGuardResult | null {
     if ('type' in frame && frame.type === 'activityStart') {
       // Lazy start: wait for the first real PCM audio chunk before sending activityStart
       // so a 0-byte tap never leaves an unclosed/empty activity on Gemini Live.
       return { inputs: [] };
     }
+    return null;
+  }
 
+  private handleActivityEndFrame(
+    frame: ClientLiveFrame
+  ): LiveGuardResult | null {
     // `audioStreamEnd` is the canonical auto-mode flush marker. Older iOS
     // clients (and manual taps forwarded by newer clients) send `activityEnd`
     // in Auto Live; treat it as an alias for `audioStreamEnd` so tapping
@@ -959,7 +1118,10 @@ export class LiveSessionProtocolGuard {
       this.audioBytesInTurn = 0;
       return { inputs: [{ audioStreamEnd: true }] };
     }
+    return null;
+  }
 
+  private handleAudioFrame(frame: ClientLiveFrame): LiveGuardResult | null {
     if ('audio' in frame && typeof frame.audio === 'string') {
       const trimmedAudio = frame.audio.trim();
       if (
@@ -990,8 +1152,7 @@ export class LiveSessionProtocolGuard {
       });
       return { inputs };
     }
-
-    return { inputs: [] };
+    return null;
   }
 
   private closeManualActivity(): LiveGuardResult {

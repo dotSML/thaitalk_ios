@@ -3,7 +3,7 @@ import type {
   PartnerLanguage,
   SpeakerGender,
   ToneRegister,
-} from './translator';
+} from './translator.ts';
 
 export type WalkieMemberStatus = 'online' | 'speaking' | 'translating' | 'offline';
 export type WalkieMemberSlot = 'creator' | 'partner';
