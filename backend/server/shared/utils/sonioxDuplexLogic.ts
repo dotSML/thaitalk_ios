@@ -46,6 +46,25 @@ export const ECHO_DROP_MIN_SCORE = 0.55;
 export const ECHO_LOW_CONF_DROP_MIN_SCORE = 0.3;
 export const ECHO_LOW_CONF_MAX_CONFIDENCE = 0.62;
 
+const DEFAULT_NETWORK_LEAD_MS = 250;
+const ECHO_TAIL_SCALE_BASE_MS = 1800;
+const DEFAULT_CONFIRMED_PROVISIONAL_TAIL_MS = 1100;
+const DEFAULT_CONFIRMED_FINAL_TAIL_MS = 1550;
+const DEFAULT_CANCELLED_TAIL_MS = 350;
+const DEFAULT_RETENTION_MS = 20_000;
+const DEFAULT_CLIENT_HARDWARE_TAIL_MS = 200;
+const MIN_CLIENT_HARDWARE_TAIL_MS = 80;
+const MAX_CLIENT_HARDWARE_TAIL_MS = 600;
+const ECHO_LOW_CONFIDENCE_MAX = 0.72;
+const ECHO_CONTRIBUTING_MIN_SCORE = 0.4;
+const ECHO_LOW_CONF_SUFFIX_WINDOW_MS = 400;
+const ECHO_QUESTION_REPLY_MIN_DELAY_MS = 500;
+const ECHO_QUESTION_INITIAL_MAX_RATIO = 0.85;
+const ECHO_QUESTION_MAX_LENGTH_RATIO = 0.55;
+const ECHO_NON_EDGE_LENGTH_RATIO = 0.5;
+const RETENTION_MAX_ENTRY_COUNT = 32;
+const RETENTION_TARGET_ENTRY_COUNT = 24;
+
 const LATIN_LETTER_RE = /[A-Za-zÄÖÜÕäöüõŠŽšž]/;
 const THAI_CHAR_RE = /[\u0E00-\u0E7F]/;
 const BRIDGE_BLOCKED_QUICK_REPLY_RE =
@@ -335,6 +354,94 @@ const QUESTION_ENDING_RE =
 const THAI_QUESTION_PARTICLE_END_RE =
   /(?:ไหม|มั้ย|เหรอ|หรือเปล่า|ป่าว|หรือยัง|รึยัง)\s*(?:(?:คะ|ค่ะ|ครับ|คับ|นะ|นะคะ|นะครับ|จ๊ะ|จ้ะ|จ๋า|ล่ะ|หล่ะ|เนอะ|เนาะ)\s*)*[.!?？]*$/;
 
+function isGarbledLowConfidenceEcho(
+  calibratedConf: number | undefined,
+  score: number,
+  compactInputLength: number
+): boolean {
+  return (
+    calibratedConf !== undefined &&
+    calibratedConf < ECHO_LOW_CONF_MAX_CONFIDENCE &&
+    score >= ECHO_LOW_CONF_DROP_MIN_SCORE &&
+    compactInputLength >= 3
+  );
+}
+
+function isProtectedQuickReply(
+  trimmedText: string,
+  compactInput: string,
+  activeMatched: SpokenOutputEntry[],
+  allEndedBeforeSpeech: boolean,
+  isLowConfidence: boolean,
+  sinceMs: number
+): boolean {
+  if (!SHORT_QUICK_REPLY_RE.test(trimmedText) || compactInput.length === 0) {
+    return false;
+  }
+  if (allEndedBeforeSpeech) {
+    const isLowConfImmediateSuffixLeak =
+      isLowConfidence &&
+      activeMatched.some((entry) => {
+        const compactRef = normalizeForEchoCompare(entry.text);
+        return (
+          Boolean(compactRef) &&
+          compactRef.endsWith(compactInput) &&
+          sinceMs <= entry.playbackEndAt + ECHO_LOW_CONF_SUFFIX_WINDOW_MS
+        );
+      });
+    if (!isLowConfImmediateSuffixLeak) {
+      return true;
+    }
+  }
+  const isNonEdgeInMuchLongerOutput = activeMatched.every((entry) => {
+    const compactRef = normalizeForEchoCompare(entry.text);
+    if (!compactRef) return true;
+    return (
+      compactInput.length < compactRef.length * ECHO_NON_EDGE_LENGTH_RATIO &&
+      !compactRef.startsWith(compactInput) &&
+      !compactRef.endsWith(compactInput)
+    );
+  });
+  return isNonEdgeInMuchLongerOutput;
+}
+
+function isProtectedQuestionReply(
+  trimmedText: string,
+  compactInput: string,
+  activeMatched: SpokenOutputEntry[],
+  allEndedBeforeSpeech: boolean,
+  isLowConfidence: boolean,
+  sinceMs: number
+): boolean {
+  if (!allEndedBeforeSpeech) return false;
+  return (
+    compactInput.length > 0 &&
+    activeMatched.every((entry) => {
+      const trimmedRef = entry.text.trim();
+      if (!QUESTION_ENDING_RE.test(trimmedRef)) return false;
+      const compactRef = normalizeForEchoCompare(trimmedRef);
+      if (!compactRef) return false;
+      if (
+        compactInput.length <
+          compactRef.length * ECHO_QUESTION_INITIAL_MAX_RATIO &&
+        !compactRef.endsWith(compactInput)
+      ) {
+        return true;
+      }
+      // In English/Estonian questions ("Do you want coffee?"), the target noun sits
+      // at the end of the sentence (unlike Thai "...ไหม"). A short non-question answer
+      // >= 500ms after confirmed playback end with normal confidence is a real reply.
+      return (
+        /[?？]$/.test(trimmedRef) &&
+        !THAI_QUESTION_PARTICLE_END_RE.test(trimmedText) &&
+        !isLowConfidence &&
+        sinceMs >= entry.playbackEndAt + ECHO_QUESTION_REPLY_MIN_DELAY_MS &&
+        compactInput.length < compactRef.length * ECHO_QUESTION_MAX_LENGTH_RATIO
+      );
+    })
+  );
+}
+
 /**
  * Tracks translated speech the bridge has sent to the client's speaker, estimating when
  * it is audible (and refining with actual client playback start/end & Reply Now events),
@@ -354,18 +461,20 @@ export class SpokenOutputEchoTracker implements EchoGuard {
   private readonly entries = new Map<number, SpokenOutputEntry>();
   private audioEmitSeq = 0;
   private playbackCursor = 0;
-  private clientHardwareTailMs = 200;
+  private clientHardwareTailMs = DEFAULT_CLIENT_HARDWARE_TAIL_MS;
 
   constructor(options: SpokenOutputEchoTrackerOptions = {}) {
     this.now = options.now ?? (() => Date.now());
     this.partnerLang = options.partnerLang ?? 'en';
-    this.networkLeadMs = options.networkLeadMs ?? 250;
-    this.tailMs = options.tailMs ?? 1800;
+    this.networkLeadMs = options.networkLeadMs ?? DEFAULT_NETWORK_LEAD_MS;
+    this.tailMs = options.tailMs ?? ECHO_TAIL_SCALE_BASE_MS;
     this.dropMinScore = options.dropMinScore ?? ECHO_DROP_MIN_SCORE;
-    this.confirmedProvisionalTailMs = options.confirmedProvisionalTailMs ?? 1100;
-    this.confirmedFinalTailMs = options.confirmedFinalTailMs ?? 1550;
-    this.cancelledTailMs = options.cancelledTailMs ?? 350;
-    this.retentionMs = options.retentionMs ?? 20_000;
+    this.confirmedProvisionalTailMs =
+      options.confirmedProvisionalTailMs ?? DEFAULT_CONFIRMED_PROVISIONAL_TAIL_MS;
+    this.confirmedFinalTailMs =
+      options.confirmedFinalTailMs ?? DEFAULT_CONFIRMED_FINAL_TAIL_MS;
+    this.cancelledTailMs = options.cancelledTailMs ?? DEFAULT_CANCELLED_TAIL_MS;
+    this.retentionMs = options.retentionMs ?? DEFAULT_RETENTION_MS;
   }
 
   updateTuning(tuning: { tailMs?: number; dropMinScore?: number }): void {
@@ -425,10 +534,10 @@ export class SpokenOutputEchoTracker implements EchoGuard {
       const baseConfirmed = hadProvisionalActivity
         ? this.confirmedProvisionalTailMs
         : this.confirmedFinalTailMs;
-      if (this.tailMs > 1800) {
+      if (this.tailMs > ECHO_TAIL_SCALE_BASE_MS) {
         return Math.min(
           this.tailMs,
-          Math.round(baseConfirmed * (this.tailMs / 1800))
+          Math.round(baseConfirmed * (this.tailMs / ECHO_TAIL_SCALE_BASE_MS))
         );
       }
       return Math.min(this.tailMs, baseConfirmed);
@@ -487,8 +596,8 @@ export class SpokenOutputEchoTracker implements EchoGuard {
       Number.isFinite(params.hardwareTailMs)
     ) {
       this.clientHardwareTailMs = Math.max(
-        80,
-        Math.min(600, Math.round(params.hardwareTailMs))
+        MIN_CLIENT_HARDWARE_TAIL_MS,
+        Math.min(MAX_CLIENT_HARDWARE_TAIL_MS, Math.round(params.hardwareTailMs))
       );
     }
 
@@ -545,7 +654,10 @@ export class SpokenOutputEchoTracker implements EchoGuard {
     const hwTail =
       typeof params.hardwareTailMs === 'number' &&
       Number.isFinite(params.hardwareTailMs)
-        ? Math.max(80, Math.min(600, Math.round(params.hardwareTailMs)))
+        ? Math.max(
+            MIN_CLIENT_HARDWARE_TAIL_MS,
+            Math.min(MAX_CLIENT_HARDWARE_TAIL_MS, Math.round(params.hardwareTailMs))
+          )
         : this.clientHardwareTailMs;
     this.clientHardwareTailMs = hwTail;
     const actualEndAt = now + hwTail;
@@ -736,11 +848,11 @@ export class SpokenOutputEchoTracker implements EchoGuard {
           ? avgConfidence
           : calibrateTokenConfidence(avgConfidence, effectiveLang)
         : undefined;
-    const isGarbledLowConfEcho =
-      calibratedConf !== undefined &&
-      calibratedConf < ECHO_LOW_CONF_MAX_CONFIDENCE &&
-      score >= ECHO_LOW_CONF_DROP_MIN_SCORE &&
-      compactInput.length >= 3;
+    const isGarbledLowConfEcho = isGarbledLowConfidenceEcho(
+      calibratedConf,
+      score,
+      compactInput.length
+    );
     if (score < this.dropMinScore && !isGarbledLowConfEcho) return false;
 
     // Evaluate reply protection strictly against the entry/entries whose text actually
@@ -748,7 +860,7 @@ export class SpokenOutputEchoTracker implements EchoGuard {
     // never poisons question-reply or quick-reply protection.
     const contributingMin = isGarbledLowConfEcho
       ? ECHO_LOW_CONF_DROP_MIN_SCORE
-      : Math.min(0.4, this.dropMinScore);
+      : Math.min(ECHO_CONTRIBUTING_MIN_SCORE, this.dropMinScore);
     const contributing = matched.filter(
       (entry) => computeEchoContainment(text, entry.text) >= contributingMin
     );
@@ -765,69 +877,32 @@ export class SpokenOutputEchoTracker implements EchoGuard {
     const allEndedBeforeSpeech = activeMatched.every(
       (entry) => entry.clientEndedConfirmed && sinceMs >= entry.playbackEndAt
     );
-    const isStandaloneQuickReply = SHORT_QUICK_REPLY_RE.test(trimmedText);
-
     const isLowConfidence =
-      calibratedConf !== undefined && calibratedConf < 0.72;
+      calibratedConf !== undefined && calibratedConf < ECHO_LOW_CONFIDENCE_MAX;
 
-    if (isStandaloneQuickReply && compactInput.length > 0) {
-      if (allEndedBeforeSpeech) {
-        const isLowConfImmediateSuffixLeak =
-          isLowConfidence &&
-          activeMatched.some((entry) => {
-            const compactRef = normalizeForEchoCompare(entry.text);
-            return (
-              Boolean(compactRef) &&
-              compactRef.endsWith(compactInput) &&
-              sinceMs <= entry.playbackEndAt + 400
-            );
-          });
-        if (!isLowConfImmediateSuffixLeak) {
-          return false;
-        }
-      }
-      const isNonEdgeInMuchLongerOutput = activeMatched.every((entry) => {
-        const compactRef = normalizeForEchoCompare(entry.text);
-        if (!compactRef) return true;
-        return (
-          compactInput.length < compactRef.length * 0.5 &&
-          !compactRef.startsWith(compactInput) &&
-          !compactRef.endsWith(compactInput)
-        );
-      });
-      if (isNonEdgeInMuchLongerOutput) {
-        return false;
-      }
+    if (
+      isProtectedQuickReply(
+        trimmedText,
+        compactInput,
+        activeMatched,
+        allEndedBeforeSpeech,
+        isLowConfidence,
+        sinceMs
+      )
+    ) {
+      return false;
     }
-
-    if (allEndedBeforeSpeech) {
-      const isShortQuestionReply =
-        compactInput.length > 0 &&
-        activeMatched.every((entry) => {
-          const trimmedRef = entry.text.trim();
-          if (!QUESTION_ENDING_RE.test(trimmedRef)) return false;
-          const compactRef = normalizeForEchoCompare(trimmedRef);
-          if (!compactRef) return false;
-          if (
-            compactInput.length < compactRef.length * 0.85 &&
-            !compactRef.endsWith(compactInput)
-          ) {
-            return true;
-          }
-          // In English/Estonian questions ("Do you want coffee?"), the target noun sits
-          // at the end of the sentence (unlike Thai "...ไหม"). A short non-question answer
-          // >= 500ms after confirmed playback end with normal confidence is a real reply.
-          return (
-            /[?？]$/.test(trimmedRef) &&
-            !THAI_QUESTION_PARTICLE_END_RE.test(trimmedText) &&
-            !isLowConfidence &&
-            sinceMs >= entry.playbackEndAt + 500 &&
-            compactInput.length < compactRef.length * 0.55
-          );
-        });
-      if (isShortQuestionReply) {
-        return false;
-      }
+    if (
+      isProtectedQuestionReply(
+        trimmedText,
+        compactInput,
+        activeMatched,
+        allEndedBeforeSpeech,
+        isLowConfidence,
+        sinceMs
+      )
+    ) {
+      return false;
     }
 
     return true;
@@ -839,16 +914,16 @@ export class SpokenOutputEchoTracker implements EchoGuard {
    * Only checks opposite-lane entries that actually contain characters of the incoming lane's
    * script and requires a high containment threshold so real opposite-language speech is never touched.
    */
-  shouldDropCrossLaneEcho(
+  private collectCrossLaneEchoEntries(
     lane: SonioxLaneId,
     text: string,
     sinceMs: number,
     hadProvisionalActivity = false,
     untilMs?: number
-  ): boolean {
-    if (lane === 'all') return false;
+  ): SpokenOutputEntry[] {
+    if (lane === 'all') return [];
     const compactIn = normalizeForEchoCompare(text);
-    if (compactIn.length < 3) return false;
+    if (compactIn.length < 3) return [];
     const upperMs = untilMs ?? this.now();
     const matchedEntries: SpokenOutputEntry[] = [];
     for (const entry of this.entries.values()) {
@@ -870,6 +945,23 @@ export class SpokenOutputEchoTracker implements EchoGuard {
       }
       matchedEntries.push(entry);
     }
+    return matchedEntries;
+  }
+
+  shouldDropCrossLaneEcho(
+    lane: SonioxLaneId,
+    text: string,
+    sinceMs: number,
+    hadProvisionalActivity = false,
+    untilMs?: number
+  ): boolean {
+    const matchedEntries = this.collectCrossLaneEchoEntries(
+      lane,
+      text,
+      sinceMs,
+      hadProvisionalActivity,
+      untilMs
+    );
     if (matchedEntries.length === 0) return false;
     const refs = matchedEntries.map((entry) => entry.text);
     if (
@@ -879,7 +971,7 @@ export class SpokenOutputEchoTracker implements EchoGuard {
     }
     const trimmedText = text.trim();
     const contributing = matchedEntries.filter(
-      (entry) => computeEchoContainment(text, entry.text) >= 0.4
+      (entry) => computeEchoContainment(text, entry.text) >= ECHO_CONTRIBUTING_MIN_SCORE
     );
     const activeMatched = contributing.length > 0 ? contributing : matchedEntries;
     if (
@@ -900,10 +992,10 @@ export class SpokenOutputEchoTracker implements EchoGuard {
       }
     }
     // Text-only entries (never voiced) can't echo; cap their count defensively
-    if (this.entries.size > 32) {
+    if (this.entries.size > RETENTION_MAX_ENTRY_COUNT) {
       for (const [id, entry] of this.entries) {
         if (!entry.hasAudio) this.entries.delete(id);
-        if (this.entries.size <= 24) break;
+        if (this.entries.size <= RETENTION_TARGET_ENTRY_COUNT) break;
       }
     }
   }
@@ -1627,6 +1719,128 @@ export class SonioxLanguageLaneRouter {
     }
   }
 
+  private resolveLeadingUntaggedLane(
+    rawLanes: Array<SpeechLaneId | null>,
+    filteredTokens: SonioxStreamToken[],
+    startIdx: number
+  ): SpeechLaneId | null {
+    for (let j = startIdx + 1; j < rawLanes.length; j++) {
+      const nextText =
+        typeof filteredTokens[j]?.text === 'string' ? filteredTokens[j]!.text : '';
+      if (nextText === '<end>' || nextText === '<fin>') break;
+      const lookahead = rawLanes[j] ?? null;
+      if (lookahead !== null) {
+        return lookahead;
+      }
+    }
+    return null;
+  }
+
+  private shouldBridgeLoanwordToThai(
+    rawLanes: Array<SpeechLaneId | null>,
+    filteredTokens: SonioxStreamToken[],
+    startIdx: number,
+    text: string,
+    sawThaiInTurn: boolean,
+    partnerIdleAtStart: boolean
+  ): boolean {
+    const startsWithCapitalThe = this.isCapitalizedLeadingThe(text);
+    let bridgedRun = 1;
+    let sawLoanwordAfterThe = !startsWithCapitalThe;
+    let nextClassified: SpeechLaneId | null = null;
+    let hitEndBeforeNextClassified = false;
+    for (let j = startIdx + 1; j < rawLanes.length; j++) {
+      const nextTok = filteredTokens[j];
+      const nextText = typeof nextTok?.text === 'string' ? nextTok.text : '';
+      if (nextText === '<end>') {
+        hitEndBeforeNextClassified = true;
+        break;
+      }
+      if (nextText === '<fin>') {
+        break;
+      }
+      const candidate = rawLanes[j] ?? null;
+      if (candidate === null) continue;
+      if (
+        candidate === 'partner' &&
+        bridgedRun < 2 &&
+        this.isIsolatedEmbeddedLoanword(nextText)
+      ) {
+        bridgedRun += 1;
+        sawLoanwordAfterThe = true;
+        continue;
+      }
+      nextClassified = candidate;
+      break;
+    }
+    return (
+      sawLoanwordAfterThe &&
+      (nextClassified === 'th' ||
+        (hitEndBeforeNextClassified &&
+          nextClassified === null &&
+          sawThaiInTurn &&
+          partnerIdleAtStart))
+    );
+  }
+
+  private shouldBridgeThaiNounToPartner(
+    rawLanes: Array<SpeechLaneId | null>,
+    filteredTokens: SonioxStreamToken[],
+    startIdx: number,
+    sawPartnerInTurn: boolean,
+    thIdleAtStart: boolean
+  ): boolean {
+    let bridgedRun = 1;
+    let nextClassified: SpeechLaneId | null = null;
+    let nextClassifiedIdx = -1;
+    let hitEndBeforeNextClassified = false;
+    for (let j = startIdx + 1; j < rawLanes.length; j++) {
+      const nextTok = filteredTokens[j];
+      const nextText = typeof nextTok?.text === 'string' ? nextTok.text : '';
+      if (nextText === '<end>') {
+        hitEndBeforeNextClassified = true;
+        break;
+      }
+      if (nextText === '<fin>') {
+        break;
+      }
+      const candidate = rawLanes[j] ?? null;
+      if (candidate === null) continue;
+      if (
+        candidate === 'th' &&
+        bridgedRun < 2 &&
+        this.isIsolatedEmbeddedThaiNoun(nextText)
+      ) {
+        bridgedRun += 1;
+        continue;
+      }
+      nextClassified = candidate;
+      nextClassifiedIdx = j;
+      break;
+    }
+    let hasLaterThaiInTurn = false;
+    if (nextClassified === 'partner' && nextClassifiedIdx >= 0) {
+      for (let k = nextClassifiedIdx + 1; k < rawLanes.length; k++) {
+        const laterText =
+          typeof filteredTokens[k]?.text === 'string'
+            ? filteredTokens[k]!.text
+            : '';
+        if (laterText === '<end>' || laterText === '<fin>') break;
+        if (rawLanes[k] === 'th') {
+          hasLaterThaiInTurn = true;
+          break;
+        }
+      }
+    }
+    return (
+      (nextClassified === 'partner' && !hasLaterThaiInTurn) ||
+      (hitEndBeforeNextClassified &&
+        nextClassified === null &&
+        sawPartnerInTurn &&
+        thIdleAtStart)
+    );
+  }
+
   private splitTokens(tokens: SonioxStreamToken[]): Map<SonioxLaneId, SonioxStreamToken[]> {
     const out = new Map<SonioxLaneId, SonioxStreamToken[]>();
     for (const lane of this.lanes) out.set(lane.id, []);
@@ -1707,16 +1921,11 @@ export class SonioxLanguageLaneRouter {
       ) {
         // Leading untagged digits/punctuation (e.g. "500 บาท" after an English turn): look ahead
         // to the first classified token in this frame instead of inheriting the prior speaker's lane.
-        for (let j = i + 1; j < rawLanes.length; j++) {
-          const nextText =
-            typeof filteredTokens[j]?.text === 'string' ? filteredTokens[j]!.text : '';
-          if (nextText === '<end>' || nextText === '<fin>') break;
-          const lookahead = rawLanes[j] ?? null;
-          if (lookahead !== null) {
-            resolvedRawLane = lookahead;
-            break;
-          }
-        }
+        resolvedRawLane = this.resolveLeadingUntaggedLane(
+          rawLanes,
+          filteredTokens,
+          i
+        );
       }
 
       const speakerId =
@@ -1755,42 +1964,15 @@ export class SonioxLanguageLaneRouter {
         (this.isIsolatedEmbeddedLoanword(text) || this.isCapitalizedLeadingThe(text));
 
       if (canBridgeLoanwordStart) {
-        const startsWithCapitalThe = this.isCapitalizedLeadingThe(text);
-        let bridgedRun = 1;
-        let sawLoanwordAfterThe = !startsWithCapitalThe;
-        let nextClassified: SpeechLaneId | null = null;
-        let hitEndBeforeNextClassified = false;
-        for (let j = i + 1; j < rawLanes.length; j++) {
-          const nextTok = filteredTokens[j];
-          const nextText = typeof nextTok?.text === 'string' ? nextTok.text : '';
-          if (nextText === '<end>') {
-            hitEndBeforeNextClassified = true;
-            break;
-          }
-          if (nextText === '<fin>') {
-            break;
-          }
-          const candidate = rawLanes[j] ?? null;
-          if (candidate === null) continue;
-          if (
-            candidate === 'partner' &&
-            bridgedRun < 2 &&
-            this.isIsolatedEmbeddedLoanword(nextText)
-          ) {
-            bridgedRun += 1;
-            sawLoanwordAfterThe = true;
-            continue;
-          }
-          nextClassified = candidate;
-          break;
-        }
         if (
-          sawLoanwordAfterThe &&
-          (nextClassified === 'th' ||
-            (hitEndBeforeNextClassified &&
-              nextClassified === null &&
-              sawThaiInTurn &&
-              partnerIdleAtStart))
+          this.shouldBridgeLoanwordToThai(
+            rawLanes,
+            filteredTokens,
+            i,
+            text,
+            sawThaiInTurn,
+            partnerIdleAtStart
+          )
         ) {
           lane = 'th';
         }
@@ -1810,58 +1992,17 @@ export class SonioxLanguageLaneRouter {
         tok.translation_status !== 'translation' &&
         this.isIsolatedEmbeddedThaiNoun(text);
 
-      if (canBridgeThaiNounStart) {
-        let bridgedRun = 1;
-        let nextClassified: SpeechLaneId | null = null;
-        let nextClassifiedIdx = -1;
-        let hitEndBeforeNextClassified = false;
-        for (let j = i + 1; j < rawLanes.length; j++) {
-          const nextTok = filteredTokens[j];
-          const nextText = typeof nextTok?.text === 'string' ? nextTok.text : '';
-          if (nextText === '<end>') {
-            hitEndBeforeNextClassified = true;
-            break;
-          }
-          if (nextText === '<fin>') {
-            break;
-          }
-          const candidate = rawLanes[j] ?? null;
-          if (candidate === null) continue;
-          if (
-            candidate === 'th' &&
-            bridgedRun < 2 &&
-            this.isIsolatedEmbeddedThaiNoun(nextText)
-          ) {
-            bridgedRun += 1;
-            continue;
-          }
-          nextClassified = candidate;
-          nextClassifiedIdx = j;
-          break;
-        }
-        let hasLaterThaiInTurn = false;
-        if (nextClassified === 'partner' && nextClassifiedIdx >= 0) {
-          for (let k = nextClassifiedIdx + 1; k < rawLanes.length; k++) {
-            const laterText =
-              typeof filteredTokens[k]?.text === 'string'
-                ? filteredTokens[k]!.text
-                : '';
-            if (laterText === '<end>' || laterText === '<fin>') break;
-            if (rawLanes[k] === 'th') {
-              hasLaterThaiInTurn = true;
-              break;
-            }
-          }
-        }
-        if (
-          (nextClassified === 'partner' && !hasLaterThaiInTurn) ||
-          (hitEndBeforeNextClassified &&
-            nextClassified === null &&
-            sawPartnerInTurn &&
-            thIdleAtStart)
-        ) {
-          lane = 'partner';
-        }
+      if (
+        canBridgeThaiNounStart &&
+        this.shouldBridgeThaiNounToPartner(
+          rawLanes,
+          filteredTokens,
+          i,
+          sawPartnerInTurn,
+          thIdleAtStart
+        )
+      ) {
+        lane = 'partner';
       }
 
       if (this.laneMode && speakerId && tok.translation_status !== 'translation') {
@@ -2103,11 +2244,7 @@ export class SonioxLanguageLaneRouter {
       this.handleMissingTurn(true);
     }
     this.flushPendingNow();
-    for (const lane of this.lanes) {
-      if (lane.coalescer.hasPendingHold()) {
-        lane.coalescer.flushPendingNow();
-      }
-    }
+    this.flushPendingNow();
   }
 
   /**
