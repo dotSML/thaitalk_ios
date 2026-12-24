@@ -93,13 +93,6 @@ public final class AdaptiveEchoShield: Sendable {
         case forcedHold
         case decayTail(quietMsAfterPlayback: Double)
 
-        var reason: EchoShieldReason {
-            switch self {
-            case .activePlayback: return .activePlayback
-            case .forcedHold, .decayTail: return .decayTail
-            }
-        }
-
         var quietMsAfterPlayback: Double {
             if case .decayTail(let quietMs) = self { return quietMs }
             return 0
@@ -167,7 +160,57 @@ public final class AdaptiveEchoShield: Sendable {
         var decayMaxMs: Double = AdaptiveEchoShield.decayMaxDefaultMs
     }
 
+    private static let defaultNoiseFloor = 0.005
+    private static let defaultFrameDurationMs = 20.0
+    private static let modelRespondingActiveWindowMs = 4000.0
+    private static let settledNoiseFloorMultiplier = 1.65
+    private static let minimumSettledThreshold = 0.01
+
+    private struct NormalizedInput {
+        let nowMs: Double
+        let frameRms: Double
+        let noiseFloor: Double
+        let forcedHoldUntilMs: Double
+        let modelRespondingAtMs: Double
+        let playbackEndedAt: Double
+        let safeFrameDurationMs: Double
+        let decayMinMs: Double
+        let decayMaxMs: Double
+    }
+
     private let lock = KhuuStateLock(initialState: State())
+
+    private static func normalize(_ input: EchoShieldInput, state: State) -> NormalizedInput {
+        let nowMs = input.nowMs.isFinite ? input.nowMs : 0
+        let frameRms = input.frameRms.isFinite ? input.frameRms : 0
+        let noiseFloor = (input.noiseFloor.isFinite && input.noiseFloor >= 0) ? input.noiseFloor : defaultNoiseFloor
+        let forcedHoldUntilMs = input.forcedHoldUntilMs.isFinite ? input.forcedHoldUntilMs : 0
+        let modelRespondingAtMs = input.modelRespondingAtMs.isFinite ? input.modelRespondingAtMs : 0
+        let playbackEndedAt = input.fullDuplex
+            ? (input.externalPlaybackEndedAtMs.isFinite ? input.externalPlaybackEndedAtMs : 0)
+            : max(
+                input.playbackEndedAtMs.isFinite ? input.playbackEndedAtMs : 0,
+                input.externalPlaybackEndedAtMs.isFinite ? input.externalPlaybackEndedAtMs : 0
+            )
+        let safeFrameDurationMs = (input.frameDurationMs.isFinite && input.frameDurationMs > 0) ? input.frameDurationMs : defaultFrameDurationMs
+        let decayMinMs = state.decayMinMs.isFinite ? max(0, state.decayMinMs) : decayMinDefaultMs
+        let decayMaxMs = state.decayMaxMs.isFinite ? max(decayMinMs, state.decayMaxMs) : decayMaxDefaultMs
+        return NormalizedInput(
+            nowMs: nowMs,
+            frameRms: frameRms,
+            noiseFloor: noiseFloor,
+            forcedHoldUntilMs: forcedHoldUntilMs,
+            modelRespondingAtMs: modelRespondingAtMs,
+            playbackEndedAt: playbackEndedAt,
+            safeFrameDurationMs: safeFrameDurationMs,
+            decayMinMs: decayMinMs,
+            decayMaxMs: decayMaxMs
+        )
+    }
+
+    private static func shieldedDecision(reason: EchoShieldReason) -> EchoShieldDecision {
+        EchoShieldDecision(shielded: true, reason: reason, justReopened: false)
+    }
 
     public init(initialConfig: AdaptiveEchoShieldConfig? = nil) {
         if let initialConfig {
@@ -238,20 +281,16 @@ public final class AdaptiveEchoShield: Sendable {
 
     public func evaluate(_ input: EchoShieldInput) -> EchoShieldDecision {
         lock.withLock { state in
-            let nowMs = input.nowMs.isFinite ? input.nowMs : 0
-            let frameRms = input.frameRms.isFinite ? input.frameRms : 0
-            let noiseFloor = (input.noiseFloor.isFinite && input.noiseFloor >= 0) ? input.noiseFloor : 0.005
-            let forcedHoldUntilMs = input.forcedHoldUntilMs.isFinite ? input.forcedHoldUntilMs : 0
-            let modelRespondingAtMs = input.modelRespondingAtMs.isFinite ? input.modelRespondingAtMs : 0
-            let playbackEndedAt = input.fullDuplex
-                ? (input.externalPlaybackEndedAtMs.isFinite ? input.externalPlaybackEndedAtMs : 0)
-                : max(
-                    input.playbackEndedAtMs.isFinite ? input.playbackEndedAtMs : 0,
-                    input.externalPlaybackEndedAtMs.isFinite ? input.externalPlaybackEndedAtMs : 0
-                )
-            let safeFrameDurationMs = (input.frameDurationMs.isFinite && input.frameDurationMs > 0) ? input.frameDurationMs : 20.0
-            let decayMinMs = state.decayMinMs.isFinite ? max(0, state.decayMinMs) : Self.decayMinDefaultMs
-            let decayMaxMs = state.decayMaxMs.isFinite ? max(decayMinMs, state.decayMaxMs) : Self.decayMaxDefaultMs
+            let normalized = Self.normalize(input, state: state)
+            let nowMs = normalized.nowMs
+            let frameRms = normalized.frameRms
+            let noiseFloor = normalized.noiseFloor
+            let forcedHoldUntilMs = normalized.forcedHoldUntilMs
+            let modelRespondingAtMs = normalized.modelRespondingAtMs
+            let playbackEndedAt = normalized.playbackEndedAt
+            let safeFrameDurationMs = normalized.safeFrameDurationMs
+            let decayMinMs = normalized.decayMinMs
+            let decayMaxMs = normalized.decayMaxMs
 
             let currentPhase = state.phase
             let wasShielded = currentPhase.wasShielded
@@ -292,7 +331,7 @@ public final class AdaptiveEchoShield: Sendable {
                 !input.fullDuplex &&
                 !input.voiceOutputMuted &&
                 input.modelResponding &&
-                (nowMs - modelRespondingAtMs) < 4000.0
+                (nowMs - modelRespondingAtMs) < Self.modelRespondingActiveWindowMs
 
             // Full-duplex with confirmed hardware AEC acoustically cancels playback echo, so
             // external playback and forced holds are ignored (half-duplex / unconfirmed AEC
@@ -323,11 +362,7 @@ public final class AdaptiveEchoShield: Sendable {
                     lastPlaybackEndedAtMs: lastPlaybackEndedAtMs,
                     clearedPlaybackEndedAtMs: clearedPlaybackEndedAtMs
                 )
-                return EchoShieldDecision(
-                    shielded: true,
-                    reason: EchoShieldReason.decayTail,
-                    justReopened: false
-                )
+                return Self.shieldedDecision(reason: EchoShieldReason.decayTail)
             }
 
             if playbackEndedAt > 0 && playbackEndedAt != clearedPlaybackEndedAtMs {
@@ -338,15 +373,11 @@ public final class AdaptiveEchoShield: Sendable {
                         lastPlaybackEndedAtMs: lastPlaybackEndedAtMs,
                         clearedPlaybackEndedAtMs: clearedPlaybackEndedAtMs
                     )
-                    return EchoShieldDecision(
-                        shielded: true,
-                        reason: EchoShieldReason.decayTail,
-                        justReopened: false
-                    )
+                    return Self.shieldedDecision(reason: EchoShieldReason.decayTail)
                 }
 
                 if elapsed < decayMaxMs {
-                    let settledThreshold = max(noiseFloor * 1.65, 0.01)
+                    let settledThreshold = max(noiseFloor * Self.settledNoiseFloorMultiplier, Self.minimumSettledThreshold)
                     if frameRms <= settledThreshold {
                         quietMsAfterPlayback += safeFrameDurationMs
                     } else {
@@ -359,11 +390,7 @@ public final class AdaptiveEchoShield: Sendable {
                             lastPlaybackEndedAtMs: lastPlaybackEndedAtMs,
                             clearedPlaybackEndedAtMs: clearedPlaybackEndedAtMs
                         )
-                        return EchoShieldDecision(
-                            shielded: true,
-                            reason: EchoShieldReason.decayTail,
-                            justReopened: false
-                        )
+                        return Self.shieldedDecision(reason: EchoShieldReason.decayTail)
                     }
                 }
 
