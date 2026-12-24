@@ -164,6 +164,23 @@ final class APIAndStreamChaosTests: XCTestCase {
         XCTAssertEqual(apiError, expected, file: file, line: line)
     }
 
+    private func expectAPIError(
+        _ expected: KhuuAPIError,
+        responder: @escaping @Sendable (URLRequest) throws -> (HTTPURLResponse, Data),
+        failureMessage: String? = nil,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        operation: () async throws -> Void
+    ) async {
+        ChaosURLProtocol.setHandler(responder)
+        do {
+            try await operation()
+            XCTFail(failureMessage ?? "Expected \(expected)", file: file, line: line)
+        } catch {
+            assertAPIError(error, equals: expected, file: file, line: line)
+        }
+    }
+
     private func translateRequest() -> TranslateRequestDTO {
         TranslateRequestDTO(
             text: "Hello",
@@ -473,101 +490,89 @@ final class APIAndStreamChaosTests: XCTestCase {
     }
 
     func testHTTPErrorPayloadsAndRetryAfterAreMappedDeterministically() async {
-        ChaosURLProtocol.setHandler { request in
-            (chaosResponse(request, status: 401), Data("<html>".utf8))
-        }
-        do {
+        await expectAPIError(
+            .unauthorized(nil),
+            responder: { request in
+                (chaosResponse(request, status: 401), Data("<html>".utf8))
+            },
+            failureMessage: "Expected unauthorized"
+        ) {
             _ = try await api.fetchLiveCapabilities()
-            XCTFail("Expected unauthorized")
-        } catch {
-            assertAPIError(error, equals: .unauthorized(nil))
         }
 
-        ChaosURLProtocol.setHandler { request in
-            (chaosResponse(request, status: 403), Data("<html>".utf8))
-        }
-        do {
+        await expectAPIError(
+            .httpStatus(403, "Access forbidden (403). Check your server credentials or room access."),
+            responder: { request in
+                (chaosResponse(request, status: 403), Data("<html>".utf8))
+            },
+            failureMessage: "Expected 403"
+        ) {
             _ = try await api.fetchLiveCapabilities()
-            XCTFail("Expected 403")
-        } catch {
-            assertAPIError(
-                error,
-                equals: .httpStatus(403, "Access forbidden (403). Check your server credentials or room access.")
-            )
         }
 
         let throttledCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
-        ChaosURLProtocol.setHandler { request in
-            throttledCalls.withLock { $0 += 1 }
-            return (
-                chaosResponse(request, status: 429, headers: ["Retry-After": "15"]),
-                Data(#"{"error":"Slow down"}"#.utf8)
-            )
-        }
-        do {
+        await expectAPIError(
+            .httpStatus(429, "Slow down (retry after 15s)"),
+            responder: { request in
+                throttledCalls.withLock { $0 += 1 }
+                return (
+                    chaosResponse(request, status: 429, headers: ["Retry-After": "15"]),
+                    Data(#"{"error":"Slow down"}"#.utf8)
+                )
+            },
+            failureMessage: "Expected 429"
+        ) {
             _ = try await api.fetchLiveCapabilities()
-            XCTFail("Expected 429")
-        } catch {
-            assertAPIError(error, equals: .httpStatus(429, "Slow down (retry after 15s)"))
         }
         XCTAssertEqual(throttledCalls.withLock { $0 }, 1)
 
-        ChaosURLProtocol.setHandler { request in
-            (
-                chaosResponse(request, status: 429, headers: ["Retry-After": "not-a-number"]),
-                Data(#"{"error":"  ","detail":""}"#.utf8)
-            )
-        }
-        do {
+        await expectAPIError(
+            .httpStatus(429, "Rate limit exceeded (429). Please wait a moment and try again."),
+            responder: { request in
+                (
+                    chaosResponse(request, status: 429, headers: ["Retry-After": "not-a-number"]),
+                    Data(#"{"error":"  ","detail":""}"#.utf8)
+                )
+            },
+            failureMessage: "Expected 429 fallback"
+        ) {
             _ = try await api.fetchLiveCapabilities()
-            XCTFail("Expected 429 fallback")
-        } catch {
-            assertAPIError(
-                error,
-                equals: .httpStatus(429, "Rate limit exceeded (429). Please wait a moment and try again.")
-            )
         }
 
-        ChaosURLProtocol.setHandler { request in
-            (
-                chaosResponse(request, status: 429, headers: ["Retry-After": "0"]),
-                Data()
-            )
-        }
-        do {
+        await expectAPIError(
+            .httpStatus(429, "Rate limit exceeded (429). Please wait a moment and try again."),
+            responder: { request in
+                (
+                    chaosResponse(request, status: 429, headers: ["Retry-After": "0"]),
+                    Data()
+                )
+            },
+            failureMessage: "Expected 429 fallback"
+        ) {
             _ = try await api.fetchLiveCapabilities()
-            XCTFail("Expected 429 fallback")
-        } catch {
-            assertAPIError(
-                error,
-                equals: .httpStatus(429, "Rate limit exceeded (429). Please wait a moment and try again.")
-            )
         }
 
-        ChaosURLProtocol.setHandler { request in
-            (chaosResponse(request, status: 500), Data("<html>upstream</html>".utf8))
-        }
-        do {
+        await expectAPIError(
+            .httpStatus(500, "Translation server unavailable (HTTP 500)."),
+            responder: { request in
+                (chaosResponse(request, status: 500), Data("<html>upstream</html>".utf8))
+            },
+            failureMessage: "Expected 500"
+        ) {
             _ = try await api.translateText(translateRequest())
-            XCTFail("Expected 500")
-        } catch {
-            assertAPIError(
-                error,
-                equals: .httpStatus(500, "Translation server unavailable (HTTP 500).")
-            )
         }
 
-        ChaosURLProtocol.setHandler { request in
-            (
-                chaosResponse(request, status: 422),
-                Data(#"{"error":"Translation was withheld."}"#.utf8)
-            )
-        }
-        do {
+        await expectAPIError(
+            .httpStatus(422, "Translation was withheld."),
+            responder: { request in
+                (
+                    chaosResponse(request, status: 422),
+                    Data(#"{"error":"Translation was withheld."}"#.utf8)
+                )
+            },
+            failureMessage: "Expected 422"
+        ) {
             _ = try await api.translateText(translateRequest())
-            XCTFail("Expected 422")
-        } catch {
-            assertAPIError(error, equals: .httpStatus(422, "Translation was withheld."))
         }
     }
 

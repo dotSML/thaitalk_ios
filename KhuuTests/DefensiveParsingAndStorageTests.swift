@@ -48,16 +48,31 @@ private final class CountingKeychainBacking: KeychainBacking, @unchecked Sendabl
 }
 
 final class DefensiveParsingAndStorageTests: XCTestCase {
-    func testCorruptTurnsFileIsQuarantinedInsteadOfSilentlyOverwritten() throws {
-        let suiteName = "ee.personal.khuu.tests.storage.\(UUID().uuidString)"
+    private func makeTemporaryStorage(
+        prefix: String
+    ) throws -> (defaults: UserDefaults, storage: URL, cleanup: () -> Void) {
+        let suiteName = "ee.personal.khuu.tests.\(prefix).\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         let storage = FileManager.default.temporaryDirectory
             .appendingPathComponent("khuu-tests-\(suiteName)", isDirectory: true)
-        defer {
+        let cleanup: () -> Void = {
             defaults.removePersistentDomain(forName: suiteName)
             try? FileManager.default.removeItem(at: storage)
         }
-        try FileManager.default.createDirectory(at: storage, withIntermediateDirectories: true)
+        do {
+            try FileManager.default.createDirectory(at: storage, withIntermediateDirectories: true)
+        } catch {
+            cleanup()
+            throw error
+        }
+        return (defaults: defaults, storage: storage, cleanup: cleanup)
+    }
+
+    func testCorruptTurnsFileIsQuarantinedInsteadOfSilentlyOverwritten() throws {
+        let temp = try makeTemporaryStorage(prefix: "storage")
+        defer { temp.cleanup() }
+        let defaults = temp.defaults
+        let storage = temp.storage
         let turnsURL = storage.appendingPathComponent("conversation-turns.json")
         try Data("not valid json".utf8).write(to: turnsURL)
 
@@ -123,15 +138,10 @@ final class DefensiveParsingAndStorageTests: XCTestCase {
     }
 
     func testLocalPersistenceDebouncesRapidTurnSavesAndFlushesImmediately() throws {
-        let suiteName = "ee.personal.khuu.tests.debounce.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        let storage = FileManager.default.temporaryDirectory
-            .appendingPathComponent("khuu-tests-\(suiteName)", isDirectory: true)
-        defer {
-            defaults.removePersistentDomain(forName: suiteName)
-            try? FileManager.default.removeItem(at: storage)
-        }
-        try FileManager.default.createDirectory(at: storage, withIntermediateDirectories: true)
+        let temp = try makeTemporaryStorage(prefix: "debounce")
+        defer { temp.cleanup() }
+        let defaults = temp.defaults
+        let storage = temp.storage
 
         let persistence = LocalPersistence(
             defaults: defaults,

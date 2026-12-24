@@ -56,6 +56,28 @@ final class OfflineTranslationServiceTests: XCTestCase {
         )
     }
 
+    private func makeProbe(
+        isSpeechAnalyzerAvailable: @escaping @Sendable () async -> Bool = { true },
+        resolvedSpeechAnalyzerLocale: @escaping @Sendable (String) async -> String? = { requested in requested },
+        assetStatus: @escaping @Sendable (String) async -> OfflineSpeechAssetStatus = { _ in .installed },
+        isOnDeviceRecognizerAvailable: @escaping @Sendable (String) async -> Bool = { _ in false },
+        downloadSpeechAssets: @escaping @Sendable (
+            [String],
+            Int,
+            OfflineSpeechProgressSink
+        ) async -> OfflineSpeechDownloadOutcome = { _, _, _ in
+            makeUnusedDownloadOutcome()
+        }
+    ) -> OfflineSpeechFrameworkProbe {
+        OfflineSpeechFrameworkProbe(
+            isSpeechAnalyzerAvailable: isSpeechAnalyzerAvailable,
+            resolvedSpeechAnalyzerLocale: resolvedSpeechAnalyzerLocale,
+            assetStatus: assetStatus,
+            isOnDeviceRecognizerAvailable: isOnDeviceRecognizerAvailable,
+            downloadSpeechAssets: downloadSpeechAssets
+        )
+    }
+
 
     // MARK: - Pure route resolution
 
@@ -274,15 +296,9 @@ final class OfflineTranslationServiceTests: XCTestCase {
     // MARK: - Injectable preflight
 
     func testSpeechPreflightWithInjectedProbeSelectsInstalledAnalyzer() async {
-        let probe = OfflineSpeechFrameworkProbe(
-            isSpeechAnalyzerAvailable: { true },
+        let probe = makeProbe(
             resolvedSpeechAnalyzerLocale: { requested in
                 requested == "th-TH" ? "th-TH" : nil
-            },
-            assetStatus: { _ in .installed },
-            isOnDeviceRecognizerAvailable: { _ in false },
-            downloadSpeechAssets: { _, _, _ in
-                makeUnusedDownloadOutcome()
             }
         )
         let result = await OfflineTranslationService.speechPreflight(
@@ -297,15 +313,9 @@ final class OfflineTranslationServiceTests: XCTestCase {
     }
 
     func testSpeechPreflightUnsupportedEstonianReportsHonestFallback() async {
-        let probe = OfflineSpeechFrameworkProbe(
-            isSpeechAnalyzerAvailable: { true },
+        let probe = makeProbe(
             resolvedSpeechAnalyzerLocale: { requested in
                 requested == "en-US" ? "en-US" : nil
-            },
-            assetStatus: { _ in .installed },
-            isOnDeviceRecognizerAvailable: { _ in false },
-            downloadSpeechAssets: { _, _, _ in
-                makeUnusedDownloadOutcome()
             }
         )
         let result = await OfflineTranslationService.speechPreflight(
@@ -320,7 +330,7 @@ final class OfflineTranslationServiceTests: XCTestCase {
     }
 
     func testSpeechPreflightTimeoutIsBoundedAndFallsBack() async {
-        let probe = OfflineSpeechFrameworkProbe(
+        let probe = makeProbe(
             isSpeechAnalyzerAvailable: {
                 do {
                     try await Task.sleep(for: .milliseconds(5_000))
@@ -330,11 +340,7 @@ final class OfflineTranslationServiceTests: XCTestCase {
                 return true
             },
             resolvedSpeechAnalyzerLocale: { _ in "th-TH" },
-            assetStatus: { _ in .installed },
-            isOnDeviceRecognizerAvailable: { _ in true },
-            downloadSpeechAssets: { _, _, _ in
-                makeUnusedDownloadOutcome()
-            }
+            isOnDeviceRecognizerAvailable: { _ in true }
         )
         let start = Date()
         let result = await OfflineTranslationService.speechPreflight(
@@ -366,13 +372,11 @@ final class OfflineTranslationServiceTests: XCTestCase {
     func testPrepareOfflineSpeechAssetsDownloadsThenRoutesSpeechAnalyzer() async {
         let assetStatus = OSAllocatedUnfairLock(initialState: OfflineSpeechAssetStatus.supported)
         let requestedIdentifiers = OSAllocatedUnfairLock(initialState: [String]())
-        let probe = OfflineSpeechFrameworkProbe(
-            isSpeechAnalyzerAvailable: { true },
+        let probe = makeProbe(
             resolvedSpeechAnalyzerLocale: { requested in
                 requested == "et-EE" ? nil : requested
             },
             assetStatus: { _ in assetStatus.withLock { $0 } },
-            isOnDeviceRecognizerAvailable: { _ in false },
             downloadSpeechAssets: { identifiers, _, progress in
                 requestedIdentifiers.withLock { $0 = identifiers }
                 progress.report(0.25)
@@ -409,11 +413,8 @@ final class OfflineTranslationServiceTests: XCTestCase {
     func testPrepareOfflineSpeechAssetsDefaultCoversEnglishEstonianThai() async {
         let assetStatus = OSAllocatedUnfairLock(initialState: OfflineSpeechAssetStatus.supported)
         let requestedIdentifiers = OSAllocatedUnfairLock(initialState: [String]())
-        let probe = OfflineSpeechFrameworkProbe(
-            isSpeechAnalyzerAvailable: { true },
-            resolvedSpeechAnalyzerLocale: { requested in requested },
+        let probe = makeProbe(
             assetStatus: { _ in assetStatus.withLock { $0 } },
-            isOnDeviceRecognizerAvailable: { _ in false },
             downloadSpeechAssets: { identifiers, _, _ in
                 requestedIdentifiers.withLock { $0 = identifiers }
                 assetStatus.withLock { $0 = .installed }
@@ -443,9 +444,7 @@ final class OfflineTranslationServiceTests: XCTestCase {
 
     @MainActor
     func testPrepareOfflineSpeechAssetsTimeoutReportsFallbackResult() async {
-        let probe = OfflineSpeechFrameworkProbe(
-            isSpeechAnalyzerAvailable: { true },
-            resolvedSpeechAnalyzerLocale: { requested in requested },
+        let probe = makeProbe(
             assetStatus: { _ in .supported },
             isOnDeviceRecognizerAvailable: { _ in true },
             downloadSpeechAssets: { _, _, progress in
@@ -477,11 +476,9 @@ final class OfflineTranslationServiceTests: XCTestCase {
     @MainActor
     func testPrepareOfflineSpeechAssetsUnsupportedEstonianDoesNotDownload() async {
         let downloadCalls = OSAllocatedUnfairLock(initialState: 0)
-        let probe = OfflineSpeechFrameworkProbe(
-            isSpeechAnalyzerAvailable: { true },
+        let probe = makeProbe(
             resolvedSpeechAnalyzerLocale: { _ in nil },
             assetStatus: { _ in .unsupported },
-            isOnDeviceRecognizerAvailable: { _ in false },
             downloadSpeechAssets: { _, _, _ in
                 downloadCalls.withLock { $0 += 1 }
                 return OfflineSpeechDownloadOutcome(
