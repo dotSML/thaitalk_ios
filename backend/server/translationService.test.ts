@@ -4243,7 +4243,7 @@ test('generateNativeTranslation non-Gemini fallback accepts plain text, rejects 
   }
 });
 
-test('generateNativeTranslation non-Gemini fallback enforces its timeout, cancels the stream iterator, and surfaces the original Gemini error on abort', async () => {
+test('generateNativeTranslation non-Gemini fallback enforces its timeout, cancels the stream iterator on abort, and surfaces the original Gemini error', async () => {
   const prevGeminiKey = process.env.GEMINI_API_KEY;
   const prevAnthropicKey = process.env.ANTHROPIC_API_KEY;
   const prevOpenRouterKey = process.env.OPENROUTER_API_KEY;
@@ -4252,8 +4252,8 @@ test('generateNativeTranslation non-Gemini fallback enforces its timeout, cancel
   process.env.ANTHROPIC_API_KEY = 'sk-ant-test-timeout';
   delete process.env.OPENROUTER_API_KEY;
   try {
-    // Timeout branch: stream yields one delta then hangs; timeout cancels reader.
-    let cancelCalled = false;
+    // Timeout branch: hanging SSE stream enforces fallback timeout instead of
+    // hanging forever and surfaces the original Gemini failure.
     let anthropicCalls = 0;
     globalThis.fetch = async (input) => {
       const url =
@@ -4267,13 +4267,12 @@ test('generateNativeTranslation non-Gemini fallback enforces its timeout, cancel
       }
       if (url.includes('api.anthropic.com')) {
         anthropicCalls += 1;
-        return makeHangingSseResponse('สวัสดี', () => {
-          cancelCalled = true;
-        });
+        return makeHangingSseResponse('สวัสดี', () => {});
       }
       throw new Error(`Unexpected fetch URL: ${url}`);
     };
     resetGeminiTextCooldownForTesting();
+    const timeoutStartMs = Date.now();
     await assert.rejects(
       () =>
         generateNativeTranslation({
@@ -4282,15 +4281,61 @@ test('generateNativeTranslation non-Gemini fallback enforces its timeout, cancel
           targetLang: 'th',
           tone: 'couple',
           speakerGender: 'male',
-          primaryTimeoutMs: 250,
+          primaryTimeoutMs: 80,
         }),
       /gemini timeout origin|400/
     );
     assert.equal(anthropicCalls, 1);
+    assert.ok(Date.now() - timeoutStartMs < 2_000, 'fallback timeout must reject promptly');
+
+    // Mid-stream abort branch: aborting while hanging SSE stream is active
+    // deterministically cancels the underlying stream reader.
+    let cancelCalled = false;
+    let streamOpened!: () => void;
+    const streamOpenPromise = new Promise<void>((resolve) => {
+      streamOpened = resolve;
+    });
+    globalThis.fetch = async (input) => {
+      const url =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+          ? input.toString()
+          : input.url;
+      if (url.includes('googleapis.com')) {
+        return makeGeminiRestErrorResponse(400, 'gemini stream-abort origin', 'BAD_REQUEST');
+      }
+      if (url.includes('api.anthropic.com')) {
+        streamOpened();
+        return makeHangingSseResponse('สวัสดี', () => {
+          cancelCalled = true;
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    };
+    resetGeminiTextCooldownForTesting();
+    const streamAc = new AbortController();
+    const streamPending = generateNativeTranslation({
+      text: 'Hello',
+      sourceLang: 'en',
+      targetLang: 'th',
+      tone: 'couple',
+      speakerGender: 'male',
+      primaryTimeoutMs: 2_000,
+      signal: streamAc.signal,
+    });
+    await streamOpenPromise;
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    const streamAbortAssertion = assert.rejects(
+      () => streamPending,
+      /gemini stream-abort origin|400/
+    );
+    streamAc.abort(new Error('caller aborted hanging stream'));
+    await streamAbortAssertion;
     for (let i = 0; i < 100 && !cancelCalled; i++) {
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
-    assert.equal(cancelCalled, true, 'fallback timeout must cancel stream iterator');
+    assert.equal(cancelCalled, true, 'aborting active fallback stream must cancel reader');
 
     // Abort branch: abort while Anthropic fetch is pending aborts the request
     // and still surfaces the original Gemini failure.
