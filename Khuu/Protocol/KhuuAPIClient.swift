@@ -198,6 +198,39 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
         static let audio = 24 * 1024 * 1024
     }
 
+    private enum EndpointPaths {
+        static let health = "/api/health"
+        static let liveCapabilities = "/api/live-capabilities"
+        static let translate = "/api/translate"
+        static let voiceTurn = "/api/voice-turn"
+        static let tts = "/api/tts"
+        static let phoneticEnrich = "/api/phonetic-enrich"
+        static let voices = "/api/voices"
+        static let voicesPrefix = "/api/voices/"
+        static let voicesEnroll = "/api/voices/enroll"
+        static let walkieRooms = "/api/walkie/rooms"
+        static let walkieRoomsPrefix = "/api/walkie/rooms/"
+    }
+
+    private enum EndpointTimeouts {
+        static let health: TimeInterval = 6
+        static let liveCapabilities: TimeInterval = 8
+        static let translate: TimeInterval = 19
+        static let voiceTurn: TimeInterval = 42
+        static let tts: TimeInterval = 30
+        static let phoneticEnrich: TimeInterval = 9
+        static let savedVoices: TimeInterval = 15
+        static let enrollVoice: TimeInterval = 45
+        static let deleteSavedVoice: TimeInterval = 15
+        static let createWalkieRoom: TimeInterval = 12
+        static let joinWalkieRoom: TimeInterval = 12
+        static let updateWalkieRoom: TimeInterval = 10
+        static let updateWalkieMember: TimeInterval = 10
+        static let postWalkieMessage: TimeInterval = 12
+        static let correctWalkieMessage: TimeInterval = 12
+        static let clearWalkieMessages: TimeInterval = 10
+    }
+
     private static let maxServerErrorMessageBytes = 200
 
     /// Accepts only short, plain-text server error messages; HTML/long/control-laden bodies
@@ -266,7 +299,12 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
     }
 
     public func checkHealth(baseURLOverride: String?) async throws -> HealthResponseDTO {
-        try await get(path: "/api/health", timeout: 6, baseURLOverride: baseURLOverride, includeAuth: false)
+        try await get(
+            path: EndpointPaths.health,
+            timeout: EndpointTimeouts.health,
+            baseURLOverride: baseURLOverride,
+            includeAuth: false
+        )
     }
 
     public func fetchLiveCapabilities(
@@ -274,8 +312,8 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
         tokenOverride: String?
     ) async throws -> LiveCapabilities {
         try await get(
-            path: "/api/live-capabilities",
-            timeout: 8,
+            path: EndpointPaths.liveCapabilities,
+            timeout: EndpointTimeouts.liveCapabilities,
             baseURLOverride: baseURLOverride,
             tokenOverride: tokenOverride,
             includeAuth: true
@@ -283,14 +321,19 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
     }
 
     public func translateText(_ request: TranslateRequestDTO, walkieToken: String?) async throws -> TranslateResponseDTO {
-        try await post(path: "/api/translate", body: request, timeout: 19, walkieToken: walkieToken)
+        try await post(
+            path: EndpointPaths.translate,
+            body: request,
+            timeout: EndpointTimeouts.translate,
+            walkieToken: walkieToken
+        )
     }
 
     public func submitVoiceTurn(_ request: VoiceTurnRequestDTO, walkieToken: String?) async throws -> VoiceTurnResponseDTO {
         try await post(
-            path: "/api/voice-turn",
+            path: EndpointPaths.voiceTurn,
             body: request,
-            timeout: 42,
+            timeout: EndpointTimeouts.voiceTurn,
             walkieToken: walkieToken,
             maxResponseBytes: ResponseLimits.audio
         )
@@ -301,9 +344,9 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
         walkieToken: String?
     ) async throws -> (data: Data, mimeType: String?) {
         let response: TTSResponseDTO = try await post(
-            path: "/api/tts",
+            path: EndpointPaths.tts,
             body: request,
-            timeout: 30,
+            timeout: EndpointTimeouts.tts,
             walkieToken: walkieToken,
             maxResponseBytes: ResponseLimits.audio
         )
@@ -324,9 +367,9 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
     ) async -> String {
         do {
             let res: PhoneticEnrichResponseDTO = try await post(
-                path: "/api/phonetic-enrich",
+                path: EndpointPaths.phoneticEnrich,
                 body: PhoneticEnrichRequestDTO(thaiText: thaiText, partnerLanguage: partnerLanguage),
-                timeout: 9,
+                timeout: EndpointTimeouts.phoneticEnrich,
                 walkieToken: walkieToken
             )
             return res.phonetic
@@ -338,22 +381,30 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
     // MARK: - Persistent Saved Voices
 
     public func fetchSavedVoices() async throws -> SavedVoicesResponseDTO {
-        try await get(path: "/api/voices", timeout: 15, includeAuth: true)
+        try await get(
+            path: EndpointPaths.voices,
+            timeout: EndpointTimeouts.savedVoices,
+            includeAuth: true
+        )
     }
 
     public func enrollSavedVoice(_ request: EnrollVoiceRequestDTO) async throws -> EnrollVoiceResponseDTO {
-        try await post(path: "/api/voices/enroll", body: request, timeout: 45)
+        try await post(
+            path: EndpointPaths.voicesEnroll,
+            body: request,
+            timeout: EndpointTimeouts.enrollVoice
+        )
     }
 
     public func deleteSavedVoice(slot: SavedVoiceSlot) async throws -> DeleteVoiceResponseDTO {
         guard let encodedSlot = KhuuURLBuilder.encodePathSegment(slot.rawValue) else {
             throw KhuuAPIError.invalidBaseURL
         }
-        let url = try makeURL(percentEncodedPath: "/api/voices/\(encodedSlot)")
-        var req = URLRequest(url: url)
-        req.httpMethod = "DELETE"
-        req.timeoutInterval = 15
-        applyAuthHeaders(&req, tokenOverride: nil, walkieToken: nil, includeAuth: true)
+        let req = try makeDeleteRequest(
+            path: "\(EndpointPaths.voicesPrefix)\(encodedSlot)",
+            timeout: EndpointTimeouts.deleteSavedVoice,
+            walkieToken: nil
+        )
         return try await execute(req)
     }
 
@@ -380,7 +431,7 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
             let partnerLanguage: PartnerLanguage
         }
         return try await post(
-            path: "/api/walkie/rooms",
+            path: EndpointPaths.walkieRooms,
             body: Body(
                 deviceId: deviceId,
                 displayName: displayName,
@@ -391,7 +442,7 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
                 tone: tone,
                 partnerLanguage: partnerLanguage
             ),
-            timeout: 12
+            timeout: EndpointTimeouts.createWalkieRoom
         )
     }
 
@@ -404,9 +455,7 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
         uiLocale: LanguageCode,
         gender: SpeakerGender
     ) async throws -> WalkieRoomResponseDTO {
-        guard let encodedCode = KhuuURLBuilder.encodePathSegment(roomCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()) else {
-            throw KhuuAPIError.invalidBaseURL
-        }
+        let encodedCode = try encodedRoomCode(roomCode)
         struct Body: Encodable {
             let deviceId: String
             let memberToken: String?
@@ -418,7 +467,7 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
         let trimmedToken = memberToken?.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveToken = (trimmedToken?.isEmpty == false) ? trimmedToken : nil
         return try await post(
-            path: "/api/walkie/rooms/\(encodedCode)/join",
+            path: "\(EndpointPaths.walkieRoomsPrefix)\(encodedCode)/join",
             body: Body(
                 deviceId: deviceId,
                 memberToken: effectiveToken,
@@ -427,7 +476,7 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
                 uiLocale: uiLocale,
                 gender: gender
             ),
-            timeout: 12,
+            timeout: EndpointTimeouts.joinWalkieRoom,
             walkieToken: effectiveToken
         )
     }
@@ -439,9 +488,7 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
         tone: ToneRegister?,
         partnerLanguage: PartnerLanguage?
     ) async throws -> WalkieRoom {
-        guard let encodedCode = KhuuURLBuilder.encodePathSegment(roomCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()) else {
-            throw KhuuAPIError.invalidBaseURL
-        }
+        let encodedCode = try encodedRoomCode(roomCode)
         struct Body: Encodable {
             let name: String?
             let tone: ToneRegister?
@@ -450,9 +497,9 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
         struct Resp: Decodable { let room: WalkieRoom }
         let res: Resp = try await send(
             method: "PATCH",
-            path: "/api/walkie/rooms/\(encodedCode)",
+            path: "\(EndpointPaths.walkieRoomsPrefix)\(encodedCode)",
             body: Body(name: name, tone: tone, partnerLanguage: partnerLanguage),
-            timeout: 10,
+            timeout: EndpointTimeouts.updateWalkieRoom,
             walkieToken: memberToken
         )
         return res.room
@@ -468,9 +515,7 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
         status: WalkieMemberStatus?,
         voiceAutoPlay: Bool?
     ) async throws -> WalkieRoomMember {
-        guard let encodedCode = KhuuURLBuilder.encodePathSegment(roomCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()) else {
-            throw KhuuAPIError.invalidBaseURL
-        }
+        let encodedCode = try encodedRoomCode(roomCode)
         struct Body: Encodable {
             let displayName: String?
             let lang: LanguageCode?
@@ -482,7 +527,7 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
         struct Resp: Decodable { let member: WalkieRoomMember }
         let res: Resp = try await send(
             method: "PATCH",
-            path: "/api/walkie/rooms/\(encodedCode)/member",
+            path: "\(EndpointPaths.walkieRoomsPrefix)\(encodedCode)/member",
             body: Body(
                 displayName: displayName,
                 lang: lang,
@@ -491,7 +536,7 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
                 status: status,
                 voiceAutoPlay: voiceAutoPlay
             ),
-            timeout: 10,
+            timeout: EndpointTimeouts.updateWalkieMember,
             walkieToken: memberToken
         )
         return res.member
@@ -510,9 +555,7 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
         inputMode: String,
         id: String? = nil
     ) async throws -> WalkieMessage {
-        guard let encodedCode = KhuuURLBuilder.encodePathSegment(roomCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()) else {
-            throw KhuuAPIError.invalidBaseURL
-        }
+        let encodedCode = try encodedRoomCode(roomCode)
         let trimmedId = id?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let clientId = trimmedId.isEmpty ? WalkieLogic.makeClientMessageId() : trimmedId
         struct Body: Encodable {
@@ -529,7 +572,7 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
         }
         struct Resp: Decodable { let message: WalkieMessage }
         let res: Resp = try await post(
-            path: "/api/walkie/rooms/\(encodedCode)/messages",
+            path: "\(EndpointPaths.walkieRoomsPrefix)\(encodedCode)/messages",
             body: Body(
                 id: clientId,
                 senderName: senderName,
@@ -542,7 +585,7 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
                 inputMode: inputMode,
                 clientCreatedAtMs: Date().timeIntervalSince1970 * 1000
             ),
-            timeout: 12,
+            timeout: EndpointTimeouts.postWalkieMessage,
             walkieToken: memberToken
         )
         return res.message
@@ -556,8 +599,8 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
         translatedText: String,
         phonetic: String
     ) async throws -> WalkieMessage {
-        guard let encodedCode = KhuuURLBuilder.encodePathSegment(roomCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()),
-              let encodedMessageId = KhuuURLBuilder.encodePathSegment(messageId) else {
+        let encodedCode = try encodedRoomCode(roomCode)
+        guard let encodedMessageId = KhuuURLBuilder.encodePathSegment(messageId) else {
             throw KhuuAPIError.invalidBaseURL
         }
         struct Body: Encodable {
@@ -568,23 +611,21 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
         struct Resp: Decodable { let message: WalkieMessage }
         let res: Resp = try await send(
             method: "PATCH",
-            path: "/api/walkie/rooms/\(encodedCode)/messages/\(encodedMessageId)",
+            path: "\(EndpointPaths.walkieRoomsPrefix)\(encodedCode)/messages/\(encodedMessageId)",
             body: Body(originalText: originalText, translatedText: translatedText, phonetic: phonetic),
-            timeout: 12,
+            timeout: EndpointTimeouts.correctWalkieMessage,
             walkieToken: memberToken
         )
         return res.message
     }
 
     public func clearWalkieMessages(roomCode: String, memberToken: String) async throws {
-        guard let encodedCode = KhuuURLBuilder.encodePathSegment(roomCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()) else {
-            throw KhuuAPIError.invalidBaseURL
-        }
-        let url = try makeURL(percentEncodedPath: "/api/walkie/rooms/\(encodedCode)/messages")
-        var req = URLRequest(url: url)
-        req.httpMethod = "DELETE"
-        req.timeoutInterval = 10
-        applyAuthHeaders(&req, tokenOverride: nil, walkieToken: memberToken, includeAuth: true)
+        let encodedCode = try encodedRoomCode(roomCode)
+        let req = try makeDeleteRequest(
+            path: "\(EndpointPaths.walkieRoomsPrefix)\(encodedCode)/messages",
+            timeout: EndpointTimeouts.clearWalkieMessages,
+            walkieToken: memberToken
+        )
 
         let (data, http) = try await executeRaw(req)
         if http.statusCode == 204 || data.isEmpty {
@@ -621,6 +662,28 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
             throw KhuuAPIError.invalidBaseURL
         }
         return url
+    }
+
+    private func encodedRoomCode(_ roomCode: String) throws -> String {
+        guard let encoded = KhuuURLBuilder.encodePathSegment(
+            roomCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        ) else {
+            throw KhuuAPIError.invalidBaseURL
+        }
+        return encoded
+    }
+
+    private func makeDeleteRequest(
+        path: String,
+        timeout: TimeInterval,
+        walkieToken: String?
+    ) throws -> URLRequest {
+        let url = try makeURL(percentEncodedPath: path)
+        var req = URLRequest(url: url)
+        req.httpMethod = "DELETE"
+        req.timeoutInterval = timeout
+        applyAuthHeaders(&req, tokenOverride: nil, walkieToken: walkieToken, includeAuth: true)
+        return req
     }
 
     private func applyAuthHeaders(
@@ -750,31 +813,40 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
         }
 
         if !(200...299).contains(http.statusCode) {
-            let message: String
-            switch http.statusCode {
-            case 403:
-                message = serverMessage ?? "Access forbidden (403). Check your server credentials or room access."
-            case 429:
-                let retryAfter = http.value(forHTTPHeaderField: "Retry-After")
-                    .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-                if let retryAfter, retryAfter > 0 {
-                    if let serverMessage {
-                        message = "\(serverMessage) (retry after \(retryAfter)s)"
-                    } else {
-                        message = "Rate limit exceeded (429). Please retry in \(retryAfter)s."
-                    }
-                } else {
-                    message = serverMessage ?? "Rate limit exceeded (429). Please wait a moment and try again."
-                }
-            case 500...599:
-                message = serverMessage ?? "Translation server unavailable (HTTP \(http.statusCode))."
-            default:
-                message = serverMessage ?? "Server returned HTTP \(http.statusCode)."
-            }
+            let message = statusErrorMessage(
+                status: http.statusCode,
+                retryAfterHeader: http.value(forHTTPHeaderField: "Retry-After"),
+                serverMessage: serverMessage
+            )
             throw KhuuAPIError.httpStatus(http.statusCode, message)
         }
 
         return (data, http)
+    }
+
+    private func statusErrorMessage(
+        status: Int,
+        retryAfterHeader: String?,
+        serverMessage: String?
+    ) -> String {
+        switch status {
+        case 403:
+            return serverMessage ?? "Access forbidden (403). Check your server credentials or room access."
+        case 429:
+            let retryAfter = retryAfterHeader
+                .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            if let retryAfter, retryAfter > 0 {
+                if let serverMessage {
+                    return "\(serverMessage) (retry after \(retryAfter)s)"
+                }
+                return "Rate limit exceeded (429). Please retry in \(retryAfter)s."
+            }
+            return serverMessage ?? "Rate limit exceeded (429). Please wait a moment and try again."
+        case 500...599:
+            return serverMessage ?? "Translation server unavailable (HTTP \(status))."
+        default:
+            return serverMessage ?? "Server returned HTTP \(status)."
+        }
     }
 
     private func execute<T: Decodable>(

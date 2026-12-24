@@ -9,6 +9,14 @@ import Translation
 import UIKit
 import os
 
+fileprivate func offlineError(code: Int, message: String) -> NSError {
+    NSError(
+        domain: "KhuuOffline",
+        code: code,
+        userInfo: [NSLocalizedDescriptionKey: message]
+    )
+}
+
 public enum OfflinePackStatus: String, Sendable, Equatable {
     case unknown
     case installed
@@ -145,10 +153,18 @@ internal enum OfflineSpeechTiming {
 }
 
 internal enum OfflineSpeechErrorCode {
+    static let unsupportedLanguagePair = 1
     static let onDeviceModelUnavailable = 3
+    static let translationPairUnsupportedOnDevice = 4
+    static let translationTimedOut = 5
     static let speechAssetsNotInstalled = 6
+    static let audioFormatConversionUnavailable = 7
+    static let audioBufferAllocationFailed = 8
+    static let audioConversionNoFrames = 9
+    static let audioBufferMergeFailed = 10
     static let permissionRequired = 11
     static let onDeviceRecognitionUnsupported = 12
+    static let packNotInstalledWhileBackgrounded = 17
     static let preflightTimedOut = 20
     static let assetRequestTimedOut = 21
     static let assetDownloadTimedOut = 22
@@ -403,6 +419,9 @@ internal struct SendableTranslationSession: @unchecked Sendable {
 @Observable
 public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDelegate {
     nonisolated private static let logger = Logger(subsystem: "ee.personal.khuu", category: "OfflineTranslationService")
+    nonisolated private static let packDownloadTimeoutMs = 120_000
+    nonisolated private static let translationTimeoutMs = 25_000
+    nonisolated private static let fallbackSampleRate: Double = 16_000
 
     public private(set) var packStatus: OfflinePackStatus = .unknown
     public private(set) var speechAssetsInstalled: Bool = false
@@ -574,6 +593,10 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
         case .et: return "et-EE"
         case .th: return "th-TH"
         }
+    }
+
+    nonisolated private static func localeLanguage(_ language: LanguageCode) -> Locale.Language {
+        Locale.Language(identifier: language.rawValue)
     }
 
     /// Pure route resolver shared by live preflight and unit tests. Never throws or performs I/O.
@@ -767,10 +790,9 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
             return try await Self.withBoundedWait(
                 timeoutMs: timeoutMs,
                 timeoutError: {
-                    NSError(
-                        domain: "KhuuOffline",
+                    offlineError(
                         code: OfflineSpeechErrorCode.preflightTimedOut,
-                        userInfo: [NSLocalizedDescriptionKey: "On-device speech preflight timed out."]
+                        message: "On-device speech preflight timed out."
                     )
                 },
                 operation: { await operation() }
@@ -855,11 +877,7 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
             description = "On-device speech model unavailable for \(language.fullLabel)."
             code = OfflineSpeechErrorCode.onDeviceModelUnavailable
         }
-        return NSError(
-            domain: "KhuuOffline",
-            code: code,
-            userInfo: [NSLocalizedDescriptionKey: description]
-        )
+        return offlineError(code: code, message: description)
     }
 
     /// On-device back-translation ("Check Meaning") using the same TranslationSession.
@@ -1000,7 +1018,7 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
                 }
                 displacePendingDownload()
                 let waiter = PendingWaiter<Bool, Never>(id: slotId, continuation: continuation)
-                waiter.setTimeoutTask(Self.makeCancellableTimeoutTask(delayMs: 120_000) { [weak self] in
+                waiter.setTimeoutTask(Self.makeCancellableTimeoutTask(delayMs: Self.packDownloadTimeoutMs) { [weak self] in
                     self?.completePendingDownload(slotId: slotId, installed: false)
                 })
                 pendingDownload = waiter
@@ -1151,23 +1169,21 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return "" }
         guard Self.supportsPair(source: sourceLang, target: targetLang) else {
-            throw NSError(
-                domain: "KhuuOffline",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Offline translation supports English ↔ Thai only."]
+            throw offlineError(
+                code: OfflineSpeechErrorCode.unsupportedLanguagePair,
+                message: "Offline translation supports English ↔ Thai only."
             )
         }
 
-        let src = Locale.Language(identifier: sourceLang.rawValue)
-        let dst = Locale.Language(identifier: targetLang.rawValue)
+        let src = Self.localeLanguage(sourceLang)
+        let dst = Self.localeLanguage(targetLang)
         let directStatus = await LanguageAvailability().status(from: src, to: dst)
         await refreshPackStatus()
 
         if directStatus == .unsupported || packStatus == .unsupported {
-            throw NSError(
-                domain: "KhuuOffline",
-                code: 4,
-                userInfo: [NSLocalizedDescriptionKey: "On-device translation for this language pair is unsupported on this device."]
+            throw offlineError(
+                code: OfflineSpeechErrorCode.translationPairUnsupportedOnDevice,
+                message: "On-device translation for this language pair is unsupported on this device."
             )
         }
 
@@ -1181,12 +1197,9 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
         // `.translationTask` cannot present downloads or progress reliably while backgrounded;
         // fail fast instead of hanging for the full 25 s timeout.
         if UIApplication.shared.applicationState != .active, packStatus != .installed {
-            throw NSError(
-                domain: "KhuuOffline",
-                code: 17,
-                userInfo: [
-                    NSLocalizedDescriptionKey: "Offline translation pack is not installed. Return to Khuu to download it while online."
-                ]
+            throw offlineError(
+                code: OfflineSpeechErrorCode.packNotInstalledWhileBackgrounded,
+                message: "Offline translation pack is not installed. Return to Khuu to download it while online."
             )
         }
 
@@ -1203,14 +1216,13 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
                 }
                 displacePendingTranslation()
                 let waiter = PendingWaiter<String, Error>(id: slotId, text: clean, continuation: continuation)
-                waiter.setTimeoutTask(Self.makeCancellableTimeoutTask(delayMs: 25_000) { [weak self] in
+                waiter.setTimeoutTask(Self.makeCancellableTimeoutTask(delayMs: Self.translationTimeoutMs) { [weak self] in
                     self?.completePendingTranslation(
                         slotId: slotId,
                         result: .failure(
-                            NSError(
-                                domain: "KhuuOffline",
-                                code: 5,
-                                userInfo: [NSLocalizedDescriptionKey: "Offline translation timed out. Download the offline pack in Server & Audio."]
+                            offlineError(
+                                code: OfflineSpeechErrorCode.translationTimedOut,
+                                message: "Offline translation timed out. Download the offline pack in Server & Audio."
                             )
                         )
                     )
@@ -1317,7 +1329,7 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
         language: LanguageCode
     ) async throws -> String {
         guard !floats.isEmpty else { return "" }
-        let safeSampleRate = sampleRate.isFinite && sampleRate > 0 ? sampleRate : 16_000
+        let safeSampleRate = sampleRate.isFinite && sampleRate > 0 ? sampleRate : Self.fallbackSampleRate
 
         let execution: SpeechTranscriptionExecution = await MainActor.run {
             let cancellationBox = OfflineSpeechCancellationBox()
@@ -1426,10 +1438,9 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
         let feedBuffer: AVAudioPCMBuffer
         if let targetFormat, targetFormat != sourceFormat {
             guard let converter = AVAudioConverter(from: sourceFormat, to: targetFormat) else {
-                throw NSError(
-                    domain: "KhuuOffline",
-                    code: 7,
-                    userInfo: [NSLocalizedDescriptionKey: "Unable to convert audio format for offline speech recognition."]
+                throw offlineError(
+                    code: OfflineSpeechErrorCode.audioFormatConversionUnavailable,
+                    message: "Unable to convert audio format for offline speech recognition."
                 )
             }
             feedBuffer = try Self.convertBufferToEndOfStream(srcBuffer, using: converter, targetFormat: targetFormat)
@@ -1473,10 +1484,9 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
                 let _: Void = try await Self.withBoundedWait(
                     timeoutMs: OfflineSpeechTiming.analyzerFinalizeMs,
                     timeoutError: {
-                        NSError(
-                            domain: "KhuuOffline",
+                        offlineError(
                             code: OfflineSpeechErrorCode.analyzerFinalizeTimedOut,
-                            userInfo: [NSLocalizedDescriptionKey: "Offline speech finalization timed out."]
+                            message: "Offline speech finalization timed out."
                         )
                     },
                     operation: {
@@ -1489,10 +1499,9 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
                 return try await Self.withBoundedWait(
                     timeoutMs: OfflineSpeechTiming.resultCollectionMs,
                     timeoutError: {
-                        NSError(
-                            domain: "KhuuOffline",
+                        offlineError(
                             code: OfflineSpeechErrorCode.resultCollectionTimedOut,
-                            userInfo: [NSLocalizedDescriptionKey: "Offline speech transcription timed out."]
+                            message: "Offline speech transcription timed out."
                         )
                     },
                     operation: {
@@ -1601,26 +1610,23 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
             throw CancellationError()
         }
         guard authorization == .authorized else {
-            throw NSError(
-                domain: "KhuuOffline",
+            throw offlineError(
                 code: OfflineSpeechErrorCode.permissionRequired,
-                userInfo: [NSLocalizedDescriptionKey: "Speech recognition permission is required for offline voice fallback."]
+                message: "Speech recognition permission is required for offline voice fallback."
             )
         }
         let localeId = Self.preferredSpeechLocaleIdentifier(for: language)
         guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: localeId)),
               recognizer.isAvailable else {
-            throw NSError(
-                domain: "KhuuOffline",
+            throw offlineError(
                 code: OfflineSpeechErrorCode.onDeviceModelUnavailable,
-                userInfo: [NSLocalizedDescriptionKey: "On-device speech model unavailable for \(language.fullLabel)."]
+                message: "On-device speech model unavailable for \(language.fullLabel)."
             )
         }
         guard recognizer.supportsOnDeviceRecognition else {
-            throw NSError(
-                domain: "KhuuOffline",
+            throw offlineError(
                 code: OfflineSpeechErrorCode.onDeviceRecognitionUnsupported,
-                userInfo: [NSLocalizedDescriptionKey: "On-device speech recognition is not supported for \(language.fullLabel) on this device."]
+                message: "On-device speech recognition is not supported for \(language.fullLabel) on this device."
             )
         }
 
@@ -1629,7 +1635,7 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
             try Task.checkCancellation()
             let pcm = PCMCodec.encodeFloat32ToInt16Base64WithMetrics(floats).pcm16Data
             guard !pcm.isEmpty else { return nil }
-            let safeRate = sampleRate.isFinite && sampleRate > 0 ? Int(round(sampleRate)) : 16_000
+            let safeRate = sampleRate.isFinite && sampleRate > 0 ? Int(round(sampleRate)) : Int(Self.fallbackSampleRate)
             let wav = PCMCodec.wrapRawPCM16AsWavData(pcm: pcm, sampleRate: safeRate)
             let url = FileManager.default.temporaryDirectory
                 .appendingPathComponent("khuu-offline-speech-\(UUID().uuidString).wav")
@@ -1695,10 +1701,9 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
         while true {
             try Task.checkCancellation()
             guard let chunk = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: chunkCapacity) else {
-                throw NSError(
-                    domain: "KhuuOffline",
-                    code: 8,
-                    userInfo: [NSLocalizedDescriptionKey: "Failed to allocate audio buffer for offline transcription."]
+                throw offlineError(
+                    code: OfflineSpeechErrorCode.audioBufferAllocationFailed,
+                    message: "Failed to allocate audio buffer for offline transcription."
                 )
             }
             var err: NSError?
@@ -1728,10 +1733,9 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
         }
 
         guard totalFrames > 0 else {
-            throw NSError(
-                domain: "KhuuOffline",
-                code: 9,
-                userInfo: [NSLocalizedDescriptionKey: "Audio conversion produced no frames for offline transcription."]
+            throw offlineError(
+                code: OfflineSpeechErrorCode.audioConversionNoFrames,
+                message: "Audio conversion produced no frames for offline transcription."
             )
         }
         if chunks.count == 1 {
@@ -1740,10 +1744,9 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
 
         let capacity = max(totalFrames, AVAudioFrameCount(estimatedFrames))
         guard let merged = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else {
-            throw NSError(
-                domain: "KhuuOffline",
-                code: 10,
-                userInfo: [NSLocalizedDescriptionKey: "Failed to merge converted audio buffer."]
+            throw offlineError(
+                code: OfflineSpeechErrorCode.audioBufferMergeFailed,
+                message: "Failed to merge converted audio buffer."
             )
         }
         merged.frameLength = totalFrames
@@ -1783,12 +1786,7 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
         stopSpeaking()
 
         let utterance = AVSpeechUtterance(string: clean)
-        let localeId: String
-        switch language {
-        case .th: localeId = "th-TH"
-        case .et: localeId = "et-EE"
-        case .en: localeId = "en-US"
-        }
+        let localeId = Self.preferredSpeechLocaleIdentifier(for: language)
         utterance.voice = AVSpeechSynthesisVoice(language: localeId)
         utterance.rate = slow ? 0.36 : AVSpeechUtteranceDefaultSpeechRate
 
@@ -1815,8 +1813,8 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
     }
 
     private func triggerTranslationTask(source: LanguageCode, target: LanguageCode) {
-        let src = Locale.Language(identifier: source.rawValue)
-        let dst = Locale.Language(identifier: target.rawValue)
+        let src = Self.localeLanguage(source)
+        let dst = Self.localeLanguage(target)
         if var existing = translationConfiguration,
            existing.source == src,
            existing.target == dst {
@@ -1830,22 +1828,17 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
     // MARK: - AVSpeechSynthesizerDelegate
 
     public nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        let finishedId = ObjectIdentifier(utterance)
-        Task { @MainActor [weak self] in
-            guard let self, let active = self.activeUtterance, ObjectIdentifier(active) == finishedId else { return }
-            self.activeUtterance = nil
-            self.isSpeaking = false
-            self.onSpeakingStateChanged?(false)
-            let cb = self.speakCompletion
-            self.speakCompletion = nil
-            cb?()
-        }
+        handleSpeechSynthesizerCompletion(utterance)
     }
 
     public nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-        let canceledId = ObjectIdentifier(utterance)
+        handleSpeechSynthesizerCompletion(utterance)
+    }
+
+    private nonisolated func handleSpeechSynthesizerCompletion(_ utterance: AVSpeechUtterance) {
+        let utteranceId = ObjectIdentifier(utterance)
         Task { @MainActor [weak self] in
-            guard let self, let active = self.activeUtterance, ObjectIdentifier(active) == canceledId else { return }
+            guard let self, let active = self.activeUtterance, ObjectIdentifier(active) == utteranceId else { return }
             self.activeUtterance = nil
             self.isSpeaking = false
             self.onSpeakingStateChanged?(false)
@@ -1960,10 +1953,9 @@ internal enum LiveSpeechAnalyzerSupport {
             let boxedRequest: OfflineSpeechUncheckedBox<AssetInstallationRequest>? = try await OfflineTranslationService.withBoundedWait(
                 timeoutMs: OfflineSpeechTiming.assetRequestMs,
                 timeoutError: {
-                    NSError(
-                        domain: "KhuuOffline",
+                    offlineError(
                         code: OfflineSpeechErrorCode.assetRequestTimedOut,
-                        userInfo: [NSLocalizedDescriptionKey: "Speech asset request timed out."]
+                        message: "Speech asset request timed out."
                     )
                 }
             ) {
@@ -1993,10 +1985,9 @@ internal enum LiveSpeechAnalyzerSupport {
                 let _: Void = try await OfflineTranslationService.withBoundedWait(
                     timeoutMs: max(1, timeoutMs),
                     timeoutError: {
-                        NSError(
-                            domain: "KhuuOffline",
+                        offlineError(
                             code: OfflineSpeechErrorCode.assetDownloadTimedOut,
-                            userInfo: [NSLocalizedDescriptionKey: "Offline speech asset download timed out. You can retry while online."]
+                            message: "Offline speech asset download timed out. You can retry while online."
                         )
                     },
                     operation: {
