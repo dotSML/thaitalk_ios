@@ -621,10 +621,19 @@ public final class LiveTurnBuffer: Sendable {
     public func pruneStaleTurnIds(nowMs: Double = Date().timeIntervalSince1970 * 1000, maxAgeMs: Double = 25_000) -> [Int] {
         lock.withLock { state in
             var pruned: [Int] = []
+            let orphanedOutputMaxAgeMs = max(maxAgeMs * 4, 120_000)
             for key in state.order {
                 guard let entry = state.turns[key] else { continue }
-                if entry.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                   (nowMs - entry.updatedAtMs) >= maxAgeMs {
+                let ageMs = nowMs - entry.updatedAtMs
+                let hasOutput = !entry.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                if !hasOutput {
+                    if ageMs >= maxAgeMs {
+                        state.turns.removeValue(forKey: key)
+                        pruned.append(key)
+                    }
+                } else if ageMs >= orphanedOutputMaxAgeMs {
+                    // Stuck orphaned output turns (e.g. dropped turnComplete) must never
+                    // wedge the live preview forever once they are far past stale age.
                     state.turns.removeValue(forKey: key)
                     pruned.append(key)
                 }
@@ -643,7 +652,16 @@ public final class LiveTurnBuffer: Sendable {
 
     public func interruptTurn(_ turnId: Int?, clearInput: Bool = false) {
         lock.withLock { state in
-            let targetId = turnId ?? state.order.first
+            let targetId: Int?
+            if let turnId {
+                targetId = turnId
+            } else {
+                targetId = state.order.last { id in
+                    state.turns[id]?.output
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .isEmpty == false
+                } ?? state.order.last
+            }
             guard let targetId, var entry = state.turns[targetId] else { return }
             entry.output = ""
             if clearInput {

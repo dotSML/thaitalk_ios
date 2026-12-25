@@ -74,17 +74,22 @@ struct GuardrailPlatformTests {
         #expect(TranslationGuardrail.thaiWordTokens("a\u{0E48}") == ["a", "\u{0E48}"])
     }
 
-    @Test("hasRepeatedThaiRun skips whitespace separators but not punctuation separators")
+    @Test("hasRepeatedThaiRun allows whitespace and punctuation separators between repeated chunks")
     func repeatedThaiRunWhitespaceSkipping() {
-        let source = String(repeating: "q", count: 40)
+        let source = String(repeating: "q", count: 40) + " — – - "
         let twoRepeats = "สวัสดี สวัสดี"
         #expect(TranslationGuardrail.evaluate(
             sourceText: source,
             outputText: twoRepeats,
             targetLang: "th"
         ).ok)
+        #expect(TranslationGuardrail.evaluate(
+            sourceText: source,
+            outputText: "มากๆ",
+            targetLang: "th"
+        ).ok)
 
-        for separator in [" ", "\t", "\n", " \n\t "] {
+        for separator in [" ", "\t", "\n", " \n\t ", ",", ".", ";", ":", "!", "?", "…", "—", "–", "-"] {
             let three = "สวัสดี\(separator)สวัสดี\(separator)สวัสดี"
             let result = TranslationGuardrail.evaluate(
                 sourceText: source,
@@ -94,12 +99,13 @@ struct GuardrailPlatformTests {
             #expect(result.reason == .repetitionLoop, "separator=\(separator.debugDescription) \(result)")
         }
 
-        // Non-whitespace punctuation stops whitespace skipping; compression stays below threshold.
-        let commaSeparated = "สวัสดี,สวัสดี,สวัสดี"
-        #expect(TranslationGuardrail.evaluate(
-            sourceText: source,
-            outputText: commaSeparated,
-            targetLang: "th"
-        ).ok)
+        for punctuated in ["โอเค, โอเค, โอเค", "โอเค. โอเค. โอเค.", "สวัสดี,สวัสดี,สวัสดี"] {
+            let result = TranslationGuardrail.evaluate(
+                sourceText: source,
+                outputText: punctuated,
+                targetLang: "th"
+            )
+            #expect(result.reason == .repetitionLoop, "output=\(punctuated) \(result)")
+        }
     }
 }

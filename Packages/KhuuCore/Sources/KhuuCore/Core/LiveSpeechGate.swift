@@ -267,8 +267,10 @@ public final class LiveSpeechGate: Sendable {
     private static let defaultNoiseFloorFallback = 0.004
     private static let whisperAecPlaybackRmsMin = 0.0030
     private static let defaultPlaybackRmsMin = 0.022
+    private static let fullDuplexAecPlaybackRmsMin = 0.0065
     private static let whisperAecPlaybackFloorMult = 1.65
     private static let defaultPlaybackFloorMult = 3.5
+    private static let fullDuplexAecPlaybackFloorMult = 2.0
     private static let whisperSafeIdleRmsMin = 0.0010
     private static let defaultIdleRmsMin = 0.0055
     private static let whisperSafeIdleFloorMult = 1.35
@@ -286,6 +288,7 @@ public final class LiveSpeechGate: Sendable {
         let safeSamples: Int
         let frameStepMs: Double
         let effectivePlaybackActive: Bool
+        let fullDuplexAecPlaybackActive: Bool
         let effectiveActiveThreshold: Double
         let maxIdlePreRollSamples: Int
         let maxPlaybackPreRollSamples: Int
@@ -354,11 +357,23 @@ public final class LiveSpeechGate: Sendable {
             ?? (input.whisperSafe ? Self.whisperSafeIdleFloorMult : Self.defaultIdleFloorMult)
 
         // Full-duplex live sessions with confirmed hardware AEC acoustically cancel speaker
-        // playback, so gating uses the gentle idle threshold and never clamps/closes an open gate.
+        // playback, but VPIO residual echo can still reach the mic. Keep an already-open gate
+        // open; for a closed gate use a moderate AEC-aware barge-in threshold instead of the
+        // hair-trigger idle floor (which leaks residual echo) or the harsh non-AEC 0.022 floor.
         let effectivePlaybackActive = input.playbackActive && !input.fullDuplexAec
-        let effectiveActiveThreshold = effectivePlaybackActive
-            ? max(playbackRmsMin, safeFloor * playbackFloorMult)
-            : max(idleRmsMin, safeFloor * idleFloorMult)
+        let fullDuplexAecPlaybackActive = input.playbackActive && input.fullDuplexAec
+        let effectiveActiveThreshold: Double
+        if effectivePlaybackActive {
+            effectiveActiveThreshold = max(playbackRmsMin, safeFloor * playbackFloorMult)
+        } else if fullDuplexAecPlaybackActive {
+            let aecPlaybackRmsMin = overridePlaybackRmsMin ?? Self.fullDuplexAecPlaybackRmsMin
+            effectiveActiveThreshold = max(
+                aecPlaybackRmsMin,
+                safeFloor * Self.fullDuplexAecPlaybackFloorMult
+            )
+        } else {
+            effectiveActiveThreshold = max(idleRmsMin, safeFloor * idleFloorMult)
+        }
 
         let preRollScale = safeSampleRate / Self.referenceSampleRate
         let maxIdlePreRollSamples = Int(
@@ -379,6 +394,7 @@ public final class LiveSpeechGate: Sendable {
             safeSamples: safeSamples,
             frameStepMs: frameStepMs,
             effectivePlaybackActive: effectivePlaybackActive,
+            fullDuplexAecPlaybackActive: fullDuplexAecPlaybackActive,
             effectiveActiveThreshold: effectiveActiveThreshold,
             maxIdlePreRollSamples: maxIdlePreRollSamples,
             maxPlaybackPreRollSamples: maxPlaybackPreRollSamples
@@ -635,23 +651,53 @@ public final class LiveSpeechGate: Sendable {
                     }
                 }
             }
-            state.wasPlaybackActive = input.playbackActive
+            state.wasPlaybackActive = params.effectivePlaybackActive
 
             // isRejectedNoise is advisory only: never hard-reset soft onset or veto speech between
             // 1.0x and 1.45x threshold. It only adds a small 20 ms onset cushion so real Thai speech
             // in a café/restaurant can never be permanently blocked.
             let rejectedNoiseOnsetPenaltyMs: Double = input.isRejectedNoise ? Self.rejectedNoisePenaltyMs : 0.0
+            let isPlaybackOnsetActive = params.effectivePlaybackActive
+                || params.fullDuplexAecPlaybackActive
             if params.frameRms >= params.effectiveActiveThreshold {
+                let isStrongClearIdleFrame = !isPlaybackOnsetActive
+                    && !input.isRejectedNoise
+                    && params.frameRms >= params.effectiveActiveThreshold * 1.8
+                let onsetGain = isStrongClearIdleFrame
+                    ? params.frameStepMs * 2.0
+                    : params.frameStepMs
                 state.consecutiveSoftMs = min(
                     Self.maximumConsecutiveSoftMs,
-                    state.consecutiveSoftMs + params.frameStepMs
+                    state.consecutiveSoftMs + onsetGain
                 )
-            } else {
+            } else if isPlaybackOnsetActive || state.phase.isOpen {
+                // During playback onset/hangover keep the hard reset so transient residual echo
+                // spikes can never accumulate into a false barge-in. Once the gate is already
+                // open, onset progress must not keep re-arming it through weak inter-syllable
+                // gaps; hangover owns closure instead.
                 state.consecutiveSoftMs = 0
+            } else {
+                // Idle onset: decay gently across brief consonant dips instead of discarding
+                // accumulated far-side/soft Thai speech progress on a single weak 20ms frame.
+                state.consecutiveSoftMs = max(
+                    0,
+                    state.consecutiveSoftMs - params.frameStepMs * 0.5
+                )
             }
 
             let activeSpeechDetected: Bool
-            if params.effectivePlaybackActive {
+            if params.fullDuplexAecPlaybackActive {
+                if wasOpenAtStart {
+                    // Never slam an open gate shut during acoustically-cancelled playback.
+                    activeSpeechDetected = true
+                } else {
+                    // Closed gate during full-duplex AEC playback: moderate 60ms consecutive
+                    // barge-in threshold, with NO processor-speech bypass (VPIO residual echo
+                    // often looks like processor speech).
+                    let playbackOnsetMs = Self.playbackOnsetMs + rejectedNoiseOnsetPenaltyMs
+                    activeSpeechDetected = state.consecutiveSoftMs >= playbackOnsetMs
+                }
+            } else if params.effectivePlaybackActive {
                 let playbackOnsetMs = Self.playbackOnsetMs + rejectedNoiseOnsetPenaltyMs
                 activeSpeechDetected = state.phase.isOpen
                     ? (params.frameRms >= params.effectiveActiveThreshold)

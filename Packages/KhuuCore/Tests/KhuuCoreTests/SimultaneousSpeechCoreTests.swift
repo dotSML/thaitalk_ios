@@ -334,7 +334,7 @@ struct SimultaneousSpeechCoreTests {
 
     // MARK: - LivePlaybackProgressTracker edge branches
 
-    @Test("Paused open simultaneous turns drained to duration both finalize on resume tick when multiple remain")
+    @Test("Drained open simultaneous turns stay audioEnded false until stream completion")
     func playbackTrackerMultipleDrainedOpenTurnsFinalizeOnResumeTick() {
         var tracker = LivePlaybackProgressTracker()
         tracker.recordChunk(turnId: 1, chunkMs: 200, nowMs: 0, text: "one")
@@ -349,20 +349,27 @@ struct SimultaneousSpeechCoreTests {
         )
         #expect(tracker.pendingTurnIds == [1, 2])
         #expect(tracker.setPlaybackActive(true, nowMs: 0).isEmpty)
+        // A newer queued turn must not finalize an open turn whose stream is still incomplete.
         let resumedTick = tracker.tick(nowMs: 0)
-        // Bug-for-bug: entries.count > 1 treats the finished peer as a queued newer turn,
-        // finalizing both open simultaneous turns even though streamCompleted is false.
-        #expect(
-            resumedTick == [
-                .init(turnId: 1, playedMs: 200, durationMs: 200, audioEnded: true, text: "one"),
-                .init(turnId: 2, playedMs: 200, durationMs: 200, audioEnded: true, text: "two"),
-            ]
-        )
+        #expect(resumedTick.isEmpty)
+        #expect(tracker.pendingTurnIds == [1, 2])
+        #expect(tracker.activeTurnId == 1)
+
+        // Only explicit markStreamCompleted finalizes each open turn in turn.
+        let firstEnded = tracker.markStreamCompleted(turnId: 1, nowMs: 10)
+        #expect(firstEnded == .init(turnId: 1, playedMs: 200, durationMs: 200, audioEnded: true, text: "one"))
+        #expect(tracker.markStreamCompleted(turnId: 2, nowMs: 20) == .init(
+            turnId: 2,
+            playedMs: 200,
+            durationMs: 200,
+            audioEnded: true,
+            text: "two"
+        ))
         #expect(!tracker.hasPendingTurns)
         #expect(tracker.pendingTurnIds.isEmpty)
         #expect(tracker.activeTurnId == nil)
 
-        // With a single open drained turn the count guard does not finalize it.
+        // With a single open drained turn the count guard does not finalize it either.
         var single = LivePlaybackProgressTracker()
         single.recordChunk(turnId: 1, chunkMs: 200, nowMs: 0, text: "only")
         _ = single.setPlaybackActive(true, nowMs: 0)
