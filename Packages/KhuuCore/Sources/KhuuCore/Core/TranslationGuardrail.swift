@@ -58,10 +58,13 @@ public enum TranslationGuardrail {
     private static let minimumRepeatedThaiScalars = 6
     private static let maximumRepeatedThaiRunLength = 16
     private static let requiredThaiRunRepeats = 3
+    private static let thaiRunSeparatorScalars: Set<UInt32> = [
+        0x20, 0x09, 0x0A, 0x2C, 0x2E, 0x3B, 0x3A, 0x21, 0x3F,
+        0x2026, 0x2014, 0x2013, 0x2D,
+    ]
 
-    private static let minimumRepeatingTokenCount = 12
+    private static let minimumRepeatingTokenCount = 3
     private static let maximumRepeatingSpan = 8
-    private static let minimumRepeatingSpan = 4
     private static let tokenTrimCharacterSet = CharacterSet(charactersIn: ".!?,;:\"'“”‘’()[]…")
 
     private static let gzipHeaderTrailerOverhead = 18
@@ -163,7 +166,16 @@ public enum TranslationGuardrail {
         let srcLen = source.unicodeScalars.count
         let outLen = output.unicodeScalars.count
         let target = String(targetLang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().prefix(2))
-        let isThaiToEstonian = target == "et" && (sourceLang == nil || sourceLang == .th)
+        let isThaiToEstonian: Bool
+        if target == "et" {
+            if let sourceLang {
+                isThaiToEstonian = sourceLang == .th
+            } else {
+                isThaiToEstonian = source.unicodeScalars.contains { isThaiScalar($0) }
+            }
+        } else {
+            isThaiToEstonian = false
+        }
 
         // 1. Piecewise length-ratio ceiling (EN->TH / TH->EN calibrated,
         // with extra Estonian headroom for agglutinative TH->ET expansion).
@@ -210,7 +222,7 @@ public enum TranslationGuardrail {
         // 4. Decoder-loop guard: zlib/gzip ratio and repeated token spans.
         // Thai UTF-8 uses 3-byte scalars over a narrow range, so natural Thai has
         // higher zlib ratios than Latin; keep the ceiling calibrated per target.
-        if let violation = compressionOrLoopViolation(output: output, target: target) {
+        if let violation = compressionOrLoopViolation(output: output, source: source, target: target) {
             return violation
         }
 
@@ -469,6 +481,7 @@ public enum TranslationGuardrail {
 
     private static func compressionOrLoopViolation(
         output: String,
+        source: String,
         target: String
     ) -> TranslationGuardrailResult? {
         let utf8Bytes = output.utf8.count
@@ -487,7 +500,7 @@ public enum TranslationGuardrail {
                 )
             )
         }
-        if hasRepeatingLoop(output) {
+        if hasRepeatingLoop(output, source: source) {
             return TranslationGuardrailResult(
                 ok: false,
                 reason: .repetitionLoop,
@@ -714,23 +727,50 @@ public enum TranslationGuardrail {
         return (text as NSString).substring(with: match.range)
     }
 
-    private static func hasRepeatingLoop(_ output: String) -> Bool {
+    private static func normalizedLoopTokens(_ text: String) -> [String] {
+        text
+            .split(whereSeparator: { $0.isWhitespace })
+            .map { token -> String in
+                String(token).lowercased().trimmingCharacters(in: tokenTrimCharacterSet)
+            }
+            .filter { !$0.isEmpty }
+    }
+
+    private static func hasRepeatingLoop(_ output: String, source: String) -> Bool {
         if hasRepeatedThaiRun(output) {
             return true
         }
         if output.range(of: #"([A-Za-zÄÖÜÕäöüõŠŽšž]{3,16})\1{2,}"#, options: [.regularExpression, .caseInsensitive]) != nil {
             return true
         }
-        let tokens = output
-            .split(whereSeparator: { $0.isWhitespace })
-            .map { token -> String in
-                String(token).lowercased().trimmingCharacters(in: tokenTrimCharacterSet)
-            }
-            .filter { !$0.isEmpty }
+        return hasRepeatingNgramLoop(output, source: source)
+    }
+
+    /// Mirrors backend `hasRepeatingNgramLoop`: scans 1..8-token spans for
+    /// >=3 consecutive repetitions. Single-token repeats reject at 4+ copies
+    /// unconditionally, and at 3 copies for real words unless the source itself
+    /// contains a genuinely 3x-repeated emphatic token sequence.
+    private static func hasRepeatingNgramLoop(_ output: String, source: String) -> Bool {
+        let tokens = normalizedLoopTokens(output)
         guard tokens.count >= minimumRepeatingTokenCount else { return false }
         let maxSpan = min(maximumRepeatingSpan, tokens.count / 3)
-        guard maxSpan >= minimumRepeatingSpan else { return false }
-        for span in minimumRepeatingSpan...maxSpan {
+        guard maxSpan >= 1 else { return false }
+
+        let trimmedSource = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sourceHasTripleSingleToken: Bool = {
+            guard !trimmedSource.isEmpty else { return false }
+            let sourceTokens = normalizedLoopTokens(trimmedSource)
+            guard sourceTokens.count >= 3 else { return false }
+            for start in 0...(sourceTokens.count - 3) {
+                if sourceTokens[start] == sourceTokens[start + 1],
+                   sourceTokens[start] == sourceTokens[start + 2] {
+                    return true
+                }
+            }
+            return false
+        }()
+
+        for span in 1...maxSpan {
             for start in 0...(tokens.count - span * 3) {
                 var repeats = 1
                 while start + (repeats + 1) * span <= tokens.count {
@@ -738,15 +778,35 @@ public enum TranslationGuardrail {
                     let base = tokens[start..<(start + span)]
                     if next.elementsEqual(base) { repeats += 1 } else { break }
                 }
-                if repeats >= 3 { return true }
+                guard repeats >= 3 else { continue }
+                if span == 1 {
+                    if repeats >= 4 { return true }
+                    let token = tokens[start]
+                    let scalars = token.unicodeScalars
+                    let hasEnoughScalars = scalars.count >= 2
+                        || scalars.contains { isThaiScalar($0) }
+                    if hasEnoughScalars,
+                       !trimmedSource.isEmpty,
+                       !sourceHasTripleSingleToken {
+                        return true
+                    }
+                } else {
+                    return true
+                }
             }
         }
         return false
     }
 
+    private static func isThaiRunSeparator(_ scalar: Unicode.Scalar) -> Bool {
+        scalar.properties.isWhitespace || thaiRunSeparatorScalars.contains(scalar.value)
+    }
+
     /// Deterministic cross-platform replacement for the ICU backreference regex
     /// `([\u0E00-\u0E7F]{2,16})(?:\s*\1){2,}`. macOS and Linux ICU builds differ on
     /// `\u` escapes inside character classes, so scan Thai scalar runs directly.
+    /// Optional whitespace and punctuation separators are allowed between repeated
+    /// chunks, matching the backend guardrail.
     private static func hasRepeatedThaiRun(_ output: String) -> Bool {
         let scalars = Array(output.unicodeScalars)
         guard scalars.count >= minimumRepeatedThaiScalars else { return false }
@@ -762,7 +822,7 @@ public enum TranslationGuardrail {
                 var repeats = 1
                 while repeats < requiredThaiRunRepeats {
                     var probe = cursor
-                    while probe < scalars.count, scalars[probe].properties.isWhitespace {
+                    while probe < scalars.count, isThaiRunSeparator(scalars[probe]) {
                         probe += 1
                     }
                     let probeEnd = probe + length

@@ -377,7 +377,10 @@ struct LiveTurnBufferPropertyTests {
                 let target: Int? = rng.bool() ? turnId : nil
                 let clearInput = rng.bool()
                 buffer.interruptTurn(target, clearInput: clearInput)
-                let resolved = target ?? model.order.first
+                let resolved: Int? = target ?? model.order.last(where: { id in
+                    guard let entry = model.turns[id] else { return false }
+                    return !entry.trimmedOutput.isEmpty
+                }) ?? model.order.last
                 if let resolved, var entry = model.turns[resolved] {
                     entry.committed = ""
                     entry.volatile = ""
@@ -397,9 +400,17 @@ struct LiveTurnBufferPropertyTests {
                 let maxAge = Double(rng.int(in: 0...5000))
                 let pruned = buffer.pruneStaleTurnIds(nowMs: nowMs, maxAgeMs: maxAge)
                 var expectedPruned: [Int] = []
+                let orphanedOutputMaxAge = max(maxAge * 4, 120_000)
                 for key in model.order {
                     guard let entry = model.turns[key] else { continue }
-                    if entry.trimmedOutput.isEmpty, (nowMs - entry.updatedAtMs) >= maxAge {
+                    let age = nowMs - entry.updatedAtMs
+                    let shouldPrune: Bool
+                    if entry.trimmedOutput.isEmpty {
+                        shouldPrune = age >= maxAge
+                    } else {
+                        shouldPrune = age >= orphanedOutputMaxAge
+                    }
+                    if shouldPrune {
                         model.turns.removeValue(forKey: key)
                         expectedPruned.append(key)
                     }

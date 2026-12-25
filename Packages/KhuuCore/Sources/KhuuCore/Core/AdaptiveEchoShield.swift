@@ -87,6 +87,12 @@ public final class AdaptiveEchoShield: Sendable {
     public static let decayQuietMs: Double = 60
     /// Post-drain residual echo gate window for half-duplex / external-replay playback.
     public static let postPlaybackGateDefaultMs: Double = 360
+    /// Gentler default decay floor when VPIO hardware AEC is confirmed, so fast Thai
+    /// partner replies are not masked for the full half-duplex decay window.
+    private static let aecConfirmedDecayMinMs: Double = 220
+    private static let aecClearSpeechMinElapsedMs: Double = 160
+    private static let aecClearSpeechMinRms: Double = 0.030
+    private static let aecClearSpeechNoiseMultiplier: Double = 4.5
 
     private enum ShieldCause: Equatable, Sendable {
         case activePlayback
@@ -158,13 +164,14 @@ public final class AdaptiveEchoShield: Sendable {
         )
         var decayMinMs: Double = AdaptiveEchoShield.decayMinDefaultMs
         var decayMaxMs: Double = AdaptiveEchoShield.decayMaxDefaultMs
+        var hasCustomDecayMin: Bool = false
     }
 
     private static let defaultNoiseFloor = 0.005
     private static let defaultFrameDurationMs = 20.0
     private static let modelRespondingActiveWindowMs = 4000.0
     private static let settledNoiseFloorMultiplier = 1.65
-    private static let minimumSettledThreshold = 0.01
+    private static let minimumSettledThreshold = 0.0055
 
     private struct NormalizedInput {
         let nowMs: Double
@@ -176,6 +183,7 @@ public final class AdaptiveEchoShield: Sendable {
         let safeFrameDurationMs: Double
         let decayMinMs: Double
         let decayMaxMs: Double
+        let usesDefaultDecayMin: Bool
     }
 
     private let lock = KhuuStateLock(initialState: State())
@@ -204,7 +212,8 @@ public final class AdaptiveEchoShield: Sendable {
             playbackEndedAt: playbackEndedAt,
             safeFrameDurationMs: safeFrameDurationMs,
             decayMinMs: decayMinMs,
-            decayMaxMs: decayMaxMs
+            decayMaxMs: decayMaxMs,
+            usesDefaultDecayMin: !state.hasCustomDecayMin
         )
     }
 
@@ -249,6 +258,7 @@ public final class AdaptiveEchoShield: Sendable {
         lock.withLock { state in
             state.decayMinMs = finalMin
             state.decayMaxMs = finalMax
+            state.hasCustomDecayMin = hasMin
         }
     }
 
@@ -291,6 +301,10 @@ public final class AdaptiveEchoShield: Sendable {
             let safeFrameDurationMs = normalized.safeFrameDurationMs
             let decayMinMs = normalized.decayMinMs
             let decayMaxMs = normalized.decayMaxMs
+            let aecDefaultProtection = input.aecConfirmedOn && normalized.usesDefaultDecayMin
+            let effectiveDecayMinMs = aecDefaultProtection
+                ? min(decayMinMs, Self.aecConfirmedDecayMinMs)
+                : decayMinMs
 
             let currentPhase = state.phase
             let wasShielded = currentPhase.wasShielded
@@ -367,7 +381,13 @@ public final class AdaptiveEchoShield: Sendable {
 
             if playbackEndedAt > 0 && playbackEndedAt != clearedPlaybackEndedAtMs {
                 let elapsed = nowMs - playbackEndedAt
-                if elapsed < decayMinMs {
+                let aecClearLoudSpeech = aecDefaultProtection
+                    && elapsed >= Self.aecClearSpeechMinElapsedMs
+                    && frameRms >= max(
+                        Self.aecClearSpeechMinRms,
+                        noiseFloor * Self.aecClearSpeechNoiseMultiplier
+                    )
+                if elapsed < effectiveDecayMinMs && !aecClearLoudSpeech {
                     state.phase = .shielded(
                         cause: .decayTail(quietMsAfterPlayback: 0),
                         lastPlaybackEndedAtMs: lastPlaybackEndedAtMs,
@@ -376,7 +396,7 @@ public final class AdaptiveEchoShield: Sendable {
                     return Self.shieldedDecision(reason: EchoShieldReason.decayTail)
                 }
 
-                if elapsed < decayMaxMs {
+                if !aecClearLoudSpeech && elapsed < decayMaxMs {
                     let settledThreshold = max(noiseFloor * Self.settledNoiseFloorMultiplier, Self.minimumSettledThreshold)
                     if frameRms <= settledThreshold {
                         quietMsAfterPlayback += safeFrameDurationMs

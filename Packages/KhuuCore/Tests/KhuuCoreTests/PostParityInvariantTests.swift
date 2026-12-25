@@ -961,18 +961,18 @@ struct PostParityDuplexTests {
         let latinThaiTag = SonioxStreamToken(text: "Hello", isFinal: true, language: "th")
         #expect(classifySonioxTokenLane(latinThaiTag, partnerLang: .en) == .th)
         let unknownTag = SonioxStreamToken(text: "Hello", isFinal: true, language: "fr")
-        #expect(classifySonioxTokenLane(unknownTag, partnerLang: .en) == .partner)
+        #expect(classifySonioxTokenLane(unknownTag, partnerLang: .en) == nil)
         let digitsTag = SonioxStreamToken(text: "123", isFinal: true, language: "fr")
         #expect(classifySonioxTokenLane(digitsTag, partnerLang: .en) == nil)
         let estonianTag = SonioxStreamToken(text: "Tere", isFinal: true, language: "et")
-        #expect(classifySonioxTokenLane(estonianTag, partnerLang: .en) == .partner)
+        #expect(classifySonioxTokenLane(estonianTag, partnerLang: .en) == nil)
         let blankThaiTag = SonioxStreamToken(text: "  ", isFinal: true, language: "th")
         #expect(classifySonioxTokenLane(blankThaiTag, partnerLang: .en) == nil)
 
         let strayLowConfidence = SonioxStreamToken(text: "Bonjour", language: "fr", confidence: 0.3)
         #expect(isStrayThirdLanguageNoiseToken(strayLowConfidence, partnerLang: .en))
         let strayHighConfidence = SonioxStreamToken(text: "Bonjour", language: "fr", confidence: 0.9)
-        #expect(!isStrayThirdLanguageNoiseToken(strayHighConfidence, partnerLang: .en))
+        #expect(isStrayThirdLanguageNoiseToken(strayHighConfidence, partnerLang: .en))
         let straySpecial = SonioxStreamToken(text: "<end>", language: "fr", confidence: 0.3)
         #expect(!isStrayThirdLanguageNoiseToken(straySpecial, partnerLang: .en))
         let strayThaiText = SonioxStreamToken(text: "สวัสดี", language: "fr", confidence: 0.3)
@@ -986,7 +986,7 @@ struct PostParityDuplexTests {
         )
         #expect(!isStrayThirdLanguageNoiseToken(strayTranslation, partnerLang: .en))
         let strayMissingConfidence = SonioxStreamToken(text: "Bonjour", language: "fr")
-        #expect(!isStrayThirdLanguageNoiseToken(strayMissingConfidence, partnerLang: .en))
+        #expect(isStrayThirdLanguageNoiseToken(strayMissingConfidence, partnerLang: .en))
     }
 
     @Test("Drop rules cover low-confidence garbled echoes, calibrated confidence, quick replies, and question boundaries")
@@ -1449,7 +1449,7 @@ struct PostParityEchoShieldTests {
     @Test("Quiet accumulation reopens at exactly decayQuietMs, resets on noisy frames, and reports justReopened once")
     func quietDecayAccumulation() {
         let shield = AdaptiveEchoShield()
-        let quiet = input(nowMs: 1_360, playbackEndedAtMs: 1_000, frameRms: 0.01, noiseFloor: 0.005)
+        let quiet = input(nowMs: 1_360, playbackEndedAtMs: 1_000, frameRms: 0.008, noiseFloor: 0.005)
         let first = shield.evaluate(quiet)
         let second = shield.evaluate(quiet)
         let third = shield.evaluate(quiet)
@@ -1461,7 +1461,7 @@ struct PostParityEchoShieldTests {
             shield.evaluate(quiet) == EchoShieldDecision(shielded: false, reason: .open, justReopened: false)
         )
 
-        // A noisy frame above max(noiseFloor*1.65, 0.01) resets accumulation.
+        // A noisy frame above max(noiseFloor*1.65, 0.0055) resets accumulation.
         let noisyShield = AdaptiveEchoShield()
         _ = noisyShield.evaluate(quiet)
         _ = noisyShield.evaluate(quiet)
@@ -2882,7 +2882,9 @@ struct PostParityLogicInvariantTests {
         )
         #expect(dashGloss.reason == .parentheticalGloss)
 
-        // Repetition loops: Thai run, contiguous Latin run, and token-span repeats; spaced triples under 12 tokens pass.
+        // Repetition loops: Thai run, contiguous Latin run, and 1..8-token span repeats
+        // (>=3 copies) are rejected, while 3x single-token output is allowed when the
+        // source itself contains that emphatic repetition.
         let thaiLoop = TranslationGuardrail.evaluate(
             sourceText: "Thank you very much",
             outputText: "สวัสดีสวัสดีสวัสดีสวัสดี",
@@ -2905,6 +2907,13 @@ struct PostParityLogicInvariantTests {
             TranslationGuardrail.evaluate(
                 sourceText: "abcdefghijklmn",
                 outputText: "hello hello hello",
+                targetLang: "en"
+            ).reason == .repetitionLoop
+        )
+        #expect(
+            TranslationGuardrail.evaluate(
+                sourceText: "no no no",
+                outputText: "no no no",
                 targetLang: "en"
             ).ok
         )

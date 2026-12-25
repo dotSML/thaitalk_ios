@@ -11,11 +11,17 @@ public struct LiveAudioMeterState: Sendable, Equatable {
         static let quietInputRate = 0.04
         static let nearFloorDecayRate = 0.992
         static let nearFloorInputRate = 0.008
+        /// Frames (~75 * 20ms = 1.5s) of continuous elevated non-speech ambient noise
+        /// before the floor is allowed to drift upward toward the room level.
+        static let stationaryElevatedFrameThreshold = 75
+        static let stationaryElevatedAlpha = 0.005
+        static let stationaryAmbientCeiling = 0.045
     }
 
     public var noiseFloor: Double
     public var totalSamplesWindow: Int = 0
     public var clippedSamplesWindow: Int = 0
+    public private(set) var consecutiveElevatedNoiseFrames: Int = 0
 
     public init(noiseFloor: Double = 0.005) {
         self.noiseFloor = noiseFloor
@@ -27,8 +33,18 @@ public struct LiveAudioMeterState: Sendable, Equatable {
         isSpeech: Bool,
         freezeUpwardAdaptation: Bool
     ) {
-        guard !freezeNoiseFloor && !isSpeech else { return }
+        if isSpeech || freezeNoiseFloor {
+            consecutiveElevatedNoiseFrames = 0
+            return
+        }
         let isHighSnrUnGated = frameRms > noiseFloor * NoiseFloor.speechRatioGate
+        if isHighSnrUnGated {
+            if consecutiveElevatedNoiseFrames < Int.max {
+                consecutiveElevatedNoiseFrames += 1
+            }
+        } else {
+            consecutiveElevatedNoiseFrames = 0
+        }
         let shouldFreezeUpward = freezeUpwardAdaptation || isHighSnrUnGated
         if frameRms < noiseFloor {
             // Quiet-room downward decay stays brisk so the floor tracks real silence.
@@ -38,6 +54,19 @@ public struct LiveAudioMeterState: Sendable, Equatable {
                     NoiseFloor.maxValue,
                     noiseFloor * NoiseFloor.quietDecayRate + frameRms * NoiseFloor.quietInputRate
                 )
+            )
+        } else if isHighSnrUnGated,
+                  consecutiveElevatedNoiseFrames >= NoiseFloor.stationaryElevatedFrameThreshold {
+            // A stationary noisy room (steady non-speech ambient audio above 1.25x floor for
+            // ~1.5s) must eventually raise the floor instead of freezing forever at the old
+            // quiet-room value. Very slow alpha and a sane ceiling keep brief speech from
+            // ratcheting the floor upward.
+            let target = min(frameRms, NoiseFloor.stationaryAmbientCeiling)
+            let alpha = NoiseFloor.stationaryElevatedAlpha
+            let converged = noiseFloor * (1 - alpha) + target * alpha
+            noiseFloor = max(
+                NoiseFloor.minValue,
+                min(NoiseFloor.stationaryAmbientCeiling, converged)
             )
         } else if shouldFreezeUpward {
             // Hold the floor steady rather than dragging it up toward soft far-field speech

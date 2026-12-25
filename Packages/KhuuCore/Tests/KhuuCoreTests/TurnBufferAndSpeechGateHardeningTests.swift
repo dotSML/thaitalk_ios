@@ -305,7 +305,8 @@ struct TurnBufferAndSpeechGateHardeningTests {
         )
         #expect(wideFrame.gateOpen)
 
-        // 160 samples at 16 kHz is 10 ms; 40 ms onset requires four frames.
+        // 160 samples at 16 kHz is 10 ms; a moderate frame below the 1.8x strong-onset
+        // boost requires four frames for a 40 ms onset.
         let normal = LiveSpeechGate(initialConfig: LiveSpeechGateConfig(hangoverMs: 0, minOnsetMs: 40))
         var opened = false
         for index in 0..<3 {
@@ -314,7 +315,7 @@ struct TurnBufferAndSpeechGateHardeningTests {
                     pcmBase64: frame,
                     silenceBase64: silence,
                     samplesLength: 160,
-                    frameRms: 0.08,
+                    frameRms: 0.008,
                     noiseFloor: 0.001,
                     nowMs: Double(index * 10),
                     applyBoundaryFade: false
@@ -328,7 +329,7 @@ struct TurnBufferAndSpeechGateHardeningTests {
                 pcmBase64: frame,
                 silenceBase64: silence,
                 samplesLength: 160,
-                frameRms: 0.08,
+                frameRms: 0.008,
                 noiseFloor: 0.001,
                 nowMs: 30,
                 applyBoundaryFade: false
@@ -568,9 +569,9 @@ struct TurnBufferAndSpeechGateHardeningTests {
         )
         #expect(duringPlayback.gateOpen, "Full-duplex AEC must not close an open gate on playback start")
 
-        // Soft far-field speech during playback opens on the gentle idle threshold when AEC is active.
+        // Residual VPIO AEC echo during playback must stay closed even if tagged processor speech.
         let fresh = LiveSpeechGate(initialConfig: config)
-        let soft = fresh.evaluateFrame(
+        let residual = fresh.evaluateFrame(
             gateInput(
                 pcmBase64: frame,
                 silenceBase64: silence,
@@ -585,9 +586,51 @@ struct TurnBufferAndSpeechGateHardeningTests {
                 fullDuplexAec: true
             )
         )
-        #expect(soft.gateOpen)
+        #expect(!residual.gateOpen)
+        let residualSpeechBypass = fresh.evaluateFrame(
+            gateInput(
+                pcmBase64: frame,
+                silenceBase64: silence,
+                frameRms: 0.004,
+                noiseFloor: 0.0006,
+                isProcessorSpeech: true,
+                playbackActive: true,
+                nowMs: 20,
+                frameDurationMs: 20,
+                whisperSafe: true,
+                coalescePreRoll: false,
+                applyBoundaryFade: false,
+                fullDuplexAec: true
+            )
+        )
+        #expect(!residualSpeechBypass.gateOpen)
 
-        // Control without full-duplex AEC uses the stricter playback barge-in threshold (0.003).
+        // Genuine human barge-in above the moderate 0.0065 AEC threshold opens after 60ms.
+        let bargeIn = LiveSpeechGate(initialConfig: config)
+        for index in 0..<3 {
+            let res = bargeIn.evaluateFrame(
+                gateInput(
+                    pcmBase64: frame,
+                    silenceBase64: silence,
+                    frameRms: 0.007,
+                    noiseFloor: 0.0006,
+                    playbackActive: true,
+                    nowMs: Double(index * 20),
+                    frameDurationMs: 20,
+                    whisperSafe: true,
+                    coalescePreRoll: false,
+                    applyBoundaryFade: false,
+                    fullDuplexAec: true
+                )
+            )
+            if index < 2 {
+                #expect(!res.gateOpen)
+            } else {
+                #expect(res.gateOpen)
+            }
+        }
+
+        // Control without full-duplex AEC uses the stricter playback barge-in threshold.
         let control = LiveSpeechGate(initialConfig: config)
         let blocked = control.evaluateFrame(
             gateInput(
@@ -952,7 +995,8 @@ struct TurnBufferAndSpeechGateHardeningTests {
         )
         #expect(!controlPlayback.gateOpen)
 
-        // Soft far-field speech during playback opens in full-duplex AEC mode but not in control.
+        // Residual AEC echo during playback stays closed in full-duplex AEC mode, while
+        // genuine barge-in above 0.0065 opens after 60ms; non-AEC control stays blocked.
         let softFull = LiveSpeechGate(initialConfig: config)
         let softOpened = softFull.evaluateRawFrame(
             rawInput(
@@ -963,7 +1007,38 @@ struct TurnBufferAndSpeechGateHardeningTests {
                 fullDuplexAec: true
             )
         )
-        #expect(softOpened.gateOpen)
+        #expect(!softOpened.gateOpen)
+
+        let residualFull = LiveSpeechGate(initialConfig: config)
+        let residualOpened = residualFull.evaluateRawFrame(
+            rawInput(
+                rms: 0.004,
+                processorSpeech: true,
+                playbackActive: true,
+                nowMs: 0,
+                fullDuplexAec: true
+            )
+        )
+        #expect(!residualOpened.gateOpen)
+
+        let bargeFull = LiveSpeechGate(initialConfig: config)
+        var bargeOpened = false
+        for index in 0..<3 {
+            let frame = bargeFull.evaluateRawFrame(
+                rawInput(
+                    rms: 0.007,
+                    playbackActive: true,
+                    whisperSafe: true,
+                    nowMs: Double(index * 20),
+                    fullDuplexAec: true
+                )
+            )
+            bargeOpened = frame.gateOpen
+            if index < 2 {
+                #expect(!frame.gateOpen)
+            }
+        }
+        #expect(bargeOpened)
 
         let softControl = LiveSpeechGate(initialConfig: config)
         let softBlocked = softControl.evaluateRawFrame(

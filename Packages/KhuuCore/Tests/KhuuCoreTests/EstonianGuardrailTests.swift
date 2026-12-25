@@ -20,14 +20,15 @@ struct EstonianGuardrailTests {
 
     @Test("Rejects Estonian meta-commentary phrases absent from source")
     func rejectsEstonianMetaCommentary() {
+        let englishSource = "Hello there, this is a longer spoken sentence."
         let cases: [(source: String, output: String)] = [
             ("สวัสดีครับ", "Tõlge: Tere hommikust!"),
-            ("Hello", "See sõna tähendab tervitust."),
-            ("Hello", "Eesti keeles tähendab see tervitust."),
-            ("Hello", "Tere! See väljend tähendab tervitust."),
-            ("Hello", "See võib tõlkida kui tere."),
-            ("Hello", "Sõna-sõnalt tähendab see tervitust."),
-            ("Hello", "Märkus: tere"),
+            (englishSource, "See sõna tähendab tervitust."),
+            (englishSource, "Eesti keeles tähendab see tervitust."),
+            (englishSource, "Tere! See väljend tähendab tervitust."),
+            (englishSource, "See võib tõlkida kui tere."),
+            (englishSource, "Sõna-sõnalt tähendab see tervitust."),
+            (englishSource, "Märkus: tere"),
         ]
         for (source, output) in cases {
             let result = evaluate(
@@ -296,23 +297,30 @@ struct EstonianGuardrailTests {
             targetLang: "en"
         ).reason == .lengthRatio)
 
-        // srcLen 12 Thai->ET ceiling is max(4*12, 12+34) == 48.
+        // srcLen 12: nil sourceLang with non-Thai source uses the generic +30/3.5x ceiling.
         #expect(TranslationGuardrail.evaluate(
             sourceText: src12,
-            outputText: latinExact(48),
+            outputText: latinExact(42),
             targetLang: "et"
         ).ok)
         #expect(TranslationGuardrail.evaluate(
             sourceText: src12,
-            outputText: latinExact(49),
+            outputText: latinExact(43),
             targetLang: "et"
         ).reason == .lengthRatio)
+        // Explicit Thai sourceLang uses the Thai->ET ceiling max(4*12, 12+34) == 48.
         #expect(TranslationGuardrail.evaluate(
             sourceText: src12,
             outputText: latinExact(48),
             targetLang: "et",
             sourceLang: .th
         ).ok)
+        #expect(TranslationGuardrail.evaluate(
+            sourceText: src12,
+            outputText: latinExact(49),
+            targetLang: "et",
+            sourceLang: .th
+        ).reason == .lengthRatio)
         // Explicit non-Thai sourceLang keeps the generic +30/3.5x ceiling.
         for lang in [LanguageCode.en, .et] {
             #expect(TranslationGuardrail.evaluate(
@@ -352,16 +360,29 @@ struct EstonianGuardrailTests {
             outputText: thaiExact(29),
             targetLang: "th"
         ).reason == .lengthRatio)
-        // Thai->ET medium ceiling 3.0 (39 accepted, 40 rejected).
+        // Nil sourceLang with non-Thai source uses the generic 2.5 medium ceiling.
         #expect(TranslationGuardrail.evaluate(
             sourceText: src13,
-            outputText: latinExact(39),
+            outputText: latinExact(32),
             targetLang: "et"
         ).ok)
         #expect(TranslationGuardrail.evaluate(
             sourceText: src13,
-            outputText: latinExact(40),
+            outputText: latinExact(33),
             targetLang: "et"
+        ).reason == .lengthRatio)
+        // Explicit Thai source uses Thai->ET medium ceiling 3.0 (39 accepted, 40 rejected).
+        #expect(TranslationGuardrail.evaluate(
+            sourceText: src13,
+            outputText: latinExact(39),
+            targetLang: "et",
+            sourceLang: .th
+        ).ok)
+        #expect(TranslationGuardrail.evaluate(
+            sourceText: src13,
+            outputText: latinExact(40),
+            targetLang: "et",
+            sourceLang: .th
         ).reason == .lengthRatio)
         // Explicit non-Thai source uses 2.5 (32 accepted, 33 rejected).
         #expect(TranslationGuardrail.evaluate(
@@ -400,15 +421,28 @@ struct EstonianGuardrailTests {
             outputText: thaiExact(89),
             targetLang: "th"
         ).reason == .lengthRatio)
+        // Nil sourceLang with non-Thai source uses generic medium 2.5 (100/101).
         #expect(TranslationGuardrail.evaluate(
             sourceText: src40,
-            outputText: latinExact(120),
+            outputText: latinExact(100),
             targetLang: "et"
         ).ok)
         #expect(TranslationGuardrail.evaluate(
             sourceText: src40,
-            outputText: latinExact(121),
+            outputText: latinExact(101),
             targetLang: "et"
+        ).reason == .lengthRatio)
+        #expect(TranslationGuardrail.evaluate(
+            sourceText: src40,
+            outputText: latinExact(120),
+            targetLang: "et",
+            sourceLang: .th
+        ).ok)
+        #expect(TranslationGuardrail.evaluate(
+            sourceText: src40,
+            outputText: latinExact(121),
+            targetLang: "et",
+            sourceLang: .th
         ).reason == .lengthRatio)
         #expect(TranslationGuardrail.evaluate(
             sourceText: src40,
@@ -445,13 +479,25 @@ struct EstonianGuardrailTests {
         ).reason == .lengthRatio)
         #expect(TranslationGuardrail.evaluate(
             sourceText: src41,
-            outputText: latinExact(98),
+            outputText: latinExact(82),
             targetLang: "et"
         ).ok)
         #expect(TranslationGuardrail.evaluate(
             sourceText: src41,
-            outputText: latinExact(99),
+            outputText: latinExact(83),
             targetLang: "et"
+        ).reason == .lengthRatio)
+        #expect(TranslationGuardrail.evaluate(
+            sourceText: src41,
+            outputText: latinExact(98),
+            targetLang: "et",
+            sourceLang: .th
+        ).ok)
+        #expect(TranslationGuardrail.evaluate(
+            sourceText: src41,
+            outputText: latinExact(99),
+            targetLang: "et",
+            sourceLang: .th
         ).reason == .lengthRatio)
         #expect(TranslationGuardrail.evaluate(
             sourceText: src41,
@@ -654,12 +700,14 @@ struct EstonianGuardrailTests {
         #expect(TranslationGuardrail.evaluate(
             sourceText: etSource40,
             outputText: et100,
-            targetLang: "et"
+            targetLang: "et",
+            sourceLang: .th
         ).ok)
         #expect(TranslationGuardrail.evaluate(
             sourceText: etSource40,
             outputText: et101,
-            targetLang: "et"
+            targetLang: "et",
+            sourceLang: .th
         ).reason == .metaCommentary)
 
         // Two Estonian meta phrases reject; no trailing question rejects too.
@@ -677,52 +725,62 @@ struct EstonianGuardrailTests {
 
     @Test("Compression thresholds require >80 bytes and use 2.4 (en/et) vs 3.3 (th) ceilings")
     func compressionThresholdBoundaries() {
-        let token = "abcdefghi"
-        let base79 = Array(repeating: token, count: 8).joined(separator: " ")
+        // Use distinct tokens sharing a long prefix so compression is exercised without
+        // tripping the 1..8-word n-gram repetition guard.
+        let tokenPrefix = "abcdefghijklmnopqr" // 18 scalars
+        func fourTokens(lastSuffix: String) -> String {
+            [
+                tokenPrefix + "0",
+                tokenPrefix + "1",
+                tokenPrefix + "2",
+                tokenPrefix + "3" + lastSuffix,
+            ].joined(separator: " ")
+        }
+        let base79 = fourTokens(lastSuffix: "")
+        let base80 = fourTokens(lastSuffix: "z")
+        let base81 = fourTokens(lastSuffix: "zz")
+        let base179 = (0..<9).map { tokenPrefix + String($0) }.joined(separator: " ")
         #expect(base79.unicodeScalars.count == 79)
-        let base80 = base79 + "z"
-        let base81 = base79 + "zz"
-        let base89 = Array(repeating: token, count: 9).joined(separator: " ")
         #expect(base80.unicodeScalars.count == 80)
         #expect(base81.unicodeScalars.count == 81)
-        #expect(base89.unicodeScalars.count == 89)
-        let source45 = String(repeating: "q", count: 45)
+        #expect(base179.unicodeScalars.count == 179)
+        let source100 = String(repeating: "q", count: 100)
 
-        // <=80 UTF-8 bytes skip the compression check even though the ratio is high.
+        // <=80 UTF-8 bytes skip the compression check.
         #expect(TranslationGuardrail.evaluate(
-            sourceText: source45,
+            sourceText: source100,
             outputText: base79,
             targetLang: "en"
         ).ok)
         #expect(TranslationGuardrail.evaluate(
-            sourceText: source45,
+            sourceText: source100,
             outputText: base80,
             targetLang: "en"
         ).ok)
         // >80 bytes runs compression; 81 bytes stays under the 2.4 ceiling here.
         #expect(TranslationGuardrail.evaluate(
-            sourceText: source45,
+            sourceText: source100,
             outputText: base81,
             targetLang: "en"
         ).ok)
-        // 89 bytes compresses past the 2.4 ceiling and rejects.
+        // 179 bytes compresses past the 2.4 ceiling and rejects.
         #expect(TranslationGuardrail.evaluate(
-            sourceText: source45,
-            outputText: base89,
+            sourceText: source100,
+            outputText: base179,
             targetLang: "en"
         ).reason == .repetitionLoop)
         #expect(TranslationGuardrail.evaluate(
-            sourceText: source45,
-            outputText: base89,
+            sourceText: source100,
+            outputText: base179,
             targetLang: "et"
         ).reason == .repetitionLoop)
 
-        // Thai ceiling 3.3: comma separators avoid the whitespace-skipping Thai run guard
+        // Thai ceiling 3.3: slash separators avoid the repeated Thai run guard
         // and leave a single whitespace token so only compression can flag the loop.
         let thaiToken = "กขคงจฉชซ" // 8 scalars = 24 UTF-8 bytes
         let source140 = thaiExact(140)
-        let fiveRepeats = Array(repeating: thaiToken, count: 5).joined(separator: ",")
-        let tenRepeats = Array(repeating: thaiToken, count: 10).joined(separator: ",")
+        let fiveRepeats = Array(repeating: thaiToken, count: 5).joined(separator: "/")
+        let tenRepeats = Array(repeating: thaiToken, count: 10).joined(separator: "/")
         #expect(fiveRepeats.utf8.count == 5 * 24 + 4)
         #expect(tenRepeats.utf8.count == 10 * 24 + 9)
         #expect(TranslationGuardrail.evaluate(

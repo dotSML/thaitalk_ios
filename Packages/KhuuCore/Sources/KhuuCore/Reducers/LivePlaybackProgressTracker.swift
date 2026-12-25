@@ -207,6 +207,25 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
         return update
     }
 
+    /// Clears every pending/unfinished entry and returns terminal `audioEnded: true`
+    /// updates for every unfinished turn that had already started (`emittedStart` or
+    /// `playedMs > 0`), so simultaneous multi-turn cancellation closes every open
+    /// backend `agent_text` segment instead of dropping all but the front turn.
+    public mutating func cancelAllTurns() -> [Update] {
+        var updates: [Update] = []
+        for entry in entries where !entry.finished {
+            guard entry.emittedStart || entry.playedMs > 0 else { continue }
+            updates.append(
+                entry.makeUpdate(
+                    playedMs: min(max(0, entry.playedMs), entry.durationMs),
+                    audioEnded: true
+                )
+            )
+        }
+        entries.removeAll(keepingCapacity: false)
+        return updates
+    }
+
     /// Removes a cancelled/rejected/pruned turn from the FIFO queue. If the turn had
     /// already begun emitting playback progress, returns a terminal `audioEnded: true`
     /// update so the backend closes its open `agent_text` segment and newer turns are
@@ -225,13 +244,9 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
             )
         }
 
-        let front = entries.first { !$0.finished }
-        entries.removeAll(keepingCapacity: false)
-        guard let front, front.emittedStart || front.playedMs > 0 else { return nil }
-        return front.makeUpdate(
-            playedMs: min(front.playedMs, front.durationMs),
-            audioEnded: true
-        )
+        // Keep the single-update signature backwards compatible while cancelling all
+        // pending turns through the shared multi-update path.
+        return cancelAllTurns().first
     }
 
     /// Transitions aggregate playback state. When playback stops:
@@ -316,18 +331,15 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
             }
             let remaining = max(0, entry.durationMs - entry.playedMs)
             if remaining == 0 {
-                let hasQueuedNewerTurn = entries.count > 1
-                if entry.streamCompleted || hasQueuedNewerTurn {
-                    // A newer turn already has queued audio samples and the older entry's
-                    // buffered audio has played out without `markStreamCompleted` (e.g.
-                    // interrupted/aborted turn). Finalize and pop it instead of wedging
-                    // the FIFO queue forever.
+                if entry.streamCompleted {
                     entry.finished = true
                     entries[idx] = entry
                     updates.append(entry.makeUpdate(playedMs: entry.durationMs, audioEnded: true))
                     idx += 1
                     continue
                 }
+                // Open simultaneous turn waiting for further clauses: keep it alive
+                // with audioEnded: false until markStreamCompleted or explicit cancel.
                 break
             }
             if remainingDelta >= remaining {

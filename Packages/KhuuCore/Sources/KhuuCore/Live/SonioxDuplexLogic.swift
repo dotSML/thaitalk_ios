@@ -51,8 +51,10 @@ public enum SonioxDuplexText {
     static let whitespaceRun = regex("\\s+")
     static let questionEnding = regex("(?:[?？]|(?:ไหม|มั้ย|เหรอ|หรือเปล่า|ป่าว|หรือยัง|รึยัง)\\s*(?:(?:คะ|ค่ะ|ครับ|คับ|นะ|นะคะ|นะครับ|จ๊ะ|จ้ะ|จ๋า|ล่ะ|หล่ะ|เนอะ|เนาะ)\\s*)*[.!?？]*)$")
     static let thaiQuestionParticleEnd = regex("(?:ไหม|มั้ย|เหรอ|หรือเปล่า|ป่าว|หรือยัง|รึยัง)\\s*(?:(?:คะ|ค่ะ|ครับ|คับ|นะ|นะคะ|นะครับ|จ๊ะ|จ้ะ|จ๋า|ล่ะ|หล่ะ|เนอะ|เนาะ)\\s*)*[.!?？]*$")
-    static let shortQuickReply = regex("^(?:yes|yeah|yep|yup|no|nope|ok|okay|sure|thanks|thank\\s+you|sorry|hello|hi|hey|bye|fine|good|great|nice|right|true|wait|really|ใช่|ใช่เลย|ไม่ใช่|ไม่|ได้|ได้เลย|โอเค|ขอบคุณ|ขอโทษ|อร่อย|อร่อยมาก|จริงเหรอ|ja|jah|jaa|ei|okei|aitäh|tänan|hea|väga\\s+hea)[.!?？]*$", options: [.caseInsensitive])
+    static let shortQuickReply = regex("^(?:yes|yeah|yep|yup|no|nope|ok|okay|sure|thanks|thank\\s+you|sorry|hello|hi|hey|bye|fine|good|great|nice|right|true|wait|really|ใช่|ใช่เลย|ไม่ใช่|ไม่|ได้|ได้เลย|โอเค|โอเคเลย|ขอบคุณ|ขอบคุณนะ|ขอบคุณครับ|ขอบคุณค่ะ|ขอบคุณนะครับ|ขอบคุณนะคะ|ขอโทษ|อร่อย|อร่อยมาก|จริงเหรอ|ครับ|ค่ะ|คะ|จ้า|จ๊ะ|เปล่า|ป่าว|ไม่เป็นไร|ไม่เป็นไรครับ|ไม่เป็นไรค่ะ|แป๊บ|แป๊บนึง|เดี๋ยว|เดี๋ยวนะ|ไปกัน|ไปเลย|มาแล้ว|เอา|ไม่เอา|อันนี้|ตรงนี้|ที่ไหน|อะไร|อะไรนะ|ทำไม|เมื่อไหร่|เท่าไหร่|กี่โมง|หิว|หิวแล้ว|อิ่ม|ร้อน|หนาว|เหนื่อย|ง่วง|รักนะ|คิดถึง|ไม่รู้|รู้แล้ว|เข้าใจ|ดี|ดีมาก|สวย|น่ารัก|เก่ง|เผ็ด|หวาน|เค็ม|เปรี้ยว|จริง|จริงดิ|จริงอ่ะ|เหรอ|ไปไหม|ไปมั้ย|เอาไหม|เอามั้ย|สวัสดี|สวัสดีครับ|สวัสดีค่ะ|ได้ครับ|ได้ค่ะ|เดี๋ยวนะ|ป่ะ|ปะ|ได้ไหม|ถูกต้อง|ja|jah|jaa|ei|okei|aitäh|tänan|hea|väga\\s+hea|mis|kus|kes|oota|palun|halba|mhm|noh)[.!?？]*$", options: [.caseInsensitive])
     static let questionMarkEnd = regex("[?？]$")
+    static let latinScriptRunRegex = regex("\\p{Script=Latin}+")
+    static let anyLetterRegex = regex("\\p{L}")
 
     static func matches(_ regex: NSRegularExpression, _ text: String) -> Bool {
         regex.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) != nil
@@ -159,16 +161,30 @@ public func isStrayThirdLanguageNoiseToken(
     let text = tok.text
     if text.isEmpty || text == "<end>" || text == "<fin>" { return false }
     if tok.translationStatus == "translation" { return false }
+    // Never drop Thai Unicode script.
     if SonioxDuplexText.matches(SonioxDuplexText.thaiCharRegex, text) { return false }
-    let rawLang = tok.language ?? tok.sourceLanguage ?? ""
+    let rawLang = (tok.language?.isEmpty == false ? tok.language : tok.sourceLanguage) ?? ""
     let lang = String(rawLang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().prefix(2))
     if lang.isEmpty || lang == "th" || lang == partnerLang.rawValue { return false }
-    guard let confidence = tok.confidence, confidence.isFinite else { return false }
-    let calibrated = ConfidenceCalibration.calibrateTokenConfidence(
-        rawProb: confidence,
-        lang: partnerLang == .et ? .et : .en
-    )
-    return calibrated < 0.65
+    if partnerLang == .et {
+        let strippedLatin = SonioxDuplexText.replaceAll(
+            SonioxDuplexText.latinScriptRunRegex,
+            text,
+            ""
+        )
+        // Truly foreign scripts remain stray noise even at high token confidence or if
+        // mis-tagged `en`/`fi`.
+        if SonioxDuplexText.matches(SonioxDuplexText.anyLetterRegex, strippedLatin) {
+            return true
+        }
+        // Estonian speakers routinely mix English brands/loanwords; Soniox's low-resource
+        // LID often tags Estonian words as Finnish. Keep those Latin tokens on the Estonian side.
+        if lang == "en" { return false }
+        if lang == "fi" && SonioxDuplexText.matches(SonioxDuplexText.latinLetterRegex, text) {
+            return false
+        }
+    }
+    return true
 }
 
 private func sonioxDetectEchoOscillation(
@@ -180,9 +196,12 @@ private func sonioxDetectEchoOscillation(
     let trimmedNext = nextInputText.trimmingCharacters(in: .whitespacesAndNewlines)
     let trimmedPrev = prevOutputText.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmedNext.isEmpty || trimmedPrev.isEmpty { return false }
-    if SonioxDuplexText.matches(SonioxDuplexText.shortQuickReply, trimmedNext) { return false }
     let compactNext = normalizeForEchoCompare(trimmedNext)
     let compactPrev = normalizeForEchoCompare(trimmedPrev)
+    let isExactMatchEcho = !compactNext.isEmpty && compactNext == compactPrev
+    if !isExactMatchEcho && SonioxDuplexText.matches(SonioxDuplexText.shortQuickReply, trimmedNext) {
+        return false
+    }
     if compactNext.utf16.count < 4 || compactPrev.utf16.count < 4 { return false }
     let forward = computeEchoContainment(input: trimmedNext, reference: trimmedPrev)
     if forward >= 0.65 { return true }
@@ -215,19 +234,32 @@ public func classifySonioxTokenLane(
     partnerLang: PartnerLanguage
 ) -> SpeechLaneId? {
     let text = tok.text
-    let rawLang = tok.language ?? tok.sourceLanguage ?? ""
+    let rawLang = (tok.language?.isEmpty == false ? tok.language : tok.sourceLanguage) ?? ""
     let lang = String(rawLang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().prefix(2))
     let hasThai = SonioxDuplexText.matches(SonioxDuplexText.thaiCharRegex, text)
     let hasLatin = SonioxDuplexText.matches(SonioxDuplexText.latinLetterRegex, text)
-    let tagLane: SpeechLaneId? =
-        lang == "th" ? .th :
-        (lang == "en" || lang == "et" || lang == partnerLang.rawValue) ? .partner : nil
+    let hasExplicitLang = lang.count >= 2
+    let partnerLatinExempt = partnerLang == .et
+        && (lang == "en" || lang == "fi")
+        && hasLatin
+        && !hasThai
+    let tagLane: SpeechLaneId?
+    if lang == "th" {
+        tagLane = .th
+    } else if lang == partnerLang.rawValue || partnerLatinExempt {
+        tagLane = .partner
+    } else {
+        tagLane = nil
+    }
     if !hasThai && !hasLatin {
         return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : tagLane
     }
     if hasThai && !hasLatin { return .th }
     if let tagLane { return tagLane }
     if hasThai { return .th }
+    // Explicit third-language tags are never coerced into the partner lane; only
+    // untagged Latin tokens fall back to `partner`.
+    if hasExplicitLang { return nil }
     return .partner
 }
 

@@ -383,7 +383,7 @@ struct CoreReducerTests {
         #expect(!allTracker.hasPendingTurns)
     }
 
-    @Test("LivePlaybackProgressTracker auto-finalizes exhausted head turn when a newer turn is queued")
+    @Test("LivePlaybackProgressTracker keeps an exhausted open head turn until stream completion")
     func livePlaybackProgressTrackerAutoFinalizesHeadOfLine() {
         var tracker = LivePlaybackProgressTracker()
         tracker.recordChunk(turnId: 1, chunkMs: 300, nowMs: 0, text: "one")
@@ -392,11 +392,17 @@ struct CoreReducerTests {
         _ = tracker.setPlaybackActive(true, nowMs: 0)
         let first = tracker.tick(nowMs: 300)
         #expect(first == [.init(turnId: 1, playedMs: 300, durationMs: 300, audioEnded: false, text: "one")])
+        // A newer queued turn does not finalize the still-open head turn.
         let second = tracker.tick(nowMs: 350)
-        #expect(second.count == 2)
-        #expect(second[0] == .init(turnId: 1, playedMs: 300, durationMs: 300, audioEnded: true, text: "one"))
-        #expect(second[1].turnId == 2)
-        #expect(second[1].audioEnded == false)
+        #expect(second.isEmpty)
+        #expect(tracker.pendingTurnIds == [1, 2])
+        #expect(tracker.activeTurnId == 1)
+        // Explicit stream completion finalizes it and unblocks the queued turn.
+        let ended = tracker.markStreamCompleted(turnId: 1)
+        #expect(ended == .init(turnId: 1, playedMs: 300, durationMs: 300, audioEnded: true, text: "one"))
+        #expect(tracker.activeTurnId == 2)
+        let next = tracker.tick(nowMs: 750)
+        #expect(next == [.init(turnId: 2, playedMs: 400, durationMs: 400, audioEnded: true, text: "two")])
     }
 
     @Test("LivePlaybackProgressTracker anchors playback time at activation and across idle gaps")

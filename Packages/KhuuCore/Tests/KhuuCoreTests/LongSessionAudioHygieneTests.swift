@@ -163,11 +163,11 @@ struct LongSessionAudioHygieneTests {
         #expect(secondSkipped == 10)
     }
 
-    @Test("noise floor freezes above 1.25x and only drifts upward very slowly below it")
+    @Test("noise floor freezes below 75 elevated frames then converges slowly toward ambient cap")
     func noiseFloorDoesNotRatchetOnSoftSpeech() {
         var meter = LiveAudioMeterState(noiseFloor: 0.004)
-        // 0.006 is 1.5x floor: old 1.85x threshold ratcheted the floor up toward soft speech.
-        for _ in 0..<200 {
+        // 0.006 is 1.5x floor: brief/soft elevated noise must not ratchet the floor.
+        for _ in 0..<74 {
             _ = meter.update(
                 frameRms: 0.006,
                 sampleCount: 320,
@@ -176,6 +176,46 @@ struct LongSessionAudioHygieneTests {
             )
         }
         #expect(abs(meter.noiseFloor - 0.004) < 1e-12)
+        #expect(meter.consecutiveElevatedNoiseFrames == 74)
+
+        // The 75th continuous elevated non-speech frame starts slow upward convergence.
+        let beforeStep = meter.noiseFloor
+        _ = meter.update(
+            frameRms: 0.006,
+            sampleCount: 320,
+            clippedSamples: 0,
+            freezeNoiseFloor: false
+        )
+        #expect(meter.consecutiveElevatedNoiseFrames == 75)
+        let expectedStep = beforeStep * 0.995 + 0.006 * 0.005
+        #expect(abs(meter.noiseFloor - expectedStep) < 1e-12)
+
+        // Elevated counter resets on speech, frozen frames, and non-elevated frames.
+        var resetCounter = LiveAudioMeterState(noiseFloor: 0.004)
+        for _ in 0..<10 {
+            _ = resetCounter.update(frameRms: 0.006, sampleCount: 320, clippedSamples: 0, freezeNoiseFloor: false)
+        }
+        #expect(resetCounter.consecutiveElevatedNoiseFrames == 10)
+        _ = resetCounter.update(frameRms: 0.006, sampleCount: 320, clippedSamples: 0, freezeNoiseFloor: false, isSpeech: true)
+        #expect(resetCounter.consecutiveElevatedNoiseFrames == 0)
+        for _ in 0..<10 {
+            _ = resetCounter.update(frameRms: 0.006, sampleCount: 320, clippedSamples: 0, freezeNoiseFloor: false)
+        }
+        _ = resetCounter.update(frameRms: 0.006, sampleCount: 320, clippedSamples: 0, freezeNoiseFloor: true)
+        #expect(resetCounter.consecutiveElevatedNoiseFrames == 0)
+        for _ in 0..<10 {
+            _ = resetCounter.update(frameRms: 0.006, sampleCount: 320, clippedSamples: 0, freezeNoiseFloor: false)
+        }
+        _ = resetCounter.update(frameRms: 0.004, sampleCount: 320, clippedSamples: 0, freezeNoiseFloor: false)
+        #expect(resetCounter.consecutiveElevatedNoiseFrames == 0)
+
+        // Sustained noisy-room ambient audio converges and caps at 0.045.
+        var noisyRoom = LiveAudioMeterState(noiseFloor: 0.0025)
+        for _ in 0..<5_000 {
+            _ = noisyRoom.update(frameRms: 0.08, sampleCount: 320, clippedSamples: 0, freezeNoiseFloor: false)
+        }
+        #expect(abs(noisyRoom.noiseFloor - 0.045) < 1e-9)
+        #expect(noisyRoom.consecutiveElevatedNoiseFrames == 5_000)
 
         var gentle = LiveAudioMeterState(noiseFloor: 0.01)
         _ = gentle.update(
