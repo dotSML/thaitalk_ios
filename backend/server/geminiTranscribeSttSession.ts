@@ -21,7 +21,8 @@ const GEMINI_TRANSCRIBE_DEFAULT_ROTATION_LEAD_MS = 60_000;
 const GEMINI_TRANSCRIBE_ROTATION_POLL_MS = 250;
 const GEMINI_TRANSCRIBE_RECONNECT_DELAYS_MS = [250, 750] as const;
 const GEMINI_TRANSCRIBE_AUTO_FINAL_FALLBACK_MS = 80;
-const MAX_AUDIO_BASE64_LENGTH = 262_144;
+const MAX_AUDIO_PCM16_BYTES = 262_144;
+const MAX_AUDIO_BASE64_LENGTH = 349_528;
 const MAX_DEFERRED_AUDIO_FRAMES = 250;
 const MAX_CUSTOM_VOCABULARY_ENTRIES = 1000;
 const MAX_ROTATING_QUEUED_MESSAGES = 128;
@@ -324,7 +325,9 @@ export class GeminiTranscribeSttSession implements LiveSttSession {
       this.closed ||
       this.options.isAborted() ||
       !base64Pcm ||
-      base64Pcm.length > MAX_AUDIO_BASE64_LENGTH
+      base64Pcm.length > MAX_AUDIO_BASE64_LENGTH ||
+      base64Pcm.length % 4 === 1 ||
+      decodedBase64ByteLength(base64Pcm) > MAX_AUDIO_PCM16_BYTES
     ) {
       return;
     }

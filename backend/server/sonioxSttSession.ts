@@ -7,6 +7,7 @@ import {
   type SonioxStreamMessage,
 } from './shared/utils/sonioxLiveLogic.ts';
 import { wsRawDataToUtf8 } from './httpSecurity.ts';
+import { decodedBase64ByteLength } from './liveOutputGate.ts';
 import { defaultMetricsRegistry } from './metrics.ts';
 import type { LiveSttSession, SonioxWebSocketFactory } from './liveBridgeTypes.ts';
 import { terminateSocketQuietly, type SonioxRegion } from './sonioxTtsClient.ts';
@@ -1410,14 +1411,14 @@ export class SonioxSttSession implements LiveSttSession {
   ): void {
     if (this.closed || this.isAborted() || !base64Pcm) return;
     if (base64Pcm.length > MAX_AUDIO_BASE64_LENGTH) return;
+    if (base64Pcm.length % 4 === 1) return;
+    if (decodedBase64ByteLength(base64Pcm) > MAX_AUDIO_PCM16_BYTES) return;
     // Preserve original order: reject on closed/backpressure BEFORE decoding.
     const gate = this.gateUpstreamAudioSend();
     if (!gate.accepted) return;
-    this.sendValidatedPcm16(
-      Buffer.from(base64Pcm, 'base64'),
-      gate.wsOpen,
-      onPcmSent
-    );
+    const pcm = Buffer.from(base64Pcm, 'base64');
+    if (pcm.length > MAX_AUDIO_PCM16_BYTES) return;
+    this.sendValidatedPcm16(pcm, gate.wsOpen, onPcmSent);
   }
 
   sendFinalize(): boolean {

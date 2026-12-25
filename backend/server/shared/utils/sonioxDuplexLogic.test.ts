@@ -1508,8 +1508,18 @@ test('SpokenOutputEchoTracker calibrates raw confidence and detectEchoOscillatio
   );
   // Short quick replies or expired windows (> 8s) are NOT flagged as oscillation
   assert.equal(detectEchoOscillation('Are you sure?', 'Sure', 1200), false);
-  // Exact echo of a just-played short quick reply IS caught (breaks "โอเค" feedback loops)
+  // Exact echo of a just-played short quick reply IS caught within the tight
+  // 2s acoustic feedback window (breaks "โอเค" feedback loops)...
   assert.equal(detectEchoOscillation('โอเค', 'โอเค', 500), true);
+  assert.equal(detectEchoOscillation('โอเค', 'โอเค', 2_000), true);
+  assert.equal(detectEchoOscillation('ok', 'ok', 2_000), true);
+  assert.equal(detectEchoOscillation('ใช่', 'ใช่', 2_000), true);
+  assert.equal(detectEchoOscillation('Mhm', 'mhm', 1_500), true);
+  // ...but a genuine human quick reply 2.5-8s later passes.
+  assert.equal(detectEchoOscillation('โอเค', 'โอเค', 2_500), false);
+  assert.equal(detectEchoOscillation('ok', 'ok', 2_500), false);
+  assert.equal(detectEchoOscillation('ใช่', 'ใช่', 8_000), false);
+  assert.equal(detectEchoOscillation('Mhm', 'mhm', 2_001), false);
   assert.equal(
     detectEchoOscillation('Let us meet at Siam tonight', 'Let us meet at Siam tonight', 9500),
     false

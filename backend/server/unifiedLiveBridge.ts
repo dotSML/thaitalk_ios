@@ -162,6 +162,25 @@ const GEMINI_CUSTOM_VOCABULARY_LIMIT = 1_000;
 const FACE_TO_FACE_TH_SLOT: FaceToFaceVoiceSlot = 'f2f-th';
 const FACE_TO_FACE_PARTNER_SLOT: FaceToFaceVoiceSlot = 'f2f-partner';
 const GEMINI_MENTION_RE = /GEMINI_API_KEY|\bGemini\b/i;
+const AGENT_TEXT_PRESEED_MAX_CODE_UNITS = 16;
+const agentTextGraphemeSegmenter = new Intl.Segmenter(undefined, {
+  granularity: 'grapheme',
+});
+
+function extractAgentTextGraphemeSafePrefix(
+  text: string,
+  maxCodeUnits: number
+): string {
+  if (!text || maxCodeUnits <= 0) return '';
+  if (text.length <= maxCodeUnits) return text;
+  let end = 0;
+  for (const { segment, index } of agentTextGraphemeSegmenter.segment(text)) {
+    const nextEnd = index + segment.length;
+    if (nextEnd > maxCodeUnits) break;
+    end = nextEnd;
+  }
+  return text.slice(0, end);
+}
 
 function faceToFaceSlotForSourceLang(
   sourceLang: LanguageCode
@@ -1007,8 +1026,8 @@ export async function connectUnifiedLiveBridge(
     });
   };
 
-  const sendAgentText = (text: string, endOfSegment: boolean): void => {
-    sttSessionRef?.sendAgentText(text, endOfSegment);
+  const sendAgentText = (text: string, endOfSegment: boolean): boolean => {
+    return sttSessionRef?.sendAgentText?.(text, endOfSegment) ?? false;
   };
 
   const clearAgentTextTimer = (turnId: number): void => {
@@ -1450,9 +1469,11 @@ export async function connectUnifiedLiveBridge(
           !agentTextSentCharsByTurn.has(turnId) &&
           !agentTextEndedTurns.has(turnId)
         ) {
-          const seedText = spokenText.slice(0, 16);
-          if (seedText) {
-            sendAgentText(seedText, false);
+          const seedText = extractAgentTextGraphemeSafePrefix(
+            spokenText,
+            AGENT_TEXT_PRESEED_MAX_CODE_UNITS
+          );
+          if (seedText && sendAgentText(seedText, false)) {
             agentTextSentCharsByTurn.set(turnId, seedText.length);
           }
         }
@@ -1659,22 +1680,31 @@ export async function connectUnifiedLiveBridge(
 
   const replaceOutputTranscript = (text: string, turnId: number): void => {
     if (!text || closed || isAborted()) return;
+    const prevText = turnOutputTextById.get(turnId) ?? '';
+    const prevSentChars = agentTextSentCharsByTurn.get(turnId) ?? 0;
     turnOutputTextById.set(turnId, text);
     const sourceLang = turnSourceLangById.get(turnId);
     const targetLang = turnTargetLangById.get(turnId);
     if (targetLang) {
       echoTracker.replaceOutputText(turnId, resolveOutputLane(targetLang), text);
     }
-    // Realign agent_text state with corrected text: close any already-open segment
-    // cleanly and reset the char cursor so newly polished text is never sliced with
-    // a pre-polish character offset.
+    // Realign agent_text state with corrected text. When the already-sent prefix
+    // still matches (e.g. punctuation-only polish), keep the cursor intact so the
+    // client never gets duplicate agent_text resends. Otherwise close any open
+    // segment cleanly (even if another turn exists, so old + new text never
+    // concatenate inside one unclosed segment) and reset per-turn state.
     const hadOpenAgentTextSegment =
       agentTextSentCharsByTurn.has(turnId) && !agentTextEndedTurns.has(turnId);
-    if (hadOpenAgentTextSegment && !hasOtherOpenAgentTextTurn(turnId)) {
-      sendAgentText('', true);
+    const sentPrefixStillMatches =
+      prevSentChars > 0 &&
+      text.startsWith(prevText.slice(0, prevSentChars));
+    if (!sentPrefixStillMatches) {
+      if (hadOpenAgentTextSegment) {
+        sendAgentText('', true);
+      }
+      agentTextSentCharsByTurn.delete(turnId);
+      agentTextEndedTurns.delete(turnId);
     }
-    agentTextSentCharsByTurn.delete(turnId);
-    agentTextEndedTurns.delete(turnId);
     options.onOutputTranscript(
       '',
       turnId,
@@ -1844,6 +1874,9 @@ export async function connectUnifiedLiveBridge(
     isTurnAudioCancelled: (turnId) => cancelledAudioTurnIds.has(turnId),
     markTurnAudioCancelled: (turnId) => {
       cancelledAudioTurnIds.add(turnId);
+    },
+    unmarkTurnAudioCancelled: (turnId) => {
+      cancelledAudioTurnIds.delete(turnId);
     },
     pruneCancelledTurnIds,
     clearClientPlaybackDeadline: () => {

@@ -74,6 +74,69 @@ export function hasFastTranslationRepetitionLoop(text: string): boolean {
   return PUNCTUATED_THAI_REPEAT_RE.test(text);
 }
 
+const FAST_INTERJECTION_TOKEN_SPLIT_RE = /(?:\s|[,;—–…]|\.{2,})+/u;
+const FAST_INTERJECTION_OUTER_PUNCT_RE =
+  /^[\p{P}\p{S}]+|[\p{P}\p{S}]+$/gu;
+const FAST_THAI_TRAILING_POLITE_PARTICLE_RE =
+  /(?:ครับผม|นะครับ|นะคะ|ครับ|ค่ะ|คะ|นะ|จ้า)$/u;
+
+function normalizeFastInterjectionTokens(text: string): string[] {
+  return text
+    .split(FAST_INTERJECTION_TOKEN_SPLIT_RE)
+    .map((token) =>
+      token
+        .replace(FAST_INTERJECTION_OUTER_PUNCT_RE, '')
+        .toLowerCase()
+    )
+    .filter((token) => token.length > 0);
+}
+
+/**
+ * Allows a faithful spaced translation of a source-driven repeated interjection
+ * (e.g. "No, no, no!" -> "ไม่ ไม่ ไม่!" / "ไม่ ไม่ ไม่ ครับ") while still
+ * rejecting decoder repetition loops. Self-contained so Fast Live validation does
+ * not depend on translationGuardrail internals.
+ */
+function isFaithfulRepeatedInterjection(
+  sourceText: string,
+  outputText: string
+): boolean {
+  const sourceTokens = normalizeFastInterjectionTokens(sourceText);
+  if (sourceTokens.length === 0) return false;
+  let sourceMaxRun = 1;
+  let currentRun = 1;
+  for (let i = 1; i < sourceTokens.length; i += 1) {
+    if (sourceTokens[i] === sourceTokens[i - 1]) {
+      currentRun += 1;
+      if (currentRun > sourceMaxRun) sourceMaxRun = currentRun;
+    } else {
+      currentRun = 1;
+    }
+  }
+  const coreOutput = normalizeFastInterjectionTokens(outputText);
+  if (coreOutput.length === 0) return false;
+  // Strip at most 1 trailing Thai polite particle from the output.
+  const lastIndex = coreOutput.length - 1;
+  const lastToken = coreOutput[lastIndex]!;
+  const strippedLast = lastToken.replace(
+    FAST_THAI_TRAILING_POLITE_PARTICLE_RE,
+    ''
+  );
+  if (strippedLast !== lastToken) {
+    if (strippedLast) {
+      coreOutput[lastIndex] = strippedLast;
+    } else {
+      coreOutput.pop();
+    }
+  }
+  if (coreOutput.length < 3 || coreOutput.length > 4) return false;
+  const firstToken = coreOutput[0]!;
+  if (!coreOutput.every((token) => token === firstToken)) return false;
+  if (coreOutput.length > sourceMaxRun) return false;
+  if (sourceTokens.length > sourceMaxRun + 1) return false;
+  return true;
+}
+
 export interface SonioxTtsStreamConfigPayload {
   model: string;
   language: LanguageCode;
@@ -638,7 +701,16 @@ export function isInvalidFastTranslationMidStream(params: {
 }): boolean {
   const outClean = params.outputText.replace(/\s+/g, ' ').trim();
   if (!outClean) return false;
-  if (hasFastTranslationRepetitionLoop(outClean)) return true;
+  const faithfulRepeatedInterjection = isFaithfulRepeatedInterjection(
+    params.sourceText,
+    outClean
+  );
+  if (
+    !faithfulRepeatedInterjection &&
+    hasFastTranslationRepetitionLoop(outClean)
+  ) {
+    return true;
+  }
   if (LEAKED_DIRECTIVE_RE.test(outClean)) return true;
   if (
     isInterpreterMetaCommentary(outClean, params.sourceText, params.partnerLang)
@@ -681,17 +753,61 @@ export function isInvalidFastTranslationFinal(params: {
 }): boolean {
   const outClean = params.outputText.replace(/\s+/g, ' ').trim();
   if (!outClean) return true;
-  if (hasFastTranslationRepetitionLoop(outClean)) return true;
+  const faithfulRepeatedInterjection = isFaithfulRepeatedInterjection(
+    params.sourceText,
+    outClean
+  );
+  if (
+    !faithfulRepeatedInterjection &&
+    hasFastTranslationRepetitionLoop(outClean)
+  ) {
+    return true;
+  }
   if (LEAKED_DIRECTIVE_RE.test(outClean)) return true;
   if (
     isInterpreterMetaCommentary(outClean, params.sourceText, params.partnerLang)
   ) {
     return true;
   }
-  if (isForeignOrNoiseHallucination(outClean, params.partnerLang)) {
+  const faithfulAllowedRepeatedInterjection =
+    faithfulRepeatedInterjection &&
+    /^[\u0E00-\u0E7F\p{Script=Latin}\p{N}\p{P}\p{S}\s]*$/u.test(outClean);
+  if (
+    isForeignOrNoiseHallucination(outClean, params.partnerLang) &&
+    !faithfulAllowedRepeatedInterjection
+  ) {
     return true;
   }
-  if (
+  if (faithfulAllowedRepeatedInterjection) {
+    // Preserve isInvalidLiveTranslationOutput's script/bloat/echo checks while
+    // exempting only its repeated-token hallucination loop rejection.
+    const thaiCount = outClean.match(THAI_SCRIPT_GLOBAL_RE)?.length ?? 0;
+    const latinCount = outClean.match(LATIN_SCRIPT_GLOBAL_RE)?.length ?? 0;
+    const srcCompact = params.sourceText
+      .toLowerCase()
+      .replace(/[^\p{L}\p{M}\p{N}]/gu, '');
+    const outCompact = outClean
+      .toLowerCase()
+      .replace(/[^\p{L}\p{M}\p{N}]/gu, '');
+    if (srcCompact.length > 0 && srcCompact.length <= 8 && outClean.length > 95) {
+      return true;
+    }
+    if (params.targetLang === 'th') {
+      if (thaiCount === 0 && latinCount >= 4) return true;
+    } else if (
+      (thaiCount > latinCount && thaiCount >= 4) ||
+      (thaiCount >= 2 && latinCount === 0)
+    ) {
+      return true;
+    }
+    if (
+      srcCompact.length >= 4 &&
+      /\p{L}/u.test(srcCompact) &&
+      outCompact === srcCompact
+    ) {
+      return true;
+    }
+  } else if (
     isInvalidLiveTranslationOutput({
       outputText: outClean,
       sourceText: params.sourceText,
@@ -707,7 +823,14 @@ export function isInvalidFastTranslationFinal(params: {
     targetLang: params.targetLang,
     sourceLang: params.targetLang === 'th' ? params.partnerLang : 'th',
   });
-  if (!guardrail.ok) return true;
+  if (
+    !guardrail.ok &&
+    !(
+      faithfulRepeatedInterjection && guardrail.reason === 'repetition_loop'
+    )
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -760,6 +883,7 @@ interface FastLaneTranslationState {
   emittedPreviewForPending: string;
   dispatched: DispatchedFastTurnState | null;
   suppressEchoUntilMs: number;
+  suppressOrphanDeltaUntilMs: number;
 }
 
 export interface FastTranslationCoordinatorOptions {
@@ -902,6 +1026,7 @@ export class FastLiveTranslationCoordinator {
         emittedPreviewForPending: '',
         dispatched: null,
         suppressEchoUntilMs: 0,
+        suppressOrphanDeltaUntilMs: 0,
       };
       this.lanes.set(laneId, state);
     }
@@ -1056,6 +1181,7 @@ export class FastLiveTranslationCoordinator {
     }
 
     if (lane.activeUnheldTurnId !== turnId) {
+      lane.suppressOrphanDeltaUntilMs = 0;
       lane.activeUnheldTurnId = turnId;
       lane.activeTtsOpenedTurnId = null;
       lane.emittedTtsPrefixLen = 0;
@@ -1142,6 +1268,9 @@ export class FastLiveTranslationCoordinator {
     }
 
     // Another valid turn owns the lane: only clear state belonging to the dropped turn.
+    if (activeUnheldMatches || lane.activeUnheldTurnId === null) {
+      lane.suppressOrphanDeltaUntilMs = nowMs + FAST_ECHO_SUPPRESS_WINDOW_MS;
+    }
     if (activeUnheldMatches) {
       lane.activeUnheldTurnId = null;
       lane.pendingTranslation = '';
@@ -1298,6 +1427,16 @@ export class FastLiveTranslationCoordinator {
     //    stream instead of discarding it as an orphan.
     if (this.attachDeltaToRecentlyFlushedTurn(laneId, delta)) {
       return;
+    }
+
+    // 3b. A scoped echo/noise drop while an earlier valid turn still owns the lane
+    //     suppresses unattributed trailing deltas for a short window so they cannot
+    //     accumulate in pendingTranslation or contaminate the next turn.
+    if (lane.suppressOrphanDeltaUntilMs > 0) {
+      if (this.now() < lane.suppressOrphanDeltaUntilMs) {
+        return;
+      }
+      lane.suppressOrphanDeltaUntilMs = 0;
     }
 
     // 4. Discard orphaned trailing translation tokens arriving while the lane is idle
