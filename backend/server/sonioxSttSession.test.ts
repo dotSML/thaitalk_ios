@@ -4426,24 +4426,27 @@ test('SonioxSttSession recovery buffer enforces frame/byte caps and sendAudioBas
     );
     assert.equal(session['outboundBufferBytes'], 8);
 
-    // sendAudioBase64 ceiling: empty/oversized ignored; exactly 262144 chars accepted.
+    // sendAudioBase64 ceiling: empty/oversized ignored; aligned 349528-char base64
+    // frames (262144 raw bytes with '==' padding) are accepted.
     const callbacks: number[] = [];
     session.sendAudioBase64('', (pcm) => callbacks.push(pcm.length));
     session.sendAudioBase64('!!!!', (pcm) => callbacks.push(pcm.length));
-    session.sendAudioBase64('A'.repeat(262_145), (pcm) =>
+    session.sendAudioBase64('A'.repeat(349_529), (pcm) =>
       callbacks.push(pcm.length)
     );
     assert.equal(callbacks.length, 0);
     session.sendAudioBase64('AAAA', (pcm) => callbacks.push(pcm.length));
     assert.deepEqual(callbacks, [2]);
-    session.sendAudioBase64('A'.repeat(262_144), (pcm) =>
+    const maxFrameBase64 = Buffer.alloc(262_144, 0x41).toString('base64');
+    assert.equal(maxFrameBase64.length, 349_528);
+    session.sendAudioBase64(maxFrameBase64, (pcm) =>
       callbacks.push(pcm.length)
     );
-    assert.deepEqual(callbacks, [2, 196_608]);
+    assert.deepEqual(callbacks, [2, 262_144]);
     await waitForCondition(
       () =>
         scenario.records[1]!.binaryFrames.some(
-          (frame) => frame.length === 196_608
+          (frame) => frame.length === 262_144
         ),
       1_000,
       'boundary-sized base64 frame sent'

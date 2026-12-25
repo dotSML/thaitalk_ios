@@ -1442,10 +1442,21 @@ export async function connectUnifiedLiveBridge(
           now,
           targetLang ? resolveOutputLane(targetLang) : undefined
         );
+        // Tight opening agent_text pre-seed on first emitted audio chunk: closes the
+        // ~250ms blind window where Soniox received ZERO agent_text during short TTS
+        // playback (e.g. "โอเค", "ได้เลย", "ครับ"). Later characters pace smoothly via
+        // handlePlaybackProgress (playedChars + 80ms lookahead).
+        if (
+          !agentTextSentCharsByTurn.has(turnId) &&
+          !agentTextEndedTurns.has(turnId)
+        ) {
+          const seedText = spokenText.slice(0, 16);
+          if (seedText) {
+            sendAgentText(seedText, false);
+            agentTextSentCharsByTurn.set(turnId, seedText.length);
+          }
+        }
       }
-      // No agent_text pre-seed here: audio was only queued to the client, not yet
-      // confirmed playing. agent_text is fed exclusively from client playback_progress
-      // (<=80ms lookahead) so Soniox never swallows real Thai quick replies inside STT.
     },
     emitComplete: (turnId, empty) => {
       const sourceLang = turnSourceLangById.get(turnId);
@@ -1742,6 +1753,10 @@ export async function connectUnifiedLiveBridge(
     getDevOverrides: () => devOverrides,
     getSttRegion: () => getCurrentSttRegion() ?? 'eu',
     getCurrentSttLagMs: () => sttSessionRef?.getCurrentSttLagMs?.() ?? 0,
+    getCurrentProcessingLagMs: () =>
+      sttSessionRef?.getCurrentProcessingLagMs?.() ??
+      sttSessionRef?.getCurrentSttLagMs?.() ??
+      0,
     resolveGeminiVoiceOverride,
     resolveSonioxVoiceOverride,
     getEffectiveSpeakerMemory,

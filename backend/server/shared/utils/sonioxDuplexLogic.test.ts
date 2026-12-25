@@ -1476,7 +1476,11 @@ test('Estonian partner keeps English loanwords and Finnish-mis-tagged Latin toke
   assert.equal(detectEchoOscillation('Mis see on?', 'mis', 1500), false);
   assert.equal(detectEchoOscillation('Halba mõtet', 'halba', 1500), false);
   assert.equal(detectEchoOscillation('Noh olgu', 'noh', 1500), false);
-  assert.equal(detectEchoOscillation('Mhm', 'mhm', 1500), false);
+  // Exact normalized repeat of the entire just-played short output is speaker
+  // feedback, never a protected quick reply.
+  assert.equal(detectEchoOscillation('Mhm', 'mhm', 1500), true);
+  assert.equal(detectEchoOscillation('โอเค', 'โอเค', 1500), true);
+  assert.equal(detectEchoOscillation('ไปกินข้าวกันไหม', 'โอเค', 1500), false);
 });
 
 test('SpokenOutputEchoTracker calibrates raw confidence and detectEchoOscillation catches consecutive-turn feedback loops', () => {
@@ -1504,8 +1508,48 @@ test('SpokenOutputEchoTracker calibrates raw confidence and detectEchoOscillatio
   );
   // Short quick replies or expired windows (> 8s) are NOT flagged as oscillation
   assert.equal(detectEchoOscillation('Are you sure?', 'Sure', 1200), false);
+  // Exact echo of a just-played short quick reply IS caught (breaks "โอเค" feedback loops)
+  assert.equal(detectEchoOscillation('โอเค', 'โอเค', 500), true);
   assert.equal(
     detectEchoOscillation('Let us meet at Siam tonight', 'Let us meet at Siam tonight', 9500),
+    false
+  );
+
+  // Exact short-output speaker echo is dropped; genuine quick reply to a longer
+  // question ("ไปกินข้าวกันไหม" -> "โอเค") remains protected.
+  let nowShortEcho = 1000;
+  const shortEcho = new SpokenOutputEchoTracker({
+    now: () => nowShortEcho,
+    partnerLang: 'en',
+    networkLeadMs: 0,
+    tailMs: 1800,
+  });
+  shortEcho.noteOutputText(2, 'th', 'โอเค');
+  shortEcho.noteAudioEmitted(2, 'th', 600);
+  nowShortEcho = 1800;
+  shortEcho.noteClientPlaybackEnded({ turnId: 2, hardwareTailMs: 0 }); // end 1880
+  assert.equal(
+    shortEcho.shouldDropAsEcho('th', 'โอเค', 1900, true, 1900, 0.95),
+    true
+  );
+  assert.equal(
+    shortEcho.shouldDropAsEcho('th', 'โอเค', 2531, true, 2531, 0.95),
+    false
+  );
+
+  let now2 = 1000;
+  const question = new SpokenOutputEchoTracker({
+    now: () => now2,
+    partnerLang: 'en',
+    networkLeadMs: 0,
+    tailMs: 1800,
+  });
+  question.noteOutputText(3, 'th', 'ไปกินข้าวกันไหม');
+  question.noteAudioEmitted(3, 'th', 1200);
+  now2 = 2200;
+  question.noteClientPlaybackEnded({ turnId: 3, hardwareTailMs: 0 }); // end 2280
+  assert.equal(
+    question.shouldDropAsEcho('th', 'โอเค', 2300, true, 2300, 0.95),
     false
   );
 });
@@ -1704,8 +1748,8 @@ function createDuplexProbeRouter(opts?: {
   };
 }
 
-test('lane router empty-token retraction, single-lane metadata-only retraction, and stray-noise-only frames lock current behavior', () => {
-  // 1. Lane mode: explicit tokens:[] returns early without clearing provisional state (known bug).
+test('lane router empty-token retraction, single-lane metadata-only handling, and stray-noise-only frames lock current behavior', () => {
+  // 1. Lane mode: explicit tokens:[] retracts provisional captions cleanly.
   const laneProbe = createDuplexProbeRouter();
   laneProbe.router.pushMessage({
     tokens: [{ text: 'Hel', is_final: false, language: 'en' }],
@@ -1717,13 +1761,14 @@ test('lane router empty-token retraction, single-lane metadata-only retraction, 
   const laneEmpty = laneProbe.router.pushMessage({ tokens: [] });
   assert.equal(laneEmpty.hadInputDelta, false);
   assert.equal(laneEmpty.completedTurn, false);
-  assert.equal(laneProbe.router.hasPendingText(), true);
+  assert.equal(laneProbe.router.hasPendingText(), false);
   assert.deepEqual(laneProbe.provisionals, [
     { text: 'Hel', turnId: 1, lane: 'partner' },
+    { text: '', turnId: 1, lane: 'partner' },
   ]);
 
-  // 2. Single-lane mode: metadata-only frame omitting tokens is coerced to tokens:[] and
-  //    retracts provisional state exactly like an explicit empty array (known bug).
+  // 2. Single-lane mode: metadata-only frame omitting tokens must NOT synthesize
+  //    tokens:[] and wipe live provisional captions; explicit tokens:[] still retracts.
   const singleMeta = createDuplexProbeRouter({ turnMode: 'manual' });
   assert.equal(singleMeta.router.laneMode, false);
   singleMeta.router.pushMessage({
@@ -1731,6 +1776,8 @@ test('lane router empty-token retraction, single-lane metadata-only retraction, 
   });
   assert.equal(singleMeta.router.hasPendingText(), true);
   singleMeta.router.pushMessage({ total_audio_proc_ms: 900 });
+  assert.equal(singleMeta.router.hasPendingText(), true);
+  singleMeta.router.pushMessage({ tokens: [] });
   assert.equal(singleMeta.router.hasPendingText(), false);
   singleMeta.router.markPendingFlush();
   const metaFin = singleMeta.router.pushMessage({

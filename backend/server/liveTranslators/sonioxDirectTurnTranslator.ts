@@ -19,6 +19,7 @@ import {
   FAST_TRANSLATION_MAX_SETTLE_MS,
   FAST_TRANSLATION_TRAILING_SETTLE_MS,
   FastLiveTranslationCoordinator,
+  hasFastTranslationRepetitionLoop,
   hasTargetScriptForFastRelease,
   isInvalidFastTranslationFinal,
   isInvalidFastTranslationMidStream,
@@ -93,6 +94,9 @@ interface DirectTurnRuntimeState {
   ttsSubmittedText: string;
   fallbackInFlight: boolean;
   completed: boolean;
+  guardrailRejected: boolean;
+  guardrailReason?: string;
+  guardrailEventEmitted?: boolean;
   enqueuedAt?: number;
   firstInputAt?: number;
   firstOutputAt?: number;
@@ -341,6 +345,7 @@ export function createSonioxDirectTurnTranslator(
         ttsSubmittedText: '',
         fallbackInFlight: false,
         completed: false,
+        guardrailRejected: false,
         textAbortController: new AbortController(),
         ttsAbortController: new AbortController(),
       };
@@ -352,9 +357,20 @@ export function createSonioxDirectTurnTranslator(
   const isFastDirectThaiRegisterAudit =
     host.params.liveModel === 'soniox_sts_v6';
 
+  const THAI_QUESTION_END_RE =
+    /(?:ไหม|มั้ย|เหรอ|หรือเปล่า|ป่าว|หรือยัง|รึยัง|อะไร|ที่ไหน|เท่าไหร่|เท่าไร|กี่|\?)\s*(?:ครับ|ค่ะ|คะ)?\s*$/u;
+  const isThaiQuestionEnding = (text: string): boolean => {
+    const trimmed = text.trim();
+    if (!trimmed) return false;
+    if (THAI_QUESTION_END_RE.test(trimmed)) return true;
+    const withoutTrailingPunct = trimmed.replace(/[.!?…\s]+$/u, '');
+    return withoutTrailingPunct !== trimmed && THAI_QUESTION_END_RE.test(withoutTrailingPunct);
+  };
+
   const applyFastThaiRegisterFix = (
     text: string,
-    state?: DirectTurnRuntimeState
+    state?: DirectTurnRuntimeState,
+    isFinal = false
   ): string => {
     if (!isFastDirectThaiRegisterAudit || !text) return text;
     const storedLangs = state ? host.getTurnLanguages(state.turnId) : undefined;
@@ -399,10 +415,22 @@ export function createSonioxDirectTurnTranslator(
           .replace(/ค่ะ(?=$|[\s,.!?…,])/g, 'ครับ')
           .replace(/คะ(?=$|[\s,.!?…,])/g, 'ครับ');
       } else {
+        const questionEnding = isThaiQuestionEnding(fixed);
         fixed = fixed
           .replace(/นะครับ(?=$|[\s,.!?…,])/g, 'นะคะ')
-          .replace(/ครับผม(?=$|[\s,.!?…,])/g, 'ค่ะ')
-          .replace(/ครับ(?=$|[\s,.!?…,])/g, 'ค่ะ');
+          .replace(
+            /ครับผม(?=$|[\s,.!?…,])/g,
+            questionEnding ? 'คะ' : 'ค่ะ'
+          )
+          .replace(
+            /ครับ(?=$|[\s,.!?…,])/g,
+            (match, offset: number, whole: string) => {
+              const isEnding = /^[\s.!?,;:…]*$/u.test(
+                whole.slice(offset + match.length)
+              );
+              return questionEnding && isEnding ? 'คะ' : 'ค่ะ';
+            }
+          );
       }
     };
     if (speakerGender === 'male') {
@@ -414,16 +442,24 @@ export function createSonioxDirectTurnTranslator(
     } else if (politeParticle === 'kha') {
       normalizeParticles('female');
     }
-    if (findings.some((finding) => finding.issue === 'missingPoliteEnding')) {
+    if (
+      isFinal &&
+      findings.some((finding) => finding.issue === 'missingPoliteEnding')
+    ) {
+      const femaleQuestion = isThaiQuestionEnding(fixed);
       const suffix =
         speakerGender === 'male'
           ? 'ครับ'
           : speakerGender === 'female'
-          ? 'ค่ะ'
+          ? femaleQuestion
+            ? 'คะ'
+            : 'ค่ะ'
           : politeParticle === 'khrap'
           ? 'ครับ'
           : politeParticle === 'kha'
-          ? 'ค่ะ'
+          ? femaleQuestion
+            ? 'คะ'
+            : 'ค่ะ'
           : '';
       if (suffix && !/(?:ครับ|ค่ะ|คะ)$/.test(fixed.trim())) {
         fixed = `${fixed.trimEnd()}${suffix}`;
@@ -446,6 +482,69 @@ export function createSonioxDirectTurnTranslator(
     host.audioSequencer.cancelTurn(turnId);
     host.getExistingSonioxTtsClient()?.cancelTurn(turnId);
     host.pruneCancelledTurnIds();
+  };
+
+  const emitDirectGuardrailEventOnce = (
+    state: DirectTurnRuntimeState,
+    event: {
+      turnId: number;
+      targetLang?: LanguageCode;
+      reason: string;
+      detail?: string;
+      action: 'rejected' | 'fallback';
+    }
+  ): void => {
+    if (state.guardrailEventEmitted) return;
+    state.guardrailEventEmitted = true;
+    host.emitGuardrailEvent(event);
+  };
+
+  const resolveLaneForState = (state: DirectTurnRuntimeState): SonioxLaneId => {
+    if (!laneMode) return 'all';
+    return state.sourceLang === 'th' ? 'th' : 'partner';
+  };
+
+  const rejectMidStreamInvalid = (
+    state: DirectTurnRuntimeState,
+    outputText: string,
+    turnId: number
+  ): void => {
+    if (state.guardrailRejected) return;
+    state.guardrailRejected = true;
+    const guard = state.targetLang
+      ? evaluateTranslationGuardrail({
+          sourceText: state.sourceText,
+          outputText,
+          targetLang: state.targetLang,
+          sourceLang: state.sourceLang,
+        })
+      : null;
+    const repetitionLoop = hasFastTranslationRepetitionLoop(outputText);
+    const reason = repetitionLoop
+      ? 'repetition_loop'
+      : guard && !guard.ok
+      ? guard.reason ?? 'meta_commentary'
+      : 'meta_commentary';
+    const detail = repetitionLoop
+      ? 'repetition loop detected mid-stream'
+      : guard && !guard.ok
+      ? guard.detail
+      : 'invalid mid-stream direct output';
+    state.guardrailReason = reason;
+    if (state.ttsStarted && !state.ttsSettled) {
+      cancelInFlightSonioxTtsForTurn(state, turnId);
+    }
+    const willRescue =
+      Boolean(state.sourceText.trim()) &&
+      canAttemptTextFallbackTranslation() &&
+      host.getDevConfig().allowModelFallback;
+    emitDirectGuardrailEventOnce(state, {
+      turnId,
+      targetLang: state.targetLang ?? 'th',
+      reason,
+      detail,
+      action: willRescue ? 'fallback' : 'rejected',
+    });
   };
 
   const cleanupDroppedTurnState = (turnId?: number): void => {
@@ -1129,6 +1228,7 @@ export function createSonioxDirectTurnTranslator(
     state.fallbackInFlight = true;
     let spokenText = directText;
     let usedPolished = false;
+    let polishedModel: string | undefined;
     let polishOutcome: PolishOutcome = 'off';
     let handedOffToFallback = false;
 
@@ -1146,11 +1246,15 @@ export function createSonioxDirectTurnTranslator(
         sourceLang,
       });
       const directValid = directVerdict.ok;
-      const currentLagMs = host.getCurrentSttLagMs?.() ?? 0;
+      // Measure against `total_audio_proc_ms` (advances during endpoints) instead of
+      // `final_audio_proc_ms`, which stalls for the 1500ms endpoint silence pause and
+      // caused almost every healthy turn to shed Gemini polish.
+      const currentLagMs =
+        host.getCurrentProcessingLagMs?.() ?? host.getCurrentSttLagMs?.() ?? 0;
       // Estonian polish needs a slightly wider lag budget so mild network jitter
       // does not drop it back to raw Soniox direct translation.
       const polishLagBudgetMs =
-        host.params.partnerLang === 'et' ? 2_500 : 1_200;
+        host.params.partnerLang === 'et' ? 2_500 : 1_800;
       const shouldShedPolish = currentLagMs > polishLagBudgetMs;
       const canPolish =
         canAttemptGeminiRegisterPolish() &&
@@ -1209,7 +1313,7 @@ export function createSonioxDirectTurnTranslator(
           // thinking inside polishRegisterTranslation; give them a wider timeout
           // so mild latency does not prematurely drop back to raw Soniox direct.
           const polishLatencyBudgetMs =
-            host.params.partnerLang === 'et' ? 2_600 : 1_400;
+            host.params.partnerLang === 'et' ? 2_600 : 1_800;
           const polished = await polishRegisterTranslation({
             sourceText: state.sourceText,
             sourceLang,
@@ -1237,6 +1341,10 @@ export function createSonioxDirectTurnTranslator(
             if (polishedVerdict.ok) {
               spokenText = polished.translation.trim();
               usedPolished = true;
+              polishedModel =
+                typeof polished.model === 'string' && polished.model.trim()
+                  ? polished.model.trim()
+                  : undefined;
               polishOutcome = directValid ? 'polished' : 'rescued_guardrail';
             } else {
               host.emitGuardrailEvent({
@@ -1305,7 +1413,9 @@ export function createSonioxDirectTurnTranslator(
       }
       state.finalTranslatedText = spokenText;
       state.usedFallback = usedPolished;
-      state.fallbackModel = usedPolished ? POLISH_FALLBACK_MODEL : undefined;
+      state.fallbackModel = usedPolished
+        ? polishedModel || POLISH_FALLBACK_MODEL
+        : undefined;
       host.contextTracker.push({
         speaker: sourceLang,
         originalText: state.sourceText,
@@ -1494,7 +1604,13 @@ export function createSonioxDirectTurnTranslator(
       }
       state.outputReleased = true;
       state.heldOutputPrefix = '';
-      emitValidatedOutput(state, cleanFallback);
+      if (state.emittedAnyOutput) {
+        // Rescued fallback text atomically replaces any already-streamed broken
+        // direct prefix; never append onto the invalid caption stream.
+        host.replaceOutputTranscript?.(cleanFallback, state.turnId);
+      } else {
+        emitValidatedOutput(state, cleanFallback);
+      }
       host.contextTracker.push({
         speaker: sourceLang,
         originalText: state.sourceText,
@@ -1575,21 +1691,19 @@ export function createSonioxDirectTurnTranslator(
   const onOutputTranscript: FastTranslationCoordinatorCallbacks['onOutputTranscript'] = (delta, turnId, langs) => {
     if (host.isClosedOrAborted() || !delta) return;
     const state = getOrCreateTurnState(turnId);
-    if (state.completed) return;
+    if (state.completed || state.guardrailRejected) return;
     const resolved = langs ?? host.getTurnLanguages(turnId);
     if (resolved) {
       state.sourceLang = resolved.sourceLang;
       state.targetLang = resolved.targetLang;
       host.setTurnLanguages(turnId, resolved);
     }
-    const fixedDelta = applyFastThaiRegisterFix(delta, state);
+    const fixedDelta = applyFastThaiRegisterFix(delta, state, false);
     state.rawSonioxOutput += fixedDelta;
 
     if (state.outputReleased) {
       if (isMidStreamInvalidForState(state, state.rawSonioxOutput)) {
-        if (state.ttsStarted) {
-          cancelInFlightSonioxTtsForTurn(state, turnId);
-        }
+        rejectMidStreamInvalid(state, state.rawSonioxOutput, turnId);
         return;
       }
       emitValidatedOutput(state, fixedDelta);
@@ -1602,9 +1716,7 @@ export function createSonioxDirectTurnTranslator(
     state.heldOutputPrefix += fixedDelta;
     if (!state.targetLang || !state.sourceLang) return;
     if (isMidStreamInvalidForState(state, state.heldOutputPrefix)) {
-      if (state.ttsStarted) {
-        cancelInFlightSonioxTtsForTurn(state, turnId);
-      }
+      rejectMidStreamInvalid(state, state.heldOutputPrefix, turnId);
       return;
     }
     if (passesFastPrefixGate(state.heldOutputPrefix, state.targetLang)) {
@@ -1617,7 +1729,7 @@ export function createSonioxDirectTurnTranslator(
   const onStartTts: FastTranslationCoordinatorCallbacks['onStartTts'] = ({ turnId, sourceLang, targetLang, initialText }) => {
     if (host.isClosedOrAborted()) return;
     const state = getOrCreateTurnState(turnId);
-    if (state.completed) return;
+    if (state.completed || state.guardrailRejected) return;
 
     state.sourceLang = sourceLang;
     state.targetLang = targetLang;
@@ -1627,7 +1739,7 @@ export function createSonioxDirectTurnTranslator(
     host.setTurnLanguages(turnId, { sourceLang, targetLang });
     host.emitTurnProgress(turnId);
 
-    const fixedInitial = applyFastThaiRegisterFix(initialText, state);
+    const fixedInitial = applyFastThaiRegisterFix(initialText, state, false);
     const cleanInitial = cleanLiveTranscript(fixedInitial).trim();
     if (!cleanInitial) return;
     if (
@@ -1638,6 +1750,7 @@ export function createSonioxDirectTurnTranslator(
         partnerLang: host.params.partnerLang,
       })
     ) {
+      rejectMidStreamInvalid(state, cleanInitial, turnId);
       return;
     }
     if (isPolishMode && !isSimultaneousActive()) {
@@ -1665,9 +1778,9 @@ export function createSonioxDirectTurnTranslator(
   const onAppendTts: FastTranslationCoordinatorCallbacks['onAppendTts'] = (turnId, delta) => {
     if (host.isClosedOrAborted() || !delta) return;
     const state = turnStates.get(turnId);
-    if (!state || state.completed || !state.targetLang) return;
+    if (!state || state.completed || state.guardrailRejected || !state.targetLang) return;
     if (!state.ttsStarted && isPolishMode && !isSimultaneousActive()) return;
-    const fixedDelta = applyFastThaiRegisterFix(delta, state);
+    const fixedDelta = applyFastThaiRegisterFix(delta, state, false);
 
     if (state.clauseSealed) {
       state.nextClausePendingText += fixedDelta;
@@ -1679,12 +1792,18 @@ export function createSonioxDirectTurnTranslator(
         const candidate = cleanLiveTranscript(state.rawSonioxOutput).trim();
         if (
           candidate &&
-          !isInvalidFastTranslationMidStream({
+          isInvalidFastTranslationMidStream({
             outputText: candidate,
             sourceText: state.sourceText,
             targetLang: state.targetLang,
             partnerLang: host.params.partnerLang,
-          }) &&
+          })
+        ) {
+          rejectMidStreamInvalid(state, candidate, turnId);
+          return;
+        }
+        if (
+          candidate &&
           passesFastPrefixGate(candidate, state.targetLang)
         ) {
           const flush = state.heldOutputPrefix;
@@ -1714,7 +1833,7 @@ export function createSonioxDirectTurnTranslator(
           partnerLang: host.params.partnerLang,
         })
       ) {
-        state.pendingTtsAppend = combinedRaw;
+        rejectMidStreamInvalid(state, candidate, turnId);
         return;
       }
       if (!passesFastPrefixGate(candidate, state.targetLang)) {
@@ -1756,11 +1875,111 @@ export function createSonioxDirectTurnTranslator(
     const state = turnStates.get(turnId);
     if (!state || state.completed) return;
 
-    const fixedFullText = applyFastThaiRegisterFix(fullText, state);
+    const fixedFullText = applyFastThaiRegisterFix(fullText, state, true);
     const cleanFull = cleanLiveTranscript(fixedFullText).trim();
     const previouslyStreamed = cleanLiveTranscript(
       state.rawSonioxOutput
     ).trim();
+
+    const storedLangs = host.getTurnLanguages(turnId);
+    const targetLang = state.targetLang ?? storedLangs?.targetLang;
+    const sourceLang = state.sourceLang ?? storedLangs?.sourceLang;
+    if (sourceLang && targetLang) {
+      state.sourceLang = sourceLang;
+      state.targetLang = targetLang;
+    }
+
+    const finalGuardrail = targetLang
+      ? evaluateTranslationGuardrail({
+          sourceText: state.sourceText,
+          outputText: cleanFull,
+          targetLang,
+          sourceLang,
+        })
+      : null;
+    const isFinalInvalid =
+      !cleanFull ||
+      !targetLang ||
+      (finalGuardrail !== null && !finalGuardrail.ok) ||
+      isInvalidFastTranslationFinal({
+        outputText: cleanFull,
+        sourceText: state.sourceText,
+        targetLang: targetLang ?? 'th',
+        partnerLang: host.params.partnerLang,
+      });
+
+    // Preserve Gemini register polish rescue for guardrail-length-invalid direct
+    // drafts on healthy polish turns; loops/structural invalidity still take the
+    // fail-closed fallback/reject path below.
+    const canTryPolishRescue =
+      isPolishMode &&
+      !state.guardrailRejected &&
+      !isSimultaneousActive() &&
+      !state.ttsStarted &&
+      Boolean(sourceLang && targetLang && cleanFull) &&
+      finalGuardrail !== null &&
+      !finalGuardrail.ok &&
+      finalGuardrail.reason === 'length_ratio' &&
+      !hasFastTranslationRepetitionLoop(cleanFull) &&
+      canAttemptGeminiRegisterPolish();
+    if (canTryPolishRescue && sourceLang && targetLang) {
+      state.textFinished = true;
+      void runPolishAndSpeak(state, cleanFull, sourceLang, targetLang);
+      return;
+    }
+
+    if (state.guardrailRejected || isFinalInvalid) {
+      if (state.ttsStarted && !state.ttsSettled) {
+        cancelInFlightSonioxTtsForTurn(state, turnId);
+      }
+      const repetitionLoop = hasFastTranslationRepetitionLoop(cleanFull);
+      const reason =
+        state.guardrailReason ??
+        (repetitionLoop
+          ? 'repetition_loop'
+          : finalGuardrail && !finalGuardrail.ok
+          ? finalGuardrail.reason ?? 'meta_commentary'
+          : 'meta_commentary');
+      const detail = 'invalid final direct output';
+      state.guardrailRejected = true;
+      state.guardrailReason = reason;
+      state.textFinished = true;
+      // Prevent any trailing translation deltas from resurrecting this turn after
+      // rejection/fallback replacement.
+      fastCoordinator.noteTurnRejected(resolveLaneForState(state), turnId);
+      const canRescue =
+        Boolean(state.sourceText.trim()) &&
+        canAttemptTextFallbackTranslation() &&
+        host.getDevConfig().allowModelFallback;
+      if (canRescue) {
+        emitDirectGuardrailEventOnce(state, {
+          turnId,
+          targetLang: targetLang ?? 'th',
+          reason,
+          detail,
+          action: 'fallback',
+        });
+        host.noteTurnPolishOutcome?.(turnId, 'rescued_invalid');
+        void runFallbackTextAndVoice(state);
+        return;
+      }
+      emitDirectGuardrailEventOnce(state, {
+        turnId,
+        targetLang: targetLang ?? 'th',
+        reason,
+        detail,
+        action: 'rejected',
+      });
+      if (isPolishMode) {
+        host.noteTurnPolishOutcome?.(
+          turnId,
+          canAttemptTextFallbackTranslation() ? 'failed_polish' : 'off'
+        );
+      }
+      finalizeTurnNow(state, true);
+      return;
+    }
+
     if (
       state.emittedAnyOutput &&
       cleanFull &&
@@ -1771,68 +1990,6 @@ export function createSonioxDirectTurnTranslator(
     }
     state.textFinished = true;
     state.finalTranslatedText = cleanFull;
-
-    const storedLangs = host.getTurnLanguages(turnId);
-    const targetLang = state.targetLang ?? storedLangs?.targetLang;
-    const sourceLang = state.sourceLang ?? storedLangs?.sourceLang;
-    if (sourceLang && targetLang) {
-      state.sourceLang = sourceLang;
-      state.targetLang = targetLang;
-    }
-
-    const isFinalInvalid =
-      !cleanFull ||
-      !targetLang ||
-      isInvalidFastTranslationFinal({
-        outputText: cleanFull,
-        sourceText: state.sourceText,
-        targetLang,
-        partnerLang: host.params.partnerLang,
-      });
-
-    if (isFinalInvalid) {
-      if (state.ttsStarted && !state.ttsSettled) {
-        cancelInFlightSonioxTtsForTurn(state, turnId);
-      }
-      if (isPolishMode) {
-        const canRescuePolish =
-          !state.emittedAnyOutput &&
-          Boolean(state.sourceText.trim()) &&
-          canAttemptTextFallbackTranslation() &&
-          host.getDevConfig().allowModelFallback;
-        if (canRescuePolish) {
-          host.emitGuardrailEvent({
-            turnId,
-            targetLang: targetLang ?? 'th',
-            reason: 'meta_commentary',
-            detail: 'invalid final direct output',
-            action: 'fallback',
-          });
-          host.noteTurnPolishOutcome?.(turnId, 'rescued_invalid');
-          void runFallbackTextAndVoice(state);
-          return;
-        }
-        host.emitGuardrailEvent({
-          turnId,
-          targetLang: targetLang ?? 'th',
-          reason: 'meta_commentary',
-          detail: 'invalid final direct output',
-          action: 'rejected',
-        });
-        host.noteTurnPolishOutcome?.(
-          turnId,
-          canAttemptTextFallbackTranslation() ? 'failed_polish' : 'off'
-        );
-        finalizeTurnNow(state, true);
-        return;
-      }
-      if (!state.emittedAnyOutput && state.sourceText.trim()) {
-        void runFallbackTextAndVoice(state);
-        return;
-      }
-      finalizeTurnNow(state, !state.emittedAnyOutput);
-      return;
-    }
 
     if (!state.outputReleased && state.heldOutputPrefix) {
       const flush = state.heldOutputPrefix;
@@ -2141,11 +2298,14 @@ export function createSonioxDirectTurnTranslator(
       fastCoordinator.noteInputEmitted(resolvedLane, turnId, langs);
     },
     onEchoDropped: (lane, turnId) => {
-      fastCoordinator.noteEchoDropped(lane);
+      fastCoordinator.noteEchoDropped(lane, turnId);
+      fastCoordinator.noteTurnRejected(lane, turnId);
       cleanupDroppedTurnState(turnId);
     },
     onTurnDropped: (lane, turnId) => {
-      fastCoordinator.noteEchoDropped(lane ?? (laneMode ? 'partner' : 'all'));
+      const resolvedLane = lane ?? (laneMode ? 'partner' : 'all');
+      fastCoordinator.noteEchoDropped(resolvedLane, turnId);
+      fastCoordinator.noteTurnRejected(resolvedLane, turnId);
       cleanupDroppedTurnState(turnId);
     },
     onTurnDispatched: (task) => {

@@ -1272,7 +1272,8 @@ test('segmentSonioxFastFrameTokens handles multi-boundary bursts, non-final lead
 });
 
 test('FastLiveTranslationCoordinator locks isIdle on unopened waiting dispatch, recent slot boundary, suppress expiry, active TTS echo cancel, and multi-lane flushAll/reset', () => {
-  // 1. Known quirk: dispatched turn awaiting first translation with ttsOpened=false reports idle.
+  // 1. isIdle stays false for any dispatched turn (even ttsOpened=false) so STT
+  //    rotation never chops a turn still waiting for trailing translation tokens.
   const waiting = createCoordinatorHarness();
   waiting.coordinator.noteInputEmitted('th', 3, {
     sourceLang: 'th',
@@ -1285,7 +1286,7 @@ test('FastLiveTranslationCoordinator locks isIdle on unopened waiting dispatch, 
     sourceLang: 'th',
     targetLang: 'en',
   });
-  assert.equal(waiting.coordinator.isIdle(), true);
+  assert.equal(waiting.coordinator.isIdle(), false);
   waiting.advance(100);
   waiting.coordinator.pushTranslationDelta('th', 'Hello', {
     sourceLang: 'th',
@@ -1523,6 +1524,8 @@ test('isInvalidFastTranslationFinal enforces exact Thai-echo, short-input bloat,
     }),
     true
   );
+  // Non-Thai target outputs dominated by Thai script are now also rejected by
+  // evaluateTranslationGuardrail script purity (even for 1-2 Thai chars).
   assert.equal(
     isInvalidFastTranslationFinal({
       outputText: 'ก',
@@ -1530,9 +1533,8 @@ test('isInvalidFastTranslationFinal enforces exact Thai-echo, short-input bloat,
       targetLang: 'en',
       partnerLang: 'en',
     }),
-    false
+    true
   );
-  // Two Thai chars with Latin text no longer satisfy thaiCount>=2 && latinCount===0.
   assert.equal(
     isInvalidFastTranslationFinal({
       outputText: 'ใช่ OK',
@@ -1540,9 +1542,10 @@ test('isInvalidFastTranslationFinal enforces exact Thai-echo, short-input bloat,
       targetLang: 'en',
       partnerLang: 'en',
     }),
-    false
+    true
   );
-  // Short-input bloat boundary: compact source <=8 and output >95 chars.
+  // Short-input bloat / guardrail length-ratio boundary: compact source <=8 and output >95 chars
+  // is rejected; evaluateTranslationGuardrail now also rejects these high expansion ratios earlier.
   const source8 = 'abcdefgh';
   const source9 = 'abcdefghi';
   // Varied Thai script (not a 3x repeated loop tail) at the exact 95/96 char boundary.
@@ -1560,7 +1563,7 @@ test('isInvalidFastTranslationFinal enforces exact Thai-echo, short-input bloat,
       targetLang: 'th',
       partnerLang: 'en',
     }),
-    false
+    true
   );
   assert.equal(
     isInvalidFastTranslationFinal({
@@ -1578,7 +1581,7 @@ test('isInvalidFastTranslationFinal enforces exact Thai-echo, short-input bloat,
       targetLang: 'th',
       partnerLang: 'en',
     }),
-    false
+    true
   );
   // Verbatim echo rejection only triggers for >=4 src compact chars.
   assert.equal(
@@ -1599,4 +1602,130 @@ test('isInvalidFastTranslationFinal enforces exact Thai-echo, short-input bloat,
     }),
     true
   );
+});
+
+test('Fast Live validators reject Thai/Latin repetition loops mid-stream and final while keeping valid prefixes/loanwords', () => {
+  for (const bad of [
+    'โอเค โอเค โอเค',
+    'โอเค, โอเค, โอเค',
+    'ครับ โอเค โอเค โอเค',
+    'Huh? Huh? Huh? Huh?',
+    'thank you thank you thank you',
+  ]) {
+    assert.equal(
+      isInvalidFastTranslationMidStream({
+        outputText: bad,
+        sourceText: 'Okay okay okay',
+        targetLang: 'th',
+        partnerLang: 'en',
+      }),
+      true,
+      `midstream loop must be rejected: ${bad}`
+    );
+    assert.equal(
+      isInvalidFastTranslationFinal({
+        outputText: bad,
+        sourceText: 'Okay okay okay',
+        targetLang: 'th',
+        partnerLang: 'en',
+      }),
+      true,
+      `final loop must be rejected: ${bad}`
+    );
+  }
+  for (const good of ['โอเค', 'Grab ครับ', 'สวัสดีครับ', 'Thank you', 'Okay']) {
+    assert.equal(
+      isInvalidFastTranslationMidStream({
+        outputText: good,
+        sourceText: 'Okay',
+        targetLang: 'th',
+        partnerLang: 'en',
+      }),
+      false,
+      `valid prefix must pass midstream: ${good}`
+    );
+  }
+  // Final applies evaluateTranslationGuardrail in addition to loop checks.
+  assert.equal(
+    isInvalidFastTranslationFinal({
+      outputText: 'As an AI, I cannot translate that.',
+      sourceText: 'Hello',
+      targetLang: 'th',
+      partnerLang: 'en',
+    }),
+    true
+  );
+});
+
+test('FastLiveTranslationCoordinator scoped noteEchoDropped/turn rejection preserves earlier valid TTS and blocks loop resurrection', () => {
+  const h = createCoordinatorHarness({ simultaneousEnabled: true });
+  h.coordinator.noteInputEmitted('th', 1, {
+    sourceLang: 'th',
+    targetLang: 'en',
+  });
+  h.coordinator.pushTranslationDelta(
+    'th',
+    'Let us go to the market today, then',
+    { sourceLang: 'th', targetLang: 'en' }
+  );
+  assert.ok(h.events.some((e) => e.startsWith('tts-start:1:')));
+
+  // Dropping an unrelated stray noise turn 2 must NOT cancel turn 1's active TTS.
+  h.coordinator.noteEchoDropped('th', 2);
+  assert.equal(h.events.includes('tts-cancel:1'), false);
+  assert.equal(h.coordinator.isIdle(), false);
+
+  // Dropping the owning turn 1 itself does cancel its TTS.
+  h.coordinator.noteEchoDropped('th', 1);
+  assert.ok(h.events.includes('tts-cancel:1'));
+
+  // Rejected turns cannot be resurrected via the recently-flushed slot.
+  const rejected = createCoordinatorHarness();
+  rejected.coordinator.noteInputEmitted('partner', 1, {
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  rejected.coordinator.pushTranslationDelta('partner', 'Hi', {
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  rejected.coordinator.onTurnDispatched({
+    laneId: 'partner',
+    turnId: 1,
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  rejected.coordinator.flushAll();
+  rejected.events.length = 0;
+  rejected.coordinator.noteTurnRejected('partner', 1);
+  rejected.coordinator.pushTranslationDelta('partner', ' more', {
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  assert.deepEqual(rejected.events, []);
+
+  // Loop tokens arriving into a recently-flushed turn are swallowed.
+  const loopTail = createCoordinatorHarness();
+  loopTail.coordinator.noteInputEmitted('partner', 2, {
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  loopTail.coordinator.pushTranslationDelta('partner', 'สวัสดี', {
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  loopTail.coordinator.onTurnDispatched({
+    laneId: 'partner',
+    turnId: 2,
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  loopTail.coordinator.flushAll();
+  loopTail.events.length = 0;
+  loopTail.coordinator.pushTranslationDelta(
+    'partner',
+    ' โอเค โอเค โอเค',
+    { sourceLang: 'en', targetLang: 'th' }
+  );
+  assert.deepEqual(loopTail.events, []);
 });
