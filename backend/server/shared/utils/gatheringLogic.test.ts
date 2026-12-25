@@ -10,6 +10,7 @@ import {
   GATHERING_SONIOX_FEMALE_VOICES,
   GATHERING_SONIOX_MALE_VOICES,
   GATHERING_SONIOX_NEUTRAL_VOICES,
+  GATHERING_SPEAKER_FALLBACK_WINDOW_MS,
   FaceToFaceVoiceCloneTracker,
   GatheringSpeakerRegistry,
   SpeakerPcmRingBuffer,
@@ -175,6 +176,7 @@ test('GatheringSpeakerRegistry assigns distinct voices, refines gender from pitc
   assert.equal(GATHERING_CLONE_MIN_SPEECH_MS, 4500);
   assert.equal(GATHERING_CLONE_MAX_AUDIO_MS, 12000);
   assert.equal(GATHERING_MAX_CLONED_SPEAKERS, 6);
+  assert.equal(GATHERING_SPEAKER_FALLBACK_WINDOW_MS, 2500);
 
   // 1. ensureSpeaker assigns Speaker N, colorIndex (n-1)%6, and distinct initial voices
   const s1 = reg.ensureSpeaker('1');
@@ -274,11 +276,11 @@ test('GatheringSpeakerRegistry assigns distinct voices, refines gender from pitc
   assert.equal(reg.getProfile('6')?.clonedVoiceId, undefined);
   assert.equal(reg.markCloning('7'), true);
 
-  // 5. resolveEffectiveSpeakerId falls back to last room speaker within 6000ms, else '1'
+  // 5. resolveEffectiveSpeakerId falls back to last room speaker within 2500ms, else '1'
   assert.equal(reg.resolveEffectiveSpeakerId('3', 20_000), '3');
-  assert.equal(reg.resolveEffectiveSpeakerId(undefined, 25_500), '3');
-  assert.equal(reg.resolveEffectiveSpeakerId('', 26_000), '3');
-  assert.equal(reg.resolveEffectiveSpeakerId(undefined, 26_001), '1');
+  assert.equal(reg.resolveEffectiveSpeakerId(undefined, 22_500), '3');
+  assert.equal(reg.resolveEffectiveSpeakerId('', 22_500), '3');
+  assert.equal(reg.resolveEffectiveSpeakerId(undefined, 22_501), '1');
 
   // 6. getAllProfiles returns snapshots of all 7 speakers
   assert.equal(reg.getAllProfiles().length, 7);
@@ -294,6 +296,33 @@ test('GatheringSpeakerRegistry assigns distinct voices, refines gender from pitc
   }
   assert.equal(maleVoices.size, 6);
   clock += 100;
+});
+
+test('GatheringSpeakerRegistry uses a 2500ms fallback window and untagged turns never refresh it', () => {
+  let clock = 1000;
+  const reg = new GatheringSpeakerRegistry({ now: () => clock });
+  const pcm = synthVoicedPcm16(125, 300, 16000);
+
+  // Explicit speaker tag refreshes the sticky fallback speaker.
+  assert.equal(reg.resolveEffectiveSpeakerId('3', 10_000), '3');
+  // Untagged speech from another speaker MUST NOT refresh the sticky fallback window.
+  reg.recordSpeakerSpeech('7', pcm, 16000, 11_000, false);
+  assert.equal(reg.resolveEffectiveSpeakerId(undefined, 12_000), '3');
+  assert.equal(reg.resolveEffectiveSpeakerId(undefined, 12_500), '3');
+  assert.equal(reg.resolveEffectiveSpeakerId(undefined, 12_501), '1');
+
+  // Tagged speech still refreshes normally (default hasExplicitSpeakerTag = true).
+  reg.recordSpeakerSpeech('2', pcm, 16000, 13_000);
+  assert.equal(reg.resolveEffectiveSpeakerId(undefined, 15_500), '2');
+  // Untagged turn after expiry cannot extend or become the fallback speaker.
+  reg.recordSpeakerSpeech('7', pcm, 16000, 15_501, false);
+  assert.equal(reg.resolveEffectiveSpeakerId(undefined, 15_501), '1');
+
+  // Explicit untagged=false default behavior remains backed by the callback clock.
+  clock = 16_000;
+  reg.recordSpeakerSpeech('4', pcm, 16000, 16_000, true);
+  assert.equal(reg.resolveEffectiveSpeakerId(undefined, 18_499), '4');
+  assert.equal(reg.resolveEffectiveSpeakerId(undefined, 18_501), '1');
 });
 
 test('GatheringSpeakerRegistry voiceAutoMatch locks distinct acoustic preset voices after 1800ms and rematches on gender override', () => {

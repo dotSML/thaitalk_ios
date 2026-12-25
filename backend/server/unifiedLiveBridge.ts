@@ -905,10 +905,7 @@ export async function connectUnifiedLiveBridge(
   });
 
   const defaultSplitOnSpeakerChange =
-    gatheringMode &&
-    params.turnMode === 'auto' &&
-    params.direction !== 'th-to-en' &&
-    params.direction !== 'th-to-et';
+    gatheringMode && params.turnMode === 'auto';
 
   const resolveSplitOnSpeakerChange = (
     cfg: ServerDevConfig
@@ -919,7 +916,7 @@ export async function connectUnifiedLiveBridge(
     if (cfg.splitOnSpeakerChange === 'off') {
       return { enabled: false, allLanes: false };
     }
-    return { enabled: defaultSplitOnSpeakerChange, allLanes: false };
+    return { enabled: defaultSplitOnSpeakerChange, allLanes: gatheringMode };
   };
 
   const resolveDevVoiceForTargetLang = (targetLang: LanguageCode): string =>
@@ -1947,6 +1944,7 @@ export async function connectUnifiedLiveBridge(
       sessionGlossary: currentSessionGlossary || undefined,
       pausePacing: currentPausePacing,
       enableSpeakerDiarization,
+      gatheringMode,
       partnerProfile: currentPartnerProfile,
       enableAgentTextInput: true,
       enableReconnect: true,
@@ -2410,7 +2408,8 @@ export async function connectUnifiedLiveBridge(
             resolvedSpeakerId,
             cleanSlice.pcm,
             inputSampleRate,
-            now
+            now,
+            Boolean(turn.speaker?.trim())
           );
           profile = speechResult.profile;
           if (speechResult.changed) {
@@ -2598,6 +2597,7 @@ export async function connectUnifiedLiveBridge(
     pausePacing: currentPausePacing,
     splitOnSpeakerChange: initialSplitConfig.enabled,
     splitOnSpeakerChangeAllLanes: initialSplitConfig.allLanes,
+    gatheringMode,
     coalesceTuning: buildCoalesceTuning(devOverrides, devConfig),
     ...(devOverrides.laneIdleFlushMs !== undefined
       ? { laneIdleFlushMs: devConfig.laneIdleFlushMs }
@@ -2610,10 +2610,37 @@ export async function connectUnifiedLiveBridge(
         usageStats.strayNoiseTokens =
           (usageStats.strayNoiseTokens ?? 0) + Math.max(0, count);
       },
-      onInputTranscript: (text, turnId, lane) => {
+      onInputTranscript: (text, turnId, lane, liveSpeakerId) => {
         if (closed || isAborted()) return;
         clearProvisionalStateForTurn(turnId);
         const langs = resolveLangPairForLane(lane);
+
+        let liveGatheringSpeakerMeta:
+          | {
+              speakerId: string;
+              speakerLabel: string;
+              speakerColorIndex: number;
+              speakerVoiceStatus: GatheringSpeakerProfile['voiceStatus'];
+            }
+          | undefined;
+        if (
+          gatheringMode &&
+          speakerRegistry &&
+          liveSpeakerId &&
+          lane !== 'th'
+        ) {
+          const wasNewSpeaker = !speakerRegistry.getProfile(liveSpeakerId);
+          const profile = speakerRegistry.ensureSpeaker(liveSpeakerId);
+          if (wasNewSpeaker) {
+            options.onGatheringSpeaker?.(profile);
+          }
+          liveGatheringSpeakerMeta = {
+            speakerId: profile.speakerId,
+            speakerLabel: profile.customName || profile.label,
+            speakerColorIndex: profile.colorIndex,
+            speakerVoiceStatus: profile.voiceStatus,
+          };
+        }
 
         const committed = (committedInputTextByTurnId.get(turnId) ?? '') + text;
         committedInputTextByTurnId.set(turnId, committed);
@@ -2672,6 +2699,7 @@ export async function connectUnifiedLiveBridge(
 
         options.onInputTranscript(text, turnId, {
           ...(langs ?? {}),
+          ...(liveGatheringSpeakerMeta ?? {}),
           echoFiltered: true,
         });
         translator.onInputTranscriptEmitted?.(lane ?? 'all', turnId, langs);

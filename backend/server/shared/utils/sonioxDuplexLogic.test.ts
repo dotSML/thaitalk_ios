@@ -23,12 +23,21 @@ function createRouterHarness(opts?: {
   withEchoTracker?: boolean;
   networkLeadMs?: number;
   tailMs?: number;
+  splitOnSpeakerChange?: boolean;
+  splitOnSpeakerChangeAllLanes?: boolean;
+  gatheringMode?: boolean;
   onProvisionalTranscript?: (
     text: string,
     turnId: number,
     lane?: SonioxLaneId
   ) => void;
   onTurnActivity?: (lane: SonioxLaneId) => void;
+  onInputTranscript?: (
+    text: string,
+    turnId: number,
+    lane?: SonioxLaneId,
+    speakerId?: string
+  ) => void;
 }) {
   let nowMs = 1000;
   let nextTimerId = 1;
@@ -50,6 +59,15 @@ function createRouterHarness(opts?: {
     direction: opts?.direction ?? 'auto',
     partnerLang: opts?.partnerLang ?? 'en',
     turnMode: opts?.turnMode ?? 'auto',
+    ...(opts?.splitOnSpeakerChange !== undefined
+      ? { splitOnSpeakerChange: opts.splitOnSpeakerChange }
+      : {}),
+    ...(opts?.splitOnSpeakerChangeAllLanes !== undefined
+      ? { splitOnSpeakerChangeAllLanes: opts.splitOnSpeakerChangeAllLanes }
+      : {}),
+    ...(opts?.gatheringMode !== undefined
+      ? { gatheringMode: opts.gatheringMode }
+      : {}),
     echoGuard: tracker,
     now,
     setTimer: (fn, ms) => {
@@ -61,7 +79,10 @@ function createRouterHarness(opts?: {
       timers.delete(handle as number);
     },
     callbacks: {
-      onInputTranscript: (text, turnId) => transcripts.push({ turnId, text }),
+      onInputTranscript: (text, turnId, lane, speakerId) => {
+        transcripts.push({ turnId, text });
+        opts?.onInputTranscript?.(text, turnId, lane, speakerId);
+      },
       ...(opts?.onProvisionalTranscript
         ? { onProvisionalTranscript: opts.onProvisionalTranscript }
         : {}),
@@ -2155,4 +2176,190 @@ test('SonioxLanguageLaneRouter flushBeforeSocketSwap(true), multi-lane forceFlus
   const emptyForce = createRouterHarness();
   emptyForce.router.forceFlush(true);
   assert.deepEqual(emptyForce.emptyCompleted, [1]);
+});
+
+test('SonioxLanguageLaneRouter gatheringMode uses 2-token Thai hysteresis, flicker immunity, pause-gap split, and streams active speakerId', () => {
+  const inputs: Array<{
+    text: string;
+    turnId: number;
+    lane?: SonioxLaneId;
+    speakerId?: string;
+  }> = [];
+  const h = createRouterHarness({
+    direction: 'auto',
+    partnerLang: 'et',
+    gatheringMode: true,
+    splitOnSpeakerChange: true,
+    splitOnSpeakerChangeAllLanes: true,
+    onInputTranscript: (text, turnId, lane, speakerId) =>
+      inputs.push({ text, turnId, lane, speakerId }),
+  });
+
+  // 1-token Thai diarization flicker must NOT split or overwrite active speaker.
+  h.router.pushMessage({
+    tokens: [
+      { text: 'สวัสดี', is_final: true, language: 'th', speaker: '1', start_ms: 0, end_ms: 400 },
+    ],
+  });
+  assert.equal(
+    inputs.find((i) => i.text === 'สวัสดี')?.speakerId,
+    '1',
+    'Live Thai input delta should carry active speakerId'
+  );
+  h.router.pushMessage({
+    tokens: [
+      { text: 'ครับ', is_final: true, language: 'th', speaker: '2', start_ms: 400, end_ms: 700 },
+    ],
+  });
+  assert.equal(inputs.find((i) => i.text === 'ครับ')?.speakerId, '1');
+  assert.equal(h.dispatched.length, 0);
+  h.router.pushMessage({
+    tokens: [
+      { text: 'นะ', is_final: true, language: 'th', speaker: '1', start_ms: 700, end_ms: 900 },
+    ],
+  });
+  h.router.pushMessage({ tokens: [{ text: '<end>', is_final: true }] });
+  h.advance(3000);
+  assert.equal(h.dispatched.length, 1);
+  assert.equal(h.dispatched[0]?.lane, 'th');
+  assert.equal(h.dispatched[0]?.turn.text, 'สวัสดีครับนะ');
+  assert.equal(h.dispatched[0]?.turn.speaker, '1');
+
+  // Confirmed 2-token switch splits Speaker 1 vs Speaker 2 cleanly on the Thai lane.
+  h.router.pushMessage({
+    tokens: [
+      { text: 'สวัสดี', is_final: true, language: 'th', speaker: '1', start_ms: 2000, end_ms: 2400 },
+    ],
+  });
+  h.router.pushMessage({
+    tokens: [
+      { text: 'ครับ', is_final: true, language: 'th', speaker: '2', start_ms: 2400, end_ms: 2700 },
+    ],
+  });
+  h.router.pushMessage({
+    tokens: [
+      { text: 'ค่ะ', is_final: true, language: 'th', speaker: '2', start_ms: 2700, end_ms: 3000 },
+    ],
+  });
+  h.router.pushMessage({ tokens: [{ text: '<end>', is_final: true }] });
+  h.advance(3000);
+  assert.equal(h.dispatched.length, 3);
+  assert.equal(h.dispatched[1]?.lane, 'th');
+  assert.equal(h.dispatched[1]?.turn.text, 'สวัสดี');
+  assert.equal(h.dispatched[1]?.turn.reason, 'speaker_change');
+  assert.equal(h.dispatched[1]?.turn.speaker, '1');
+  assert.equal(h.dispatched[2]?.lane, 'th');
+  assert.equal(h.dispatched[2]?.turn.text, 'ครับค่ะ');
+  assert.equal(h.dispatched[2]?.turn.speaker, '2');
+  assert.notEqual(h.dispatched[1]?.turnId, h.dispatched[2]?.turnId);
+  assert.ok(
+    h.dispatched[2]?.turn.tokens?.every((t) => t.speaker === '2'),
+    'Speaker 2 completed turn must contain only Speaker 2 tokens'
+  );
+
+  // Acoustic pause gap >= 350ms splits Thai speaker change immediately on first token.
+  h.router.pushMessage({
+    tokens: [
+      { text: 'สวัสดี', is_final: true, language: 'th', speaker: '1', start_ms: 4000, end_ms: 4400 },
+    ],
+  });
+  h.router.pushMessage({
+    tokens: [
+      { text: 'ครับ', is_final: true, language: 'th', speaker: '2', start_ms: 4800, end_ms: 5100 },
+    ],
+  });
+  h.router.pushMessage({ tokens: [{ text: '<end>', is_final: true }] });
+  h.advance(3000);
+  assert.equal(h.dispatched.length, 5);
+  assert.equal(h.dispatched[3]?.turn.text, 'สวัสดี');
+  assert.equal(h.dispatched[3]?.turn.reason, 'speaker_change');
+  assert.equal(h.dispatched[3]?.turn.speaker, '1');
+  assert.equal(h.dispatched[4]?.turn.text, 'ครับ');
+  assert.equal(h.dispatched[4]?.turn.speaker, '2');
+  assert.equal(
+    inputs.find((i) => i.text === 'ครับ' && i.speakerId === '2')?.speakerId,
+    '2'
+  );
+  h.router.dispose();
+});
+
+test('SonioxLanguageLaneRouter gatheringMode preserves Thai minSpeakerChangeTokens across updateDevConfig toggles', () => {
+  const h = createRouterHarness({
+    direction: 'auto',
+    partnerLang: 'et',
+    gatheringMode: true,
+    splitOnSpeakerChange: false,
+  });
+  h.router.updateDevConfig({
+    splitOnSpeakerChange: true,
+    splitOnSpeakerChangeAllLanes: true,
+  });
+
+  // Single-token flicker reverts: no split.
+  h.router.pushMessage({
+    tokens: [
+      { text: 'สวัสดี', is_final: true, language: 'th', speaker: '1', start_ms: 0, end_ms: 400 },
+      { text: 'ครับ', is_final: true, language: 'th', speaker: '2', start_ms: 400, end_ms: 700 },
+      { text: 'นะ', is_final: true, language: 'th', speaker: '1', start_ms: 700, end_ms: 900 },
+      { text: '<end>', is_final: true },
+    ],
+  });
+  h.advance(3000);
+  assert.equal(h.dispatched.length, 1);
+  assert.equal(h.dispatched[0]?.turn.text, 'สวัสดีครับนะ');
+
+  // Toggle off then back on; confirmed 2-token switch still splits.
+  h.router.updateDevConfig({ splitOnSpeakerChange: false });
+  h.router.updateDevConfig({
+    splitOnSpeakerChange: true,
+    splitOnSpeakerChangeAllLanes: true,
+  });
+  h.router.pushMessage({
+    tokens: [
+      { text: 'สวัสดี', is_final: true, language: 'th', speaker: '1', start_ms: 2000, end_ms: 2400 },
+      { text: 'ครับ', is_final: true, language: 'th', speaker: '2', start_ms: 2400, end_ms: 2700 },
+      { text: 'ค่ะ', is_final: true, language: 'th', speaker: '2', start_ms: 2700, end_ms: 3000 },
+      { text: '<end>', is_final: true },
+    ],
+  });
+  h.advance(3000);
+  assert.equal(h.dispatched.length, 3);
+  assert.deepEqual(
+    h.dispatched.slice(1).map((d) => d.turn.text),
+    ['สวัสดี', 'ครับค่ะ']
+  );
+  h.router.dispose();
+});
+
+test('SonioxLanguageLaneRouter gatheringMode caps coalescer maxTotalHoldMs at 2500ms', () => {
+  const h = createRouterHarness({
+    direction: 'auto',
+    partnerLang: 'et',
+    gatheringMode: true,
+  });
+
+  // "Ma tahan" enters a coalescer hold (450ms bilingual grace) at t=1000.
+  h.router.pushMessage({
+    tokens: [
+      { text: 'Ma tahan', is_final: true, language: 'et', speaker: '1' },
+      { text: '<end>', is_final: true },
+    ],
+  });
+  assert.equal(h.dispatched.length, 0);
+
+  // Continuations extend the hold timer but must flush at t=1000+2500=3500.
+  h.advance(300);
+  h.router.pushMessage({
+    tokens: [{ text: 'kohvi', is_final: true, language: 'et', speaker: '1' }],
+  });
+  h.advance(1500);
+  h.router.pushMessage({
+    tokens: [{ text: ' palun', is_final: true, language: 'et', speaker: '1' }],
+  });
+  h.advance(699);
+  assert.equal(h.dispatched.length, 0, 'Hold must still be pending before 2500ms cap');
+  h.advance(1);
+  assert.equal(h.dispatched.length, 1, 'Gathering maxTotalHoldMs=2500 must flush at 3500ms');
+  assert.equal(h.dispatched[0]?.turn.text, 'Ma tahan kohvi palun');
+  h.router.dispose();
 });
