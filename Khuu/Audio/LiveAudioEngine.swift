@@ -512,13 +512,32 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
 
     /// True when any playback lane still has active or queued buffers, including un-flushed
     /// live TTS waiting behind the first-burst cushion before `isPlaying` flips true.
+    /// Standalone history WAV replay (`isExternalPlaying` paired with a pending replay
+    /// completion) is not live TTS and must not suppress live `.playbackState` frames.
     public var hasPendingLivePlayback: Bool {
         stateStore.withLockUnchecked { state in
-            state.speakerLane.isActive
-                || state.earbudLane.isActive
-                || state.bothLane.isActive
-                || state.isExternalPlaying
+            Self.resolveHasPendingLivePlayback(
+                speakerLaneActive: state.speakerLane.isActive,
+                earbudLaneActive: state.earbudLane.isActive,
+                bothLaneActive: state.bothLane.isActive,
+                isExternalPlaying: state.isExternalPlaying,
+                hasReplayCompletion: state.pendingReplayCompletion != nil
+            )
         }
+    }
+
+    nonisolated static func resolveHasPendingLivePlayback(
+        speakerLaneActive: Bool,
+        earbudLaneActive: Bool,
+        bothLaneActive: Bool,
+        isExternalPlaying: Bool,
+        hasReplayCompletion: Bool
+    ) -> Bool {
+        let isExternalSpeechPlaying = isExternalPlaying && !hasReplayCompletion
+        return speakerLaneActive
+            || earbudLaneActive
+            || bothLaneActive
+            || isExternalSpeechPlaying
     }
 
     /// Current engine-level model-responding flag (deadline-bounded).

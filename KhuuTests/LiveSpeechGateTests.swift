@@ -1,6 +1,7 @@
 import KhuuCore
 import Foundation
 import XCTest
+@testable import Khuu
 
 final class LiveSpeechGateTests: XCTestCase {
     private func makeToneBase64(amplitude: Float = 0.25, samples: Int = 320, phaseOffset: Float = 0) -> String {
@@ -754,6 +755,72 @@ final class LiveSpeechGateTests: XCTestCase {
         XCTAssertTrue(
             freshOpen.gateOpen,
             "Full-duplex AEC + whisperSafe must open on soft far-field speech over restaurant noise during playback"
+        )
+    }
+
+    func testResetMeterWindowForNewCaptureRestoresSoftThaiSpeechSensitivity() {
+        let telemetry = AudioTelemetryPublisher()
+        // A loud prior session ratchets the adaptive floor upward toward 0.003.
+        for _ in 0..<600 {
+            _ = telemetry.updateMeter(
+                frameRms: 0.0030,
+                sampleCount: 100,
+                clippedSamples: 0,
+                freezeNoiseFloor: false
+            )
+        }
+        XCTAssertGreaterThan(telemetry.noiseFloor, 0.0028)
+
+        let silence = PCMCodec.silenceBase64(sampleCount: 320)
+        let softVoice = makeToneBase64(amplitude: 0.0038, samples: 320)
+        let config = LiveSpeechGateConfig(
+            hangoverMs: 120,
+            playbackHangoverMs: 700,
+            preRollMs: 400,
+            minOnsetMs: 20
+        )
+
+        let elevatedGate = LiveSpeechGate(initialConfig: config)
+        let blockedAtElevatedFloor = elevatedGate.evaluateFrame(
+            makeFrameInput(
+                pcmBase64: softVoice,
+                silenceBase64: silence,
+                frameRms: 0.0038,
+                noiseFloor: telemetry.noiseFloor,
+                nowMs: 0,
+                frameDurationMs: 20,
+                whisperSafe: true,
+                aecConfirmedOn: true,
+                coalescePreRoll: false,
+                applyBoundaryFade: false
+            )
+        )
+        XCTAssertFalse(
+            blockedAtElevatedFloor.gateOpen,
+            "Elevated noise floor carried over from a loud session must block soft tabletop speech"
+        )
+
+        telemetry.resetMeterWindowForNewCapture()
+        XCTAssertEqual(telemetry.noiseFloor, 0.0025, accuracy: 0.0001)
+
+        let freshGate = LiveSpeechGate(initialConfig: config)
+        let openedAfterReset = freshGate.evaluateFrame(
+            makeFrameInput(
+                pcmBase64: softVoice,
+                silenceBase64: silence,
+                frameRms: 0.0038,
+                noiseFloor: telemetry.noiseFloor,
+                nowMs: 0,
+                frameDurationMs: 20,
+                whisperSafe: true,
+                aecConfirmedOn: true,
+                coalescePreRoll: false,
+                applyBoundaryFade: false
+            )
+        )
+        XCTAssertTrue(
+            openedAfterReset.gateOpen,
+            "Resetting meter/noise floor for a new capture must let soft Thai speech open the gate"
         )
     }
 

@@ -91,6 +91,9 @@ final class AudioTelemetryPublisher: @unchecked Sendable {
 
     func resetMeterWindowForNewCapture() {
         lock.withLockUnchecked { state in
+            // A fresh capture must start from the default baseline: an elevated floor carried
+            // over from an earlier loud session would deafen soft Thai speech.
+            state.meter.noiseFloor = Self.defaultNoiseFloor
             Self.resetMeterWindow(&state.meter)
         }
     }
