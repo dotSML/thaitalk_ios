@@ -848,7 +848,9 @@ struct PostParityDuplexTests {
         }
 
         let quick = makeTracker(text: "ok")
-        #expect(!quick.shouldDropAsEcho(lane: .all, text: "ok", sinceMs: 10_200, untilMs: 20_000))
+        // playbackEndAt = 10_200; exact normalized copy inside the 650ms acoustic tail
+        // is speaker feedback and must drop even at high confidence.
+        #expect(quick.shouldDropAsEcho(lane: .all, text: "ok", sinceMs: 10_200, untilMs: 20_000))
         #expect(
             quick.shouldDropAsEcho(
                 lane: .all,
@@ -860,10 +862,24 @@ struct PostParityDuplexTests {
             )
         )
         #expect(
-            !quick.shouldDropAsEcho(
+            quick.shouldDropAsEcho(
                 lane: .all,
                 text: "ok",
                 sinceMs: 10_200,
+                untilMs: 20_000,
+                avgConfidence: 0.95,
+                confidenceIsCalibrated: false
+            )
+        )
+        // At the exact 650ms tail boundary it is still echo; outside it the quick reply
+        // is protected as a genuine listener response.
+        #expect(quick.shouldDropAsEcho(lane: .all, text: "ok", sinceMs: 10_850, untilMs: 20_000))
+        #expect(!quick.shouldDropAsEcho(lane: .all, text: "ok", sinceMs: 10_851, untilMs: 20_000))
+        #expect(
+            !quick.shouldDropAsEcho(
+                lane: .all,
+                text: "ok",
+                sinceMs: 10_851,
                 untilMs: 20_000,
                 avgConfidence: 0.95,
                 confidenceIsCalibrated: false
@@ -955,6 +971,16 @@ struct PostParityDuplexTests {
                 elapsedMs: -1
             )
         )
+        // Exact-match short quick replies are echo before the 2s window and protected after it,
+        // and exact matches are checked before the <4 UTF-16 length guard.
+        #expect(detectEchoOscillation(prevOutputText: "ok", nextInputText: "ok", elapsedMs: 500))
+        #expect(detectEchoOscillation(prevOutputText: "Okay", nextInputText: "okay", elapsedMs: 2_000))
+        #expect(!detectEchoOscillation(prevOutputText: "ok", nextInputText: "ok", elapsedMs: 2_001))
+        #expect(!detectEchoOscillation(prevOutputText: "Okay", nextInputText: "okay", elapsedMs: 2_001))
+        // Non-exact short forms remain protected quick replies even inside the window.
+        #expect(!detectEchoOscillation(prevOutputText: "ok", nextInputText: "okay", elapsedMs: 500))
+        // Non-quick exact matches remain echo regardless of the short-reply window.
+        #expect(detectEchoOscillation(prevOutputText: "Starbucks", nextInputText: "Starbucks", elapsedMs: 4_000))
 
         let thaiTagged = SonioxStreamToken(text: "สวัสดี", isFinal: true, language: "en")
         #expect(classifySonioxTokenLane(thaiTagged, partnerLang: .en) == .th)

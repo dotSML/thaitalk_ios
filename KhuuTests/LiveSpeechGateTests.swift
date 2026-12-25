@@ -638,14 +638,17 @@ final class LiveSpeechGateTests: XCTestCase {
             "fullDuplexAec must not slam the open gate shut when playback starts mid-utterance"
         )
 
-        // Soft far-field speech opens on the gentle idle threshold when AEC is confirmed.
-        let softGate = LiveSpeechGate(initialConfig: config)
-        let soft = softGate.evaluateFrame(
+        // Residual VPIO AEC echo during playback at 0.0012 is below the full-duplex AEC
+        // floor max(0.0065, safeFloor * 2.0) and must stay closed even if tagged processor
+        // speech. Genuine human barge-in above 0.0065 opens after 60ms / 3 frames.
+        let residualGate = LiveSpeechGate(initialConfig: config)
+        let residual = residualGate.evaluateFrame(
             makeFrameInput(
                 pcmBase64: speech,
                 silenceBase64: silence,
                 frameRms: 0.0012,
                 noiseFloor: 0.0006,
+                isProcessorSpeech: true,
                 playbackActive: true,
                 nowMs: 0,
                 frameDurationMs: 20,
@@ -656,7 +659,34 @@ final class LiveSpeechGateTests: XCTestCase {
                 fullDuplexAec: true
             )
         )
-        XCTAssertTrue(soft.gateOpen)
+        XCTAssertFalse(
+            residual.gateOpen,
+            "Residual AEC echo during full-duplex playback must stay closed"
+        )
+        var bargeOpen = false
+        for index in 0..<3 {
+            let barge = residualGate.evaluateFrame(
+                makeFrameInput(
+                    pcmBase64: speech,
+                    silenceBase64: silence,
+                    frameRms: 0.007,
+                    noiseFloor: 0.0006,
+                    playbackActive: true,
+                    nowMs: Double(20 + index * 20),
+                    frameDurationMs: 20,
+                    whisperSafe: true,
+                    aecConfirmedOn: true,
+                    coalescePreRoll: false,
+                    applyBoundaryFade: false,
+                    fullDuplexAec: true
+                )
+            )
+            if index < 2 {
+                XCTAssertFalse(barge.gateOpen, "Barge-in opened before 60ms at frame \(index)")
+            }
+            bargeOpen = barge.gateOpen
+        }
+        XCTAssertTrue(bargeOpen, "Genuine barge-in above 0.0065 must open after 60ms / 3 frames")
     }
 
     func testRestaurantTableFarFieldSoftVoiceWithWhisperSafeAndAecConfirmedStaysOpen() {
@@ -734,9 +764,10 @@ final class LiveSpeechGateTests: XCTestCase {
             XCTAssertTrue(last.gateOpen, "Soft far-field speech closed during playback at frame \(i)")
         }
 
-        // A fresh gate receiving soft speech at playback start with AEC confirmed also opens promptly.
+        // A fresh closed gate receiving soft speech during playback stays closed below the
+        // full-duplex AEC residual-echo floor max(0.0065, safeFloor * 2.0) = 0.008.
         let freshGate = LiveSpeechGate(initialConfig: config)
-        let freshOpen = freshGate.evaluateFrame(
+        let freshClosed = freshGate.evaluateFrame(
             makeFrameInput(
                 pcmBase64: softVoice,
                 silenceBase64: silence,
@@ -752,10 +783,71 @@ final class LiveSpeechGateTests: XCTestCase {
                 fullDuplexAec: true
             )
         )
-        XCTAssertTrue(
-            freshOpen.gateOpen,
-            "Full-duplex AEC + whisperSafe must open on soft far-field speech over restaurant noise during playback"
+        XCTAssertFalse(
+            freshClosed.gateOpen,
+            "Closed full-duplex AEC gate must reject soft residual echo below max(0.0065, safeFloor * 2.0)"
         )
+        // Genuine barge-in above the raised floor still opens after 60ms / 3 frames.
+        var freshBarge = freshClosed
+        for index in 0..<3 {
+            freshBarge = freshGate.evaluateFrame(
+                makeFrameInput(
+                    pcmBase64: softVoice,
+                    silenceBase64: silence,
+                    frameRms: 0.012,
+                    noiseFloor: 0.004,
+                    playbackActive: true,
+                    nowMs: Double(20 + index * 20),
+                    frameDurationMs: 20,
+                    whisperSafe: true,
+                    aecConfirmedOn: true,
+                    coalescePreRoll: false,
+                    applyBoundaryFade: false,
+                    fullDuplexAec: true
+                )
+            )
+            if index < 2 {
+                XCTAssertFalse(freshBarge.gateOpen, "Barge-in opened before 60ms at frame \(index)")
+            }
+        }
+        XCTAssertTrue(
+            freshBarge.gateOpen,
+            "Genuine barge-in above the full-duplex AEC floor must open after 60ms / 3 frames"
+        )
+    }
+
+    func testSingleFrame20msLoudIdleClickDoesNotOpenGate() {
+        let silence = PCMCodec.silenceBase64(sampleCount: 320)
+        let frame = makeToneBase64(amplitude: 0.25)
+        let gate = LiveSpeechGate(
+            initialConfig: LiveSpeechGateConfig(hangoverMs: 0, preRollMs: 0, minOnsetMs: 40)
+        )
+        let first = gate.evaluateFrame(
+            makeFrameInput(
+                pcmBase64: frame,
+                silenceBase64: silence,
+                frameRms: 0.08,
+                noiseFloor: 0.002,
+                nowMs: 0,
+                frameDurationMs: 20,
+                coalescePreRoll: false,
+                applyBoundaryFade: false
+            )
+        )
+        XCTAssertFalse(first.gateOpen, "Single 20ms loud idle click must not bypass the 40ms onset")
+        let second = gate.evaluateFrame(
+            makeFrameInput(
+                pcmBase64: frame,
+                silenceBase64: silence,
+                frameRms: 0.08,
+                noiseFloor: 0.002,
+                nowMs: 20,
+                frameDurationMs: 20,
+                coalescePreRoll: false,
+                applyBoundaryFade: false
+            )
+        )
+        XCTAssertTrue(second.gateOpen, "Sustained 40ms idle speech must open the gate")
     }
 
     func testResetMeterWindowForNewCaptureRestoresSoftThaiSpeechSensitivity() {

@@ -1189,6 +1189,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         _ wavData: Data,
         playbackRate: Float,
         bus: AudioOutputBus,
+        isStandaloneHistoryReplay: Bool = false,
         onComplete: (@Sendable () -> Void)?
     ) {
         let displacedCompletion = stateStore.withLockUnchecked { state -> (@Sendable () -> Void)? in
@@ -1196,6 +1197,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             let prev = state.pendingReplayCompletion
             state.pendingReplayCompletion = nil
             state.isExternalPlaying = false
+            state.isStandaloneHistoryReplay = false
             return prev
         }
         replayPlayerNode?.stop()
@@ -1295,6 +1297,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             let stillCurrent = stateStore.withLockUnchecked { state -> Bool in
                 guard state.replayGeneration == expectedGen else { return false }
                 state.isExternalPlaying = true
+                state.isStandaloneHistoryReplay = isStandaloneHistoryReplay
                 state.pendingReplayCompletion = onComplete
                 return true
             }
@@ -1311,6 +1314,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             stateStore.withLockUnchecked { state in
                 if state.replayGeneration == expectedGen {
                     state.isExternalPlaying = false
+                    state.isStandaloneHistoryReplay = false
                     state.pendingReplayCompletion = nil
                 }
             }
@@ -1327,6 +1331,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             guard state.replayGeneration == expectedGeneration else { return nil }
             // externalPlaybackEndedAtMs already drives AdaptiveEchoShield decay.
             state.isExternalPlaying = false
+            state.isStandaloneHistoryReplay = false
             state.externalPlaybackEndedAtMs = nowMs + Double(state.config.hardwareTailMs)
             let cb = state.pendingReplayCompletion
             state.pendingReplayCompletion = nil
@@ -1340,6 +1345,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         let nowMs = Self.monotonicNowMs()
         let displaced = stateStore.withLockUnchecked { state -> (@Sendable () -> Void)? in
             state.replayGeneration &+= 1
+            state.isStandaloneHistoryReplay = false
             if state.isExternalPlaying {
                 state.isExternalPlaying = false
                 state.externalPlaybackEndedAtMs = nowMs + Double(state.config.hardwareTailMs)

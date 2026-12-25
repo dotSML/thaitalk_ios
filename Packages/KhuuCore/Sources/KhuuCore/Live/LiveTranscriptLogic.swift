@@ -133,7 +133,12 @@ public enum LiveTranscriptLogic {
     /// - Whole-utterance loops are dropped entirely.
     /// - Trailing loops after valid speech are removed.
     /// - Mid-sentence loops collapse to a single copy.
-    public static func deloopTranscript(_ text: String) -> TranscriptDeloopResult {
+    public static func deloopTranscript(_ text: String, sourceText: String = "") -> TranscriptDeloopResult {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !sourceText.isEmpty,
+           TranslationGuardrail.isFaithfulRepeatedInterjection(output: text, source: sourceText) {
+            return TranscriptDeloopResult(text: trimmed, hadLoop: false, droppedEntirely: false)
+        }
         let collapsed = replaceAll(whitespaceRun, in: text, template: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !collapsed.isEmpty else {

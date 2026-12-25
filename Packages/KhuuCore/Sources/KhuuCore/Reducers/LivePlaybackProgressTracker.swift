@@ -43,6 +43,7 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
         var text: String
         var emittedStart: Bool = false
         var completedAtMs: Double?
+        var lastChunkAtMs: Double
 
         var textOrNil: String? {
             text.isEmpty ? nil : text
@@ -59,12 +60,21 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
         }
     }
 
+    /// Bounded grace after the newest chunk of an already-drained open head turn before
+    /// auto-finalizing it when newer turns are queued, so a lost `turnComplete` can never
+    /// wedge the FIFO queue forever.
+    public let openHeadStallFallbackMs: Double
+
     private var entries: [Entry] = []
     private var isPlaying: Bool = false
     private var lastTickAtMs: Double?
     private var lastKnownNowMs: Double = 0
 
-    public init() {}
+    public init(openHeadStallFallbackMs: Double = 2_500) {
+        self.openHeadStallFallbackMs = openHeadStallFallbackMs.isFinite && openHeadStallFallbackMs >= 0
+            ? openHeadStallFallbackMs
+            : 2_500
+    }
 
     public var hasPendingTurns: Bool {
         entries.contains { !$0.finished }
@@ -88,12 +98,14 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
     ) {
         guard turnId > 0 else { return }
         if nowMs.isFinite { lastKnownNowMs = nowMs }
+        let resolvedNowMs = nowMs.isFinite ? nowMs : lastKnownNowMs
         guard !entries.contains(where: { $0.turnId == turnId && $0.finished }) else { return }
         let hadPendingBeforeAppend = hasPendingTurns
         let ms = max(0, chunkMs)
         let cleanText = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if let idx = entries.firstIndex(where: { $0.turnId == turnId && !$0.finished }) {
             entries[idx].durationMs += ms
+            entries[idx].lastChunkAtMs = resolvedNowMs
             if !cleanText.isEmpty {
                 entries[idx].text = cleanText
             }
@@ -105,7 +117,8 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
                     playedMs: 0,
                     streamCompleted: false,
                     finished: false,
-                    text: cleanText
+                    text: cleanText,
+                    lastChunkAtMs: resolvedNowMs
                 )
             )
         }
@@ -208,13 +221,13 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
     }
 
     /// Clears every pending/unfinished entry and returns terminal `audioEnded: true`
-    /// updates for every unfinished turn that had already started (`emittedStart` or
-    /// `playedMs > 0`), so simultaneous multi-turn cancellation closes every open
-    /// backend `agent_text` segment instead of dropping all but the front turn.
+    /// updates for every unfinished turn, including queued turns that have not emitted
+    /// progress yet, so the backend closes every open/pre-seeded `agent_text` segment
+    /// and clears queued turns. Also stops the playback clock.
     public mutating func cancelAllTurns() -> [Update] {
         var updates: [Update] = []
         for entry in entries where !entry.finished {
-            guard entry.emittedStart || entry.playedMs > 0 else { continue }
+            guard entry.turnId > 0 else { continue }
             updates.append(
                 entry.makeUpdate(
                     playedMs: min(max(0, entry.playedMs), entry.durationMs),
@@ -223,6 +236,8 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
             )
         }
         entries.removeAll(keepingCapacity: false)
+        isPlaying = false
+        lastTickAtMs = nil
         return updates
     }
 
@@ -244,9 +259,17 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
             )
         }
 
-        // Keep the single-update signature backwards compatible while cancelling all
-        // pending turns through the shared multi-update path.
-        return cancelAllTurns().first
+        // Preserve the single-update legacy return contract while still clearing every
+        // pending entry and stopping the playback clock.
+        let started = entries.first { !$0.finished && ($0.emittedStart || $0.playedMs > 0) }
+        entries.removeAll(keepingCapacity: false)
+        isPlaying = false
+        lastTickAtMs = nil
+        guard let entry = started else { return nil }
+        return entry.makeUpdate(
+            playedMs: min(max(0, entry.playedMs), entry.durationMs),
+            audioEnded: true
+        )
     }
 
     /// Transitions aggregate playback state. When playback stops:
@@ -299,6 +322,16 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
         return updates
     }
 
+    private func hasQueuedNewerTurn(after index: Int) -> Bool {
+        guard index + 1 < entries.count else { return false }
+        return entries[(index + 1)...].contains { !$0.finished }
+    }
+
+    private func isOpenHeadStalled(_ entry: Entry, nowMs: Double) -> Bool {
+        guard nowMs.isFinite, entry.lastChunkAtMs.isFinite else { return false }
+        return nowMs - entry.lastChunkAtMs >= openHeadStallFallbackMs
+    }
+
     /// Advances the FIFO playback clock and returns per-turn updates in FIFO order.
     /// While playback has not started yet, completed streams older than
     /// `streamCompletedPlaybackGraceMs` are finalized so a headless 250 ms loop cannot
@@ -338,8 +371,15 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
                     idx += 1
                     continue
                 }
-                // Open simultaneous turn waiting for further clauses: keep it alive
-                // with audioEnded: false until markStreamCompleted or explicit cancel.
+                // Open simultaneous turn waiting for further clauses. When newer turns are
+                // queued behind it, bound the wait so a lost turnComplete cannot wedge FIFO.
+                if hasQueuedNewerTurn(after: idx), isOpenHeadStalled(entry, nowMs: nowMs) {
+                    entry.finished = true
+                    entries[idx] = entry
+                    updates.append(entry.makeUpdate(playedMs: entry.durationMs, audioEnded: true))
+                    idx += 1
+                    continue
+                }
                 break
             }
             if remainingDelta >= remaining {
@@ -353,6 +393,13 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
                     continue
                 }
                 entry.emittedStart = true
+                if hasQueuedNewerTurn(after: idx), isOpenHeadStalled(entry, nowMs: nowMs) {
+                    entry.finished = true
+                    entries[idx] = entry
+                    updates.append(entry.makeUpdate(playedMs: entry.durationMs, audioEnded: true))
+                    idx += 1
+                    continue
+                }
                 entries[idx] = entry
                 updates.append(entry.makeUpdate(playedMs: entry.durationMs, audioEnded: false))
                 break

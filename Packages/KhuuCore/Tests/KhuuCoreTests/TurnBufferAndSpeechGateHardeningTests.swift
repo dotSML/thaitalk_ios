@@ -338,6 +338,100 @@ struct TurnBufferAndSpeechGateHardeningTests {
         #expect(fourth.gateOpen)
     }
 
+    @Test("Single 20ms loud idle click stays closed while 40ms sustained speech opens and weak dips leak")
+    func speechGateStrictSustainedIdleOnset() {
+        let silence = PCMCodec.silenceBase64(sampleCount: 320)
+        let frame = "UklGRg=="
+
+        let clickGate = LiveSpeechGate(
+            initialConfig: LiveSpeechGateConfig(hangoverMs: 0, preRollMs: 0, minOnsetMs: 40)
+        )
+        let click = clickGate.evaluateFrame(
+            gateInput(
+                pcmBase64: frame,
+                silenceBase64: silence,
+                frameRms: 0.08,
+                noiseFloor: 0.002,
+                nowMs: 0,
+                frameDurationMs: 20,
+                coalescePreRoll: false,
+                applyBoundaryFade: false
+            )
+        )
+        #expect(!click.gateOpen, "Loud single-frame 20ms idle click must never bypass the 40ms onset")
+        let sustained = clickGate.evaluateFrame(
+            gateInput(
+                pcmBase64: frame,
+                silenceBase64: silence,
+                frameRms: 0.08,
+                noiseFloor: 0.002,
+                nowMs: 20,
+                frameDurationMs: 20,
+                coalescePreRoll: false,
+                applyBoundaryFade: false
+            )
+        )
+        #expect(sustained.gateOpen)
+
+        // Weak idle frames below threshold still decay gently (40ms -> 30ms), preserving soft onset.
+        let dipGate = LiveSpeechGate(
+            initialConfig: LiveSpeechGateConfig(hangoverMs: 0, preRollMs: 0, minOnsetMs: 60)
+        )
+        #expect(!dipGate.evaluateFrame(gateInput(
+            pcmBase64: frame,
+            silenceBase64: silence,
+            frameRms: 0.008,
+            noiseFloor: 0.002,
+            nowMs: 0,
+            frameDurationMs: 20,
+            coalescePreRoll: false,
+            applyBoundaryFade: false
+        )).gateOpen)
+        #expect(!dipGate.evaluateFrame(gateInput(
+            pcmBase64: frame,
+            silenceBase64: silence,
+            frameRms: 0.008,
+            noiseFloor: 0.002,
+            nowMs: 20,
+            frameDurationMs: 20,
+            coalescePreRoll: false,
+            applyBoundaryFade: false
+        )).gateOpen)
+        #expect(!dipGate.evaluateFrame(gateInput(
+            pcmBase64: frame,
+            silenceBase64: silence,
+            frameRms: 0.001,
+            noiseFloor: 0.002,
+            nowMs: 40,
+            frameDurationMs: 20,
+            coalescePreRoll: false,
+            applyBoundaryFade: false
+        )).gateOpen)
+        // After 40ms progress -> 30ms after weak dip, next frame reaches 50 < 60, then 70 >= 60.
+        let stillClosed = dipGate.evaluateFrame(gateInput(
+            pcmBase64: frame,
+            silenceBase64: silence,
+            frameRms: 0.008,
+            noiseFloor: 0.002,
+            nowMs: 60,
+            frameDurationMs: 20,
+            coalescePreRoll: false,
+            applyBoundaryFade: false
+        ))
+        #expect(!stillClosed.gateOpen)
+        let reopened = dipGate.evaluateFrame(gateInput(
+            pcmBase64: frame,
+            silenceBase64: silence,
+            frameRms: 0.008,
+            noiseFloor: 0.002,
+            nowMs: 80,
+            frameDurationMs: 20,
+            coalescePreRoll: false,
+            applyBoundaryFade: false
+        ))
+        #expect(reopened.gateOpen)
+    }
+
     @Test("Whisper-safe far-field speech and soft playback barge-in open at tuned thresholds")
     func whisperSafeFarFieldSoftVoiceThresholds() {
         let silence = PCMCodec.silenceBase64(sampleCount: 320)

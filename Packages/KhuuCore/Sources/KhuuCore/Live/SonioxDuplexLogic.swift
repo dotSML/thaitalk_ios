@@ -190,7 +190,8 @@ public func isStrayThirdLanguageNoiseToken(
 private func sonioxDetectEchoOscillation(
     prevOutputText: String,
     nextInputText: String,
-    elapsedMs: Double
+    elapsedMs: Double,
+    exactShortOscillationWindowMs: Double = 2_000
 ) -> Bool {
     if !elapsedMs.isFinite || elapsedMs < 0 || elapsedMs > 8000 { return false }
     let trimmedNext = nextInputText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -198,10 +199,12 @@ private func sonioxDetectEchoOscillation(
     if trimmedNext.isEmpty || trimmedPrev.isEmpty { return false }
     let compactNext = normalizeForEchoCompare(trimmedNext)
     let compactPrev = normalizeForEchoCompare(trimmedPrev)
-    let isExactMatchEcho = !compactNext.isEmpty && compactNext == compactPrev
-    if !isExactMatchEcho && SonioxDuplexText.matches(SonioxDuplexText.shortQuickReply, trimmedNext) {
-        return false
+    if compactNext.isEmpty || compactPrev.isEmpty { return false }
+    let isShortQuickReply = SonioxDuplexText.matches(SonioxDuplexText.shortQuickReply, trimmedNext)
+    if compactNext == compactPrev {
+        return !isShortQuickReply || elapsedMs <= exactShortOscillationWindowMs
     }
+    if isShortQuickReply { return false }
     if compactNext.utf16.count < 4 || compactPrev.utf16.count < 4 { return false }
     let forward = computeEchoContainment(input: trimmedNext, reference: trimmedPrev)
     if forward >= 0.65 { return true }
@@ -216,9 +219,15 @@ private func sonioxDetectEchoOscillation(
 public func detectEchoOscillation(
     prevOutputText: String,
     nextInputText: String,
-    elapsedMs: Double
+    elapsedMs: Double,
+    exactShortOscillationWindowMs: Double = 2_000
 ) -> Bool {
-    sonioxDetectEchoOscillation(prevOutputText: prevOutputText, nextInputText: nextInputText, elapsedMs: elapsedMs)
+    sonioxDetectEchoOscillation(
+        prevOutputText: prevOutputText,
+        nextInputText: nextInputText,
+        elapsedMs: elapsedMs,
+        exactShortOscillationWindowMs: exactShortOscillationWindowMs
+    )
 }
 
 public func resolveOutputLane(targetLang: LanguageCode) -> SpeechLaneId {
@@ -362,9 +371,15 @@ public final class SpokenOutputEchoTracker {
     public func detectEchoOscillation(
         prevOutputText: String,
         nextInputText: String,
-        elapsedMs: Double
+        elapsedMs: Double,
+        exactShortOscillationWindowMs: Double = 2_000
     ) -> Bool {
-        sonioxDetectEchoOscillation(prevOutputText: prevOutputText, nextInputText: nextInputText, elapsedMs: elapsedMs)
+        sonioxDetectEchoOscillation(
+            prevOutputText: prevOutputText,
+            nextInputText: nextInputText,
+            elapsedMs: elapsedMs,
+            exactShortOscillationWindowMs: exactShortOscillationWindowMs
+        )
     }
 
     private func getOrCreate(turnId: Int, lane: SpeechLaneId) -> SpokenOutputEntry {
@@ -675,10 +690,20 @@ public final class SpokenOutputEchoTracker {
         activeMatched: [SpokenOutputEntry],
         allEndedBeforeSpeech: Bool,
         isLowConfidence: Bool,
-        sinceMs: Double
+        sinceMs: Double,
+        exactShortOutputTailMs: Double = 650
     ) -> Bool {
         let isStandaloneQuickReply = SonioxDuplexText.matches(SonioxDuplexText.shortQuickReply, trimmedText)
         guard isStandaloneQuickReply && !compactInput.isEmpty else { return false }
+        // Exact normalized copy of a just-played short output inside the acoustic tail is
+        // speaker feedback, not a protected listener reply.
+        let isExactShortOutputEcho = activeMatched.contains { entry in
+            let compactRef = normalizeForEchoCompare(entry.text)
+            return !compactRef.isEmpty
+                && compactRef == compactInput
+                && sinceMs <= entry.playbackEndAt + exactShortOutputTailMs
+        }
+        if isExactShortOutputEcho { return false }
         if allEndedBeforeSpeech {
             let isLowConfImmediateSuffixLeak = isLowConfidence && activeMatched.contains { entry in
                 let compactRef = normalizeForEchoCompare(entry.text)
