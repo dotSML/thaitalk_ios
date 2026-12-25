@@ -3838,13 +3838,28 @@ test('streamLiveTextTranslation passes sourceLang to the guardrail so TH->ET str
   assert.equal(result.producedOutput, true);
   assert.equal(deltas.join(''), etOutput);
 
-  // Without sourceLang the tighter EN/ET ceiling rejects the same TH->ET expansion.
+  // Omitted sourceLang still infers TH->ET headroom from Thai script (Swift parity).
+  const inferredDeltas: string[] = [];
+  const inferredResult = await streamLiveTextTranslation({
+    systemInstruction: 'Translate literally.',
+    turnPrompt: `<source_utterance lang="th" target="et">${thaiSource}</source_utterance>`,
+    sourceText: thaiSource,
+    targetLang: 'et',
+    partnerLang: 'et',
+    onTextDelta: (delta) => inferredDeltas.push(delta),
+    aiClient: makeMockAiClient(async () => createFakeStream([etOutput])),
+  });
+  assert.equal(inferredResult.producedOutput, true);
+  assert.equal(inferredDeltas.join(''), etOutput);
+
+  // Explicit non-Thai sourceLang keeps the tighter EN/ET ceiling and rejects the same expansion.
   await assert.rejects(
     () =>
       streamLiveTextTranslation({
         systemInstruction: 'Translate literally.',
-        turnPrompt: `<source_utterance lang="th" target="et">${thaiSource}</source_utterance>`,
+        turnPrompt: `<source_utterance lang="en" target="et">${thaiSource}</source_utterance>`,
         sourceText: thaiSource,
+        sourceLang: 'en',
         targetLang: 'et',
         partnerLang: 'et',
         onTextDelta: () => {},

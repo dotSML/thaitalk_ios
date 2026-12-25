@@ -2517,7 +2517,10 @@ public final class ConversationViewModel {
         guard liveMode != nil else { return }
         if let targetLang {
             turnTargetLangById[turnId] = targetLang
-            if activePlaybackTargetLang == nil || playbackProgressTracker.pendingTurnIds.count <= 1 {
+            let pending = playbackProgressTracker.pendingTurnIds
+            if activePlaybackTargetLang == nil
+                || (!isPlayingLiveAudio && pending.count <= 1)
+                || pending == [turnId] {
                 activePlaybackTargetLang = targetLang
             }
         }

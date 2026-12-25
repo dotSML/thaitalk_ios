@@ -1302,21 +1302,19 @@ export function createLlmTurnTranslator(
         }
       } else {
         host.clearClientPlaybackDeadline();
+        // Global cancel suppresses all audio playback (e.g. speaker mute / Reply Now)
+        // while allowing in-flight text captions to finish streaming.
         for (const id of host.audioSequencer.cancelAll()) {
           host.markTurnAudioCancelled(id);
           sonioxTtsClient?.cancelTurn(id);
           const queuedActive = activeTextTurns.get(id);
           if (queuedActive) {
             queuedActive.audioSuppressed = true;
-            queuedActive.playbackCancelled = true;
-            queuedActive.streamAbort.abort();
             queuedActive.ttsAbort.abort();
           }
         }
         for (const active of activeTextTurns.values()) {
           active.audioSuppressed = true;
-          active.playbackCancelled = true;
-          active.streamAbort.abort();
           host.markTurnAudioCancelled(active.turnId);
           active.ttsAbort.abort();
         }
