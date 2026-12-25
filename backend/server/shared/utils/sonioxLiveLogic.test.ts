@@ -23,6 +23,7 @@ import {
   buildSonioxToneUpdateCue,
   canMergeAutoLiveTurns,
   checkEntitySurvival,
+  computeThirdLangRatio,
   extractStreamingTtsChunk,
   extractStreamingTtsGraphemeSafePrefix,
   isInvalidLiveTranslationOutput,
@@ -81,7 +82,9 @@ test('buildSonioxLiveStartConfig builds two-way auto live config with Estonian a
   assert.equal(cfg.sample_rate, 16000);
   assert.equal(cfg.num_channels, 1);
   assert.deepEqual(cfg.language_hints, ['th', 'et']);
-  assert.equal(cfg.language_hints_strict, true);
+  // Bidirectional Auto Live leaves strict hints off by default (multi-language
+  // strict mode degrades bilingual LID and forces ambient noise into hinted words).
+  assert.equal(cfg.language_hints_strict, undefined);
   assert.equal(cfg.enable_language_identification, true);
   assert.equal(cfg.enable_endpoint_detection, true);
   assert.equal(cfg.max_endpoint_delay_ms, 1500);
@@ -159,15 +162,23 @@ test('buildSonioxLiveStartConfig locks all four manual directions to strict sing
     assert.equal(autoCfg.enable_endpoint_detection, true);
   }
 
-  // Bidirectional Auto Live ALSO enables strict bilingual hints (Soniox stt-rt-v6 official
-  // guidance for two-way ['th', partnerLang] sessions) unless explicitly overridden 'off'
+  // Bidirectional Auto Live omits strict bilingual hints by default; explicit
+  // 'on' still forces them and 'off' keeps them omitted.
   const biAutoCfg = buildSonioxLiveStartConfig({
     direction: 'auto',
     partnerLang: 'et',
     turnMode: 'auto',
     tone: 'couple',
   });
-  assert.equal(biAutoCfg.language_hints_strict, true);
+  assert.equal(biAutoCfg.language_hints_strict, undefined);
+  const biAutoStrictOnCfg = buildSonioxLiveStartConfig({
+    direction: 'auto',
+    partnerLang: 'et',
+    turnMode: 'auto',
+    tone: 'couple',
+    languageHintsStrict: 'on',
+  });
+  assert.equal(biAutoStrictOnCfg.language_hints_strict, true);
   const biAutoStrictOffCfg = buildSonioxLiveStartConfig({
     direction: 'auto',
     partnerLang: 'et',
@@ -180,6 +191,33 @@ test('buildSonioxLiveStartConfig locks all four manual directions to strict sing
 
 test('SONIOX_MAX_ENDPOINT_DELAY_MS stays inside Soniox 500..3000ms bounds', () => {
   assert.equal(SONIOX_MAX_ENDPOINT_DELAY_MS, 1500);
+});
+
+test('computeThirdLangRatio exempts Thai Unicode script mis-tagged as lo/vi/km/my from third-language noise', () => {
+  assert.equal(
+    computeThirdLangRatio(
+      [
+        { text: 'สวัสดีครับ', language: 'lo' },
+        { text: 'ไปกินข้าวกันไหม', language: 'vi' },
+      ],
+      'en'
+    ),
+    undefined
+  );
+  assert.equal(
+    computeThirdLangRatio(
+      [
+        { text: 'hello', language: 'en' },
+        { text: 'ขอบคุณครับ', language: 'lo' },
+      ],
+      'en'
+    ),
+    undefined
+  );
+  assert.equal(
+    computeThirdLangRatio([{ text: 'xin chào', language: 'vi' }], 'en'),
+    1
+  );
 });
 
 test('SonioxLiveTurnAssembler emits only finalized deltas and completes on <end> in auto mode', () => {
@@ -2311,7 +2349,7 @@ test('buildSonioxLiveStartConfig supports sampleRate 8000, scenePreset, sessionG
   assert.equal(cfg.sample_rate, 8000);
   assert.equal(cfg.max_endpoint_delay_ms, SONIOX_MAX_ENDPOINT_DELAY_RELAXED_MS);
   assert.equal(cfg.enable_speaker_diarization, true);
-  assert.equal(cfg.language_hints_strict, true);
+  assert.equal(cfg.language_hints_strict, undefined);
   assert.ok(cfg.context?.general?.some((g) => g.key === 'scene' && g.value === 'dining'));
   assert.ok(cfg.context?.general?.some((g) => g.key === 'domain' && /restaurant dining/i.test(g.value)));
   assert.ok(

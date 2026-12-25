@@ -297,6 +297,8 @@ export interface LiveSttSession {
   updateAmbientNoisy(noisy: boolean): void;
   noteFinalAudioProcMs(finalAudioProcMs: number): void;
   getCurrentSttLagMs(): number;
+  /** Optional processing lag against `total_audio_proc_ms` (advances during endpoints). */
+  getCurrentProcessingLagMs?(): number;
   sendAudioBase64(
     base64Pcm: string,
     onPcmSent?: (pcm: Buffer, now: number) => void
@@ -484,6 +486,7 @@ export interface LiveTranslatorHost {
   readonly emitOutputTranscript: (text: string, turnId: number) => void;
   readonly replaceOutputTranscript?: (text: string, turnId: number) => void;
   readonly getCurrentSttLagMs?: () => number;
+  readonly getCurrentProcessingLagMs?: () => number;
   readonly setFinalOutputText: (
     turnId: number,
     text: string,

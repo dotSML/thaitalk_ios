@@ -577,12 +577,17 @@ export function buildSonioxLiveStartConfig(
   attachBoundedGlossaryTerms(context, general, terms, translationTerms);
 
   const isAuto = params.turnMode === 'auto';
-  // Lock `language_hints_strict: true` by default for ALL streams, including bidirectional
-  // `['th', partnerLang]` Auto Live: official Soniox stt-rt-v6 guidance for bilingual
-  // two-way live sessions is strict hints so tonal/soft Thai never drifts across 60+
-  // languages (mis-tagged Lao/Vietnamese/Burmese/Chinese or short English misfires).
-  // Explicit `languageHintsStrict: 'off'` remains available as an override.
-  const useStrictLanguageHint = params.languageHintsStrict === 'off' ? false : true;
+  // `language_hints_strict: auto` keeps strict single-language hints for directional/
+  // manual streams, while bidirectional `['th', partnerLang]` Auto Live must leave
+  // strict hints off: multi-language strict mode degrades bilingual LID and forces
+  // ambient noise into hinted words (e.g. `ฮะ`/`โอเค`); stray third-language tokens
+  // are already stripped by `isStrayThirdLanguageNoiseToken`.
+  const useStrictLanguageHint =
+    params.languageHintsStrict === 'on'
+      ? true
+      : params.languageHintsStrict === 'off'
+      ? false
+      : Boolean(directional);
   const sampleRate: 8000 | 16000 = params.sampleRate === 8000 ? 8000 : 16000;
   const maxEndpointDelayMs =
     typeof params.maxEndpointDelayMs === 'number' &&
@@ -1251,6 +1256,9 @@ export function computeThirdLangRatio(
     const weight = text.trim().length || 1;
     totalLangWeight += weight;
     if (lang === 'th' || lang === partnerLang) continue;
+    // Thai Unicode script is unambiguous even when Soniox mis-tags it as `lo`/`vi`/
+    // `km`/`my`; never treat genuine Thai script as third-language noise.
+    if (ANY_THAI_SCRIPT_RE.test(text)) continue;
     const isEtLatinExempt =
       partnerLang === 'et' &&
       (lang === 'fi' || lang === 'en') &&

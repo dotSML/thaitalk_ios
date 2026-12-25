@@ -831,7 +831,7 @@ const SERVER_DEV_SPECS: readonly ServerDevSettingSpec[] = [
     label: 'Strict Language Hints',
     constantName: 'useStrictLanguageHint',
     description:
-      'auto = strict bilingual hints for all modes (recommended); on = force strict; off = allow all languages',
+      'auto = strict single-language hints for manual/directional streams, soft bilingual hints for Auto Live; on = force strict; off = allow all languages',
     control: 'select',
     defaultValue: DEFAULT_SERVER_DEV_CONFIG.languageHintsStrict,
     options: AUTO_ON_OFF_OPTIONS,

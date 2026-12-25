@@ -279,7 +279,7 @@ test('default dev config values match tuned runtime defaults and updated setting
   assert.ok(strictSpec);
   assert.equal(
     strictSpec.description,
-    'auto = strict bilingual hints for all modes (recommended); on = force strict; off = allow all languages'
+    'auto = strict single-language hints for manual/directional streams, soft bilingual hints for Auto Live; on = force strict; off = allow all languages'
   );
   const regionSpec = DEV_SETTING_SPECS.find(
     (spec) => spec.key === 'sonioxRegion'

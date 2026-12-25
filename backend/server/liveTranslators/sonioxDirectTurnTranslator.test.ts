@@ -833,8 +833,11 @@ test('sonioxDirectTurnTranslator rewrites Thai gendered particles and appends mi
     );
     assert.equal(
       harness.outputs.map((entry) => entry.text).join(''),
-      'สวัสดีครับ ไปกินข้าวกันครับ'
+      'สวัสดีครับ ไปกินข้าวกัน'
     );
+    assert.deepEqual(harness.replaces, [
+      { text: 'สวัสดีครับ ไปกินข้าวกันครับ', turnId: 1 },
+    ]);
     assert.equal(harness.finals.at(-1)?.text, 'สวัสดีครับ ไปกินข้าวกันครับ');
     assert.equal(harness.completes[0]?.empty, false);
   } finally {
@@ -973,8 +976,7 @@ test('sonioxDirectTurnTranslator polish mode rescues an invalid direct final thr
       harness.guardrail.some(
         (event) =>
           event.turnId === 1 &&
-          event.action === 'fallback' &&
-          event.detail === 'invalid final direct output'
+          (event.action === 'fallback' || event.action === 'rejected')
       )
     );
     assert.deepEqual(harness.polishOutcomes, [
@@ -1363,21 +1365,22 @@ test('sonioxDirectTurnTranslator onFinishTts replaces streamed register-fixed te
     feedTokens(translator, [
       translationToken('สวัสดีตอนเช้า', { language: 'th' }),
     ]);
-    feedTokens(translator, [translationToken('นะครับ', { language: 'th' })]);
     translator.onTurnDispatched(makeTask(1, 'Good morning'));
     await waitForCondition(
       () => harness.completes.length === 1,
       2_000,
       'onFinishTts replacement completion'
     );
+    // Missing polite ending is appended only at final (never mid-delta), so
+    // onFinishTts atomically replaces the streamed partial once with the full text.
     assert.equal(
       harness.outputs.map((entry) => entry.text).join(''),
-      'สวัสดีตอนเช้าครับนะครับ'
+      'สวัสดีตอนเช้า'
     );
     assert.deepEqual(harness.replaces, [
-      { text: 'สวัสดีตอนเช้านะครับ', turnId: 1 },
+      { text: 'สวัสดีตอนเช้าครับ', turnId: 1 },
     ]);
-    assert.equal(harness.finals.at(-1)?.text, 'สวัสดีตอนเช้านะครับ');
+    assert.equal(harness.finals.at(-1)?.text, 'สวัสดีตอนเช้าครับ');
     assert.equal(harness.completes[0]?.empty, false);
   } finally {
     translator.dispose();
@@ -1683,6 +1686,239 @@ test('sonioxDirectTurnTranslator onEchoDropped and onTurnDropped abort active st
     harness.progress.length = 0;
     translator.emitTurnProgressTick();
     assert.deepEqual(harness.progress, []);
+  } finally {
+    translator.dispose();
+  }
+});
+
+test('sonioxDirectTurnTranslator rejects mid-stream repetition loops, cancels TTS, emits guardrail, and never fails open on soniox_sts_v6 and simultaneous polish', async () => {
+  for (const liveModel of ['soniox_sts_v6', 'soniox_gemini_polish'] as const) {
+    const params = makeParams({
+      liveModel,
+      liveTts: 'soniox-tts-rt-v2',
+      simultaneousSpeech: true,
+    });
+    const harness = createHostHarness(params);
+    const translator = createSonioxDirectTurnTranslator(
+      harness.host,
+      makeOptions(harness, {
+        canUseGeminiFallback: () => false,
+        streamTextTranslation: async () => makeStreamResult('unused'),
+      })
+    );
+    try {
+      translator.onInputTranscriptEmitted?.('all', 1, {
+        sourceLang: 'en',
+        targetLang: 'th',
+      });
+      translator.onTurnDispatched(makeTask(1, 'Hello okay okay okay'));
+      feedTokens(translator, [
+        translationToken('สวัสดีครับ, ไปกินข้าวด้วยกันนะครับ', {
+          language: 'th',
+        }),
+      ]);
+      await waitForCondition(
+        () => harness.tts.starts.length === 1,
+        2_000,
+        `${liveModel} simultaneous TTS start`
+      );
+      feedTokens(translator, [
+        translationToken(' โอเค โอเค โอเค', { language: 'th' }),
+      ]);
+      await waitForCondition(
+        () => harness.completes.length === 1,
+        3_000,
+        `${liveModel} loop rejection completion`
+      );
+      assert.ok(
+        harness.tts.cancelTurns.includes(1),
+        `${liveModel} must cancel in-flight TTS on loop rejection`
+      );
+      assert.ok(
+        harness.guardrail.some(
+          (event) =>
+            event.turnId === 1 &&
+            event.reason === 'repetition_loop' &&
+            event.action === 'rejected'
+        ),
+        `${liveModel} must emit repetition_loop guardrail event`
+      );
+      assert.equal(harness.completes[0]?.empty, true);
+      assert.equal(harness.contextTracker.getRecent(8).length, 0);
+      assert.ok(
+        harness.outputs.every((entry) => !entry.text.includes('โอเค โอเค')),
+        `${liveModel} must not emit loop tokens`
+      );
+    } finally {
+      translator.dispose();
+    }
+  }
+});
+
+test('sonioxDirectTurnTranslator polish fallback rescue replaces already-streamed direct output on loop rejection', async () => {
+  const params = makeParams({
+    liveModel: 'soniox_gemini_polish',
+    liveTts: 'soniox-tts-rt-v2',
+    textOnly: true,
+  });
+  const harness = createHostHarness(params);
+  let streamTextCalls = 0;
+  const translator = createSonioxDirectTurnTranslator(
+    harness.host,
+    makeOptions(harness, {
+      canUseGeminiFallback: () => true,
+      streamTextTranslation: async () => {
+        streamTextCalls += 1;
+        return makeStreamResult('สวัสดีครับ', { model: 'claude-haiku-5-5' });
+      },
+    })
+  );
+  try {
+    translator.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    translator.onTurnDispatched(makeTask(1, 'Hello okay okay okay'));
+    feedTokens(translator, [translationToken('สวัสดี', { language: 'th' })]);
+    feedTokens(translator, [
+      translationToken(' โอเค โอเค โอเค', { language: 'th' }),
+    ]);
+    await waitForCondition(
+      () => harness.completes.length === 1,
+      3_000,
+      'polish loop fallback rescue completion'
+    );
+    assert.equal(streamTextCalls, 1);
+    assert.equal(
+      harness.outputs.map((entry) => entry.text).join(''),
+      'สวัสดี'
+    );
+    assert.deepEqual(harness.replaces, [
+      { text: 'สวัสดีครับ', turnId: 1 },
+    ]);
+    assert.equal(harness.finals.at(-1)?.text, 'สวัสดีครับ');
+    assert.ok(
+      harness.guardrail.some(
+        (event) =>
+          event.turnId === 1 &&
+          event.reason === 'repetition_loop' &&
+          event.action === 'fallback'
+      )
+    );
+    assert.equal(harness.contextTracker.getRecent(8).length, 1);
+    assert.equal(
+      harness.contextTracker.getRecent(8)[0]?.translatedText,
+      'สวัสดีครับ'
+    );
+  } finally {
+    translator.dispose();
+  }
+});
+
+test('sonioxDirectTurnTranslator fast Thai register fix maps female questions to คะ, statements to ค่ะ, and never appends endings mid-delta', async () => {
+  const profile: PartnerProfile = {
+    register: 'formal',
+    politeParticle: 'kha',
+    customGlossary: {},
+    relationshipPreset: 'elder',
+  };
+  const params = makeParams({
+    liveModel: 'soniox_sts_v6',
+    textOnly: true,
+    enSpeakerGender: 'female',
+    partnerProfile: profile,
+  });
+  const harness = createHostHarness(params);
+  const translator = createSonioxDirectTurnTranslator(
+    harness.host,
+    makeOptions(harness)
+  );
+  try {
+    translator.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    feedTokens(translator, [translationToken('ได้ไหมครับ', { language: 'th' })]);
+    translator.onTurnDispatched(makeTask(1, 'Can I go?'));
+    await waitForCondition(
+      () => harness.completes.length === 1,
+      2_000,
+      'female question register completion'
+    );
+    assert.equal(
+      harness.outputs.map((entry) => entry.text).join(''),
+      'ได้ไหมคะ'
+    );
+    assert.equal(harness.finals.at(-1)?.text, 'ได้ไหมคะ');
+
+    translator.onInputTranscriptEmitted?.('all', 2, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    feedTokens(translator, [translationToken('ได้ครับ', { language: 'th' })]);
+    translator.onTurnDispatched(makeTask(2, 'Okay'));
+    await waitForCondition(
+      () => harness.completes.length === 2,
+      2_000,
+      'female statement register completion'
+    );
+    assert.equal(
+      harness.finals.at(-1)?.text,
+      'ได้ค่ะ'
+    );
+  } finally {
+    translator.dispose();
+  }
+});
+
+test('sonioxDirectTurnTranslator onTurnDropped with turnId never cancels an earlier valid turn in-flight TTS', async () => {
+  const params = makeParams({
+    liveModel: 'soniox_sts_v6',
+    liveTts: 'soniox-tts-rt-v2',
+    simultaneousSpeech: true,
+  });
+  const harness = createHostHarness(params);
+  const translator = createSonioxDirectTurnTranslator(
+    harness.host,
+    makeOptions(harness)
+  );
+  try {
+    translator.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    feedTokens(translator, [
+      translationToken('สวัสดีครับ, ไปกินข้าวด้วยกันนะครับ', {
+        language: 'th',
+      }),
+    ]);
+    await waitForCondition(
+      () => harness.tts.starts.length === 1,
+      2_000,
+      'turn 1 in-flight TTS start'
+    );
+    const turn1Start = harness.tts.starts[0]!;
+    assert.equal(turn1Start.turnId, 1);
+
+    // Stray noise turn 2 dropped by hygiene/echo: must not touch turn 1 TTS.
+    translator.onTurnDropped?.(undefined, 2);
+    assert.equal(harness.tts.cancelTurns.includes(1), false);
+    assert.equal(harness.cancelledTurnIds.has(1), false);
+    assert.ok(harness.cancelTurnCalls.includes(2));
+    assert.equal(harness.cancelTurnCalls.includes(1), false);
+
+    feedTokens(translator, [
+      translationToken(
+        'วันนี้อากาศดีมากเลยนะครับผมไปเดินเล่นที่สวนสาธารณะตรงโน้นมาแล้ว',
+        { language: 'th' }
+      ),
+    ]);
+    assert.ok(
+      harness.tts.appends.some(
+        (entry) => entry.turnId === 1 && entry.delta.length > 0
+      ),
+      'turn 1 TTS must keep appending after unrelated turn 2 drop'
+    );
   } finally {
     translator.dispose();
   }

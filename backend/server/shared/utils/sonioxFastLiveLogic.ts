@@ -19,6 +19,8 @@ import {
   isForeignOrNoiseHallucination,
   isInterpreterMetaCommentary,
 } from './translationLogic.ts';
+import { deloopTranscript } from './liveTranscriptLogic.ts';
+import { evaluateTranslationGuardrail } from './translationGuardrail.ts';
 import {
   resolveDefaultAmericanSonioxVoice,
   resolveStarterMatchedSonioxVoice,
@@ -58,7 +60,19 @@ const LATIN_SCRIPT_RE = /[A-Za-zÄÖÜÕäöüõŠŽšž]/;
 const LATIN_SCRIPT_GLOBAL_RE = /[A-Za-zÄÖÜÕäöüõŠŽšž]/g;
 const LEAKED_DIRECTIVE_RE =
   /\[(?:Translate\s+[A-Za-z]+\s*->|INTERPRETER\s+REGISTER\s+UPDATE)/i;
+const PUNCTUATED_THAI_REPEAT_RE =
+  /([\u0E00-\u0E7F]{2,16})(?:[\s,.;:!?…—–-]*\1){2,}/u;
 const FAST_SPEECH_CHAR_RE = /[\p{L}\p{N}]/u;
+
+/**
+ * Detects any repetition loop (unspaced Thai/Latin, 1-4 word n-gram loops, or
+ * punctuated Thai chunk repeats) via `deloopTranscript` + punctuated Thai regex.
+ */
+export function hasFastTranslationRepetitionLoop(text: string): boolean {
+  if (!text) return false;
+  if (deloopTranscript(text).hadLoop) return true;
+  return PUNCTUATED_THAI_REPEAT_RE.test(text);
+}
 
 export interface SonioxTtsStreamConfigPayload {
   model: string;
@@ -624,6 +638,7 @@ export function isInvalidFastTranslationMidStream(params: {
 }): boolean {
   const outClean = params.outputText.replace(/\s+/g, ' ').trim();
   if (!outClean) return false;
+  if (hasFastTranslationRepetitionLoop(outClean)) return true;
   if (LEAKED_DIRECTIVE_RE.test(outClean)) return true;
   if (
     isInterpreterMetaCommentary(outClean, params.sourceText, params.partnerLang)
@@ -666,6 +681,7 @@ export function isInvalidFastTranslationFinal(params: {
 }): boolean {
   const outClean = params.outputText.replace(/\s+/g, ' ').trim();
   if (!outClean) return true;
+  if (hasFastTranslationRepetitionLoop(outClean)) return true;
   if (LEAKED_DIRECTIVE_RE.test(outClean)) return true;
   if (
     isInterpreterMetaCommentary(outClean, params.sourceText, params.partnerLang)
@@ -685,6 +701,13 @@ export function isInvalidFastTranslationFinal(params: {
   ) {
     return true;
   }
+  const guardrail = evaluateTranslationGuardrail({
+    sourceText: params.sourceText,
+    outputText: outClean,
+    targetLang: params.targetLang,
+    sourceLang: params.targetLang === 'th' ? params.partnerLang : 'th',
+  });
+  if (!guardrail.ok) return true;
   return false;
 }
 
@@ -758,6 +781,7 @@ interface RecentlyFlushedFastTurn {
   turnId: number;
   sourceLang: LanguageCode;
   targetLang: LanguageCode;
+  text: string;
   flushedAt: number;
 }
 
@@ -792,6 +816,7 @@ export class FastLiveTranslationCoordinator {
     SonioxLaneId,
     RecentlyFlushedFastTurn
   >();
+  private readonly rejectedTurnIds = new Set<number>();
 
   constructor(options: FastTranslationCoordinatorOptions) {
     this.callbacks = options.callbacks;
@@ -939,12 +964,17 @@ export class FastLiveTranslationCoordinator {
     if (!d) return;
     lane.dispatched = null;
     this.clearDispatchedTimers(d);
-    this.recentlyFlushedByLane.set(laneId, {
-      turnId: d.turnId,
-      sourceLang: d.sourceLang,
-      targetLang: d.targetLang,
-      flushedAt: this.now(),
-    });
+    if (this.rejectedTurnIds.has(d.turnId)) {
+      this.recentlyFlushedByLane.delete(laneId);
+    } else {
+      this.recentlyFlushedByLane.set(laneId, {
+        turnId: d.turnId,
+        sourceLang: d.sourceLang,
+        targetLang: d.targetLang,
+        text: d.totalText,
+        flushedAt: this.now(),
+      });
+    }
     if (d.ttsFinished) return;
     d.ttsFinished = true;
 
@@ -1049,27 +1079,117 @@ export class FastLiveTranslationCoordinator {
 
   /**
    * Called when `SonioxLanguageLaneRouter` drops an utterance as speaker echo.
-   * Seals any prior dispatched turn, clears accumulated translation tokens for the
-   * dropped echo turn, and arms a short suppression window for trailing echo tokens.
+   * With `turnId`, scoped to that dropped turn so a stray noise/echo turn never
+   * kills a previous valid turn's in-flight TTS or settling translation state.
    */
-  noteEchoDropped(laneId: SonioxLaneId): void {
-    this.recentlyFlushedByLane.delete(laneId);
+  noteEchoDropped(laneId: SonioxLaneId, turnId?: number): void {
     const lane = this.getLane(laneId);
-    if (lane.dispatched) {
+    const nowMs = this.now();
+    if (typeof turnId !== 'number' || !Number.isFinite(turnId)) {
+      this.recentlyFlushedByLane.delete(laneId);
+      if (lane.dispatched) {
+        this.finalizeDispatchedTurn(laneId);
+      }
+      if (lane.activeTtsOpenedTurnId !== null) {
+        const cancelledTurnId = lane.activeTtsOpenedTurnId;
+        this.callbacks.onCancelTurnTts?.(cancelledTurnId);
+      }
+      lane.pendingTranslation = '';
+      lane.pendingTranslationUpdatedAt = 0;
+      lane.emittedPreviewForPending = '';
+      lane.activeUnheldTurnId = null;
+      lane.activeTtsOpenedTurnId = null;
+      lane.emittedTtsPrefixLen = 0;
+      lane.hasActiveSpeech = false;
+      lane.suppressEchoUntilMs = nowMs + FAST_ECHO_SUPPRESS_WINDOW_MS;
+      return;
+    }
+
+    const dispatchedMatches = lane.dispatched?.turnId === turnId;
+    const activeUnheldMatches = lane.activeUnheldTurnId === turnId;
+    const activeTtsMatches = lane.activeTtsOpenedTurnId === turnId;
+    const hasOtherActiveTurn =
+      (lane.dispatched !== null && !dispatchedMatches) ||
+      (lane.activeUnheldTurnId !== null && !activeUnheldMatches) ||
+      (lane.activeTtsOpenedTurnId !== null && !activeTtsMatches);
+
+    if (dispatchedMatches && lane.dispatched) {
       this.finalizeDispatchedTurn(laneId);
     }
-    if (lane.activeTtsOpenedTurnId !== null) {
+    if (activeTtsMatches) {
       const cancelledTurnId = lane.activeTtsOpenedTurnId;
-      this.callbacks.onCancelTurnTts?.(cancelledTurnId);
+      if (cancelledTurnId !== null) {
+        this.callbacks.onCancelTurnTts?.(cancelledTurnId);
+      }
+      lane.activeTtsOpenedTurnId = null;
+      lane.emittedTtsPrefixLen = 0;
     }
-    lane.pendingTranslation = '';
-    lane.pendingTranslationUpdatedAt = 0;
-    lane.emittedPreviewForPending = '';
-    lane.activeUnheldTurnId = null;
-    lane.activeTtsOpenedTurnId = null;
-    lane.emittedTtsPrefixLen = 0;
-    lane.hasActiveSpeech = false;
-    lane.suppressEchoUntilMs = this.now() + FAST_ECHO_SUPPRESS_WINDOW_MS;
+    const recent = this.recentlyFlushedByLane.get(laneId);
+    if (recent?.turnId === turnId) {
+      this.recentlyFlushedByLane.delete(laneId);
+    }
+
+    if (!hasOtherActiveTurn) {
+      lane.pendingTranslation = '';
+      lane.pendingTranslationUpdatedAt = 0;
+      lane.emittedPreviewForPending = '';
+      lane.activeUnheldTurnId = null;
+      lane.activeTtsOpenedTurnId = null;
+      lane.emittedTtsPrefixLen = 0;
+      lane.hasActiveSpeech = false;
+      lane.suppressEchoUntilMs = nowMs + FAST_ECHO_SUPPRESS_WINDOW_MS;
+      return;
+    }
+
+    // Another valid turn owns the lane: only clear state belonging to the dropped turn.
+    if (activeUnheldMatches) {
+      lane.activeUnheldTurnId = null;
+      lane.pendingTranslation = '';
+      lane.pendingTranslationUpdatedAt = 0;
+      lane.emittedPreviewForPending = '';
+    }
+  }
+
+  /**
+   * Marks a turn as rejected/cancelled so trailing translation deltas can never
+   * resurrect it through the recently-flushed turn slot.
+   */
+  noteTurnRejected(laneId: SonioxLaneId, turnId: number): void {
+    if (!Number.isFinite(turnId)) return;
+    this.rejectedTurnIds.add(turnId);
+    while (this.rejectedTurnIds.size > 128) {
+      const oldest = this.rejectedTurnIds.values().next().value;
+      if (oldest === undefined) break;
+      this.rejectedTurnIds.delete(oldest);
+    }
+    const recent = this.recentlyFlushedByLane.get(laneId);
+    if (recent?.turnId === turnId) {
+      this.recentlyFlushedByLane.delete(laneId);
+    }
+    const lane = this.lanes.get(laneId);
+    if (!lane) return;
+    if (lane.dispatched?.turnId === turnId) {
+      this.clearDispatchedTimers(lane.dispatched);
+      lane.dispatched = null;
+    }
+    if (lane.activeTtsOpenedTurnId === turnId) {
+      this.callbacks.onCancelTurnTts?.(turnId);
+      lane.activeTtsOpenedTurnId = null;
+      lane.emittedTtsPrefixLen = 0;
+    }
+    if (lane.activeUnheldTurnId === turnId) {
+      lane.activeUnheldTurnId = null;
+      lane.pendingTranslation = '';
+      lane.pendingTranslationUpdatedAt = 0;
+      lane.emittedPreviewForPending = '';
+    }
+    if (
+      lane.dispatched === null &&
+      lane.activeUnheldTurnId === null &&
+      lane.activeTtsOpenedTurnId === null
+    ) {
+      lane.hasActiveSpeech = false;
+    }
   }
 
   private attachDeltaToDispatchedTurn(
@@ -1121,12 +1241,25 @@ export class FastLiveTranslationCoordinator {
   ): boolean {
     const recent = this.recentlyFlushedByLane.get(laneId);
     if (!recent) return false;
+    if (this.rejectedTurnIds.has(recent.turnId)) {
+      this.recentlyFlushedByLane.delete(laneId);
+      return true;
+    }
     if (this.now() - recent.flushedAt > FAST_RECENTLY_FLUSHED_TURN_MS) {
       this.recentlyFlushedByLane.delete(laneId);
       return false;
     }
+    if (
+      hasFastTranslationRepetitionLoop(delta) ||
+      hasFastTranslationRepetitionLoop(`${recent.text}${delta}`)
+    ) {
+      this.recentlyFlushedByLane.delete(laneId);
+      this.rejectedTurnIds.add(recent.turnId);
+      return true;
+    }
     const lane = this.getLane(laneId);
     if (!lane.hasActiveSpeech && lane.activeUnheldTurnId === null) {
+      recent.text += delta;
       this.callbacks.onOutputTranscript(delta, recent.turnId, {
         sourceLang: recent.sourceLang,
         targetLang: recent.targetLang,
@@ -1310,7 +1443,7 @@ export class FastLiveTranslationCoordinator {
         lane.activeTtsOpenedTurnId !== null ||
         lane.hasActiveSpeech ||
         lane.pendingTranslation.trim().length > 0 ||
-        (lane.dispatched !== null && lane.dispatched.ttsOpened)
+        lane.dispatched !== null
       ) {
         return false;
       }

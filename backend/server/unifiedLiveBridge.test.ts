@@ -10761,7 +10761,8 @@ test('DevConfig: echoGuardEnabled=false & bargeInEnabled=false bypass echo/barge
 
     assert.equal(sttStartPayloads.length, 1);
     assert.equal(sttStartPayloads[0]?.max_endpoint_delay_ms, 1500);
-    assert.equal(sttStartPayloads[0]?.language_hints_strict, true);
+    // Bidirectional Auto Live defaults to soft bilingual hints (no strict flag).
+    assert.equal(sttStartPayloads[0]?.language_hints_strict, undefined);
     assert.equal(sttStartPayloads[0]?.endpoint_sensitivity, 0.0);
 
     // Hot-update: start with bargeInEnabled=true, then disable echoGuard & bargeIn + change maxEndpointDelayMs & languageHintsStrict + request session-only keys
@@ -12394,116 +12395,181 @@ test('Soniox Gemini Polish aborts slow >1.4s polish and speaks directText withou
   }
 });
 
-test('Soniox Gemini Polish skips polish when STT lag exceeds 1200ms', async () => {
+test('Soniox Gemini Polish keeps polish during normal 1500ms endpoint pause but sheds when total processing lag exceeds 1800ms', async () => {
   resetSonioxSttRegionPreferenceForTests();
-  const server = http.createServer();
-  const wss = new WebSocketServer({ noServer: true });
-  server.on('upgrade', (_req, socket, head) => {
-    wss.handleUpgrade(_req, socket, head, (ws) => {
-      ws.on('message', (raw) => {
-        const text = wsRawDataToUtf8(raw);
-        if (!text.startsWith('{')) return;
-        const msg = JSON.parse(text) as Record<string, unknown>;
-        handleSonioxSttPing(ws, msg);
-        if (msg.type === 'finalize') {
-          ws.send(
-            JSON.stringify({
-              final_audio_proc_ms: 100,
-              tokens: [
-                { text: 'Hello', is_final: true, language: 'en', translation_status: 'original' },
-                {
-                  text: 'สวัสดีครับ',
-                  is_final: true,
-                  language: 'th',
-                  source_language: 'en',
-                  translation_status: 'translation',
-                },
-                { text: '<fin>', is_final: true },
-              ],
-            })
-          );
-        }
+
+  const runScenario = async (scenario: {
+    audioFrames: number;
+    finalAudioProcMs: number;
+    totalAudioProcMs: number;
+    expectPolish: boolean;
+    etPair?: boolean;
+    expectedMtModel?: string;
+  }) => {
+    const server = http.createServer();
+    const wss = new WebSocketServer({ noServer: true });
+    server.on('upgrade', (_req, socket, head) => {
+      wss.handleUpgrade(_req, socket, head, (ws) => {
+        ws.on('message', (raw) => {
+          const text = wsRawDataToUtf8(raw);
+          if (!text.startsWith('{')) return;
+          const msg = JSON.parse(text) as Record<string, unknown>;
+          handleSonioxSttPing(ws, msg);
+          if (msg.type === 'finalize') {
+            ws.send(
+              JSON.stringify({
+                final_audio_proc_ms: scenario.finalAudioProcMs,
+                total_audio_proc_ms: scenario.totalAudioProcMs,
+                tokens: [
+                  {
+                    text: scenario.etPair ? 'Tere' : 'Hello',
+                    is_final: true,
+                    language: scenario.etPair ? 'et' : 'en',
+                    translation_status: 'original',
+                  },
+                  {
+                    text: 'สวัสดีครับ',
+                    is_final: true,
+                    language: 'th',
+                    source_language: scenario.etPair ? 'et' : 'en',
+                    translation_status: 'translation',
+                  },
+                  { text: '<fin>', is_final: true },
+                ],
+              })
+            );
+          }
+        });
       });
     });
-  });
-  const port = await listenEphemeral(server);
-  const restoreGeminiKey = withGeminiKey('test_polish_key');
-  let polishFetchCalls = 0;
-  const restoreMockFetch = withMockFetch(async () => {
-    polishFetchCalls += 1;
-    return new Response(
-      JSON.stringify({
-        candidates: [
-          {
-            content: {
-              parts: [
-                {
-                  text: JSON.stringify({
-                    status: 'translated',
-                    source_lang: 'en',
-                    target_lang: 'th',
-                    translation: 'สวัสดีครับผม',
-                  }),
-                },
-              ],
+    const port = await listenEphemeral(server);
+    const restoreGeminiKey = withGeminiKey('test_polish_key');
+    let polishFetchCalls = 0;
+    const restoreMockFetch = withMockFetch(async () => {
+      polishFetchCalls += 1;
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      status: 'translated',
+                      source_lang: 'en',
+                      target_lang: 'th',
+                      translation: 'สวัสดีครับผม',
+                    }),
+                  },
+                ],
+              },
             },
-          },
-        ],
-      }),
-      { status: 200, headers: { 'Content-Type': 'application/json' } }
-    );
-  });
-
-  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
-  try {
-    const outputs: string[] = [];
-    const replacements: string[] = [];
-    const completes: Array<{ turnId: number; empty: boolean | undefined }> = [];
-    controller = await connectUnifiedLiveBridge({
-      apiKey: 'sk_test_polish_lag',
-      params: makeBaseParams({
-        liveModel: 'soniox_gemini_polish',
-        liveTts: 'soniox-tts-rt-v2',
-        direction: 'en-to-th',
-        turnMode: 'manual',
-        textOnly: true,
-      }),
-      isAborted: () => false,
-      onInputTranscript: () => {},
-      onOutputTranscript: (text, _turnId, _langs, options) => {
-        outputs.push(text);
-        if (options?.replaceText) replacements.push(options.replaceText);
-      },
-      onAudioChunk: () => {},
-      onTurnComplete: (empty, turnId) => completes.push({ turnId, empty }),
-      onRuntimeError: () => {},
-      onRuntimeClose: () => {},
-      sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
-      canUseGeminiFallback: () => true,
-      manualFinalizeSettleMs: 40,
-      manualFinalizeMaxSettleMs: 120,
-      manualFinalizeWaitEmptyMs: 300,
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
     });
 
-    // Stream 1.5s of audio without any server proc watermark so STT lag exceeds 1200ms.
-    for (let i = 0; i < 10; i++) {
-      controller.sendAudioBase64(makeFakePcmBase64(4800, 0x18));
+    let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
+    try {
+      const outputs: string[] = [];
+      const replacements: string[] = [];
+      const completes: Array<{
+        turnId: number;
+        empty: boolean | undefined;
+        meta?: LiveTurnCompleteMeta;
+      }> = [];
+      controller = await connectUnifiedLiveBridge({
+        apiKey: scenario.etPair ? 'sk_test_polish_lag_et' : 'sk_test_polish_lag',
+        params: makeBaseParams({
+          liveModel: 'soniox_gemini_polish',
+          liveTts: 'soniox-tts-rt-v2',
+          direction: scenario.etPair ? 'et-to-th' : 'en-to-th',
+          partnerLang: scenario.etPair ? 'et' : 'en',
+          turnMode: 'manual',
+          textOnly: true,
+          devConfig: { emitTurnTelemetry: true },
+        }),
+        isAborted: () => false,
+        onInputTranscript: () => {},
+        onOutputTranscript: (text, _turnId, _langs, options) => {
+          outputs.push(text);
+          if (options?.replaceText) replacements.push(options.replaceText);
+        },
+        onAudioChunk: () => {},
+        onTurnComplete: (empty, turnId, meta) =>
+          completes.push({ turnId, empty, meta }),
+        onRuntimeError: () => {},
+        onRuntimeClose: () => {},
+        sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+        canUseGeminiFallback: () => true,
+        manualFinalizeSettleMs: 40,
+        manualFinalizeMaxSettleMs: 120,
+        manualFinalizeWaitEmptyMs: 300,
+      });
+
+      for (let i = 0; i < scenario.audioFrames; i++) {
+        controller.sendAudioBase64(makeFakePcmBase64(4800, 0x18));
+      }
+      controller.onActivityEnd();
+      await waitForCondition(
+        () => completes.length === 1,
+        2_500,
+        scenario.expectPolish ? 'retained polish turn' : 'lag-shed polish turn'
+      );
+      assert.equal(completes[0]?.empty, false);
+      assert.match(outputs.join(''), /สวัสดีครับ/);
+      if (scenario.expectPolish) {
+        assert.equal(polishFetchCalls, 1, 'healthy turn must keep Gemini polish');
+        assert.deepEqual(replacements, ['สวัสดีครับผม']);
+      } else {
+        assert.equal(polishFetchCalls, 0, 'polish must shed when processing lag exceeds 1800ms');
+        assert.equal(replacements.length, 0);
+      }
+      if (scenario.expectedMtModel) {
+        assert.equal(
+          completes[0]?.meta?.telemetry?.mtModel,
+          scenario.expectedMtModel,
+          'polish telemetry must report the actual polished model'
+        );
+      }
+    } finally {
+      restoreMockFetch();
+      restoreGeminiKey();
+      controller?.close();
+      wss.close();
+      await closeServer(server);
     }
-    const startedAt = Date.now();
-    controller.onActivityEnd();
-    await waitForCondition(() => completes.length === 1, 2_000, 'lag-shed polish turn');
-    assert.equal(completes[0]?.empty, false);
-    assert.match(outputs.join(''), /สวัสดีครับ/);
-    assert.equal(replacements.length, 0);
-    assert.equal(polishFetchCalls, 0, 'polish must be skipped when STT lag > 1200ms');
-    assert.ok(Date.now() - startedAt < 1_000);
-  } finally {
-    restoreMockFetch();
-    restoreGeminiKey();
-    controller?.close();
-    wss.close();
-    await closeServer(server);
-  }
+  };
+
+  // 1. Normal 1500ms endpoint silence pause: final_audio_proc_ms lag is ~1400ms,
+  //    but total_audio_proc_ms lag is only 100ms -> Gemini polish must be kept.
+  await runScenario({
+    audioFrames: 10,
+    finalAudioProcMs: 100,
+    totalAudioProcMs: 1400,
+    expectPolish: true,
+    expectedMtModel: 'gemini-3.5-flash-lite',
+  });
+
+  // Estonian pairs route through gemini-4-helium polish; telemetry must report it.
+  await runScenario({
+    audioFrames: 10,
+    finalAudioProcMs: 100,
+    totalAudioProcMs: 1400,
+    expectPolish: true,
+    etPair: true,
+    expectedMtModel: 'gemini-4-helium',
+  });
+
+  // 2. Genuine processing backlog: 2100ms streamed audio with total_audio_proc_ms=100
+  //    -> processing lag 2000ms > 1800ms budget -> polish sheds to direct output.
+  await runScenario({
+    audioFrames: 14,
+    finalAudioProcMs: 100,
+    totalAudioProcMs: 100,
+    expectPolish: false,
+  });
 });
 
 async function runSimultaneousStreamingScenario(
@@ -12666,15 +12732,30 @@ async function runSimultaneousStreamingScenario(
 
     const agentFrames = () =>
       sttFrames.filter((frame) => frame.type === 'agent_text');
-    assert.equal(
-      agentFrames().length,
-      0,
-      `${modelId} must not preseed agent_text before confirmed playback`
+    // First emitted audio chunk immediately pre-seeds a tight <=16-char opening
+    // agent_text prefix, closing the ~250ms blind window during short TTS playback.
+    await waitForCondition(
+      () => agentFrames().length === 1,
+      1_000,
+      `${modelId} opening agent_text pre-seed on first audio chunk`
+    );
+    const preseedFrame = agentFrames()[0]!;
+    assert.equal(preseedFrame.end_of_segment, false);
+    assert.ok(
+      typeof preseedFrame.text === 'string' &&
+        preseedFrame.text.length > 0 &&
+        preseedFrame.text.length <= 16,
+      `${modelId} opening agent_text pre-seed must be non-empty and <=16 chars`
     );
     const turnOutputSoFar = outputs
       .filter((o) => o.turnId === turnId)
       .map((o) => o.text)
       .join('');
+    assert.equal(
+      String(preseedFrame.text),
+      turnOutputSoFar.slice(0, 16),
+      `${modelId} opening agent_text pre-seed must be the first <=16 chars of spoken text`
+    );
     controller.onPlaybackProgress?.({
       turnId,
       playedMs: 0,
@@ -12694,8 +12775,8 @@ async function runSimultaneousStreamingScenario(
       'Confirmed playback progress must feed non-empty agent_text'
     );
     assert.ok(
-      String(firstAgent.text).length <= 2,
-      'agent_text lookahead must be tiny (<=80ms)'
+      String(firstAgent.text).length <= 16,
+      'opening agent_text pre-seed/lookahead must stay capped at 16 chars'
     );
     assert.ok(
       turnOutputSoFar.startsWith(String(firstAgent.text)),
@@ -15142,7 +15223,7 @@ test('Soniox Gemini Polish replaceOutputTranscript does not block periodic-sessi
   }
 });
 
-test('onSttStreamReset flushes pending direct translator state on fresh STT rotation and keeps next turn clean', async () => {
+test('onSttStreamReset defers periodic rotation while a direct turn awaits trailing translation and keeps next turn clean', async () => {
   resetSonioxSttRegionPreferenceForTests();
   const server = http.createServer();
   const wss = new WebSocketServer({ noServer: true });
@@ -15198,9 +15279,9 @@ test('onSttStreamReset flushes pending direct translator state on fresh STT rota
       sttMaxSessionMs: 300,
       sttPingIntervalMs: 30,
       sttRefreshIdleDelayMs: 1,
-      // Deliberately huge: only onSttStreamReset -> fastCoordinator.flushAll can settle
-      // the pending dispatched turn promptly during rotation.
-      waitAfterEndMs: 5_000,
+      // Dispatched turn has no translation yet and waits 450ms to settle; rotation
+      // must wait for the pending direct turn instead of chopping it at maxSessionMs.
+      waitAfterEndMs: 450,
       trailingSettleMs: 20,
       maxSettleMs: 60,
     });
@@ -15213,12 +15294,16 @@ test('onSttStreamReset flushes pending direct translator state on fresh STT rota
         ],
       })
     );
-    // Rotation occurs on the 30ms keepalive after maxSessionMs; flushAll must settle
-    // the already-dispatched turn immediately instead of waiting 5s.
+    // maxSessionMs=300 elapses while the dispatched turn is still waiting on trailing
+    // translation: isIdle must keep rotation deferred until the turn settles at 450ms,
+    // then the next keepalive rotates onto a fresh stream and keeps Turn 2 clean.
+    await new Promise((resolve) => setTimeout(resolve, 380));
+    assert.equal(sockets.length, 1, 'rotation must wait for pending dispatched turn');
+    assert.equal(completes.length, 0);
     await waitForCondition(
       () => sockets.length >= 2 && startPayloads.length >= 2 && completes.length >= 1,
-      1_500,
-      'periodic rotation flush of pending dispatched turn'
+      2_500,
+      'periodic rotation after pending dispatched turn settles'
     );
     assert.equal(completes[0]?.empty, true);
     const rotated = startPayloads[1]!;

@@ -81,6 +81,7 @@ const BRIDGE_BLOCKED_THAI_REPLY_OR_CLAUSE_RE =
 const ECHO_OSCILLATION_WINDOW_MS = 8_000;
 const ECHO_OSCILLATION_MIN_CONTAINMENT = 0.65;
 const ECHO_OSCILLATION_MIN_REVERSE_CONTAINMENT = 0.7;
+const ECHO_EXACT_SHORT_OUTPUT_TAIL_MS = 650;
 
 /**
  * Returns true when a Soniox token carries an explicit third-language tag outside
@@ -142,10 +143,15 @@ export function detectEchoOscillation(
   const trimmedNext = nextInputText.trim();
   const trimmedPrev = prevOutputText.trim();
   if (!trimmedNext || !trimmedPrev) return false;
-  if (SHORT_QUICK_REPLY_RE.test(trimmedNext)) return false;
 
   const compactNext = normalizeForEchoCompare(trimmedNext);
   const compactPrev = normalizeForEchoCompare(trimmedPrev);
+  if (!compactNext || !compactPrev) return false;
+
+  // Exact normalized match of the entire just-spoken short output is speaker
+  // feedback (e.g. "โอเค" -> echo -> "โอเค"), never a protected quick reply.
+  if (compactNext === compactPrev) return true;
+  if (SHORT_QUICK_REPLY_RE.test(trimmedNext)) return false;
   if (compactNext.length < 4 || compactPrev.length < 4) return false;
 
   const forward = computeEchoContainment(trimmedNext, trimmedPrev);
@@ -378,6 +384,17 @@ function isProtectedQuickReply(
   if (!SHORT_QUICK_REPLY_RE.test(trimmedText) || compactInput.length === 0) {
     return false;
   }
+  // A quick reply that is an exact normalized copy of the entire just-played
+  // short output inside the acoustic tail is speaker feedback, not a listener reply.
+  const isExactShortOutputEcho = activeMatched.some((entry) => {
+    const compactRef = normalizeForEchoCompare(entry.text.trim());
+    return (
+      compactRef.length > 0 &&
+      compactRef === compactInput &&
+      sinceMs <= entry.playbackEndAt + ECHO_EXACT_SHORT_OUTPUT_TAIL_MS
+    );
+  });
+  if (isExactShortOutputEcho) return false;
   if (allEndedBeforeSpeech) {
     const isLowConfImmediateSuffixLeak =
       isLowConfidence &&
@@ -1513,9 +1530,16 @@ export class SonioxLanguageLaneRouter {
     text: string,
     turnId: number
   ): void {
-    if (!text || !this.callbacks.onProvisionalTranscript) return;
+    if (!this.callbacks.onProvisionalTranscript) return;
     const st = this.captions.get(turnId);
     if (st?.held) return;
+    if (!text) {
+      // Empty provisional text retracts a live caption (explicit `tokens: []` frame).
+      if (turnId > 0) {
+        this.callbacks.onProvisionalTranscript('', turnId, lane.id);
+      }
+      return;
+    }
     const echoGuard = this.activeEchoGuard;
     if (!st && echoGuard) {
       const now = this.now();
@@ -2068,7 +2092,8 @@ export class SonioxLanguageLaneRouter {
       const lane = this.lanes[0];
       if (!lane) return result;
       const now = this.now();
-      const rawTokens = Array.isArray(msg.tokens) ? msg.tokens : [];
+      const hasTokensArray = Array.isArray(msg.tokens);
+      const rawTokens = hasTokensArray ? msg.tokens! : [];
       // Manual & directional streams share the strict third-language allowlist too.
       const filteredTokens = rawTokens.filter(
         (tok) => !isStrayThirdLanguageNoiseToken(tok, this.partnerLang)
@@ -2093,10 +2118,12 @@ export class SonioxLanguageLaneRouter {
         }
         this.callbacks.onTurnActivity?.(lane.id);
       }
-      const assembled = lane.assembler.pushMessage({
-        ...msg,
-        tokens: filteredTokens,
-      });
+      // Never synthesize `tokens: []` for metadata-only frames (`msg.tokens === undefined`):
+      // the assembler would treat an explicit empty token array as a provisional retraction
+      // and wipe live captions. Explicit empty token arrays are forwarded as-is.
+      const assembled = lane.assembler.pushMessage(
+        hasTokensArray ? { ...msg, tokens: filteredTokens } : { ...msg }
+      );
       result.hadInputDelta = Boolean(assembled.inputDelta);
       result.completedTurn = Boolean(assembled.completedTurn);
       result.receivedFinalizeAck = assembled.receivedFinalizeAck;
@@ -2108,12 +2135,40 @@ export class SonioxLanguageLaneRouter {
       return result;
     }
 
-    const tokens = Array.isArray(msg.tokens) ? msg.tokens : [];
+    const now = this.now();
+    if (!Array.isArray(msg.tokens)) {
+      return result;
+    }
+    const tokens = msg.tokens;
     if (tokens.length === 0) {
+      // Explicit empty token array: forward to each lane assembler so provisional
+      // captions retract cleanly (the assembler distinguishes [] from undefined).
+      for (const lane of this.lanes) {
+        const assembled = lane.assembler.pushMessage({ ...msg, tokens: [] });
+        if (assembled.inputDelta) result.hadInputDelta = true;
+        if (assembled.completedTurn) result.completedTurn = true;
+        if (assembled.receivedFinalizeAck) result.receivedFinalizeAck = true;
+        lane.coalescer.handleAssembleResult(assembled);
+        if (!lane.assembler.hasPendingText() && !lane.coalescer.hasActiveAsrTurn()) {
+          const preserveEchoOnset =
+            lane.turnFirstActivityAt > 0 &&
+            Boolean(
+              this.activeEchoGuard?.isEchoRisk(
+                lane.id,
+                now,
+                lane.turnSawProvisional
+              )
+            ) &&
+            now - lane.turnFirstActivityAt <= 1500;
+          if (!preserveEchoOnset) {
+            lane.turnFirstActivityAt = 0;
+            lane.turnSawProvisional = false;
+          }
+        }
+      }
       return result;
     }
 
-    const now = this.now();
     const split = this.splitTokens(tokens);
     for (const lane of this.lanes) {
       const laneTokens = split.get(lane.id) ?? [];
