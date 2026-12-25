@@ -27,6 +27,15 @@ public struct LiveAudioMeterState: Sendable, Equatable {
         self.noiseFloor = noiseFloor
     }
 
+    /// Resets the adaptive meter for a new capture/session: restores the baseline noise
+    /// floor, clears the stationary-elevated-noise streak, and zeroes clipping windows.
+    public mutating func resetWindow(noiseFloor: Float) {
+        self.noiseFloor = Double(noiseFloor)
+        totalSamplesWindow = 0
+        clippedSamplesWindow = 0
+        consecutiveElevatedNoiseFrames = 0
+    }
+
     private mutating func adaptNoiseFloor(
         frameRms: Double,
         freezeNoiseFloor: Bool,

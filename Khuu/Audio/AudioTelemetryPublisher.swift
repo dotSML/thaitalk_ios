@@ -84,25 +84,20 @@ final class AudioTelemetryPublisher: @unchecked Sendable {
         lock.withLockUnchecked { $0.meter.noiseFloor }
     }
 
-    private static func resetMeterWindow(_ meter: inout LiveAudioMeterState) {
-        meter.totalSamplesWindow = 0
-        meter.clippedSamplesWindow = 0
-    }
-
     func resetMeterWindowForNewCapture() {
         lock.withLockUnchecked { state in
-            // A fresh capture must start from the default baseline: an elevated floor carried
-            // over from an earlier loud session would deafen soft Thai speech.
-            state.meter.noiseFloor = Self.defaultNoiseFloor
-            Self.resetMeterWindow(&state.meter)
+            // A fresh capture must start from the default baseline: an elevated floor and a
+            // carried-over elevated-noise streak from an earlier loud session would deafen
+            // soft Thai speech or immediately drift the new floor upward.
+            state.meter.resetWindow(noiseFloor: Float(Self.defaultNoiseFloor))
         }
     }
 
-    /// Resets the adaptive noise floor and meter windows for a brand-new session.
+    /// Resets the adaptive noise floor, elevated-noise streak, and meter windows for a
+    /// brand-new session.
     func resetMeterForNewSession() {
         lock.withLockUnchecked { state in
-            state.meter.noiseFloor = Self.defaultNoiseFloor
-            Self.resetMeterWindow(&state.meter)
+            state.meter.resetWindow(noiseFloor: Float(Self.defaultNoiseFloor))
         }
     }
 

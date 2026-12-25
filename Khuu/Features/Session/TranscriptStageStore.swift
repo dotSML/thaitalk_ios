@@ -1030,7 +1030,12 @@ public final class TranscriptStageStore {
     ) {
         markStandalonePlaybackHook()
         audioRoute.ensureActive(profile: sessionConnection.desiredCaptureProfile, intent: .tabletopFarField)
-        audioEngine.playWavData(data, playbackRate: playbackRate, bus: bus) { [weak self] in
+        audioEngine.playWavData(
+            data,
+            playbackRate: playbackRate,
+            bus: bus,
+            isStandaloneHistoryReplay: true
+        ) { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if self.replayingTurnId == turnId {

@@ -1341,9 +1341,9 @@ final class AudioPipelineHardeningTests: XCTestCase {
                 earbudLaneActive: false,
                 bothLaneActive: false,
                 isExternalPlaying: true,
-                hasReplayCompletion: true
+                isStandaloneHistoryReplay: true
             ),
-            "Standalone WAV replay must not count as pending live playback"
+            "Explicit standalone history replay must not count as pending live playback"
         )
         XCTAssertTrue(
             LiveAudioEngine.resolveHasPendingLivePlayback(
@@ -1351,7 +1351,7 @@ final class AudioPipelineHardeningTests: XCTestCase {
                 earbudLaneActive: false,
                 bothLaneActive: false,
                 isExternalPlaying: true,
-                hasReplayCompletion: false
+                isStandaloneHistoryReplay: false
             ),
             "External on-device speech still counts as pending playback"
         )
@@ -1361,8 +1361,121 @@ final class AudioPipelineHardeningTests: XCTestCase {
                 earbudLaneActive: false,
                 bothLaneActive: false,
                 isExternalPlaying: false,
-                hasReplayCompletion: false
+                isStandaloneHistoryReplay: false
             )
+        )
+        XCTAssertTrue(
+            LiveAudioEngine.resolveHasPendingLivePlayback(
+                speakerLaneActive: true,
+                earbudLaneActive: false,
+                bothLaneActive: false,
+                isExternalPlaying: true,
+                isStandaloneHistoryReplay: true
+            ),
+            "Active live TTS lane still counts even beside a standalone replay flag"
+        )
+    }
+
+    func testStandaloneHistoryReplayFlagIsExplicitAndResetOnStop() {
+        let env = makePipeline()
+        let initial = env.store.withLockUnchecked { state in
+            (state.isExternalPlaying, state.isStandaloneHistoryReplay)
+        }
+        XCTAssertFalse(initial.0)
+        XCTAssertFalse(initial.1, "Standalone replay flag must default false")
+
+        env.store.withLockUnchecked { state in
+            state.isExternalPlaying = true
+            state.isStandaloneHistoryReplay = true
+        }
+        env.audioQueue.sync {
+            env.pipeline.playWavDataOnQueue(
+                Data(),
+                playbackRate: 1.0,
+                bus: .defaultBus,
+                isStandaloneHistoryReplay: true,
+                onComplete: {}
+            )
+        }
+        // With no attached host the replay fails immediately and clears both flags.
+        let afterFailedPlay = env.store.withLockUnchecked { state in
+            (state.isExternalPlaying, state.isStandaloneHistoryReplay)
+        }
+        XCTAssertFalse(afterFailedPlay.0)
+        XCTAssertFalse(afterFailedPlay.1)
+
+        env.store.withLockUnchecked { state in
+            state.isExternalPlaying = true
+            state.isStandaloneHistoryReplay = true
+        }
+        let pendingDuringStandalone = env.store.withLockUnchecked { state in
+            LiveAudioEngine.resolveHasPendingLivePlayback(
+                speakerLaneActive: state.speakerLane.isActive,
+                earbudLaneActive: state.earbudLane.isActive,
+                bothLaneActive: state.bothLane.isActive,
+                isExternalPlaying: state.isExternalPlaying,
+                isStandaloneHistoryReplay: state.isStandaloneHistoryReplay
+            )
+        }
+        XCTAssertFalse(pendingDuringStandalone)
+        env.audioQueue.sync {
+            env.pipeline.stopReplayOnQueue()
+        }
+        let afterStop = env.store.withLockUnchecked { state in
+            (state.isExternalPlaying, state.isStandaloneHistoryReplay)
+        }
+        XCTAssertFalse(afterStop.0)
+        XCTAssertFalse(afterStop.1, "stopReplay must clear the standalone replay flag")
+    }
+
+    func testResetMeterWindowForNewCaptureAndSessionClearElevatedNoiseStreak() {
+        let telemetry = AudioTelemetryPublisher()
+        for _ in 0..<80 {
+            _ = telemetry.updateMeter(
+                frameRms: 0.006,
+                sampleCount: 320,
+                clippedSamples: 0,
+                freezeNoiseFloor: false
+            )
+        }
+        XCTAssertGreaterThan(telemetry.noiseFloor, 0.0025)
+        telemetry.resetMeterWindowForNewCapture()
+        XCTAssertEqual(telemetry.noiseFloor, 0.0025, accuracy: 0.0001)
+        let afterCaptureReset = telemetry.updateMeter(
+            frameRms: 0.006,
+            sampleCount: 320,
+            clippedSamples: 0,
+            freezeNoiseFloor: false
+        )
+        XCTAssertEqual(
+            afterCaptureReset.noiseFloor,
+            0.0025,
+            accuracy: 0.0001,
+            "Elevated-noise streak must not carry into a fresh capture"
+        )
+
+        for _ in 0..<80 {
+            _ = telemetry.updateMeter(
+                frameRms: 0.006,
+                sampleCount: 320,
+                clippedSamples: 0,
+                freezeNoiseFloor: false
+            )
+        }
+        XCTAssertGreaterThan(telemetry.noiseFloor, 0.00255)
+        telemetry.resetMeterForNewSession()
+        XCTAssertEqual(telemetry.noiseFloor, 0.0025, accuracy: 0.0001)
+        let afterSessionReset = telemetry.updateMeter(
+            frameRms: 0.006,
+            sampleCount: 320,
+            clippedSamples: 0,
+            freezeNoiseFloor: false
+        )
+        XCTAssertEqual(
+            afterSessionReset.noiseFloor,
+            0.0025,
+            accuracy: 0.0001,
+            "Elevated-noise streak must not carry into a new session"
         )
     }
 

@@ -219,6 +219,13 @@ public protocol LiveAudioEngineProviding: AnyObject, Sendable {
     func setStateChangeListener(_ listener: (@Sendable () -> Void)?)
     func flushLivePlayback()
     func playWavData(_ wavData: Data, playbackRate: Float, bus: AudioOutputBus, onComplete: (@Sendable () -> Void)?)
+    func playWavData(
+        _ wavData: Data,
+        playbackRate: Float,
+        bus: AudioOutputBus,
+        isStandaloneHistoryReplay: Bool,
+        onComplete: (@Sendable () -> Void)?
+    )
     func stopReplay()
     @discardableResult
     func acquireOwnership(_ owner: AudioEngineCallbackOwner, callbacks: AudioEngineCallbacks) -> AudioEngineOwnershipLease
@@ -281,6 +288,18 @@ public extension LiveAudioEngineProviding {
         onComplete: (@Sendable () -> Void)?
     ) {
         playWavData(wavData, playbackRate: playbackRate, bus: .defaultBus, onComplete: onComplete)
+    }
+
+    /// Default standalone-history-replay overload keeps existing mocks compiling while
+    /// treating their replay as non-standalone (false).
+    func playWavData(
+        _ wavData: Data,
+        playbackRate: Float,
+        bus: AudioOutputBus,
+        isStandaloneHistoryReplay: Bool,
+        onComplete: (@Sendable () -> Void)?
+    ) {
+        playWavData(wavData, playbackRate: playbackRate, bus: bus, onComplete: onComplete)
     }
 }
 
@@ -349,6 +368,9 @@ struct EngineState {
     var replayGeneration: UInt64 = 0
     var pendingReplayCompletion: (@Sendable () -> Void)? = nil
     var isExternalPlaying = false
+    /// True only for explicit standalone history replay (`playWavData` with
+    /// `isStandaloneHistoryReplay: true`), which must not count as pending live playback.
+    var isStandaloneHistoryReplay = false
     var playbackEndedAtMs: Double = 0
     var externalPlaybackEndedAtMs: Double = 0
     var forcedHoldUntilMs: Double = 0
@@ -512,8 +534,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
 
     /// True when any playback lane still has active or queued buffers, including un-flushed
     /// live TTS waiting behind the first-burst cushion before `isPlaying` flips true.
-    /// Standalone history WAV replay (`isExternalPlaying` paired with a pending replay
-    /// completion) is not live TTS and must not suppress live `.playbackState` frames.
+    /// Explicit standalone history replay (`isStandaloneHistoryReplay`) is not live TTS
+    /// and must not suppress live `.playbackState` frames.
     public var hasPendingLivePlayback: Bool {
         stateStore.withLockUnchecked { state in
             Self.resolveHasPendingLivePlayback(
@@ -521,7 +543,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 earbudLaneActive: state.earbudLane.isActive,
                 bothLaneActive: state.bothLane.isActive,
                 isExternalPlaying: state.isExternalPlaying,
-                hasReplayCompletion: state.pendingReplayCompletion != nil
+                isStandaloneHistoryReplay: state.isStandaloneHistoryReplay
             )
         }
     }
@@ -531,9 +553,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         earbudLaneActive: Bool,
         bothLaneActive: Bool,
         isExternalPlaying: Bool,
-        hasReplayCompletion: Bool
+        isStandaloneHistoryReplay: Bool
     ) -> Bool {
-        let isExternalSpeechPlaying = isExternalPlaying && !hasReplayCompletion
+        let isExternalSpeechPlaying = isExternalPlaying && !isStandaloneHistoryReplay
         return speakerLaneActive
             || earbudLaneActive
             || bothLaneActive
@@ -855,6 +877,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             state.bothLane.resetForFlush()
             state.replayGeneration &+= 1
             state.isExternalPlaying = false
+            state.isStandaloneHistoryReplay = false
             state.playbackEndedAtMs = 0
             state.externalPlaybackEndedAtMs = 0
             state.postPlaybackGateUntilMs = 0
@@ -874,6 +897,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         stateStore.withLockUnchecked { state in
             if active {
                 state.isExternalPlaying = true
+                state.isStandaloneHistoryReplay = false
             } else if state.isExternalPlaying {
                 state.isExternalPlaying = false
                 state.externalPlaybackEndedAtMs = nowMs + Double(state.config.hardwareTailMs)
@@ -1368,8 +1392,30 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         bus: AudioOutputBus,
         onComplete: (@Sendable () -> Void)?
     ) {
+        playWavData(
+            wavData,
+            playbackRate: playbackRate,
+            bus: bus,
+            isStandaloneHistoryReplay: false,
+            onComplete: onComplete
+        )
+    }
+
+    public func playWavData(
+        _ wavData: Data,
+        playbackRate: Float,
+        bus: AudioOutputBus,
+        isStandaloneHistoryReplay: Bool,
+        onComplete: (@Sendable () -> Void)?
+    ) {
         audioQueue.async { [weak self] in
-            self?.playback.playWavDataOnQueue(wavData, playbackRate: playbackRate, bus: bus, onComplete: onComplete)
+            self?.playback.playWavDataOnQueue(
+                wavData,
+                playbackRate: playbackRate,
+                bus: bus,
+                isStandaloneHistoryReplay: isStandaloneHistoryReplay,
+                onComplete: onComplete
+            )
         }
     }
 
@@ -1461,6 +1507,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             state.bothLane.resetForFlush()
             state.replayGeneration &+= 1
             state.isExternalPlaying = false
+            state.isStandaloneHistoryReplay = false
             state.postPlaybackGateUntilMs = 0
             let displaced = state.pendingReplayCompletion
             state.pendingReplayCompletion = nil

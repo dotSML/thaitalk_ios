@@ -660,15 +660,12 @@ public final class LiveSpeechGate: Sendable {
             let isPlaybackOnsetActive = params.effectivePlaybackActive
                 || params.fullDuplexAecPlaybackActive
             if params.frameRms >= params.effectiveActiveThreshold {
-                let isStrongClearIdleFrame = !isPlaybackOnsetActive
-                    && !input.isRejectedNoise
-                    && params.frameRms >= params.effectiveActiveThreshold * 1.8
-                let onsetGain = isStrongClearIdleFrame
-                    ? params.frameStepMs * 2.0
-                    : params.frameStepMs
+                // Strict sustained 40 ms idle onset: no single-frame loudness bypass, so a
+                // transient 20 ms click/pop can never open the gate. Weak idle frames below
+                // still decay gently instead of resetting soft Thai consonant progress.
                 state.consecutiveSoftMs = min(
                     Self.maximumConsecutiveSoftMs,
-                    state.consecutiveSoftMs + onsetGain
+                    state.consecutiveSoftMs + params.frameStepMs
                 )
             } else if isPlaybackOnsetActive || state.phase.isOpen {
                 // During playback onset/hangover keep the hard reset so transient residual echo

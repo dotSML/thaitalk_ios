@@ -194,13 +194,13 @@ struct Shard03SpeechGateEchoShieldTests {
         )
     }
 
-    @Test("Idle onset decays gently across dips while strong clear speech opens immediately")
-    func idleOnsetDecayAndStrongBoost() {
+    @Test("Idle onset decays gently across dips and requires sustained 40ms even for loud speech")
+    func idleOnsetDecayAndStrictSustainedOnset() {
         let gate = LiveSpeechGate(
             initialConfig: LiveSpeechGateConfig(hangoverMs: 0, preRollMs: 0, minOnsetMs: 60)
         )
-        // Moderate frames stay below the 1.8x strong boost; the weak dip decays 40 -> 30
-        // instead of resetting to 0, so two more moderate frames reach 70 >= 60.
+        // The weak dip decays 40 -> 30 instead of resetting to 0, so two more moderate frames
+        // reach 70 >= 60.
         let rmsSequence = [0.007, 0.007, 0.001, 0.007, 0.007]
         var opens: [Bool] = []
         for (index, rms) in rmsSequence.enumerated() {
@@ -211,15 +211,16 @@ struct Shard03SpeechGateEchoShieldTests {
         }
         #expect(opens == [false, false, false, false, true])
 
-        // A clear strong frame (>= 1.8x threshold) with no rejection opens a 40ms-onset gate
-        // on the very first 20ms frame.
-        let strongGate = LiveSpeechGate(
+        // Even a loud clear idle frame needs a second 20ms frame: no single-frame click/pop bypass.
+        let sustainedGate = LiveSpeechGate(
             initialConfig: LiveSpeechGateConfig(hangoverMs: 0, preRollMs: 0, minOnsetMs: 40)
         )
-        let strong = strongGate.evaluateFrame(gateInput(rms: 0.02, nowMs: 0))
-        #expect(strong.gateOpen)
+        let first = sustainedGate.evaluateFrame(gateInput(rms: 0.02, nowMs: 0))
+        #expect(!first.gateOpen, "A single 20ms loud idle frame must not open a 40ms-onset gate")
+        let second = sustainedGate.evaluateFrame(gateInput(rms: 0.02, nowMs: 20))
+        #expect(second.gateOpen)
 
-        // Rejected noise keeps the normal onset path instead of the strong clear boost.
+        // Rejected noise keeps its +20ms onset cushion too.
         let rejectedGate = LiveSpeechGate(
             initialConfig: LiveSpeechGateConfig(hangoverMs: 0, preRollMs: 0, minOnsetMs: 40)
         )
@@ -227,6 +228,82 @@ struct Shard03SpeechGateEchoShieldTests {
             gateInput(rms: 0.02, rejectedNoise: true, nowMs: 0)
         )
         #expect(!rejected.gateOpen)
+    }
+
+    @Test("Faithful repeated interjections pass while non-faithful and empty-source loops reject")
+    func faithfulRepeatedInterjectionParity() {
+        func guardrail(
+            source: String,
+            output: String,
+            target: LanguageCode
+        ) -> TranslationGuardrailResult {
+            TranslationGuardrail.evaluate(
+                sourceText: source,
+                outputText: output,
+                targetLang: target
+            )
+        }
+        // Faithful literal translations of genuinely 3x/4x-repeated emphatic speech pass.
+        #expect(guardrail(source: "No, no, no!", output: "ไม่ ไม่ ไม่!", target: .th).ok)
+        #expect(guardrail(source: "No, no, no!", output: "ไม่ ไม่ ไม่ ครับ", target: .th).ok)
+        #expect(guardrail(source: "No, no, no, no!", output: "ไม่ ไม่ ไม่ ไม่!", target: .th).ok)
+        // Non-faithful shapes still reject.
+        #expect(
+            guardrail(source: "No, no, no!", output: "ครับ okay okay okay", target: .th).reason ==
+                .repetitionLoop
+        )
+        #expect(
+            guardrail(source: "Okay", output: "สวัสดี—สวัสดี—สวัสดี", target: .th).reason ==
+                .repetitionLoop
+        )
+        #expect(
+            guardrail(source: "", output: "okay okay okay", target: .en).reason ==
+                .repetitionLoop
+        )
+        // Comma/ellipsis/dash tokenization handles unspaced-ish separators.
+        #expect(TranslationGuardrail.normalizeGuardrailLoopTokens("No,no;no—no…no...") == [
+            "no", "no", "no", "no", "no",
+        ])
+        // deloopTranscript honors faithful interjections when source is supplied.
+        let faithful = LiveTranscriptLogic.deloopTranscript(
+            "ไม่ ไม่ ไม่ ครับ",
+            sourceText: "No, no, no!"
+        )
+        #expect(faithful == TranscriptDeloopResult(text: "ไม่ ไม่ ไม่ ครับ", hadLoop: false, droppedEntirely: false))
+        // Without source it still drops as before.
+        #expect(LiveTranscriptLogic.deloopTranscript("ไม่ ไม่ ไม่").droppedEntirely)
+    }
+
+    @Test("en/et script purity strips source-verbatim Thai runs while keeping unseen Thai rejected")
+    func sourceVerbatimThaiStrippingParity() {
+        let source = "คำว่า สบายดี หมายถึงอะไร"
+        let quoted = TranslationGuardrail.evaluate(
+            sourceText: source,
+            outputText: "What does สบายดี mean?",
+            targetLang: .en
+        )
+        #expect(quoted.ok, "\(quoted)")
+        #expect(
+            TranslationGuardrail.stripSourceVerbatimThaiTokens(
+                output: "What does สบายดี mean?",
+                source: source
+            ) == "What does   mean?"
+        )
+        // Longest-first replacement strips the full quoted phrase before shorter substrings.
+        let longSource = "สบายดีมาก"
+        #expect(
+            TranslationGuardrail.stripSourceVerbatimThaiTokens(
+                output: "สบายดีมาก",
+                source: longSource
+            ) == " "
+        )
+        // Thai not present in source still trips script purity.
+        let unseen = TranslationGuardrail.evaluate(
+            sourceText: source,
+            outputText: "What does สวัสดี mean?",
+            targetLang: .en
+        )
+        #expect(unseen.reason == .scriptPurity)
     }
 
     @Test("Playback onset keeps the hard reset so echo spikes cannot accumulate")
@@ -485,9 +562,22 @@ struct Shard03ReducerAndDuplexTests {
         }
         _ = meter.update(frameRms: 0.006, sampleCount: 320, clippedSamples: 0, freezeNoiseFloor: true)
         #expect(meter.consecutiveElevatedNoiseFrames == 0)
+
+        // resetWindow restores the baseline floor and clears elevated/noise/clipping windows.
+        var resetting = LiveAudioMeterState(noiseFloor: 0.004)
+        for _ in 0..<80 {
+            _ = resetting.update(frameRms: 0.006, sampleCount: 320, clippedSamples: 10, freezeNoiseFloor: false)
+        }
+        #expect(resetting.consecutiveElevatedNoiseFrames == 80)
+        #expect(resetting.totalSamplesWindow > 0)
+        resetting.resetWindow(noiseFloor: Float(0.0025))
+        #expect(resetting.noiseFloor == Double(Float(0.0025)))
+        #expect(resetting.consecutiveElevatedNoiseFrames == 0)
+        #expect(resetting.totalSamplesWindow == 0)
+        #expect(resetting.clippedSamplesWindow == 0)
     }
 
-    @Test("Open simultaneous turn stays open during tick and cancelAllTurns ends every started turn")
+    @Test("Open simultaneous turn stays open during tick and cancelAllTurns ends every pending turn")
     func playbackTrackerOpenTurnAndCancelAll() {
         var tracker = makeTracker()
         _ = tracker.setPlaybackActive(true, nowMs: 0)
@@ -521,11 +611,34 @@ struct Shard03ReducerAndDuplexTests {
         #expect(!multi.hasPendingTurns)
         #expect(multi.pendingTurnIds.isEmpty)
 
-        // Unstarted turns produce no terminal updates but are cleared.
+        // Queued unstarted turns also produce terminal updates so pre-seeded agent_text
+        // segments close and queued turns are cleared, and the playback clock stops.
         var unstarted = makeTracker()
-        #expect(unstarted.cancelAllTurns().isEmpty)
+        let unstartedCancelled = unstarted.cancelAllTurns()
+        #expect(unstartedCancelled.map(\.turnId) == [1, 2])
+        #expect(unstartedCancelled.allSatisfy { $0.audioEnded })
         #expect(!unstarted.hasPendingTurns)
         #expect(unstarted.getTurnForTest(1) == nil)
+
+        // A lost turnComplete on an open drained head cannot wedge newer queued turns forever.
+        var stalled = LivePlaybackProgressTracker(openHeadStallFallbackMs: 500)
+        stalled.recordChunk(turnId: 1, chunkMs: 200, nowMs: 0, text: "one")
+        stalled.recordChunk(turnId: 2, chunkMs: 300, nowMs: 0, text: "two")
+        _ = stalled.setPlaybackActive(true, nowMs: 0)
+        #expect(stalled.tick(nowMs: 200) == [.init(turnId: 1, playedMs: 200, durationMs: 200, audioEnded: false, text: "one")])
+        #expect(stalled.tick(nowMs: 499).isEmpty)
+        let autoFinalized = stalled.tick(nowMs: 500)
+        #expect(autoFinalized.first == .init(turnId: 1, playedMs: 200, durationMs: 200, audioEnded: true, text: "one"))
+        #expect(stalled.pendingTurnIds == [2])
+        // Default fallback still holds an open head before 2500ms.
+        var defaultStalled = makeTracker()
+        _ = defaultStalled.setPlaybackActive(true, nowMs: 0)
+        _ = defaultStalled.tick(nowMs: 200)
+        #expect(defaultStalled.tick(nowMs: 2_499).isEmpty)
+        #expect(defaultStalled.pendingTurnIds == [1, 2])
+        let defaultAuto = defaultStalled.tick(nowMs: 2_500)
+        #expect(defaultAuto.first?.turnId == 1)
+        #expect(defaultAuto.first?.audioEnded == true)
     }
 
     @Test("interruptTurn(nil) targets newest output turn with fallback to newest turn")
