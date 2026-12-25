@@ -1861,3 +1861,241 @@ test('FastLiveTranslationCoordinator scoped noteEchoDropped/turn rejection prese
   );
   assert.deepEqual(loopTail.events, []);
 });
+
+test('segmentSonioxFastFrameTokens splits Gathering speaker changes, preserves per-speaker translations, and resets speaker identity at boundaries', () => {
+  const tokens = [
+    {
+      text: 'Hello ',
+      is_final: true,
+      language: 'en',
+      speaker: '1',
+      translation_status: 'original',
+    },
+    {
+      text: 'สวัสดี',
+      is_final: true,
+      language: 'th',
+      source_language: 'en',
+      translation_status: 'translation',
+    },
+    {
+      text: 'How are you?',
+      is_final: true,
+      language: 'en',
+      speaker: '2',
+      translation_status: 'original',
+    },
+    {
+      text: 'สบายดีไหม',
+      is_final: true,
+      language: 'th',
+      source_language: 'en',
+      translation_status: 'translation',
+    },
+  ];
+
+  // Default (splitOnSpeakerChange false) preserves the single-segment behavior.
+  const unsplit = segmentSonioxFastFrameTokens(tokens, 'en', true, 'partner');
+  assert.equal(unsplit.segments.length, 1);
+  assert.equal(
+    unsplit.segments[0]?.originalTokens.map((t) => t.text).join(''),
+    'Hello How are you?'
+  );
+
+  const split = segmentSonioxFastFrameTokens(tokens, 'en', true, 'partner', {
+    splitOnSpeakerChange: true,
+  });
+  assert.equal(split.segments.length, 2);
+  assert.equal(
+    split.segments[0]?.originalTokens.map((t) => t.text).join(''),
+    'Hello '
+  );
+  assert.deepEqual(split.segments[0]?.activeSpeechLanes, ['partner']);
+  assert.equal(
+    split.segments[0]?.finalizedTranslationsByLane.get('partner'),
+    'สวัสดี'
+  );
+  assert.equal(
+    split.segments[1]?.originalTokens.map((t) => t.text).join(''),
+    'How are you?'
+  );
+  assert.deepEqual(split.segments[1]?.activeSpeechLanes, ['partner']);
+  assert.equal(
+    split.segments[1]?.finalizedTranslationsByLane.get('partner'),
+    'สบายดีไหม'
+  );
+  assert.equal(split.lastSpeakerByLane?.get('partner'), '2');
+
+  // Across frames: persisted initialSpeakerByLane detects speaker 3 and flushes
+  // speaker 2's late leading translation into its own segment before speaker 3.
+  const crossFrame = segmentSonioxFastFrameTokens(
+    [
+      {
+        text: 'ครับ',
+        is_final: true,
+        language: 'th',
+        source_language: 'en',
+        translation_status: 'translation',
+      },
+      {
+        text: 'Goodbye',
+        is_final: true,
+        language: 'en',
+        speaker: '3',
+        translation_status: 'original',
+      },
+      {
+        text: 'ลาก่อน',
+        is_final: true,
+        language: 'th',
+        source_language: 'en',
+        translation_status: 'translation',
+      },
+    ],
+    'en',
+    true,
+    'partner',
+    {
+      splitOnSpeakerChange: true,
+      initialSpeakerByLane: split.lastSpeakerByLane,
+    }
+  );
+  assert.equal(crossFrame.segments.length, 2);
+  assert.deepEqual(crossFrame.segments[0]?.originalTokens, []);
+  assert.equal(
+    crossFrame.segments[0]?.finalizedTranslationsByLane.get('partner'),
+    'ครับ'
+  );
+  assert.equal(
+    crossFrame.segments[1]?.originalTokens.map((t) => t.text).join(''),
+    'Goodbye'
+  );
+  assert.equal(
+    crossFrame.segments[1]?.finalizedTranslationsByLane.get('partner'),
+    'ลาก่อน'
+  );
+  assert.equal(crossFrame.lastSpeakerByLane?.get('partner'), '3');
+
+  // Boundary reset clears speaker tracking so the next utterance starts fresh.
+  const withBoundary = segmentSonioxFastFrameTokens(
+    [
+      {
+        text: 'Bye',
+        is_final: true,
+        language: 'en',
+        speaker: '3',
+        translation_status: 'original',
+      },
+      { text: '<end>', is_final: true },
+    ],
+    'en',
+    true,
+    'partner',
+    {
+      splitOnSpeakerChange: true,
+      initialSpeakerByLane: crossFrame.lastSpeakerByLane,
+    }
+  );
+  assert.equal(withBoundary.segments.length, 1);
+  assert.equal(withBoundary.lastSpeakerByLane?.has('partner'), false);
+});
+
+test('FastLiveTranslationCoordinator clears S1 pendingTranslation on S2 start and isolates speaker-split turns', () => {
+  const langs = { sourceLang: 'en', targetLang: 'th' } as const;
+
+  // S1 translation accumulated while turn 1 is active must NEVER flush onto turn 2.
+  const bleed = createCoordinatorHarness();
+  bleed.coordinator.noteInputEmitted('partner', 1, langs, 'speaker-1');
+  bleed.coordinator.pushTranslationDelta('partner', 'สวัสดีครับ', langs);
+  assert.deepEqual(bleed.events, ['out:1:สวัสดีครับ']);
+
+  bleed.coordinator.noteInputEmitted('partner', 2, langs, 'speaker-2');
+  assert.deepEqual(
+    bleed.events,
+    ['out:1:สวัสดีครับ'],
+    'leftover Speaker 1 pendingTranslation must be cleared, not flushed onto turn 2'
+  );
+  bleed.coordinator.pushTranslationDelta('partner', 'สบายดีครับ', langs);
+  assert.deepEqual(bleed.events, [
+    'out:1:สวัสดีครับ',
+    'out:2:สบายดีครับ',
+  ]);
+
+  // A speaker-split dispatch with translation still settles cleanly when S2 starts.
+  const split = createCoordinatorHarness();
+  split.coordinator.noteInputEmitted('partner', 1, langs, 'speaker-1');
+  split.coordinator.pushTranslationDelta('partner', 'สวัสดีครับ', langs);
+  split.coordinator.onTurnDispatched({
+    laneId: 'partner',
+    turnId: 1,
+    sourceLang: 'en',
+    targetLang: 'th',
+    reason: 'speaker_change',
+    speakerId: 'speaker-1',
+  });
+  split.events.length = 0;
+  split.coordinator.noteInputEmitted('partner', 2, langs, 'speaker-2');
+  assert.deepEqual(split.events, ['tts-finish:1:สวัสดีครับ']);
+
+  // Speaker 1 must not remain in the recentlyFlushed slot while Speaker 2 is active.
+  const recentIsolation = createCoordinatorHarness();
+  recentIsolation.coordinator.noteInputEmitted(
+    'partner',
+    1,
+    langs,
+    'speaker-1'
+  );
+  recentIsolation.coordinator.pushTranslationDelta(
+    'partner',
+    'สวัสดีครับ',
+    langs
+  );
+  recentIsolation.coordinator.onTurnDispatched({
+    laneId: 'partner',
+    turnId: 1,
+    sourceLang: 'en',
+    targetLang: 'th',
+    reason: 'speaker_change',
+    speakerId: 'speaker-1',
+  });
+  recentIsolation.coordinator.noteInputEmitted(
+    'partner',
+    2,
+    langs,
+    'speaker-2'
+  );
+  recentIsolation.events.length = 0;
+  recentIsolation.coordinator.noteTurnRejected('partner', 2);
+  recentIsolation.coordinator.pushTranslationDelta('partner', ' late', langs);
+  assert.deepEqual(recentIsolation.events, []);
+
+  // An empty speaker-split turn becomes immediateFinalize (bounded empty wait)
+  // and also finalizes immediately when Speaker 2's input arrives.
+  const emptySplit = createCoordinatorHarness();
+  emptySplit.coordinator.noteInputEmitted('partner', 3, langs, 'speaker-1');
+  emptySplit.coordinator.onTurnDispatched({
+    laneId: 'partner',
+    turnId: 3,
+    sourceLang: 'en',
+    targetLang: 'th',
+    reason: 'speaker_change',
+    speakerId: 'speaker-1',
+  });
+  emptySplit.advance(FAST_MANUAL_FINALIZE_WAIT_EMPTY_MS - 10);
+  assert.deepEqual(emptySplit.events, []);
+  emptySplit.advance(20);
+  assert.deepEqual(emptySplit.events, ['empty:3']);
+
+  const immediateEmpty = createCoordinatorHarness();
+  immediateEmpty.coordinator.noteInputEmitted('partner', 4, langs, 'speaker-1');
+  immediateEmpty.coordinator.onTurnDispatched({
+    laneId: 'partner',
+    turnId: 4,
+    sourceLang: 'en',
+    targetLang: 'th',
+    reason: 'speaker_change',
+    speakerId: 'speaker-1',
+  });
+  immediateEmpty.coordinator.noteInputEmitted('partner', 5, langs, 'speaker-2');
+  assert.deepEqual(immediateEmpty.events, ['empty:4']);
+});
