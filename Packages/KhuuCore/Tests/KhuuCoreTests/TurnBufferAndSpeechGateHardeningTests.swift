@@ -145,17 +145,183 @@ struct TurnBufferAndSpeechGateHardeningTests {
         multi.appendInput(text: "second", turnId: 2, nowMs: 30)
         multi.setInputMetadata(
             turnId: 2,
-            meta: LiveTurnInputMetadata(speakerId: "spk_2"),
+            meta: LiveTurnInputMetadata(speakerId: "spk_1"),
             nowMs: 30
         )
         multi.appendOutput(text: "two", turnId: 2, nowMs: 40)
         let merged = multi.completeTurnOrDrain(turnId: nil, drainWhenMissing: true)
-        #expect(merged.speakerId == "spk_2")
+        #expect(merged.speakerId == "spk_1")
         #expect(merged.speakerLabel == nil)
         #expect(merged.speakerColorIndex == nil)
         #expect(merged.speakerVoiceStatus == nil)
         #expect(merged.sourceLang == nil)
         #expect(merged.targetLang == nil)
+    }
+
+    @Test("setInputMetadata clears stale speaker tuple when speakerId changes")
+    func speakerMetadataTupleResetsOnSpeakerChange() {
+        let buffer = LiveTurnBuffer()
+        buffer.appendInput(text: "Hello", turnId: 1, nowMs: 10)
+        buffer.setInputMetadata(
+            turnId: 1,
+            meta: LiveTurnInputMetadata(
+                speakerId: "spk_1",
+                speakerLabel: "May",
+                speakerColorIndex: 3,
+                speakerVoiceStatus: .cloned
+            ),
+            nowMs: 20
+        )
+
+        // Speaker change with only a color clears the old label/voice tuple.
+        let switched = buffer.setInputMetadata(
+            turnId: 1,
+            meta: LiveTurnInputMetadata(
+                speakerId: "spk_2",
+                speakerColorIndex: 4
+            ),
+            nowMs: 30
+        )
+        #expect(switched.speakerId == "spk_2")
+        #expect(switched.speakerLabel == nil)
+        #expect(switched.speakerColorIndex == 4)
+        #expect(switched.speakerVoiceStatus == nil)
+
+        // Same-speaker metadata updates still preserve unspecified tuple fields.
+        let same = buffer.setInputMetadata(
+            turnId: 1,
+            meta: LiveTurnInputMetadata(
+                speakerId: " spk_2 ",
+                speakerLabel: "Nok"
+            ),
+            nowMs: 40
+        )
+        #expect(same.speakerId == "spk_2")
+        #expect(same.speakerLabel == "Nok")
+        #expect(same.speakerColorIndex == 4)
+        #expect(same.speakerVoiceStatus == nil)
+
+        // Another speaker change with only a voice status clears stale label/color.
+        let cleared = buffer.setInputMetadata(
+            turnId: 1,
+            meta: LiveTurnInputMetadata(
+                speakerId: "spk_3",
+                speakerVoiceStatus: .preset
+            ),
+            nowMs: 50
+        )
+        #expect(cleared.speakerId == "spk_3")
+        #expect(cleared.speakerLabel == nil)
+        #expect(cleared.speakerColorIndex == nil)
+        #expect(cleared.speakerVoiceStatus == .preset)
+
+        // A speaker change may populate a fresh coherent tuple from the same frame.
+        let fresh = buffer.setInputMetadata(
+            turnId: 1,
+            meta: LiveTurnInputMetadata(
+                speakerId: "spk_4",
+                speakerLabel: "Somchai",
+                speakerColorIndex: 5,
+                speakerVoiceStatus: .failed
+            ),
+            nowMs: 60
+        )
+        #expect(fresh.speakerId == "spk_4")
+        #expect(fresh.speakerLabel == "Somchai")
+        #expect(fresh.speakerColorIndex == 5)
+        #expect(fresh.speakerVoiceStatus == .failed)
+    }
+
+    @Test("completeTurnOrDrain drains oldest only when distinct Gathering speakers are buffered")
+    func multiSpeakerDrainPreservesOtherSpeakerTurns() {
+        let buffer = LiveTurnBuffer()
+        buffer.appendInput(text: "first", turnId: 1, nowMs: 10)
+        buffer.setInputMetadata(
+            turnId: 1,
+            meta: LiveTurnInputMetadata(
+                speakerId: "spk_1",
+                speakerLabel: "May",
+                speakerColorIndex: 0,
+                speakerVoiceStatus: .preset
+            ),
+            nowMs: 11
+        )
+        buffer.appendOutput(text: "one", turnId: 1, nowMs: 12)
+
+        buffer.appendInput(text: "second", turnId: 2, nowMs: 20)
+        buffer.setInputMetadata(
+            turnId: 2,
+            meta: LiveTurnInputMetadata(
+                speakerId: "spk_2",
+                speakerLabel: "Somchai",
+                speakerColorIndex: 1,
+                speakerVoiceStatus: .cloned
+            ),
+            nowMs: 21
+        )
+        buffer.appendOutput(text: "two", turnId: 2, nowMs: 22)
+
+        let oldest = buffer.completeTurnOrDrain(turnId: nil, drainWhenMissing: false)
+        #expect(oldest.turnId == 1)
+        #expect(oldest.input == "first")
+        #expect(oldest.output == "one")
+        #expect(oldest.speakerId == "spk_1")
+        #expect(oldest.speakerLabel == "May")
+        #expect(oldest.speakerColorIndex == 0)
+        #expect(oldest.speakerVoiceStatus == .preset)
+
+        // Remaining speaker turn stays intact and drains on its own turnComplete.
+        let remaining = buffer.getTurn(2)
+        #expect(remaining?.input == "second")
+        #expect(remaining?.output == "two")
+        #expect(remaining?.speakerId == "spk_2")
+        let second = buffer.completeTurnOrDrain(turnId: 2, drainWhenMissing: false)
+        #expect(second.turnId == 2)
+        #expect(second.input == "second")
+        #expect(second.output == "two")
+        #expect(second.speakerId == "spk_2")
+        #expect(second.speakerLabel == "Somchai")
+        #expect(second.speakerColorIndex == 1)
+        #expect(second.speakerVoiceStatus == .cloned)
+        #expect(buffer.getTurn(1) == nil)
+        #expect(buffer.getTurn(2) == nil)
+
+        // Same-speaker multi-turn drain keeps the existing merged behavior.
+        let sameSpeaker = LiveTurnBuffer()
+        sameSpeaker.appendInput(text: "alpha", turnId: 1, nowMs: 10)
+        sameSpeaker.setInputMetadata(
+            turnId: 1,
+            meta: LiveTurnInputMetadata(speakerId: "spk_1"),
+            nowMs: 11
+        )
+        sameSpeaker.appendOutput(text: "A", turnId: 1, nowMs: 12)
+        sameSpeaker.appendInput(text: "beta", turnId: 2, nowMs: 20)
+        sameSpeaker.setInputMetadata(
+            turnId: 2,
+            meta: LiveTurnInputMetadata(speakerId: " spk_1 "),
+            nowMs: 21
+        )
+        sameSpeaker.appendOutput(text: "B", turnId: 2, nowMs: 22)
+        let mergedSame = sameSpeaker.completeTurnOrDrain(turnId: nil, drainWhenMissing: false)
+        #expect(mergedSame.turnId == 2)
+        #expect(mergedSame.input == "alpha beta")
+        #expect(mergedSame.output == "A B")
+        #expect(mergedSame.speakerId == "spk_1")
+        #expect(sameSpeaker.getTurn(1) == nil)
+        #expect(sameSpeaker.getTurn(2) == nil)
+
+        // Untagged multi-turn drain keeps the existing merged behavior.
+        let untagged = LiveTurnBuffer()
+        untagged.appendInput(text: "one", turnId: 1, nowMs: 10)
+        untagged.appendOutput(text: "1", turnId: 1, nowMs: 11)
+        untagged.appendInput(text: "two", turnId: 2, nowMs: 20)
+        untagged.appendOutput(text: "2", turnId: 2, nowMs: 21)
+        let mergedUntagged = untagged.completeTurnOrDrain(turnId: nil, drainWhenMissing: false)
+        #expect(mergedUntagged.input == "one two")
+        #expect(mergedUntagged.output == "1 2")
+        #expect(mergedUntagged.speakerId == nil)
+        #expect(untagged.getTurn(1) == nil)
+        #expect(untagged.getTurn(2) == nil)
     }
 
     @Test("Turn buffer distinguishes finalized output from volatile provisional output")

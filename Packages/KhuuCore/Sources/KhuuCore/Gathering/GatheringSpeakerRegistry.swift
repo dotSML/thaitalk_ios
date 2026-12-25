@@ -12,7 +12,7 @@ public enum GatheringVoices {
     public static let cloneMaxAudioMs = 12000.0
     public static let maxClonedSpeakers = 6
     public static let speakerColorCount = 6
-    public static let speakerFallbackWindowMs = 6000.0
+    public static let speakerFallbackWindowMs = 2_500.0
     public static let ringBufferDefaultMs = 45000.0
 }
 
@@ -700,13 +700,15 @@ public final class GatheringSpeakerRegistry {
         speakerId: String,
         pcm: Data,
         sampleRate: Double,
-        nowMs: Double? = nil
+        nowMs: Double? = nil,
+        hasExplicitSpeakerTag: Bool = true
     ) -> RecordSpeakerSpeechResult {
         let createdPair = getOrCreateInternal(speakerId)
         var entry = createdPair.entry
-        let effectiveNow = resolveEffectiveNowMs(nowMs)
-        lastRoomSpeakerId = entry.speakerId
-        lastRoomSpeakerAtMs = effectiveNow
+        if hasExplicitSpeakerTag {
+            lastRoomSpeakerId = entry.speakerId
+            lastRoomSpeakerAtMs = resolveEffectiveNowMs(nowMs)
+        }
 
         var changed = createdPair.created
         let validSampleRate = (sampleRate.isFinite && sampleRate >= 4000)

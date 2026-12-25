@@ -2041,6 +2041,7 @@ public final class ConversationViewModel {
             let spkId, let spkLabel, let spkColor, let spkVoice,
             let turnSeq, let segmentId
         ):
+            if turnId > 0 && isTurnCompletedOrRejected(turnId) { return }
             let hasInputMeta =
                 avgConf != nil ||
                 spans != nil ||
@@ -2275,6 +2276,20 @@ public final class ConversationViewModel {
                     let tgt = resolvedLangs.target
                     logSrcRaw = src.rawValue
                     logTgtRaw = tgt.rawValue
+                    // When the completion frame names a different speaker, keep its
+                    // speaker tuple self-contained instead of inheriting stale label,
+                    // color, or voice status from the old buffered speaker.
+                    let completionSpeakerChanged = spkId != nil && spkId != completed.speakerId
+                    let resolvedSpeakerId = spkId ?? completed.speakerId
+                    let resolvedSpeakerLabel = completionSpeakerChanged
+                        ? spkLabel
+                        : (spkLabel ?? completed.speakerLabel)
+                    let resolvedSpeakerColor = completionSpeakerChanged
+                        ? spkColor
+                        : (spkColor ?? completed.speakerColorIndex)
+                    let resolvedSpeakerVoice = completionSpeakerChanged
+                        ? spkVoice
+                        : (spkVoice ?? completed.speakerVoiceStatus)
                     let newTurn = ConversationTurn(
                         speaker: src,
                         sourceLang: src,
@@ -2286,10 +2301,10 @@ public final class ConversationViewModel {
                         tone: settings.defaultTone,
                         uncertainSpans: spans ?? completed.uncertainSpans,
                         avgConfidence: avgConf ?? completed.avgConfidence,
-                        speakerId: spkId ?? completed.speakerId,
-                        speakerLabel: spkLabel ?? completed.speakerLabel,
-                        speakerColorIndex: spkColor ?? completed.speakerColorIndex,
-                        speakerVoiceStatus: spkVoice ?? completed.speakerVoiceStatus,
+                        speakerId: resolvedSpeakerId,
+                        speakerLabel: resolvedSpeakerLabel,
+                        speakerColorIndex: resolvedSpeakerColor,
+                        speakerVoiceStatus: resolvedSpeakerVoice,
                         isGatheringTurn: settings.gatheringMode ? true : nil,
                         turnSeq: turnSeq ?? completed.turnSeq,
                         segmentId: segmentId ?? completed.segmentId

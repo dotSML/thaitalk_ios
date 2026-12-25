@@ -131,10 +131,40 @@ struct MutationHardeningGatheringTests {
     @Test("GATH-11 resolveEffectiveSpeakerId honors exact fallback window boundary")
     func gath11SpeakerFallbackBoundary() {
         let registry = GatheringSpeakerRegistry()
+        #expect(GatheringVoices.speakerFallbackWindowMs == 2_500)
         #expect(registry.resolveEffectiveSpeakerId(rawSpeaker: "speaker_2", nowMs: 1_000) == "speaker_2")
         let atBoundary = 1_000 + GatheringVoices.speakerFallbackWindowMs
         #expect(registry.resolveEffectiveSpeakerId(rawSpeaker: nil, nowMs: atBoundary) == "speaker_2")
         #expect(registry.resolveEffectiveSpeakerId(rawSpeaker: nil, nowMs: atBoundary + 1) == "1")
+    }
+
+    @Test("GATH-11b untagged speaker speech does not refresh the fallback timer")
+    func gath11bUntaggedSpeechDoesNotRefreshFallback() {
+        let registry = GatheringSpeakerRegistry()
+        #expect(registry.resolveEffectiveSpeakerId(rawSpeaker: "speaker_2", nowMs: 10_000) == "speaker_2")
+
+        let untagged = registry.recordSpeakerSpeech(
+            speakerId: "speaker_3",
+            pcm: Data(count: 0),
+            sampleRate: 16_000,
+            nowMs: 12_000,
+            hasExplicitSpeakerTag: false
+        )
+        #expect(untagged.profile.speakerId == "speaker_3")
+        // Fallback pointer must still reference speaker_2 from t=10_000.
+        #expect(registry.resolveEffectiveSpeakerId(rawSpeaker: nil, nowMs: 12_000) == "speaker_2")
+        #expect(registry.resolveEffectiveSpeakerId(rawSpeaker: nil, nowMs: 12_501) == "1")
+
+        // Explicitly tagged speech does refresh the fallback pointer.
+        _ = registry.recordSpeakerSpeech(
+            speakerId: "speaker_4",
+            pcm: Data(count: 0),
+            sampleRate: 16_000,
+            nowMs: 20_000,
+            hasExplicitSpeakerTag: true
+        )
+        #expect(registry.resolveEffectiveSpeakerId(rawSpeaker: nil, nowMs: 22_500) == "speaker_4")
+        #expect(registry.resolveEffectiveSpeakerId(rawSpeaker: nil, nowMs: 22_501) == "1")
     }
 
     @Test("GATH-14 removeCorrection removes only the matching id")
