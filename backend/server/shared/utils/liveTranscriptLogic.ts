@@ -1,4 +1,5 @@
 import type { LanguageCode, PartnerLanguage } from '../types/translator.ts';
+import { isFaithfulRepeatedInterjection } from './translationGuardrail.ts';
 
 const THAI_CHAR_REGEX = /[\u0E00-\u0E7F]/g;
 const LATIN_CHAR_REGEX = /[A-Za-zÄÖÜÕäöüõŠŽšž]/g;
@@ -135,7 +136,16 @@ function processUnspacedLoops(
   };
 }
 
-export function deloopTranscript(text: string): DeloopResult {
+export function deloopTranscript(
+  text: string,
+  sourceText?: string
+): DeloopResult {
+  if (
+    sourceText !== undefined &&
+    isFaithfulRepeatedInterjection(text, sourceText)
+  ) {
+    return { text: text.trim(), hadLoop: false, droppedEntirely: false };
+  }
   const initial = text.replace(/\s+/g, ' ').trim();
   if (!initial) {
     return { text: '', hadLoop: false, droppedEntirely: false };
@@ -252,7 +262,16 @@ export function isRepeatedTokenHallucinationLoop(cleaned: string): boolean {
  * utterance loop or an embedded/trailing loop after valid speech (e.g.
  * `"ครับ โอเค โอเค โอเค"`).
  */
-export function hasTranscriptRepetitionLoop(text: string): boolean {
+export function hasTranscriptRepetitionLoop(
+  text: string,
+  sourceText?: string
+): boolean {
+  if (
+    sourceText !== undefined &&
+    isFaithfulRepeatedInterjection(text, sourceText)
+  ) {
+    return false;
+  }
   return deloopTranscript(text).hadLoop;
 }
 

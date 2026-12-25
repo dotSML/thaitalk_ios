@@ -5,6 +5,7 @@ import {
   detectEnglishMetaPhrase,
   detectEstonianMetaPhrase,
   evaluateTranslationGuardrail,
+  isFaithfulRepeatedInterjection,
 } from './translationGuardrail.ts';
 
 test('TranslationGuardrail passes calibrated legitimate EN<->TH pairs', () => {
@@ -741,13 +742,27 @@ test('TranslationGuardrail handles empty/abbreviated codes, TH->ET expansion bou
     sourceLang: 'thai',
   });
   assert.equal(thToEtWithLongSourceCode.ok, true);
+  // When sourceLang is omitted, Thai-script source still gets the TH->ET
+  // expansion ceiling (parity with TranslationGuardrail.swift).
   const thToEtMissingSourceCode = evaluateTranslationGuardrail({
     sourceText: tenScalarThai,
     outputText: fortyTwoLatin,
     targetLang: 'et',
   });
-  assert.equal(thToEtMissingSourceCode.ok, false);
-  assert.equal(thToEtMissingSourceCode.reason, 'length_ratio');
+  assert.equal(
+    thToEtMissingSourceCode.ok,
+    true,
+    JSON.stringify(thToEtMissingSourceCode)
+  );
+  // An explicit non-Thai sourceLang must not infer TH->ET from Thai source text.
+  const thToEtExplicitEnglishSource = evaluateTranslationGuardrail({
+    sourceText: tenScalarThai,
+    outputText: fortyTwoLatin,
+    targetLang: 'et',
+    sourceLang: 'en',
+  });
+  assert.equal(thToEtExplicitEnglishSource.ok, false);
+  assert.equal(thToEtExplicitEnglishSource.reason, 'length_ratio');
   const thToEnAtCeiling = evaluateTranslationGuardrail({
     sourceText: tenScalarThai,
     outputText: fortyTwoLatin,
@@ -770,4 +785,147 @@ test('TranslationGuardrail handles empty/abbreviated codes, TH->ET expansion bou
     'empty_output'
   );
   assert.equal(describeGuardrailRejection({ ok: false }), 'unknown');
+});
+
+test('TranslationGuardrail checks repetition loops before trailing glosses', () => {
+  const verdict = evaluateTranslationGuardrail({
+    sourceText: 'Hello',
+    outputText: 'สวัสดี—สวัสดี—สวัสดี',
+    targetLang: 'th',
+  });
+  assert.equal(verdict.ok, false);
+  assert.equal(verdict.reason, 'repetition_loop');
+});
+
+test('TranslationGuardrail infers TH->ET expansion ceiling when sourceLang is omitted', () => {
+  const mediumThaiSource = 'ก'.repeat(20);
+  const etMediumOutput =
+    'Tere hommikust, kas sa tuled täna linna koos meiega?';
+  const mediumVerdict = evaluateTranslationGuardrail({
+    sourceText: mediumThaiSource,
+    outputText: etMediumOutput,
+    targetLang: 'et',
+  });
+  assert.equal(mediumVerdict.ok, true, JSON.stringify(mediumVerdict));
+
+  const thaiSource =
+    'วันนี้ฉันตื่นเช้ามากเพราะต้องไปส่งเพื่อนที่สนามบินแต่เช้า';
+  const etOutput =
+    'Täna ärkasin ma väga vara, sest pidin hommikul sõbra lennujaama viima ja seejärel kohe tööle minema, enne kui päike üldse tõusis.';
+  const longVerdict = evaluateTranslationGuardrail({
+    sourceText: thaiSource,
+    outputText: etOutput,
+    targetLang: 'et',
+  });
+  assert.equal(longVerdict.ok, true, JSON.stringify(longVerdict));
+
+  const nonThaiSource = 'abcdefghijklmnopqrst';
+  const nonThaiVerdict = evaluateTranslationGuardrail({
+    sourceText: nonThaiSource,
+    outputText: etMediumOutput,
+    targetLang: 'et',
+  });
+  assert.equal(nonThaiVerdict.ok, false);
+  assert.equal(nonThaiVerdict.reason, 'length_ratio');
+});
+
+test('isFaithfulRepeatedInterjection enforces strict repeated-interjection shape', () => {
+  const allowed: Array<[string, string]> = [
+    ['No, no, no!', 'ไม่ ไม่ ไม่!'],
+    ['No, no, no!', 'ไม่ ไม่ ไม่ ครับ'],
+    ['No, no, no, no!', 'ไม่ ไม่ ไม่ ไม่!'],
+    ['Oh no, no, no!', 'ไม่ ไม่ ไม่!'],
+  ];
+  for (const [source, output] of allowed) {
+    assert.equal(
+      isFaithfulRepeatedInterjection(output, source),
+      true,
+      `${source} -> ${output}`
+    );
+  }
+
+  const rejected: Array<[string, string]> = [
+    ['No, no, no!', 'ครับ okay okay okay'],
+    ['No, no, no!', 'ไม่ ไม่ ไม่ ไม่ ไม่'],
+    ['Okay', 'โอเค โอเค โอเค'],
+    ['', 'okay okay okay'],
+    ['No, no, no!', 'ไม่ไม่ไม่'],
+    ['No, no, no, I really mean it!', 'ไม่ ไม่ ไม่!'],
+    ['No, no, no!', 'ไม่ ไม่ ไม่ ครับ ครับ'],
+  ];
+  for (const [source, output] of rejected) {
+    assert.equal(
+      isFaithfulRepeatedInterjection(output, source),
+      false,
+      `${source} -> ${output}`
+    );
+  }
+});
+
+test('TranslationGuardrail allows strictly faithful repeated interjections and rejects violations', () => {
+  const faithfulPass: Array<[string, string]> = [
+    ['No, no, no!', 'ไม่ ไม่ ไม่!'],
+    ['No, no, no!', 'ไม่ ไม่ ไม่ ครับ'],
+    ['No, no, no, no!', 'ไม่ ไม่ ไม่ ไม่!'],
+  ];
+  for (const [sourceText, outputText] of faithfulPass) {
+    const verdict = evaluateTranslationGuardrail({
+      sourceText,
+      outputText,
+      targetLang: 'th',
+    });
+    assert.equal(
+      verdict.ok,
+      true,
+      `${sourceText} -> ${outputText}: ${JSON.stringify(verdict)}`
+    );
+  }
+
+  const faithfulReject: Array<[string, string]> = [
+    ['No, no, no!', 'ครับ okay okay okay'],
+    ['No, no, no!', 'ไม่ ไม่ ไม่ ไม่ ไม่'],
+    ['Okay', 'โอเค โอเค โอเค'],
+    ['', 'okay okay okay'],
+    ['No, no, no!', 'ไม่ไม่ไม่'],
+  ];
+  for (const [sourceText, outputText] of faithfulReject) {
+    const verdict = evaluateTranslationGuardrail({
+      sourceText,
+      outputText,
+      targetLang: 'th',
+    });
+    assert.equal(
+      verdict.ok,
+      false,
+      `${sourceText} -> ${outputText}: ${JSON.stringify(verdict)}`
+    );
+    assert.equal(
+      verdict.reason,
+      'repetition_loop',
+      `${sourceText} -> ${outputText}: ${JSON.stringify(verdict)}`
+    );
+  }
+});
+
+test('TranslationGuardrail catches punctuation-separated Latin loops while preserving decimals and contractions', () => {
+  for (const outputText of ['okay,okay,okay', 'okay...okay...okay']) {
+    const verdict = evaluateTranslationGuardrail({
+      sourceText: 'Okay, that is fine.',
+      outputText,
+      targetLang: 'en',
+    });
+    assert.equal(
+      verdict.ok,
+      false,
+      `${outputText}: ${JSON.stringify(verdict)}`
+    );
+    assert.equal(verdict.reason, 'repetition_loop', outputText);
+  }
+
+  const clean = evaluateTranslationGuardrail({
+    sourceText: "It costs 3.14 dollars, don't worry.",
+    outputText: "It costs 3.14 dollars, don't worry.",
+    targetLang: 'en',
+  });
+  assert.equal(clean.ok, true, JSON.stringify(clean));
 });
