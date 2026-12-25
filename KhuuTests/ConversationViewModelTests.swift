@@ -4416,6 +4416,119 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertTrue(nextTurn)
     }
 
+    func testLateInputTranscriptAfterTurnCompleteCannotCreateOrphanedLiveTurn() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(readyFrame())
+        _ = await assertWaitUntil { vm.liveState == .listening }
+
+        env.ws.onFrame?(inputTranscriptFrame(text: "Hello", turnId: 1, turnSeq: 1, segmentId: "s1"))
+        env.ws.onFrame?(outputTranscriptFrame(text: "สวัสดี", turnId: 1, turnSeq: 1, segmentId: "s1"))
+        env.ws.onFrame?(turnCompleteFrame(turnId: 1, turnSeq: 1, segmentId: "s1"))
+        let committed = await waitUntil { vm.turns.count == 1 && vm.activeTurns.isEmpty }
+        XCTAssertTrue(committed)
+
+        // Late input frames for the already-completed turn must be dropped rather than
+        // creating a stuck orphaned live card that no future turnComplete will drain.
+        env.ws.onFrame?(inputTranscriptFrame(text: "Late tail", turnId: 1, turnSeq: 1, segmentId: "s1"))
+        env.ws.onFrame?(inputTranscriptFrame(
+            text: "late provisional",
+            turnId: 1,
+            provisional: true,
+            turnSeq: 1,
+            segmentId: "s1"
+        ))
+        try? await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(vm.turns.count, 1)
+        XCTAssertTrue(
+            vm.activeTurns.isEmpty,
+            "Late inputTranscript for completed turnId > 0 must not create an orphaned live card"
+        )
+
+        // Legacy default turnId 0 must never be blocked by the completed-turn guard.
+        env.ws.onFrame?(inputTranscriptFrame(text: "Legacy", turnId: 0, turnSeq: nil, segmentId: nil))
+        let legacyVisible = await waitUntil {
+            vm.activeTurns.contains { $0.turnId == 0 && $0.input == "Legacy" }
+        }
+        XCTAssertTrue(legacyVisible, "Legacy turnId 0 inputTranscript must still be accepted")
+    }
+
+    func testTurnCompleteSpeakerChangeDoesNotMixStaleSpeakerTuple() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(readyFrame())
+        _ = await assertWaitUntil { vm.liveState == .listening }
+
+        // Buffered turn carries Speaker 1 metadata, but completion reports Speaker 2.
+        env.ws.onFrame?(inputTranscriptFrame(
+            text: "Hello",
+            turnId: 1,
+            speakerId: "spk_1",
+            speakerLabel: "Speaker 1",
+            speakerColorIndex: 1,
+            speakerVoiceStatus: .preset,
+            turnSeq: 1,
+            segmentId: "s1"
+        ))
+        env.ws.onFrame?(outputTranscriptFrame(text: "สวัสดี", turnId: 1, turnSeq: 1, segmentId: "s1"))
+        env.ws.onFrame?(turnCompleteFrame(
+            turnId: 1,
+            speakerId: "spk_2",
+            turnSeq: 1,
+            segmentId: "s1"
+        ))
+        _ = await assertWaitUntil { vm.turns.count == 1 }
+        let first = vm.turns[0]
+        XCTAssertEqual(first.speakerId, "spk_2")
+        XCTAssertNil(
+            first.speakerLabel,
+            "Changed completion speaker must not inherit stale speakerLabel from the old speaker"
+        )
+        XCTAssertNil(
+            first.speakerColorIndex,
+            "Changed completion speaker must not inherit stale speakerColorIndex from the old speaker"
+        )
+        XCTAssertNil(
+            first.speakerVoiceStatus,
+            "Changed completion speaker must not inherit stale speakerVoiceStatus from the old speaker"
+        )
+
+        // A completion frame with a new speaker tuple uses only fields from that frame;
+        // omitted fields must not fall back to the old buffered tuple.
+        env.ws.onFrame?(inputTranscriptFrame(
+            text: "Second",
+            turnId: 2,
+            speakerId: "spk_2",
+            speakerLabel: "Old label",
+            speakerColorIndex: 4,
+            speakerVoiceStatus: .failed,
+            turnSeq: 2,
+            segmentId: "s2"
+        ))
+        env.ws.onFrame?(outputTranscriptFrame(text: "สอง", turnId: 2, turnSeq: 2, segmentId: "s2"))
+        env.ws.onFrame?(turnCompleteFrame(
+            turnId: 2,
+            speakerId: "spk_3",
+            speakerLabel: "Speaker 3",
+            speakerColorIndex: 3,
+            turnSeq: 2,
+            segmentId: "s2"
+        ))
+        let secondCommitted = await waitUntil { vm.turns.count == 2 }
+        XCTAssertTrue(secondCommitted)
+        let second = vm.turns[1]
+        XCTAssertEqual(second.speakerId, "spk_3")
+        XCTAssertEqual(second.speakerLabel, "Speaker 3")
+        XCTAssertEqual(second.speakerColorIndex, 3)
+        XCTAssertNil(second.speakerVoiceStatus)
+    }
+
     func testTurnCompleteKeepsTranslatingWhileLivePlaybackOrOutputActive() async {
         let env = makeEnv()
         defer { env.cleanup() }

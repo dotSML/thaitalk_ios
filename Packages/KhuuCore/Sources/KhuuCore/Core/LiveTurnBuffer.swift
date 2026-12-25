@@ -272,6 +272,12 @@ public final class LiveTurnBuffer: Sendable {
             if let spans = meta.uncertainSpans { entry.uncertainSpans = spans.isEmpty ? nil : spans }
             if let wpm = meta.speakingRateWpm, wpm.isFinite { entry.speakingRateWpm = wpm }
             if let sid = meta.speakerId?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
+                let existingSpeakerId = entry.speakerId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if !existingSpeakerId.isEmpty && existingSpeakerId != sid {
+                    entry.speakerLabel = nil
+                    entry.speakerColorIndex = nil
+                    entry.speakerVoiceStatus = nil
+                }
                 entry.speakerId = sid
             }
             if let label = meta.speakerLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
@@ -594,6 +600,23 @@ public final class LiveTurnBuffer: Sendable {
             }
 
             let drained = state.order.compactMap { state.turns[$0] }
+
+            if drained.count > 1 {
+                let distinctSpeakerIds = Set(
+                    drained
+                        .compactMap { $0.speakerId?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                )
+                if distinctSpeakerIds.count > 1 {
+                    guard let oldestId = state.order.first,
+                          let oldest = Self.removeTurnAndOrder(oldestId, in: &state) else {
+                        return LiveTurnSnapshot(turnId: turnId ?? 0)
+                    }
+                    let oldestOutput = oldest.output.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return Self.finalizeSingleTurn(oldest, combinedOutput: oldestOutput)
+                }
+            }
+
             state.order.removeAll()
             state.turns.removeAll()
 
