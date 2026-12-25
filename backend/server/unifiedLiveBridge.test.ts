@@ -4803,6 +4803,11 @@ test('Gathering Mode forces enable_speaker_diarization, splits consecutive Eston
       true,
       'Gathering Mode must force enable_speaker_diarization: true'
     );
+    assert.equal(
+      (sttStartPayload as Record<string, unknown>).max_endpoint_delay_ms,
+      900,
+      'Gathering Mode must tighten normal max_endpoint_delay_ms to 900ms'
+    );
 
     // Push clean voiced PCM BEFORE any playback:
     // [0..1500ms] Speaker 1 (male 125 Hz), [1500..3000ms] Speaker 2 (female 220 Hz)
@@ -7467,7 +7472,11 @@ test('Pro Live recycleSonioxSttSocket flushes laneRouter before clearing pcmRing
 
     // Socket #1's partial turn must have been flushed cleanly against oldWs's 125 Hz male PCM!
     assert.equal(stallPrompts[0], 'Tere, mina olen siin');
-    const spk1AfterStall = stallSpeakers.find((s) => s.speakerId === '1');
+    // Live streaming emits an initial provisional speaker profile on first input delta;
+    // the flushed turn then refines it with clean-PCM pitch/gender analysis.
+    const spk1AfterStall = stallSpeakers
+      .filter((s) => s.speakerId === '1')
+      .at(-1);
     assert.ok(spk1AfterStall, 'Expected Speaker 1 profile from flushed pre-stall turn');
     assert.equal(spk1AfterStall.gender, 'male');
     assert.ok(
@@ -19782,3 +19791,244 @@ test('Unified Live replaceOutputTranscript keeps a matching agent_text prefix cu
   }
 });
 
+
+test('Gathering Mode streaming inputTranscript carries live speakerId/label/colorIndex before turn completion and never tags Thai lane', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const harness = await createGatheringSttHarness();
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null =
+    null;
+
+  try {
+    const inputFrames: Array<{
+      text: string;
+      turnId: number;
+      meta?: LiveInputTranscriptMeta;
+    }> = [];
+    const speakerEvents: GatheringSpeakerProfile[] = [];
+    const completes: Array<{ turnId: number; empty?: boolean }> = [];
+
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_gathering_live_meta',
+      params: makeBaseParams({
+        direction: 'auto',
+        partnerLang: 'et',
+        turnMode: 'auto',
+        textOnly: true,
+        gatheringMode: true,
+        gatheringAutoClone: false,
+      }),
+      isAborted: () => false,
+      onInputTranscript: (text, turnId, meta) =>
+        inputFrames.push({ text, turnId, meta }),
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: (empty, turnId) => completes.push({ turnId, empty }),
+      onGatheringSpeaker: (speaker) => speakerEvents.push(speaker),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [
+        `ws://127.0.0.1:${harness.wsPort}/transcribe-websocket`,
+      ],
+      ttsCandidateUrls: [`ws://127.0.0.1:${harness.wsPort}/tts-websocket`],
+      streamTextTranslation: async (p) => {
+        const out = 'สวัสดีครับ';
+        p.onTextDelta(out);
+        return { producedOutput: true, fullText: out };
+      },
+    });
+
+    const sttWs = requireWs(harness.getSttWs(), 'Gathering live-meta STT');
+
+    // Streaming finalized Speaker 1 token WITHOUT <end> -> live input meta arrives immediately.
+    sttWs.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'Tere, ',
+            is_final: true,
+            language: 'et',
+            speaker: '1',
+            confidence: 0.95,
+            start_ms: 0,
+            end_ms: 400,
+          },
+        ],
+      })
+    );
+    await waitForCondition(
+      () =>
+        inputFrames.some(
+          (f) => f.text.includes('Tere') && f.meta?.speakerId === '1'
+        ),
+      2_000,
+      'live Speaker 1 input metadata'
+    );
+    const live1 = inputFrames.find(
+      (f) => f.text.includes('Tere') && f.meta?.speakerId === '1'
+    );
+    assert.ok(live1?.meta);
+    assert.equal(live1.meta?.speakerLabel, 'Speaker 1');
+    assert.equal(live1.meta?.speakerColorIndex, 0);
+    assert.equal(live1.meta?.speakerVoiceStatus, 'preset');
+    assert.ok(
+      speakerEvents.some((p) => p.speakerId === '1' && p.colorIndex === 0),
+      'Expected live onGatheringSpeaker emission for newly seen Speaker 1'
+    );
+
+    // Streaming Speaker 2 token -> immediately splits and attaches live Speaker 2 metadata.
+    sttWs.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'Kui tore!',
+            is_final: true,
+            language: 'et',
+            speaker: '2',
+            confidence: 0.95,
+            start_ms: 400,
+            end_ms: 900,
+          },
+        ],
+      })
+    );
+    await waitForCondition(
+      () =>
+        inputFrames.some(
+          (f) => f.text.includes('Kui tore') && f.meta?.speakerId === '2'
+        ),
+      2_000,
+      'live Speaker 2 input metadata'
+    );
+    const live2 = inputFrames.find(
+      (f) => f.text.includes('Kui tore') && f.meta?.speakerId === '2'
+    );
+    assert.ok(live2?.meta);
+    assert.equal(live2.meta?.speakerLabel, 'Speaker 2');
+    assert.equal(live2.meta?.speakerColorIndex, 1);
+    assert.equal(live2.meta?.speakerVoiceStatus, 'preset');
+    assert.ok(
+      speakerEvents.some((p) => p.speakerId === '2' && p.colorIndex === 1),
+      'Expected live onGatheringSpeaker emission for newly seen Speaker 2'
+    );
+
+    sttWs.send(
+      JSON.stringify({ tokens: [{ text: '<end>', is_final: true }] })
+    );
+    await waitForCondition(
+      () => completes.length === 2,
+      3_000,
+      'two Gathering live turns complete'
+    );
+
+    // Thai lane live streaming must never attach a room speakerId or register the Thai speaker.
+    sttWs.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'สวัสดีทุกคน',
+            is_final: true,
+            language: 'th',
+            speaker: '3',
+            confidence: 0.96,
+            start_ms: 1000,
+            end_ms: 2000,
+          },
+        ],
+      })
+    );
+    await waitForCondition(
+      () => inputFrames.some((f) => f.text.includes('สวัสดีทุกคน')),
+      2_000,
+      'live Thai input frame'
+    );
+    const thaiLive = inputFrames.find((f) =>
+      f.text.includes('สวัสดีทุกคน')
+    );
+    assert.equal(thaiLive?.meta?.speakerId, undefined);
+    assert.equal(
+      speakerEvents.some((p) => p.speakerId === '3'),
+      false
+    );
+  } finally {
+    controller?.close();
+    await harness.close();
+  }
+});
+
+test('Gathering Mode enables speaker-change splitting for Thai-source directional auto live', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const harness = await createGatheringSttHarness();
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null =
+    null;
+
+  try {
+    const streamCalls: StreamLiveTextTranslationParams[] = [];
+    const completes: number[] = [];
+
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_gathering_th_source_split',
+      params: makeBaseParams({
+        direction: 'th-to-en',
+        partnerLang: 'en',
+        turnMode: 'auto',
+        textOnly: true,
+        gatheringMode: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: (_empty, turnId) => completes.push(turnId),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [
+        `ws://127.0.0.1:${harness.wsPort}/transcribe-websocket`,
+      ],
+      ttsCandidateUrls: [`ws://127.0.0.1:${harness.wsPort}/tts-websocket`],
+      streamTextTranslation: async (p) => {
+        streamCalls.push(p);
+        const out = 'ok';
+        p.onTextDelta(out);
+        return { producedOutput: true, fullText: out };
+      },
+    });
+
+    const sttWs = requireWs(harness.getSttWs(), 'Thai directional STT');
+    sttWs.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'สวัสดี',
+            is_final: true,
+            language: 'th',
+            speaker: '1',
+            confidence: 0.95,
+            start_ms: 0,
+            end_ms: 400,
+          },
+          {
+            text: 'ขอบคุณ',
+            is_final: true,
+            language: 'th',
+            speaker: '2',
+            confidence: 0.95,
+            start_ms: 450,
+            end_ms: 800,
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(
+      () => completes.length === 2,
+      3_000,
+      'Thai-source directional Gathering turns complete'
+    );
+    assert.equal(streamCalls.length, 2);
+    assert.match(streamCalls[0]?.turnPrompt ?? '', /สวัสดี/);
+    assert.match(streamCalls[1]?.turnPrompt ?? '', /ขอบคุณ/);
+  } finally {
+    controller?.close();
+    await harness.close();
+  }
+});

@@ -183,6 +183,7 @@ export interface SonioxLiveConfigParams {
   sessionGlossary?: string;
   pausePacing?: LivePausePacing;
   enableSpeakerDiarization?: boolean;
+  gatheringMode?: boolean;
   maxEndpointDelayMs?: number;
   languageHintsStrict?: 'auto' | 'on' | 'off';
   partnerProfile?: PartnerProfile;
@@ -194,6 +195,8 @@ export interface SonioxLiveConfigParams {
   endpointLatencyAdjustmentLevel?: number;
   endpointSensitivity?: number;
 }
+
+export type BuildSonioxLiveStartConfigParams = SonioxLiveConfigParams;
 
 export interface SonioxLiveStartPayload {
   model: string;
@@ -364,6 +367,8 @@ function resolveDirectionalSourceTarget(
 
 export const SONIOX_MAX_ENDPOINT_DELAY_MS = 1500;
 export const SONIOX_MAX_ENDPOINT_DELAY_RELAXED_MS = 2100;
+export const SONIOX_MAX_ENDPOINT_DELAY_GATHERING_MS = 900;
+export const SONIOX_MAX_ENDPOINT_DELAY_GATHERING_RELAXED_MS = 1300;
 export const SONIOX_CONTEXT_MAX_TERMS = 48;
 export const SONIOX_CONTEXT_MAX_CHARS = 7800;
 const SONIOX_CONTEXT_TERM_MAX_CHARS = 48;
@@ -593,6 +598,10 @@ export function buildSonioxLiveStartConfig(
     typeof params.maxEndpointDelayMs === 'number' &&
     Number.isFinite(params.maxEndpointDelayMs)
       ? Math.max(500, Math.min(3000, Math.round(params.maxEndpointDelayMs)))
+      : params.gatheringMode
+      ? params.pausePacing === 'relaxed'
+        ? SONIOX_MAX_ENDPOINT_DELAY_GATHERING_RELAXED_MS
+        : SONIOX_MAX_ENDPOINT_DELAY_GATHERING_MS
       : params.pausePacing === 'relaxed'
       ? SONIOX_MAX_ENDPOINT_DELAY_RELAXED_MS
       : SONIOX_MAX_ENDPOINT_DELAY_MS;
@@ -1427,12 +1436,24 @@ function buildBoundedProvisionalText(
  */
 export interface SonioxLiveTurnAssemblerOptions {
   splitOnSpeakerChange?: boolean;
+  minSpeakerChangeTokens?: number;
+  gatheringOpenTurnCaps?: boolean;
+}
+
+interface PendingSpeakerSwitchState {
+  speaker: string;
+  tokenStartIndex: number;
+  charOffset: number;
+  speechTokens: number;
+  nonSpaceChars: number;
 }
 
 export class SonioxLiveTurnAssembler {
   private readonly turnMode: 'manual' | 'auto';
   private readonly partnerLang: PartnerLanguage;
   private splitOnSpeakerChange: boolean;
+  private minSpeakerChangeTokens: number;
+  private gatheringOpenTurnCaps: boolean;
   private finalizedOriginal = '';
   private provisionalOriginal = '';
   private finalizedTranslation = '';
@@ -1442,6 +1463,9 @@ export class SonioxLiveTurnAssembler {
   private langWeights: Record<string, number> = {};
   private provisionalLangWeights: Record<string, number> = {};
   private activeFinalizedSpeaker: string | undefined = undefined;
+  private pendingSpeakerSwitch: PendingSpeakerSwitchState | null = null;
+  private prevFinalEndMs: number | undefined = undefined;
+  private firstFinalStartMs: number | undefined = undefined;
   private lastEmittedProvisional = '';
   private pendingFlush = false;
 
@@ -1454,10 +1478,34 @@ export class SonioxLiveTurnAssembler {
     this.partnerLang = partnerLang;
     this.splitOnSpeakerChange =
       turnMode === 'auto' && Boolean(options?.splitOnSpeakerChange);
+    const rawMinTokens = options?.minSpeakerChangeTokens;
+    this.minSpeakerChangeTokens =
+      typeof rawMinTokens === 'number' && Number.isFinite(rawMinTokens)
+        ? Math.max(1, Math.floor(rawMinTokens))
+        : 1;
+    this.gatheringOpenTurnCaps = Boolean(options?.gatheringOpenTurnCaps);
   }
 
   setSplitOnSpeakerChange(enabled: boolean): void {
     this.splitOnSpeakerChange = this.turnMode === 'auto' && Boolean(enabled);
+    if (!this.splitOnSpeakerChange) {
+      this.pendingSpeakerSwitch = null;
+    }
+  }
+
+  setMinSpeakerChangeTokens(count: number): void {
+    this.minSpeakerChangeTokens =
+      typeof count === 'number' && Number.isFinite(count)
+        ? Math.max(1, Math.floor(count))
+        : 1;
+  }
+
+  setGatheringOpenTurnCaps(enabled: boolean): void {
+    this.gatheringOpenTurnCaps = Boolean(enabled);
+  }
+
+  getActiveSpeaker(): string | undefined {
+    return this.activeFinalizedSpeaker;
   }
 
   markPendingFlush(): void {
@@ -1502,8 +1550,43 @@ export class SonioxLiveTurnAssembler {
     this.langWeights = {};
     this.provisionalLangWeights = {};
     this.activeFinalizedSpeaker = undefined;
+    this.pendingSpeakerSwitch = null;
+    this.prevFinalEndMs = undefined;
+    this.firstFinalStartMs = undefined;
     this.lastEmittedProvisional = '';
     this.pendingFlush = false;
+  }
+
+  private computeLangWeightsFromTokens(
+    tokens: CompletedSonioxTurnToken[]
+  ): Record<string, number> {
+    const weights: Record<string, number> = {};
+    for (const token of tokens) {
+      if (!token.language) continue;
+      weights[token.language] =
+        (weights[token.language] ?? 0) + (token.text.trim().length || 1);
+    }
+    return weights;
+  }
+
+  private recomputeTurnTimingFromTokens(
+    tokens: CompletedSonioxTurnToken[]
+  ): void {
+    this.firstFinalStartMs = undefined;
+    this.prevFinalEndMs = undefined;
+    for (const token of tokens) {
+      if (
+        this.firstFinalStartMs === undefined &&
+        typeof token.startMs === 'number'
+      ) {
+        this.firstFinalStartMs = token.startMs;
+      }
+      if (typeof token.endMs === 'number') {
+        this.prevFinalEndMs = token.endMs;
+      } else if (typeof token.startMs === 'number') {
+        this.prevFinalEndMs = token.startMs;
+      }
+    }
   }
 
   private pickDominantLangHint(finalizedOnly = false): string | undefined {
@@ -1708,6 +1791,11 @@ export class SonioxLiveTurnAssembler {
       sawAnySpeechTokenInSegment = false;
     };
 
+    let pendingSwitchDeltaMarker: {
+      target: 'input' | 'post';
+      offset: number;
+    } | null = null;
+
     for (const tok of tokens) {
       const text = typeof tok.text === 'string' ? tok.text : '';
       if (!text) continue;
@@ -1744,6 +1832,14 @@ export class SonioxLiveTurnAssembler {
       const isFinalSpeechWithSpeaker = Boolean(
         tok.is_final && speaker && ALPHANUM_TOKEN_RE.test(text)
       );
+      const startMs =
+        typeof tok.start_ms === 'number' && Number.isFinite(tok.start_ms)
+          ? tok.start_ms
+          : undefined;
+      const endMs =
+        typeof tok.end_ms === 'number' && Number.isFinite(tok.end_ms)
+          ? tok.end_ms
+          : undefined;
 
       // In Auto Live Gathering Mode (`splitOnSpeakerChange`), flush the previous speaker's
       // buffered finalized tokens cleanly BEFORE buffering the new speaker's tokens.
@@ -1752,11 +1848,131 @@ export class SonioxLiveTurnAssembler {
         this.turnMode === 'auto' &&
         this.splitOnSpeakerChange &&
         isFinalSpeechWithSpeaker &&
+        speaker &&
         this.activeFinalizedSpeaker &&
         this.activeFinalizedSpeaker !== speaker &&
         this.finalizedOriginal.trim().length > 0
       ) {
-        completeAtBoundary('speaker_change', false);
+        if (this.minSpeakerChangeTokens <= 1) {
+          completeAtBoundary('speaker_change', false);
+          this.pendingSpeakerSwitch = null;
+          pendingSwitchDeltaMarker = null;
+        } else {
+          // Confirmed speaker-change hysteresis: ignore 1-token diarization flicker,
+          // but split immediately on an acoustic pause gap or a long/clear token.
+          const gapMs =
+            this.prevFinalEndMs !== undefined && startMs !== undefined
+              ? startMs - this.prevFinalEndMs
+              : undefined;
+          const hasPauseGapOrLongToken =
+            (gapMs !== undefined && gapMs >= 350) ||
+            text.trim().length >= 8;
+          if (hasPauseGapOrLongToken && !this.pendingSpeakerSwitch) {
+            completeAtBoundary('speaker_change', false);
+            pendingSwitchDeltaMarker = null;
+          } else {
+            if (
+              !this.pendingSpeakerSwitch ||
+              this.pendingSpeakerSwitch.speaker !== speaker
+            ) {
+              this.pendingSpeakerSwitch = {
+                speaker,
+                tokenStartIndex: this.finalizedTokens.length,
+                charOffset: this.finalizedOriginal.length,
+                speechTokens: 1,
+                nonSpaceChars: text.trim().length,
+              };
+              pendingSwitchDeltaMarker = null;
+            } else {
+              this.pendingSpeakerSwitch.speechTokens += 1;
+              this.pendingSpeakerSwitch.nonSpaceChars += text.trim().length;
+            }
+            if (
+              this.pendingSpeakerSwitch.speechTokens >=
+                this.minSpeakerChangeTokens ||
+              this.pendingSpeakerSwitch.nonSpaceChars >= 8
+            ) {
+              const switchInfo = this.pendingSpeakerSwitch;
+              let tailDelta = '';
+              if (pendingSwitchDeltaMarker) {
+                if (pendingSwitchDeltaMarker.target === 'input') {
+                  tailDelta = inputDelta.slice(pendingSwitchDeltaMarker.offset);
+                  inputDelta = inputDelta.slice(
+                    0,
+                    pendingSwitchDeltaMarker.offset
+                  );
+                } else {
+                  tailDelta = postCompleteInputDelta.slice(
+                    pendingSwitchDeltaMarker.offset
+                  );
+                  postCompleteInputDelta = postCompleteInputDelta.slice(
+                    0,
+                    pendingSwitchDeltaMarker.offset
+                  );
+                }
+              }
+              const fullOriginal = this.finalizedOriginal;
+              const fullTokens = [...this.finalizedTokens];
+              const splitCharOffset = Math.max(
+                0,
+                Math.min(switchInfo.charOffset, fullOriginal.length)
+              );
+              const splitTokenIndex = Math.max(
+                0,
+                Math.min(switchInfo.tokenStartIndex, fullTokens.length)
+              );
+              this.finalizedOriginal = fullOriginal.slice(0, splitCharOffset);
+              this.finalizedTokens = fullTokens.slice(0, splitTokenIndex);
+              this.langWeights = this.computeLangWeightsFromTokens(
+                this.finalizedTokens
+              );
+              completeAtBoundary('speaker_change', false);
+              this.finalizedOriginal = fullOriginal.slice(splitCharOffset);
+              this.finalizedTokens = fullTokens.slice(splitTokenIndex);
+              this.langWeights = this.computeLangWeightsFromTokens(
+                this.finalizedTokens
+              );
+              this.activeFinalizedSpeaker = switchInfo.speaker;
+              this.pendingSpeakerSwitch = null;
+              pendingSwitchDeltaMarker = null;
+              this.recomputeTurnTimingFromTokens(this.finalizedTokens);
+              if (tailDelta) {
+                postCompleteInputDelta = tailDelta + postCompleteInputDelta;
+              }
+            }
+          }
+        }
+      } else if (
+        this.turnMode === 'auto' &&
+        this.splitOnSpeakerChange &&
+        isFinalSpeechWithSpeaker &&
+        speaker &&
+        speaker === this.activeFinalizedSpeaker
+      ) {
+        // Diarization flicker reverted to the active speaker: cancel the tentative switch.
+        this.pendingSpeakerSwitch = null;
+        pendingSwitchDeltaMarker = null;
+      }
+
+      // Gathering open-turn acoustic pause-gap split BEFORE appending the new token.
+      if (
+        this.turnMode === 'auto' &&
+        this.gatheringOpenTurnCaps &&
+        tok.is_final &&
+        this.finalizedOriginal.trim().length >= 24 &&
+        this.prevFinalEndMs !== undefined &&
+        startMs !== undefined
+      ) {
+        const gapMs = startMs - this.prevFinalEndMs;
+        if (
+          gapMs >= 900 &&
+          (/[.!?…]\s*$/.test(this.finalizedOriginal) ||
+            this.finalizedOriginal.trim().length >= 70 ||
+            gapMs >= 1300)
+        ) {
+          completeAtBoundary('endpoint', false);
+          pendingSwitchDeltaMarker = null;
+        }
       }
 
       if (text.trim().length > 0) {
@@ -1797,14 +2013,6 @@ export class SonioxLiveTurnAssembler {
         rawConfidence !== undefined
           ? calibrateTokenConfidence(rawConfidence, tokLang)
           : undefined;
-      const startMs =
-        typeof tok.start_ms === 'number' && Number.isFinite(tok.start_ms)
-          ? tok.start_ms
-          : undefined;
-      const endMs =
-        typeof tok.end_ms === 'number' && Number.isFinite(tok.end_ms)
-          ? tok.end_ms
-          : undefined;
 
       const tokenRecord: CompletedSonioxTurnToken = {
         text,
@@ -1818,10 +2026,21 @@ export class SonioxLiveTurnAssembler {
 
       if (tok.is_final) {
         sawAnySpeechTokenInSegment = true;
+        if (this.pendingSpeakerSwitch && !pendingSwitchDeltaMarker) {
+          pendingSwitchDeltaMarker = completedTurn
+            ? { target: 'post', offset: postCompleteInputDelta.length }
+            : { target: 'input', offset: inputDelta.length };
+        }
         const hadNonWhitespaceBefore = /\S/.test(this.finalizedOriginal);
         this.finalizedOriginal += text;
         this.finalizedTokens.push(tokenRecord);
-        if (isFinalSpeechWithSpeaker) {
+        if (
+          isFinalSpeechWithSpeaker &&
+          !(
+            this.pendingSpeakerSwitch &&
+            this.pendingSpeakerSwitch.speaker === speaker
+          )
+        ) {
           this.activeFinalizedSpeaker = speaker;
         }
         if (hadNonWhitespaceBefore || /\S/.test(text)) {
@@ -1834,6 +2053,42 @@ export class SonioxLiveTurnAssembler {
         if (langCode) {
           const weight = text.trim().length || 1;
           this.langWeights[langCode] = (this.langWeights[langCode] ?? 0) + weight;
+        }
+        if (this.firstFinalStartMs === undefined && startMs !== undefined) {
+          this.firstFinalStartMs = startMs;
+        }
+        if (endMs !== undefined) {
+          this.prevFinalEndMs = endMs;
+        } else if (startMs !== undefined) {
+          this.prevFinalEndMs = startMs;
+        }
+        // Gathering open-turn soft & hard boundary caps AFTER appending the new token.
+        if (this.turnMode === 'auto' && this.gatheringOpenTurnCaps) {
+          const trimmedLen = this.finalizedOriginal.trim().length;
+          const turnSpanMs =
+            this.firstFinalStartMs !== undefined && endMs !== undefined
+              ? endMs - this.firstFinalStartMs
+              : 0;
+          const sentenceBoundary = /[.!?…]\s*$/.test(this.finalizedOriginal);
+          const thaiClauseBoundary =
+            ANY_THAI_SCRIPT_RE.test(this.finalizedOriginal) &&
+            (/(?:ครับ|ค่ะ|คะ|นะ|นะครับ|นะคะ|จ้า)\s*$/u.test(
+              this.finalizedOriginal.trim()
+            ) ||
+              /\s$/.test(text));
+          if (
+            (trimmedLen >= 160 || turnSpanMs >= 10_000) &&
+            (sentenceBoundary || thaiClauseBoundary)
+          ) {
+            completeAtBoundary('endpoint', false);
+            pendingSwitchDeltaMarker = null;
+          } else if (
+            (trimmedLen >= 300 || turnSpanMs >= 18_000) &&
+            (ALPHANUM_TOKEN_RE.test(text) || /\s$/.test(text))
+          ) {
+            completeAtBoundary('endpoint', false);
+            pendingSwitchDeltaMarker = null;
+          }
         }
       } else {
         sawProvisionalInSegment = true;
@@ -1932,6 +2187,9 @@ export class SonioxLiveTurnAssembler {
     this.finalizedTokens = [];
     this.langWeights = {};
     this.activeFinalizedSpeaker = undefined;
+    this.pendingSpeakerSwitch = null;
+    this.prevFinalEndMs = undefined;
+    this.firstFinalStartMs = undefined;
     this.pendingFlush = false;
 
     if (!text) return null;
@@ -2590,6 +2848,28 @@ export function mergeCompletedSonioxTurns(
       ? 'et'
       : 'en';
 
+  let mergedSpeaker: string | undefined;
+  if (mergedTokens && mergedTokens.length > 0) {
+    const speakerWeights: Record<string, number> = {};
+    for (const token of mergedTokens) {
+      const tokenSpeaker = token.speaker?.trim();
+      if (!tokenSpeaker) continue;
+      speakerWeights[tokenSpeaker] =
+        (speakerWeights[tokenSpeaker] ?? 0) + (token.text.trim().length || 1);
+    }
+    mergedSpeaker = pickDominantWeightKey(speakerWeights);
+  }
+  if (!mergedSpeaker && (first.speaker || second.speaker)) {
+    if (first.speaker && second.speaker) {
+      mergedSpeaker =
+        secondText.length >= firstText.length
+          ? second.speaker
+          : first.speaker;
+    } else {
+      mergedSpeaker = second.speaker || first.speaker;
+    }
+  }
+
   let uncertainSpans: UncertainSpan[] | undefined;
   let speakingRateWpm: number | undefined;
   if (mergedTokens && mergedTokens.length > 0) {
@@ -2629,9 +2909,7 @@ export function mergeCompletedSonioxTurns(
     ...(uncertainSpans ? { uncertainSpans } : {}),
     ...(speakingRateWpm !== undefined ? { speakingRateWpm } : {}),
     ...(thirdLangRatio !== undefined ? { thirdLangRatio } : {}),
-    ...(second.speaker || first.speaker
-      ? { speaker: second.speaker || first.speaker }
-      : {}),
+    ...(mergedSpeaker ? { speaker: mergedSpeaker } : {}),
     ...(mergedTokens && mergedTokens.length > 0 ? { tokens: mergedTokens } : {}),
     reason: second.reason,
   };
@@ -2985,6 +3263,14 @@ export class SonioxAutoTurnCoalescer {
         this.splitHeldForOppositeSpeaker();
       } else if (this.pending.emittedContinuationText) {
         langMatch = 'same';
+      } else if (
+        this.splitOnSpeakerChange &&
+        heldSpeaker &&
+        !incomingSpeaker
+      ) {
+        // Buffer untagged continuation deltas instead of streaming them onto the held
+        // speaker's turnId; a late speaker tag can still split the turn cleanly.
+        langMatch = 'undecided';
       } else {
         langMatch = this.classifyIncomingSpeechLanguage(
           assembled.activeSpeechText,

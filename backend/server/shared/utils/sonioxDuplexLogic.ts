@@ -1267,7 +1267,12 @@ export class SpokenAudioTurnSequencer {
 // ---------------------------------------------------------------------------
 
 export interface SonioxLaneRouterCallbacks {
-  onInputTranscript: (text: string, turnId: number, lane?: SonioxLaneId) => void;
+  onInputTranscript: (
+    text: string,
+    turnId: number,
+    lane?: SonioxLaneId,
+    speakerId?: string
+  ) => void;
   onProvisionalTranscript?: (
     text: string,
     turnId: number,
@@ -1294,6 +1299,7 @@ export interface SonioxLaneRouterOptions {
   pausePacing?: LivePausePacing;
   splitOnSpeakerChange?: boolean;
   splitOnSpeakerChangeAllLanes?: boolean;
+  gatheringMode?: boolean;
   coalesceTuning?: AutoTurnCoalesceTuning;
   callbacks: SonioxLaneRouterCallbacks;
   echoGuard?: EchoGuard;
@@ -1303,6 +1309,8 @@ export interface SonioxLaneRouterOptions {
   clearTimer?: (handle: unknown) => void;
   laneIdleFlushMs?: number;
 }
+
+export type SonioxLanguageLaneRouterOptions = SonioxLaneRouterOptions;
 
 export interface SonioxLaneRouterResult {
   error?: string;
@@ -1350,6 +1358,7 @@ export class SonioxLanguageLaneRouter {
   private readonly callbacks: SonioxLaneRouterCallbacks;
   private readonly echoGuard: EchoGuard | null;
   private echoGuardEnabled: boolean;
+  private readonly gatheringMode: boolean;
   private readonly now: () => number;
   private readonly defaultLaneIdleFlushMs: number;
   private laneIdleFlushMs: number;
@@ -1369,6 +1378,7 @@ export class SonioxLanguageLaneRouter {
     this.callbacks = options.callbacks;
     this.echoGuard = options.echoGuard ?? null;
     this.echoGuardEnabled = options.echoGuardEnabled !== false;
+    this.gatheringMode = Boolean(options.gatheringMode);
     this.now = options.now ?? (() => Date.now());
     this.defaultLaneIdleFlushMs = options.laneIdleFlushMs ?? LANE_IDLE_FLUSH_MS;
     this.laneIdleFlushMs = this.defaultLaneIdleFlushMs;
@@ -1378,10 +1388,16 @@ export class SonioxLanguageLaneRouter {
       const laneSplitOnSpeakerChange =
         Boolean(options.splitOnSpeakerChange) &&
         (Boolean(options.splitOnSpeakerChangeAllLanes) || id !== 'th');
+      const laneMinSpeakerChangeTokens =
+        this.gatheringMode && id === 'th' ? 2 : 1;
       const assembler = new SonioxLiveTurnAssembler(
         options.turnMode,
         options.partnerLang,
-        { splitOnSpeakerChange: laneSplitOnSpeakerChange }
+        {
+          splitOnSpeakerChange: laneSplitOnSpeakerChange,
+          minSpeakerChangeTokens: laneMinSpeakerChangeTokens,
+          gatheringOpenTurnCaps: this.gatheringMode,
+        }
       );
       const lane: LaneState = {
         id,
@@ -1407,6 +1423,7 @@ export class SonioxLanguageLaneRouter {
         turnMode: options.turnMode,
         pausePacing: options.pausePacing,
         splitOnSpeakerChange: laneSplitOnSpeakerChange,
+        ...(this.gatheringMode ? { maxTotalHoldMs: 2500 } : {}),
         coalesceTuning: options.coalesceTuning,
         now: options.now,
         setTimer: options.setTimer,
@@ -1468,6 +1485,9 @@ export class SonioxLanguageLaneRouter {
           config.splitOnSpeakerChange &&
           (Boolean(config.splitOnSpeakerChangeAllLanes) || lane.id !== 'th');
         lane.assembler.setSplitOnSpeakerChange(laneEnabled);
+        lane.assembler.setMinSpeakerChangeTokens(
+          this.gatheringMode && lane.id === 'th' ? 2 : 1
+        );
         lane.coalescer.setSplitOnSpeakerChange(laneEnabled);
       }
     }
@@ -1606,7 +1626,12 @@ export class SonioxLanguageLaneRouter {
       ) {
         st.startedInEchoRisk = true;
       }
-      this.callbacks.onInputTranscript(text, turnId, lane.id);
+      this.callbacks.onInputTranscript(
+        text,
+        turnId,
+        lane.id,
+        lane.assembler.getActiveSpeaker()
+      );
       return;
     }
     st.buffer += text;
@@ -1621,7 +1646,12 @@ export class SonioxLanguageLaneRouter {
       st.held = false;
       const buffered = st.buffer;
       st.buffer = '';
-      this.callbacks.onInputTranscript(buffered, turnId, lane.id);
+      this.callbacks.onInputTranscript(
+        buffered,
+        turnId,
+        lane.id,
+        lane.assembler.getActiveSpeaker()
+      );
     }
   }
 
@@ -1683,7 +1713,12 @@ export class SonioxLanguageLaneRouter {
       return;
     }
     if (st?.held && st.buffer) {
-      this.callbacks.onInputTranscript(st.buffer, turnId, lane.id);
+      this.callbacks.onInputTranscript(
+        st.buffer,
+        turnId,
+        lane.id,
+        lane.assembler.getActiveSpeaker()
+      );
     }
     this.callbacks.onDispatchTurn(turn, turnId, lane.id);
   }

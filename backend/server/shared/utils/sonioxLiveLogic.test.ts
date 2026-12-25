@@ -10,6 +10,8 @@ import {
   AUTO_TURN_COALESCE_NUMBER_RELAXED_MS,
   SONIOX_CONTEXT_MAX_TERMS,
   SONIOX_LIVE_MODEL,
+  SONIOX_MAX_ENDPOINT_DELAY_GATHERING_MS,
+  SONIOX_MAX_ENDPOINT_DELAY_GATHERING_RELAXED_MS,
   SONIOX_MAX_ENDPOINT_DELAY_MS,
   SONIOX_MAX_ENDPOINT_DELAY_RELAXED_MS,
   SONIOX_PRO_LIVE_TEXT_MODEL,
@@ -3043,8 +3045,9 @@ test('canMergeAutoLiveTurns and SonioxAutoTurnCoalescer ignore diarization flick
   assert.equal(partner.dispatched[1]?.turn.speaker, '2');
   assert.notEqual(partner.dispatched[0]?.turnId, partner.dispatched[1]?.turnId);
 
-  // Case 3b: Partner lane where untagged continuation delta already streamed onto held.turnId ->
-  // late flickered speaker tag on <end> MUST stay merged onto held.turnId (no split/duplicate bubble)
+  // Case 3b: Partner lane where untagged continuation delta was buffered until <end> with
+  // speaker '2' -> splits Speaker 1 ("Ma tahan") and Speaker 2 ("kohvi palun.") cleanly with
+  // zero duplicate text (untagged continuation is NOT streamed onto held.turnId).
   partner.advance(500);
   partner.coalescer.handleAssembleResult({
     inputDelta: 'Ma tahan',
@@ -3084,10 +3087,137 @@ test('canMergeAutoLiveTurns and SonioxAutoTurnCoalescer ignore diarization flick
     hasActiveSpeechTokens: false,
   });
 
-  assert.equal(partner.dispatched.length, 3);
+  assert.equal(partner.dispatched.length, 4);
   assert.equal(partner.dispatched[2]?.turnId, heldTurnId);
-  assert.equal(partner.dispatched[2]?.turn.text, 'Ma tahan kohvi palun.');
+  assert.equal(partner.dispatched[2]?.turn.text, 'Ma tahan');
+  assert.equal(partner.dispatched[2]?.turn.speaker, '1');
+  assert.equal(partner.dispatched[3]?.turn.text, 'kohvi palun.');
+  assert.equal(partner.dispatched[3]?.turn.speaker, '2');
+  assert.notEqual(partner.dispatched[2]?.turnId, partner.dispatched[3]?.turnId);
+  assert.deepEqual(
+    partner.transcripts.filter((t) => t.turnId === heldTurnId).map((t) => t.text),
+    ['Ma tahan']
+  );
+  assert.deepEqual(
+    partner.transcripts
+      .filter((t) => t.turnId === partner.dispatched[3]?.turnId)
+      .map((t) => t.text),
+    ['kohvi palun.']
+  );
   partner.coalescer.dispose();
+});
+
+test('SonioxAutoTurnCoalescer merges buffered untagged continuation when speaker tag resolves to held speaker and on untagged end', () => {
+  const h = createCoalescerHarness({
+    direction: 'et-to-th',
+    partnerLang: 'et',
+    splitOnSpeakerChange: true,
+    initialNowMs: 5000,
+  });
+
+  // Held Speaker 1 turn ("Ma tahan")
+  h.coalescer.handleAssembleResult({
+    inputDelta: 'Ma tahan',
+    completedTurn: {
+      text: 'Ma tahan',
+      detectedLangHint: 'et',
+      speaker: '1',
+      reason: 'endpoint',
+    },
+    receivedFinalizeAck: false,
+    hasActiveSpeechTokens: true,
+    activeSpeechText: 'Ma tahan',
+    activeSpeechLangHint: 'et',
+    activeSpeechSpeaker: '1',
+  });
+  const heldTurnId = h.transcripts[h.transcripts.length - 1]?.turnId;
+  assert.equal(h.coalescer.hasPendingHold(), true);
+  assert.equal(h.transcripts.length, 1);
+
+  // Untagged continuation delta must be buffered instead of streamed onto held.turnId.
+  h.advance(100);
+  h.coalescer.handleAssembleResult({
+    inputDelta: 'kohvi palun.',
+    completedTurn: null,
+    receivedFinalizeAck: false,
+    hasActiveSpeechTokens: true,
+    activeSpeechText: 'kohvi palun.',
+    activeSpeechLangHint: 'et',
+  });
+  assert.equal(h.transcripts.length, 1, 'Untagged continuation must stay buffered');
+
+  // Same speaker resolves on <end>: buffered delta flushes onto heldTurnId and merges.
+  h.advance(100);
+  h.coalescer.handleAssembleResult({
+    inputDelta: '',
+    completedTurn: {
+      text: 'kohvi palun.',
+      detectedLangHint: 'et',
+      speaker: '1',
+      reason: 'endpoint',
+    },
+    receivedFinalizeAck: false,
+    hasActiveSpeechTokens: false,
+  });
+  assert.equal(h.dispatched.length, 1);
+  assert.equal(h.dispatched[0]?.turnId, heldTurnId);
+  assert.equal(h.dispatched[0]?.turn.text, 'Ma tahan kohvi palun.');
+  assert.equal(h.dispatched[0]?.turn.speaker, '1');
+  assert.deepEqual(
+    h.transcripts.filter((t) => t.turnId === heldTurnId).map((t) => t.text).join(''),
+    'Ma tahan kohvi palun.'
+  );
+
+  // Untagged <end> continuation also merges and flushes buffered deltas onto held.turnId.
+  h.advance(500);
+  h.coalescer.handleAssembleResult({
+    inputDelta: 'Ma tahan',
+    completedTurn: {
+      text: 'Ma tahan',
+      detectedLangHint: 'et',
+      speaker: '1',
+      reason: 'endpoint',
+    },
+    receivedFinalizeAck: false,
+    hasActiveSpeechTokens: true,
+    activeSpeechText: 'Ma tahan',
+    activeSpeechLangHint: 'et',
+    activeSpeechSpeaker: '1',
+  });
+  assert.equal(h.coalescer.hasPendingHold(), true);
+  const heldTurnId2 = h.transcripts[h.transcripts.length - 1]?.turnId;
+  h.advance(100);
+  h.coalescer.handleAssembleResult({
+    inputDelta: 'kohvi',
+    completedTurn: null,
+    receivedFinalizeAck: false,
+    hasActiveSpeechTokens: true,
+    activeSpeechText: 'kohvi',
+    activeSpeechLangHint: 'et',
+  });
+  const transcriptCountBeforeEnd = h.transcripts.length;
+  h.advance(100);
+  h.coalescer.handleAssembleResult({
+    inputDelta: '',
+    completedTurn: {
+      text: 'kohvi',
+      detectedLangHint: 'et',
+      reason: 'endpoint',
+    },
+    receivedFinalizeAck: false,
+    hasActiveSpeechTokens: false,
+  });
+  h.advance(3000);
+  assert.equal(h.dispatched.length, 2);
+  assert.equal(h.dispatched[1]?.turnId, heldTurnId2);
+  assert.equal(h.dispatched[1]?.turn.text, 'Ma tahan kohvi');
+  assert.equal(h.dispatched[1]?.turn.speaker, '1');
+  assert.ok(h.transcripts.length > transcriptCountBeforeEnd);
+  assert.deepEqual(
+    h.transcripts.filter((t) => t.turnId === heldTurnId2).map((t) => t.text).join(''),
+    'Ma tahan kohvi'
+  );
+  h.coalescer.dispose();
 });
 
 test('buildSonioxToGeminiLiveSystemInstruction appends relationship preset policy only when present', () => {
@@ -4703,4 +4833,402 @@ test('extractStreamingTtsChunk custom thresholds/leading-vowel cut index and ext
     emit: 'Hello',
     remainder: '',
   });
+});
+
+test('buildSonioxLiveStartConfig tightens Gathering auto endpoint delay to 900ms/1300ms unless explicitly overridden', () => {
+  const gatheringNormal = buildSonioxLiveStartConfig({
+    direction: 'auto',
+    partnerLang: 'et',
+    turnMode: 'auto',
+    tone: 'couple',
+    gatheringMode: true,
+  });
+  assert.equal(
+    gatheringNormal.max_endpoint_delay_ms,
+    SONIOX_MAX_ENDPOINT_DELAY_GATHERING_MS
+  );
+  assert.equal(gatheringNormal.max_endpoint_delay_ms, 900);
+
+  const gatheringRelaxed = buildSonioxLiveStartConfig({
+    direction: 'auto',
+    partnerLang: 'et',
+    turnMode: 'auto',
+    tone: 'couple',
+    gatheringMode: true,
+    pausePacing: 'relaxed',
+  });
+  assert.equal(
+    gatheringRelaxed.max_endpoint_delay_ms,
+    SONIOX_MAX_ENDPOINT_DELAY_GATHERING_RELAXED_MS
+  );
+  assert.equal(gatheringRelaxed.max_endpoint_delay_ms, 1300);
+
+  const gatheringExplicit = buildSonioxLiveStartConfig({
+    direction: 'auto',
+    partnerLang: 'et',
+    turnMode: 'auto',
+    tone: 'couple',
+    gatheringMode: true,
+    maxEndpointDelayMs: 1100,
+  });
+  assert.equal(gatheringExplicit.max_endpoint_delay_ms, 1100);
+
+  const nonGatheringNormal = buildSonioxLiveStartConfig({
+    direction: 'auto',
+    partnerLang: 'et',
+    turnMode: 'auto',
+    tone: 'couple',
+  });
+  assert.equal(
+    nonGatheringNormal.max_endpoint_delay_ms,
+    SONIOX_MAX_ENDPOINT_DELAY_MS
+  );
+  assert.equal(nonGatheringNormal.max_endpoint_delay_ms, 1500);
+
+  const nonGatheringRelaxed = buildSonioxLiveStartConfig({
+    direction: 'auto',
+    partnerLang: 'et',
+    turnMode: 'auto',
+    tone: 'couple',
+    pausePacing: 'relaxed',
+  });
+  assert.equal(
+    nonGatheringRelaxed.max_endpoint_delay_ms,
+    SONIOX_MAX_ENDPOINT_DELAY_RELAXED_MS
+  );
+  assert.equal(nonGatheringRelaxed.max_endpoint_delay_ms, 2100);
+
+  const gatheringManual = buildSonioxLiveStartConfig({
+    direction: 'auto',
+    partnerLang: 'et',
+    turnMode: 'manual',
+    tone: 'couple',
+    gatheringMode: true,
+  });
+  assert.equal(gatheringManual.max_endpoint_delay_ms, undefined);
+});
+
+test('SonioxLiveTurnAssembler Thai-lane 2-token hysteresis ignores 1-token flicker and splits confirmed speaker changes cleanly', () => {
+  const asm = new SonioxLiveTurnAssembler('auto', 'et', {
+    splitOnSpeakerChange: true,
+    minSpeakerChangeTokens: 2,
+  });
+
+  // 1-token diarization flicker (speaker 1 -> 2 -> 1) must NOT split mid-sentence.
+  const f1 = asm.pushMessage({
+    tokens: [
+      { text: 'สวัสดี', is_final: true, language: 'th', speaker: '1', start_ms: 0, end_ms: 400 },
+    ],
+  });
+  assert.equal(f1.completedTurn, null);
+  assert.equal(asm.getActiveSpeaker(), '1');
+
+  const f2 = asm.pushMessage({
+    tokens: [
+      { text: 'ครับ', is_final: true, language: 'th', speaker: '2', start_ms: 400, end_ms: 700 },
+    ],
+  });
+  assert.equal(f2.completedTurn, null);
+  assert.equal(asm.getActiveSpeaker(), '1', 'Pending speaker switch must not overwrite active speaker');
+
+  const f3 = asm.pushMessage({
+    tokens: [
+      { text: 'นะ', is_final: true, language: 'th', speaker: '1', start_ms: 700, end_ms: 900 },
+    ],
+  });
+  assert.equal(f3.completedTurn, null);
+  assert.equal(asm.getActiveSpeaker(), '1');
+
+  const flickerEnd = asm.pushMessage({
+    tokens: [{ text: '<end>', is_final: true }],
+  });
+  assert.equal(flickerEnd.completedTurn?.text, 'สวัสดีครับนะ');
+  assert.equal(flickerEnd.completedTurn?.reason, 'endpoint');
+  assert.equal(flickerEnd.completedTurn?.speaker, '1');
+
+  // Confirmed 2-token speaker change across frames splits cleanly at pending tokenStartIndex/charOffset.
+  const a1 = asm.pushMessage({
+    tokens: [
+      { text: 'สวัสดี', is_final: true, language: 'th', speaker: '1', start_ms: 1000, end_ms: 1400 },
+    ],
+  });
+  assert.equal(a1.completedTurn, null);
+  const a2 = asm.pushMessage({
+    tokens: [
+      { text: 'ครับ', is_final: true, language: 'th', speaker: '2', start_ms: 1400, end_ms: 1700 },
+    ],
+  });
+  assert.equal(a2.completedTurn, null);
+  assert.equal(asm.getActiveSpeaker(), '1');
+  const a3 = asm.pushMessage({
+    tokens: [
+      { text: 'ค่ะ', is_final: true, language: 'th', speaker: '2', start_ms: 1700, end_ms: 2000 },
+    ],
+  });
+  assert.equal(a3.completedTurn?.text, 'สวัสดี');
+  assert.equal(a3.completedTurn?.reason, 'speaker_change');
+  assert.equal(a3.completedTurn?.speaker, '1');
+  assert.equal(a3.completedTurn?.tokens?.length, 1);
+  assert.equal(a3.completedTurn?.tokens?.[0]?.speaker, '1');
+  assert.equal(a3.postCompleteInputDelta, 'ค่ะ');
+  assert.equal(a3.postCompleteSpeaker, '2');
+  assert.equal(asm.getActiveSpeaker(), '2');
+  assert.equal(a3.postCompleteLangHint, 'th');
+
+  const aEnd = asm.pushMessage({
+    tokens: [{ text: '<end>', is_final: true }],
+  });
+  assert.equal(aEnd.completedTurn?.text, 'ครับค่ะ');
+  assert.equal(aEnd.completedTurn?.reason, 'endpoint');
+  assert.equal(aEnd.completedTurn?.speaker, '2');
+  assert.equal(aEnd.completedTurn?.tokens?.length, 2);
+  assert.ok(aEnd.completedTurn?.tokens?.every((t) => t.speaker === '2'));
+
+  // Same-frame 3-token confirmed switch cleanly separates inputDelta (Speaker 1) from postCompleteInputDelta (Speaker 2).
+  const b = asm.pushMessage({
+    tokens: [
+      { text: 'สวัสดี', is_final: true, language: 'th', speaker: '1', start_ms: 3000, end_ms: 3300 },
+      { text: 'ครับ', is_final: true, language: 'th', speaker: '2', start_ms: 3300, end_ms: 3600 },
+      { text: 'ค่ะ', is_final: true, language: 'th', speaker: '2', start_ms: 3600, end_ms: 3900 },
+    ],
+  });
+  assert.equal(b.completedTurn?.text, 'สวัสดี');
+  assert.equal(b.completedTurn?.reason, 'speaker_change');
+  assert.equal(b.completedTurn?.speaker, '1');
+  assert.equal(b.inputDelta, 'สวัสดี');
+  assert.equal(b.postCompleteInputDelta, 'ครับค่ะ');
+  assert.equal(b.postCompleteSpeaker, '2');
+  assert.equal(asm.getActiveSpeaker(), '2');
+  const bEnd = asm.pushMessage({
+    tokens: [{ text: '<end>', is_final: true }],
+  });
+  assert.equal(bEnd.completedTurn?.text, 'ครับค่ะ');
+  assert.equal(bEnd.completedTurn?.speaker, '2');
+
+  // Acoustic pause gap >= 350ms and long token >= 8 chars split immediately even with minSpeakerChangeTokens=2.
+  const gapAsm = new SonioxLiveTurnAssembler('auto', 'et', {
+    splitOnSpeakerChange: true,
+    minSpeakerChangeTokens: 2,
+  });
+  gapAsm.pushMessage({
+    tokens: [
+      { text: 'สวัสดี', is_final: true, language: 'th', speaker: '1', start_ms: 0, end_ms: 500 },
+    ],
+  });
+  const gapSplit = gapAsm.pushMessage({
+    tokens: [
+      { text: 'ครับ', is_final: true, language: 'th', speaker: '2', start_ms: 900, end_ms: 1200 },
+    ],
+  });
+  assert.equal(gapSplit.completedTurn?.text, 'สวัสดี');
+  assert.equal(gapSplit.completedTurn?.reason, 'speaker_change');
+  assert.equal(gapSplit.postCompleteInputDelta, 'ครับ');
+  assert.equal(gapAsm.getActiveSpeaker(), '2');
+
+  const longAsm = new SonioxLiveTurnAssembler('auto', 'et', {
+    splitOnSpeakerChange: true,
+    minSpeakerChangeTokens: 2,
+  });
+  longAsm.pushMessage({
+    tokens: [
+      { text: 'สวัสดี', is_final: true, language: 'th', speaker: '1', start_ms: 0, end_ms: 500 },
+    ],
+  });
+  const longSplit = longAsm.pushMessage({
+    tokens: [
+      { text: 'สวัสดีครับ', is_final: true, language: 'th', speaker: '2', start_ms: 500, end_ms: 1000 },
+    ],
+  });
+  assert.equal(longSplit.completedTurn?.text, 'สวัสดี');
+  assert.equal(longSplit.completedTurn?.reason, 'speaker_change');
+  assert.equal(longSplit.postCompleteInputDelta, 'สวัสดีครับ');
+  assert.equal(longAsm.getActiveSpeaker(), '2');
+});
+
+test('SonioxLiveTurnAssembler gathering open-turn caps split on pause gap, sentence soft cap, and hard runaway cap', () => {
+  // Pause gap >= 900ms with sentence-ending punctuation splits BEFORE appending the new token.
+  const gapAsm = new SonioxLiveTurnAssembler('auto', 'en', {
+    gatheringOpenTurnCaps: true,
+  });
+  const firstSentence = 'Hello there my good friend.';
+  const g1 = gapAsm.pushMessage({
+    tokens: [
+      { text: firstSentence, is_final: true, language: 'en', start_ms: 0, end_ms: 1000 },
+    ],
+  });
+  assert.equal(g1.completedTurn, null);
+  const g2 = gapAsm.pushMessage({
+    tokens: [
+      { text: 'Next sentence', is_final: true, language: 'en', start_ms: 1900, end_ms: 2400 },
+    ],
+  });
+  assert.equal(g2.completedTurn?.text, firstSentence);
+  assert.equal(g2.completedTurn?.reason, 'endpoint');
+  assert.equal(g2.postCompleteInputDelta, 'Next sentence');
+
+  // Gap >= 1300ms splits even without punctuation.
+  const gapLong = new SonioxLiveTurnAssembler('auto', 'en', {
+    gatheringOpenTurnCaps: true,
+  });
+  const noPunctFirst = 'This is a long enough first part';
+  gapLong.pushMessage({
+    tokens: [
+      { text: noPunctFirst, is_final: true, language: 'en', start_ms: 0, end_ms: 1000 },
+    ],
+  });
+  const gapLongRes = gapLong.pushMessage({
+    tokens: [
+      { text: ' and more', is_final: true, language: 'en', start_ms: 2300, end_ms: 2700 },
+    ],
+  });
+  assert.equal(gapLongRes.completedTurn?.text, noPunctFirst);
+  assert.equal(gapLongRes.completedTurn?.reason, 'endpoint');
+
+  // 900ms gap without punctuation and < 70 chars must NOT split.
+  const noGap = new SonioxLiveTurnAssembler('auto', 'en', {
+    gatheringOpenTurnCaps: true,
+  });
+  noGap.pushMessage({
+    tokens: [
+      { text: noPunctFirst, is_final: true, language: 'en', start_ms: 0, end_ms: 1000 },
+    ],
+  });
+  const noGapRes = noGap.pushMessage({
+    tokens: [
+      { text: ' and more', is_final: true, language: 'en', start_ms: 1900, end_ms: 2300 },
+    ],
+  });
+  assert.equal(noGapRes.completedTurn, null);
+  const noGapEnd = noGap.pushMessage({
+    tokens: [{ text: '<end>', is_final: true }],
+  });
+  assert.equal(
+    noGapEnd.completedTurn?.text,
+    'This is a long enough first part and more'
+  );
+
+  // Sentence-boundary soft cap at >= 160 chars splits AFTER appending the boundary token.
+  const sentenceAsm = new SonioxLiveTurnAssembler('auto', 'en', {
+    gatheringOpenTurnCaps: true,
+  });
+  const s160 = `${'a'.repeat(159)}.`;
+  const sentenceRes = sentenceAsm.pushMessage({
+    tokens: [
+      { text: s160, is_final: true, language: 'en', start_ms: 0, end_ms: 1000 },
+    ],
+  });
+  assert.equal(sentenceRes.completedTurn?.text, s160);
+  assert.equal(sentenceRes.completedTurn?.reason, 'endpoint');
+
+  // Thai terminal particle soft cap at >= 10s turn span.
+  const thaiAsm = new SonioxLiveTurnAssembler('auto', 'et', {
+    gatheringOpenTurnCaps: true,
+  });
+  const t1 = thaiAsm.pushMessage({
+    tokens: [
+      { text: 'สวัสดี', is_final: true, language: 'th', start_ms: 0, end_ms: 1000 },
+    ],
+  });
+  assert.equal(t1.completedTurn, null);
+  const t2 = thaiAsm.pushMessage({
+    tokens: [
+      { text: 'ครับ', is_final: true, language: 'th', start_ms: 10_000, end_ms: 10_500 },
+    ],
+  });
+  assert.equal(t2.completedTurn?.text, 'สวัสดีครับ');
+  assert.equal(t2.completedTurn?.reason, 'endpoint');
+
+  // Thai clause soft cap with trailing whitespace at >= 160 chars.
+  const thaiSpaceAsm = new SonioxLiveTurnAssembler('auto', 'et', {
+    gatheringOpenTurnCaps: true,
+  });
+  const longThai = 'ก'.repeat(160);
+  const thaiSpace1 = thaiSpaceAsm.pushMessage({
+    tokens: [
+      { text: longThai, is_final: true, language: 'th', start_ms: 0, end_ms: 2000 },
+    ],
+  });
+  assert.equal(thaiSpace1.completedTurn, null);
+  const thaiSpace2 = thaiSpaceAsm.pushMessage({
+    tokens: [
+      { text: ' ', is_final: true, language: 'th', start_ms: 2000, end_ms: 2100 },
+    ],
+  });
+  assert.equal(thaiSpace2.completedTurn?.text, longThai);
+  assert.equal(thaiSpace2.completedTurn?.reason, 'endpoint');
+
+  // Hard runaway cap at >= 300 chars splits AFTER appending the token.
+  const hardAsm = new SonioxLiveTurnAssembler('auto', 'en', {
+    gatheringOpenTurnCaps: true,
+  });
+  const s301 = 'a'.repeat(301);
+  const hardRes = hardAsm.pushMessage({
+    tokens: [
+      { text: s301, is_final: true, language: 'en', start_ms: 0, end_ms: 1000 },
+    ],
+  });
+  assert.equal(hardRes.completedTurn?.text, s301);
+  assert.equal(hardRes.completedTurn?.reason, 'endpoint');
+
+  // Hard runaway cap at >= 18s turn span splits AFTER appending the token.
+  const spanAsm = new SonioxLiveTurnAssembler('auto', 'en', {
+    gatheringOpenTurnCaps: true,
+  });
+  spanAsm.pushMessage({
+    tokens: [
+      { text: 'Hello', is_final: true, language: 'en', start_ms: 0, end_ms: 1000 },
+    ],
+  });
+  const spanRes = spanAsm.pushMessage({
+    tokens: [
+      { text: ' world', is_final: true, language: 'en', start_ms: 18_000, end_ms: 19_000 },
+    ],
+  });
+  assert.equal(spanRes.completedTurn?.text, 'Hello world');
+  assert.equal(spanRes.completedTurn?.reason, 'endpoint');
+
+  // Below the hard character threshold does not split.
+  const belowHard = new SonioxLiveTurnAssembler('auto', 'en', {
+    gatheringOpenTurnCaps: true,
+  });
+  const s299 = 'a'.repeat(299);
+  const belowRes = belowHard.pushMessage({
+    tokens: [
+      { text: s299, is_final: true, language: 'en', start_ms: 0, end_ms: 1000 },
+    ],
+  });
+  assert.equal(belowRes.completedTurn, null);
+});
+
+test('mergeCompletedSonioxTurns picks speaker by weighted merged token chars with longer-text fallback', () => {
+  const weighted = mergeCompletedSonioxTurns(
+    {
+      text: 'Hello there',
+      speaker: '1',
+      reason: 'endpoint',
+      tokens: [{ text: 'Hello there', speaker: '1' }],
+    },
+    {
+      text: ' friend',
+      speaker: '2',
+      reason: 'endpoint',
+      tokens: [
+        { text: ' friend', speaker: '1' },
+        { text: '!', speaker: '2' },
+      ],
+    }
+  );
+  assert.equal(weighted.speaker, '1');
+
+  const fallbackFirst = mergeCompletedSonioxTurns(
+    { text: 'Long first utterance', speaker: '1', reason: 'endpoint' },
+    { text: 'yes', speaker: '2', reason: 'endpoint' }
+  );
+  assert.equal(fallbackFirst.speaker, '1');
+
+  const fallbackSecond = mergeCompletedSonioxTurns(
+    { text: 'no', speaker: '1', reason: 'endpoint' },
+    { text: 'Much longer second utterance', speaker: '2', reason: 'endpoint' }
+  );
+  assert.equal(fallbackSecond.speaker, '2');
 });

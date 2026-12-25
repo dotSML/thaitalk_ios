@@ -51,7 +51,7 @@ export const GATHERING_PRESET_MATCH_MIN_SPEECH_MS = 1800;
 export const GATHERING_CLONE_MAX_AUDIO_MS = 12000;
 export const GATHERING_MAX_CLONED_SPEAKERS = 6;
 export const GATHERING_SPEAKER_COLOR_COUNT = 6;
-export const GATHERING_SPEAKER_FALLBACK_WINDOW_MS = 6000;
+export const GATHERING_SPEAKER_FALLBACK_WINDOW_MS = 2500;
 export const GATHERING_RING_BUFFER_DEFAULT_MS = 45_000;
 
 const PITCH_MIN_HZ = 75;
@@ -1016,13 +1016,16 @@ export class GatheringSpeakerRegistry {
     speakerId: string,
     pcm: Buffer | Uint8Array,
     sampleRate: number,
-    nowMs?: number
+    nowMs?: number,
+    hasExplicitSpeakerTag = true
   ): RecordSpeakerSpeechResult {
     const { entry, created } = this.getOrCreateInternal(speakerId);
     const effectiveNow =
       typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : this.now();
-    this.lastRoomSpeakerId = entry.speakerId;
-    this.lastRoomSpeakerAtMs = effectiveNow;
+    if (hasExplicitSpeakerTag) {
+      this.lastRoomSpeakerId = entry.speakerId;
+      this.lastRoomSpeakerAtMs = effectiveNow;
+    }
 
     let changed = created;
     const validSampleRate =
