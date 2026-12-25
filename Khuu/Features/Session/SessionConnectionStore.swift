@@ -84,6 +84,7 @@ public final class SessionConnectionStore {
     @ObservationIgnored private var isPlayingLiveAudioProvider: @MainActor () -> Bool = { false }
     @ObservationIgnored private var hasReplayingTurnProvider: @MainActor () -> Bool = { false }
     @ObservationIgnored private var clearReplayingTurnHook: @MainActor () -> Void = {}
+    @ObservationIgnored private var isAutoLivePausedForOfflineProvider: @MainActor () -> Bool = { false }
 
     static let guardrailErrorMessage = "Translation was withheld because it failed deterministic safety validation."
 
@@ -124,7 +125,8 @@ public final class SessionConnectionStore {
         stopReplay: @escaping @MainActor () -> Void,
         isPlayingLiveAudio: @escaping @MainActor () -> Bool,
         hasReplayingTurn: @escaping @MainActor () -> Bool,
-        clearReplayingTurn: @escaping @MainActor () -> Void
+        clearReplayingTurn: @escaping @MainActor () -> Void,
+        isAutoLivePausedForOffline: @escaping @MainActor () -> Bool = { false }
     ) {
         settingsProvider = settings
         speakerMemoryProvider = speakerMemory
@@ -139,6 +141,7 @@ public final class SessionConnectionStore {
         isPlayingLiveAudioProvider = isPlayingLiveAudio
         hasReplayingTurnProvider = hasReplayingTurn
         clearReplayingTurnHook = clearReplayingTurn
+        isAutoLivePausedForOfflineProvider = isAutoLivePausedForOffline
     }
 
     private var settings: UserSettings { settingsProvider() }
@@ -925,6 +928,7 @@ public final class SessionConnectionStore {
             return
         }
         syncAudioConfig()
+        healAutoLiveCaptureIfNeeded()
         if isAutoLiveActive {
             ws.send(
                 .ambientUpdate(
@@ -934,6 +938,22 @@ public final class SessionConnectionStore {
                 )
             )
             syncCarPlaySurfacesHook(true)
+        }
+    }
+
+    /// Restarts Auto Live capture when hardware activation failed asynchronously or the engine
+    /// rolled back capture after a route/VPIO failure, so the UI never shows "Listening" with
+    /// dead capture. Never restarts while muted or interrupted.
+    private func healAutoLiveCaptureIfNeeded() {
+        guard isAutoLiveActive,
+              !isAutoLivePausedForOfflineProvider(),
+              !isMicMuted,
+              !isInterrupted,
+              !capturePausedByInterruption,
+              !audioEngine.isCapturing else { return }
+        _ = audioRoute.ensureActive(profile: desiredCaptureProfile, intent: .tabletopFarField)
+        if audioRoute.isSessionActive {
+            audioEngine.startCapture(clearManualBuffer: false)
         }
     }
 
@@ -998,6 +1018,7 @@ public final class SessionConnectionStore {
             ws.forceReconnect(reason: .networkChanged)
             syncCarPlaySurfacesHook(true)
         }
+        healAutoLiveCaptureIfNeeded()
     }
 
     func handleAudioInterruption(began: Bool, shouldResume: Bool) {

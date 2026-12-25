@@ -1,4 +1,5 @@
 import AVFAudio
+import AudioToolbox
 import Foundation
 import KhuuCore
 import os
@@ -1520,6 +1521,317 @@ final class AudioPipelineHardeningTests: XCTestCase {
         XCTAssertTrue(snap.isProcessorSpeech, "Soft tabletop speech must survive restaurant clatter")
         XCTAssertFalse(snap.isRejectedNoise)
         XCTAssertFalse(snap.isAmbientNoisy)
+    }
+
+    // MARK: - Capture liveness / converter / playback / interruption races
+
+    func testAudioFormatSupportFormatsMatchComparesChannelLayout() throws {
+        let mono = try XCTUnwrap(AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 16_000,
+            channels: 1,
+            interleaved: false
+        ))
+        let stereo = try XCTUnwrap(AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 16_000,
+            channels: 2,
+            interleaved: false
+        ))
+        XCTAssertTrue(AudioFormatSupport.formatsMatch(mono, mono))
+        XCTAssertFalse(AudioFormatSupport.formatsMatch(mono, stereo))
+
+        let monoLayout = try XCTUnwrap(
+            AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_Mono)
+        )
+        let discreteLayout = try XCTUnwrap(
+            AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | 1)
+        )
+        let monoWithLayout = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 16_000,
+            interleaved: false,
+            channelLayout: monoLayout
+        )
+        let monoDiscrete = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 16_000,
+            interleaved: false,
+            channelLayout: discreteLayout
+        )
+        XCTAssertEqual(monoDiscrete.sampleRate, monoWithLayout.sampleRate)
+        XCTAssertEqual(monoDiscrete.channelCount, monoWithLayout.channelCount)
+        XCTAssertEqual(monoDiscrete.commonFormat, monoWithLayout.commonFormat)
+        XCTAssertEqual(monoDiscrete.isInterleaved, monoWithLayout.isInterleaved)
+        XCTAssertNotEqual(monoWithLayout.channelLayout?.layoutTag, monoDiscrete.channelLayout?.layoutTag)
+        XCTAssertFalse(
+            AudioFormatSupport.formatsMatch(monoWithLayout, monoDiscrete),
+            "Channel-layout shifts must force the capture converter to rebuild"
+        )
+    }
+
+    func testPoisonedCaptureConverterIsDiscardedAndRebuiltLazily() throws {
+        let store = AudioEngineStateStore()
+        let dspQueue = DispatchQueue(label: "ee.personal.khuu.tests.capture.converter")
+        let telemetry = AudioTelemetryPublisher()
+        let capture = AudioCapturePipeline(
+            stateStore: store,
+            dspQueue: dspQueue,
+            telemetry: telemetry
+        )
+        let inputFormat = try XCTUnwrap(AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 48_000,
+            channels: 1,
+            interleaved: false
+        ))
+        let targetFormat = try XCTUnwrap(AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 16_000,
+            channels: 1,
+            interleaved: false
+        ))
+        let converter = try XCTUnwrap(
+            AudioCapturePipeline.makeAudioConverter(from: inputFormat, to: targetFormat)
+        )
+        store.withLockUnchecked { state in
+            state.isCapturing = true
+            state.captureGeneration = 1
+            state.captureSampleRate = 16_000
+            state.config.ambientSoundAnalysisEnabled = false
+        }
+        capture.scheduleCaptureDspConfiguration(
+            generation: 1,
+            converter: converter,
+            targetFormat: targetFormat,
+            cutoffHz: 65,
+            targetRate: 16_000
+        )
+        dspQueue.sync {}
+        XCTAssertTrue(capture.hasCaptureConverterOnDspQueueForTesting)
+
+        dspQueue.sync {
+            capture.handleCaptureConversionFailureOnDspQueue()
+        }
+        XCTAssertEqual(capture.consecutiveConvertFailures, 1)
+        XCTAssertFalse(
+            capture.hasCaptureConverterOnDspQueueForTesting,
+            "Poisoned converter must be discarded so the next tap buffer rebuilds a fresh one"
+        )
+        dspQueue.sync {
+            capture.handleCaptureConversionFailureOnDspQueue()
+        }
+        XCTAssertEqual(capture.consecutiveConvertFailures, 2)
+
+        let inputBuffer = try XCTUnwrap(AVAudioPCMBuffer(
+            pcmFormat: inputFormat,
+            frameCapacity: 480
+        ))
+        inputBuffer.frameLength = 480
+        if let channel = inputBuffer.floatChannelData?[0] {
+            for index in 0..<480 {
+                channel[index] = 0.1
+            }
+        }
+        dspQueue.sync {
+            capture.processCopiedInputBufferOnDspQueue(inputBuffer, generation: 1)
+        }
+        XCTAssertEqual(capture.consecutiveConvertFailures, 0)
+        XCTAssertTrue(capture.hasCaptureConverterOnDspQueueForTesting)
+        XCTAssertGreaterThan(
+            store.withLockUnchecked { $0.lastConvertedCaptureFrameAtMs },
+            0
+        )
+        XCTAssertGreaterThan(
+            store.withLockUnchecked { $0.pendingCaptureSamples.count },
+            0
+        )
+
+        dspQueue.sync {
+            capture.handleCaptureConversionFailureOnDspQueue()
+        }
+        XCTAssertEqual(capture.consecutiveConvertFailures, 1)
+        capture.scheduleDspResetAfterStop(nextGeneration: 2)
+        dspQueue.sync {}
+        XCTAssertEqual(capture.consecutiveConvertFailures, 0)
+
+        dspQueue.sync {
+            capture.handleCaptureConversionFailureOnDspQueue()
+        }
+        let nextConverter = try XCTUnwrap(
+            AudioCapturePipeline.makeAudioConverter(from: inputFormat, to: targetFormat)
+        )
+        capture.scheduleCaptureDspConfiguration(
+            generation: 2,
+            converter: nextConverter,
+            targetFormat: targetFormat,
+            cutoffHz: 65,
+            targetRate: 16_000
+        )
+        dspQueue.sync {}
+        XCTAssertEqual(capture.consecutiveConvertFailures, 0)
+    }
+
+    func testRebuildFailureRollsBackCapturingAfterBoundedRetries() {
+        let fixture = makeEngineFixture(queueLabel: "ee.personal.khuu.tests.rebuild.retry")
+        let engine = fixture.engine
+        let errors = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let stateChanges = AudioHardeningCounter()
+        engine.onEngineError = { message in errors.withLock { $0.append(message) } }
+        engine.setStateChangeListener { stateChanges.increment() }
+        engine.sessionFormatValidatorForTesting = { false }
+        engine.seedActiveCaptureStateForTesting()
+        XCTAssertTrue(engine.isCapturingForTesting)
+
+        engine.triggerInternalRebuildForTesting()
+        XCTAssertTrue(engine.isCapturingForTesting, "Retries must keep capture state until exhausted")
+
+        let deadline = ProcessInfo.processInfo.systemUptime + 3.0
+        while engine.isCapturingForTesting, ProcessInfo.processInfo.systemUptime < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertFalse(
+            engine.isCapturingForTesting,
+            "Exhausted rebuild retries must roll back isCapturing honestly"
+        )
+        XCTAssertTrue(
+            errors.withLock { $0 }.contains { $0.contains("Audio engine reconfigure failed") }
+        )
+        XCTAssertGreaterThanOrEqual(stateChanges.value, 1)
+    }
+
+    func testClearCapturedTurnAudioResetsNoiseFloorMeterWindow() {
+        let engine = makeEngineFixture(queueLabel: "ee.personal.khuu.tests.clear.turn").engine
+        for _ in 0..<80 {
+            _ = engine.updateMeterForTesting(
+                frameRms: 0.006,
+                sampleCount: 320,
+                clippedSamples: 0,
+                freezeNoiseFloor: false
+            )
+        }
+        XCTAssertGreaterThan(engine.noiseFloorForTesting, 0.0025)
+
+        engine.clearCapturedTurnAudio()
+        XCTAssertEqual(engine.noiseFloorForTesting, 0.0025, accuracy: 0.0001)
+        let afterReset = engine.updateMeterForTesting(
+            frameRms: 0.006,
+            sampleCount: 320,
+            clippedSamples: 0,
+            freezeNoiseFloor: false
+        )
+        XCTAssertEqual(
+            afterReset,
+            0.0025,
+            accuracy: 0.0001,
+            "Elevated noise streak must not carry across a WebSocket reconnect"
+        )
+    }
+
+    func testExhaustedPlaybackFlushRetriesResetStuckLaneAndClearModelResponding() {
+        let env = makePipeline()
+        let host = LiveAudioEngine()
+        env.pipeline.attachHost(host)
+        let events = OSAllocatedUnfairLock<[PlaybackStateEvent]>(initialState: [])
+        let stateChanges = AudioHardeningCounter()
+        host.onPlaybackStateChanged = { event in
+            events.withLock { $0.append(event) }
+        }
+        host.setStateChangeListener { stateChanges.increment() }
+
+        env.store.withLockUnchecked { state in
+            state.modelResponding = true
+            state.modelRespondingDeadlineMs = 9_999_999
+            state.speakerLane.turnActive = true
+            state.speakerLane.pendingChunks = [Data(repeating: 0x11, count: 4)]
+            state.speakerLane.pendingSamples = 2
+            state.speakerLane.flushRetryAttempts = AudioPlaybackPipeline.maxFlushRetryAttempts
+        }
+
+        env.audioQueue.sync {
+            env.pipeline.schedulePendingFlushRetryOnQueue(kind: .speaker)
+        }
+
+        let lane = env.store.withLockUnchecked { $0.speakerLane }
+        XCTAssertTrue(lane.pendingChunks.isEmpty, "Exhausted retries must not abandon pendingChunks forever")
+        XCTAssertEqual(lane.pendingSamples, 0)
+        XCTAssertFalse(lane.turnActive)
+        XCTAssertEqual(lane.activeBuffers, 0)
+        XCTAssertEqual(lane.flushRetryAttempts, 0)
+        XCTAssertFalse(
+            env.store.withLockUnchecked { $0.modelResponding },
+            "Clearing the stuck lane must unblock modelResponding"
+        )
+        XCTAssertEqual(events.withLock { $0.last?.isPlaying }, false)
+        XCTAssertGreaterThanOrEqual(stateChanges.value, 1)
+    }
+
+    @MainActor
+    func testInterruptionBeganInvalidatesInFlightHardwareApply() async {
+        let coordinator = AudioSessionCoordinator()
+        let gate = AudioHardeningApplyGate()
+        let applyCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let deactivateCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
+        coordinator.hardwareApplyOverrideForTesting = { profile, _ in
+            let call = applyCount.withLock { count -> Int in
+                count += 1
+                return count
+            }
+            if call == 1 {
+                gate.markStarted()
+                gate.waitForRelease()
+            }
+            return HardwareApplyOutcome(
+                effectiveProfile: profile,
+                isDualRouteActive: false,
+                isSharedAirPodsSessionConfigured: false,
+                isSharedAirPodsStereoReady: nil,
+                fallbackNotice: nil,
+                errorMessage: nil,
+                cancelSharedAirPodsRechecks: false,
+                scheduleSharedAirPodsRecheck: false
+            )
+        }
+        coordinator.hardwareDeactivateOverrideForTesting = {
+            deactivateCalls.withLock { $0 += 1 }
+        }
+
+        coordinator.apply(profile: .tabletopSpeakerphone)
+        XCTAssertTrue(coordinator.isSessionActive)
+        XCTAssertTrue(coordinator.isSessionDesiredActive)
+
+        var waited = 0
+        while !gate.hasStarted && waited < 200 {
+            try? await Task.sleep(for: .milliseconds(5))
+            waited += 1
+        }
+        XCTAssertTrue(gate.hasStarted)
+
+        coordinator.handleInterruption(
+            typeRaw: AVAudioSession.InterruptionType.began.rawValue,
+            optionsRaw: 0
+        )
+        XCTAssertFalse(coordinator.isSessionActive)
+        XCTAssertFalse(coordinator.isSessionConfiguredForEffectiveProfileForTesting)
+        XCTAssertTrue(coordinator.isSessionDesiredActive)
+
+        gate.releaseNow()
+        try? await Task.sleep(for: .milliseconds(80))
+
+        XCTAssertFalse(
+            coordinator.isSessionActive,
+            "Stale in-flight hardware apply must not flip session active after interruption began"
+        )
+        XCTAssertFalse(coordinator.isSessionConfiguredForEffectiveProfileForTesting)
+
+        coordinator.deactivate()
+        var deactivateWait = 0
+        while deactivateCalls.withLock({ $0 }) < 1 && deactivateWait < 200 {
+            try? await Task.sleep(for: .milliseconds(5))
+            deactivateWait += 1
+        }
+        XCTAssertEqual(deactivateCalls.withLock { $0 }, 1)
+        XCTAssertFalse(coordinator.isSessionActive)
     }
 
 }

@@ -10,6 +10,7 @@ enum AudioFormatSupport {
             && a.channelCount == b.channelCount
             && a.commonFormat == b.commonFormat
             && a.isInterleaved == b.isInterleaved
+            && a.channelLayout == b.channelLayout
     }
 }
 
@@ -138,12 +139,14 @@ final class AudioCapturePipeline: @unchecked Sendable {
         let channelCount: UInt32
         let commonFormatRawValue: UInt
         let isInterleaved: Bool
+        let channelLayoutTag: AudioChannelLayoutTag
 
         init(format: AVAudioFormat) {
             self.sampleRate = format.sampleRate
             self.channelCount = format.channelCount
             self.commonFormatRawValue = format.commonFormat.rawValue
             self.isInterleaved = format.isInterleaved
+            self.channelLayoutTag = format.channelLayout?.layoutTag ?? 0
         }
     }
 
@@ -161,6 +164,7 @@ final class AudioCapturePipeline: @unchecked Sendable {
     // Owned exclusively by dspQueue
     private var captureConverter: AVAudioConverter?
     private var captureTargetFormat: AVAudioFormat?
+    private(set) var consecutiveConvertFailures: Int = 0
     private var captureHighPassFilter = ButterworthHighPassFilter(
         cutoffHz: 65,
         sampleRate: AudioCapturePipeline.defaultCaptureSampleRate
@@ -183,6 +187,17 @@ final class AudioCapturePipeline: @unchecked Sendable {
 
     func attachHost(_ host: LiveAudioEngine) {
         self.host = host
+    }
+
+    private static func monotonicNowMs() -> Double {
+        ProcessInfo.processInfo.systemUptime * 1000.0
+    }
+
+    private func currentMonotonicNowMs() -> Double {
+        if let now = host?.currentMonotonicNowMs(), now.isFinite {
+            return now
+        }
+        return Self.monotonicNowMs()
     }
 
     // MARK: - Tap Installation / Removal (ObjC exception protected)
@@ -271,6 +286,7 @@ final class AudioCapturePipeline: @unchecked Sendable {
     /// copy raw PCM bytes only, and offload all resampling/DSP/encoding/callbacks to `dspQueue`.
     private func handleInputTapBuffer(_ inputBuffer: AVAudioPCMBuffer, generation: UInt64) {
         guard inputBuffer.frameLength > 0 else { return }
+        let tapNowMs = currentMonotonicNowMs()
 
         let accepted = stateStore.withLockUnchecked { state -> Bool in
             guard !state.isMuted,
@@ -278,6 +294,7 @@ final class AudioCapturePipeline: @unchecked Sendable {
                   state.captureGeneration == generation else {
                 return false
             }
+            state.lastCaptureTapAtMs = tapNowMs
             guard state.dspInFlight < Self.maxDspInFlight else {
                 state.tapDropCount += 1
                 return false
@@ -366,6 +383,7 @@ final class AudioCapturePipeline: @unchecked Sendable {
             self.activeDspGeneration = generation
             self.captureConverter = converterBox.value
             self.captureTargetFormat = targetFormatBox.value
+            self.consecutiveConvertFailures = 0
             self.captureHighPassFilter.configure(cutoffHz: cutoffHz, sampleRate: targetRate)
             self.captureHighPassFilter.reset()
             self.telemetry.resetThrottle()
@@ -389,6 +407,7 @@ final class AudioCapturePipeline: @unchecked Sendable {
     func scheduleDspResetAfterStop(nextGeneration: UInt64) {
         dspQueue.async { [weak self] in
             guard let self else { return }
+            self.consecutiveConvertFailures = 0
             self.continuousClosedGateSilenceMs = 0
             self.isIdleSilencePaused = false
             guard self.activeDspGeneration < nextGeneration else { return }
@@ -400,6 +419,7 @@ final class AudioCapturePipeline: @unchecked Sendable {
     func discardDspConverterOnDspQueue() {
         captureConverter = nil
         captureTargetFormat = nil
+        consecutiveConvertFailures = 0
     }
 
     func scheduleIdlePauseResetOnDspQueue() {
@@ -594,7 +614,21 @@ final class AudioCapturePipeline: @unchecked Sendable {
         }
     }
 
-    private func processCopiedInputBufferOnDspQueue(_ inputBuffer: AVAudioPCMBuffer, generation: UInt64) {
+    /// Discards a poisoned converter after a failed conversion so the very next tap buffer
+    /// lazily builds a fresh `AVAudioConverter` instead of silently failing forever.
+    func handleCaptureConversionFailureOnDspQueue() {
+        captureConverter?.reset()
+        consecutiveConvertFailures += 1
+        captureConverter = nil
+        Self.logger.warning(
+            "Capture conversion failed (consecutive=\(self.consecutiveConvertFailures, privacy: .public)); discarding converter for lazy rebuild"
+        )
+    }
+
+    /// DSP-queue test seam: whether a converter is currently cached.
+    var hasCaptureConverterOnDspQueueForTesting: Bool { captureConverter != nil }
+
+    func processCopiedInputBufferOnDspQueue(_ inputBuffer: AVAudioPCMBuffer, generation: UInt64) {
         guard generation == activeDspGeneration,
               let targetFormat = captureTargetFormat else {
             return
@@ -612,7 +646,18 @@ final class AudioCapturePipeline: @unchecked Sendable {
             inputBuffer,
             targetFormat: targetFormat,
             converter: converter
-        ) else { return }
+        ) else {
+            handleCaptureConversionFailureOnDspQueue()
+            return
+        }
+        consecutiveConvertFailures = 0
+
+        let convertedAtMs = currentMonotonicNowMs()
+        stateStore.withLockUnchecked { state in
+            if state.isCapturing, state.captureGeneration == generation {
+                state.lastConvertedCaptureFrameAtMs = convertedAtMs
+            }
+        }
 
         let (shouldProceed, soundAnalysisOn, fifoDroppedSamples) = enqueueFilteredCaptureSamples(
             from: converted.buffer,

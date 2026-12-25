@@ -37,6 +37,21 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         let tailMs: Int
         let underruns: Int
         let expiredModelResponding: Bool
+        let remainingActiveBuffers: Int
+    }
+
+    private struct FlushRetryExhaustedOutcome {
+        let anyOtherPlaying: Bool
+        let tailMs: Int
+        let underruns: Int
+        let clearedModelResponding: Bool
+    }
+
+    private struct LaneCompletionWatchdogSlot {
+        var token: UInt64 = 0
+        var workItem: DispatchWorkItem?
+        var deadlineMs: Double = 0
+        var expectedGeneration: UInt64 = 0
     }
 
     private struct ExtractedBurst {
@@ -73,6 +88,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
     private var speakerFlushWorkItem: DispatchWorkItem?
     private var earbudFlushWorkItem: DispatchWorkItem?
     private var bothFlushWorkItem: DispatchWorkItem?
+    private var completionWatchdogs: [PlaybackLaneKind: LaneCompletionWatchdogSlot] = [:]
     private var pendingBargeFlushWorkItem: DispatchWorkItem?
     private var pendingBargeFlushMixer: AVAudioMixerNode?
     private var pendingBargeFlushRestoreVolume: Float?
@@ -131,6 +147,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
     }
 
     func clearGraphOnQueue() {
+        cancelAllLaneCompletionWatchdogsOnQueue()
         engine = nil
         speakerPlayerNode = nil
         earbudPlayerNode = nil
@@ -310,6 +327,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         earbudFlushWorkItem = nil
         bothFlushWorkItem?.cancel()
         bothFlushWorkItem = nil
+        cancelAllLaneCompletionWatchdogsOnQueue()
     }
 
     func cancelPendingBargeFlushOnQueue(restoreVolume: Bool) {
@@ -530,21 +548,83 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         }
     }
 
-    private static let maxFlushRetryAttempts = 8
+    private func hasPendingPlaybackBuffers(
+        _ state: EngineState,
+        ignoring kind: PlaybackLaneKind?
+    ) -> Bool {
+        func lanePending(_ lane: PlaybackLaneState, _ laneKind: PlaybackLaneKind) -> Bool {
+            if kind == laneKind { return false }
+            return lane.activeBuffers > 0 || !lane.pendingChunks.isEmpty
+        }
+        return lanePending(state.speakerLane, .speaker)
+            || lanePending(state.earbudLane, .earbud)
+            || lanePending(state.bothLane, .both)
+            || state.isExternalPlaying
+    }
 
-    private func schedulePendingFlushRetryOnQueue(
+    static let maxFlushRetryAttempts = 8
+
+    func schedulePendingFlushRetryOnQueue(
         kind: PlaybackLaneKind,
         delayMs: Int = AudioPlaybackPipeline.defaultFlushRetryDelayMs
     ) {
         guard hasPendingLiveAudioOnQueue(kind: kind) else { return }
-        let attempt = stateStore.withLockUnchecked { state -> Int in
+        let outcome: (attempt: Int, exhausted: FlushRetryExhaustedOutcome?) = stateStore.withLockUnchecked {
+            state -> (Int, FlushRetryExhaustedOutcome?) in
             var lane = self.laneState(in: &state, for: kind)
-            guard !lane.pendingChunks.isEmpty || lane.oddByteRemainder != nil else { return -1 }
+            guard !lane.pendingChunks.isEmpty || lane.oddByteRemainder != nil else { return (-1, nil) }
             lane.flushRetryAttempts += 1
             let next = lane.flushRetryAttempts
+            guard next <= Self.maxFlushRetryAttempts else {
+                // Never strand a lane with unflushable pendingChunks forever: reset the failed
+                // lane so modelResponding / half-duplex Echo Shield cannot stay wedged.
+                lane.resetForFlush()
+                self.setLaneState(lane, in: &state, for: kind)
+                var clearedModelResponding = false
+                if !self.hasPendingPlaybackBuffers(state, ignoring: kind) {
+                    clearedModelResponding = self.clearModelRespondingLocked(&state)
+                }
+                let activity = self.playbackActivitySnapshot(from: state)
+                let anyOtherPlaying = activity.speakerAudibleActive || activity.earbudActive
+                return (
+                    next,
+                    FlushRetryExhaustedOutcome(
+                        anyOtherPlaying: anyOtherPlaying,
+                        tailMs: state.config.hardwareTailMs,
+                        underruns: state.playbackUnderrunCount,
+                        clearedModelResponding: clearedModelResponding
+                    )
+                )
+            }
             self.setLaneState(lane, in: &state, for: kind)
-            return next
+            return (next, nil)
         }
+        if let exhausted = outcome.exhausted {
+            if let flushItem = flushWorkItem(for: kind) {
+                flushItem.cancel()
+                setFlushWorkItem(nil, for: kind)
+            }
+            cancelLaneCompletionWatchdogOnQueue(kind: kind)
+            Self.logger.warning(
+                "Playback flush retries exhausted for lane \(String(describing: kind), privacy: .public); resetting stuck lane"
+            )
+            if exhausted.clearedModelResponding {
+                host?.emitEngineStateChanged()
+            }
+            if !exhausted.anyOtherPlaying {
+                host?.emitPlaybackState(
+                    PlaybackStateEvent(
+                        isPlaying: false,
+                        isSpeakerAudible: false,
+                        remainingMs: 0,
+                        hardwareTailMs: exhausted.tailMs,
+                        underrunCount: exhausted.underruns
+                    )
+                )
+            }
+            return
+        }
+        let attempt = outcome.attempt
         guard attempt >= 1, attempt <= Self.maxFlushRetryAttempts else { return }
         let boundedDelay = min(
             Self.maximumFlushRetryDelayMs,
@@ -576,8 +656,11 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         }
     }
 
-    private func schedulePendingLaneBuffersOnQueue(kind: PlaybackLaneKind) {
-        guard let host = self.host else { return }
+    func schedulePendingLaneBuffersOnQueue(kind: PlaybackLaneKind) {
+        guard let host = self.host else {
+            schedulePendingFlushRetryOnQueue(kind: kind)
+            return
+        }
         do {
             let eng = try host.ensureEnginePreparedOnQueue()
             guard eng.isRunning else {
@@ -590,10 +673,14 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             return
         }
         guard let player = playerNode(for: kind),
-              let format = livePlaybackFormat else { return }
+              let format = livePlaybackFormat else {
+            schedulePendingFlushRetryOnQueue(kind: kind)
+            return
+        }
 
         guard let burst = extractPendingBurstOnQueue(kind: kind) else { return }
         guard let rendered = renderExtractedBurstOnQueue(kind: kind, burst: burst, format: format) else {
+            schedulePendingFlushRetryOnQueue(kind: kind)
             return
         }
         let buffer = rendered.buffer
@@ -652,8 +739,18 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         }
 
         let expectedGen = burst.expectedGeneration
+        let bufferDurationMs = (Double(burst.sampleCount) / Self.livePlaybackSampleRate)
+            * Self.millisecondsPerSecond
+        armLaneCompletionWatchdogOnQueue(
+            kind: kind,
+            expectedGeneration: expectedGen,
+            bufferDurationMs: bufferDurationMs
+        )
         player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-            self?.handleLaneBufferCompletionOnQueue(kind: kind, expectedGeneration: expectedGen)
+            guard let self else { return }
+            self.audioQueue.async { [weak self] in
+                self?.handleLaneBufferCompletionOnQueue(kind: kind, expectedGeneration: expectedGen)
+            }
         }
     }
 
@@ -759,7 +856,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         return (buffer, rampApplied)
     }
 
-    private func handleLaneBufferCompletionOnQueue(
+    func handleLaneBufferCompletionOnQueue(
         kind: PlaybackLaneKind,
         expectedGeneration: UInt64
     ) {
@@ -769,6 +866,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             var lane = self.laneState(in: &state, for: kind)
             guard lane.generation == expectedGeneration else { return nil }
             lane.activeBuffers = max(0, lane.activeBuffers - 1)
+            let remainingActiveBuffers = lane.activeBuffers
             let drained = lane.activeBuffers == 0 && lane.pendingChunks.isEmpty
             var laneEnded = false
             var deferredDrain = false
@@ -806,10 +904,14 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
                 speakerStillPlaying: activity.speakerAudibleActive,
                 tailMs: state.config.hardwareTailMs,
                 underruns: state.playbackUnderrunCount,
-                expiredModelResponding: expiredModelResponding
+                expiredModelResponding: expiredModelResponding,
+                remainingActiveBuffers: remainingActiveBuffers
             )
         }
         guard let outcome else { return }
+        if outcome.remainingActiveBuffers == 0 {
+            cancelLaneCompletionWatchdogOnQueue(kind: kind)
+        }
         if outcome.expiredModelResponding {
             host?.emitEngineStateChanged()
         }
@@ -848,6 +950,144 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             // protection; arming a second postPlaybackGate on top double-stacked
             // hardwareTailMs + gate + decayMax.
             state.playbackEndedAtMs = nowMs + Double(state.config.hardwareTailMs)
+        }
+    }
+
+    // MARK: - Playback Completion Safety Watchdog (audioQueue)
+
+    private func armLaneCompletionWatchdogOnQueue(
+        kind: PlaybackLaneKind,
+        expectedGeneration: UInt64,
+        bufferDurationMs: Double
+    ) {
+        let safeDuration = bufferDurationMs.isFinite ? max(0.0, bufferDurationMs) : 0.0
+        let timeoutMs = max(4_000.0, safeDuration + 3_000.0)
+        let nowMs = Self.monotonicNowMs()
+        let newDeadlineMs = nowMs + timeoutMs
+        let existing = completionWatchdogs[kind] ?? LaneCompletionWatchdogSlot()
+        if let existingItem = existing.workItem,
+           !existingItem.isCancelled,
+           existing.expectedGeneration == expectedGeneration,
+           existing.deadlineMs >= newDeadlineMs {
+            // An already-armed watchdog for this lane/generation gives at least as much time;
+            // never shorten it under queued buffers.
+            return
+        }
+        var slot = existing
+        slot.workItem?.cancel()
+        slot.token &+= 1
+        slot.deadlineMs = newDeadlineMs
+        slot.expectedGeneration = expectedGeneration
+        let token = slot.token
+        let item = DispatchWorkItem { [weak self] in
+            self?.laneCompletionWatchdogFiredOnQueue(
+                kind: kind,
+                expectedGeneration: expectedGeneration,
+                token: token
+            )
+        }
+        slot.workItem = item
+        completionWatchdogs[kind] = slot
+        audioQueue.asyncAfter(deadline: .now() + .milliseconds(Int(ceil(timeoutMs))), execute: item)
+    }
+
+    private func cancelLaneCompletionWatchdogOnQueue(kind: PlaybackLaneKind) {
+        guard var slot = completionWatchdogs[kind] else { return }
+        slot.token &+= 1
+        slot.workItem?.cancel()
+        slot.workItem = nil
+        slot.deadlineMs = 0
+        slot.expectedGeneration = 0
+        completionWatchdogs[kind] = slot
+    }
+
+    private func cancelAllLaneCompletionWatchdogsOnQueue() {
+        for kind in [PlaybackLaneKind.speaker, .earbud, .both] {
+            cancelLaneCompletionWatchdogOnQueue(kind: kind)
+        }
+    }
+
+    private func laneCompletionWatchdogFiredOnQueue(
+        kind: PlaybackLaneKind,
+        expectedGeneration: UInt64,
+        token: UInt64
+    ) {
+        guard let slot = completionWatchdogs[kind],
+              slot.token == token,
+              slot.expectedGeneration == expectedGeneration,
+              let item = slot.workItem,
+              !item.isCancelled else { return }
+        var cleared = slot
+        cleared.workItem = nil
+        cleared.deadlineMs = 0
+        completionWatchdogs[kind] = cleared
+        Self.logger.warning(
+            "Playback completion watchdog fired for lane \(String(describing: kind), privacy: .public); force-finalizing stuck buffer"
+        )
+        forceFinalizeStuckLaneOnQueue(kind: kind, expectedGeneration: expectedGeneration)
+    }
+
+    func forceFinalizeStuckLaneOnQueue(
+        kind: PlaybackLaneKind,
+        expectedGeneration: UInt64
+    ) {
+        let nowMs = Self.monotonicNowMs()
+        let deadlineNowMs = currentMonotonicNowMs()
+        let outcome: (
+            finalized: Bool,
+            emitEnded: Bool,
+            tailMs: Int,
+            underruns: Int,
+            expiredModelResponding: Bool
+        ) = stateStore.withLockUnchecked { state in
+            var lane = self.laneState(in: &state, for: kind)
+            guard lane.generation == expectedGeneration, lane.activeBuffers > 0 else {
+                return (false, false, state.config.hardwareTailMs, state.playbackUnderrunCount, false)
+            }
+            lane.resetForFlush()
+            self.setLaneState(lane, in: &state, for: kind)
+            if kind != .earbud,
+               !state.config.stereoEarbudSplitActive,
+               !state.config.headsetOutputIsolated {
+                state.playbackEndedAtMs = nowMs + Double(state.config.hardwareTailMs)
+            }
+            let expiredModelResponding: Bool
+            if !self.hasPendingPlaybackBuffers(state, ignoring: kind) {
+                // Force-finalizing a stuck lane must immediately unblock model-responding /
+                // half-duplex Echo Shield when no other lane has pending audio.
+                expiredModelResponding = self.clearModelRespondingLocked(&state)
+            } else {
+                expiredModelResponding = self.expireModelRespondingIfDeadlineElapsedLocked(
+                    &state,
+                    nowMs: deadlineNowMs,
+                    ignoring: kind
+                )
+            }
+            let activity = self.playbackActivitySnapshot(from: state)
+            let anyPlaying = activity.speakerAudibleActive || activity.earbudActive
+            return (
+                true,
+                !anyPlaying,
+                state.config.hardwareTailMs,
+                state.playbackUnderrunCount,
+                expiredModelResponding
+            )
+        }
+        guard outcome.finalized else { return }
+        cancelLaneCompletionWatchdogOnQueue(kind: kind)
+        if outcome.expiredModelResponding {
+            host?.emitEngineStateChanged()
+        }
+        if outcome.emitEnded {
+            host?.emitPlaybackState(
+                PlaybackStateEvent(
+                    isPlaying: false,
+                    isSpeakerAudible: false,
+                    remainingMs: 0,
+                    hardwareTailMs: outcome.tailMs,
+                    underrunCount: outcome.underruns
+                )
+            )
         }
     }
 
@@ -1308,7 +1548,10 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
 
             node.play()
             node.scheduleBuffer(playbackBuffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-                self?.finishReplayBufferOnQueue(expectedGeneration: expectedGen)
+                guard let self else { return }
+                self.audioQueue.async { [weak self] in
+                    self?.finishReplayBufferOnQueue(expectedGeneration: expectedGen)
+                }
             }
         } catch {
             stateStore.withLockUnchecked { state in
@@ -1440,8 +1683,18 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
     }
 
     private func clearModelRespondingLocked(_ state: inout EngineState) -> Bool {
-        guard let host = self.host else { return false }
-        return host.clearModelRespondingLocked(&state)
+        if let host = self.host {
+            return host.clearModelRespondingLocked(&state)
+        }
+        let wasResponding = state.modelResponding
+        state.modelResponding = false
+        state.modelRespondingAtMs = 0
+        state.modelRespondingDeadlineMs = 0
+        state.modelRespondingDeadlineScheduledAtMs = 0
+        state.modelRespondingDeadlineWorkItem?.cancel()
+        state.modelRespondingDeadlineWorkItem = nil
+        state.modelRespondingDeadlineGeneration &+= 1
+        return wasResponding
     }
 
     private func expireModelRespondingIfDeadlineElapsedLocked(
@@ -1449,11 +1702,21 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         nowMs: Double,
         ignoring kind: PlaybackLaneKind?
     ) -> Bool {
-        guard let host = self.host else { return false }
-        return host.expireModelRespondingIfDeadlineElapsedLocked(
-            &state,
-            nowMs: nowMs,
-            ignoring: kind
-        )
+        if let host = self.host {
+            return host.expireModelRespondingIfDeadlineElapsedLocked(
+                &state,
+                nowMs: nowMs,
+                ignoring: kind
+            )
+        }
+        guard state.modelResponding,
+              state.modelRespondingDeadlineMs > 0,
+              nowMs >= state.modelRespondingDeadlineMs,
+              !hasPendingPlaybackBuffers(state, ignoring: kind) else {
+            return false
+        }
+        _ = clearModelRespondingLocked(&state)
+        state.modelRespondingTimeoutCount += 1
+        return true
     }
 }

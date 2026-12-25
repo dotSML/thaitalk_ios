@@ -1312,4 +1312,158 @@ struct TurnBufferAndSpeechGateHardeningTests {
         )
         #expect(!softBlocked.gateOpen)
     }
+
+    @Test("Noisy-room noise floor ceiling keeps whisper-safe idle speech and full-duplex AEC barge-in reachable")
+    func noisyRoomNoiseFloorCeilingKeepsSpeechReachable() {
+        let silence = PCMCodec.silenceBase64(sampleCount: 320)
+        let frame = "UklGRg=="
+        let noisyFloor = 0.045
+        let config = LiveSpeechGateConfig(hangoverMs: 0, preRollMs: 0, minOnsetMs: 40)
+
+        // Uncapped whisper-safe idle threshold would be 0.045 * 1.35 = 0.06075; the default
+        // production path caps it at 0.018 so 0.020 tabletop/far-field speech still opens.
+        let idleGate = LiveSpeechGate(initialConfig: config)
+        var idleOpened = false
+        for index in 0..<2 {
+            let result = idleGate.evaluateFrame(
+                gateInput(
+                    pcmBase64: frame,
+                    silenceBase64: silence,
+                    frameRms: 0.020,
+                    noiseFloor: noisyFloor,
+                    nowMs: Double(index * 20),
+                    frameDurationMs: 20,
+                    whisperSafe: true,
+                    coalescePreRoll: false,
+                    applyBoundaryFade: false
+                )
+            )
+            idleOpened = result.gateOpen
+            if index == 0 {
+                #expect(!result.gateOpen, "40ms whisper-safe onset must require two 20ms frames")
+            }
+        }
+        #expect(idleOpened, "0.020 tabletop speech must open above the 0.018 whisper-safe ceiling")
+
+        // Floor-derived values below the cap remain blocked (0.017 < 0.018).
+        let subCeilingGate = LiveSpeechGate(initialConfig: config)
+        var subCeilingOpened = false
+        for index in 0..<10 {
+            let result = subCeilingGate.evaluateFrame(
+                gateInput(
+                    pcmBase64: frame,
+                    silenceBase64: silence,
+                    frameRms: 0.017,
+                    noiseFloor: noisyFloor,
+                    nowMs: Double(index * 20),
+                    frameDurationMs: 20,
+                    whisperSafe: true,
+                    coalescePreRoll: false,
+                    applyBoundaryFade: false
+                )
+            )
+            if result.gateOpen { subCeilingOpened = true }
+        }
+        #expect(!subCeilingOpened, "Speech below the 0.018 whisper-safe ceiling must stay blocked")
+
+        // Full-duplex AEC playback barge-in: uncapped floor-derived threshold would be
+        // 0.045 * 2.0 = 0.090; capped at 0.028 so 0.032 genuine human speech opens after 60ms.
+        let aecGate = LiveSpeechGate(initialConfig: config)
+        var aecOpened = false
+        for index in 0..<3 {
+            let result = aecGate.evaluateFrame(
+                gateInput(
+                    pcmBase64: frame,
+                    silenceBase64: silence,
+                    frameRms: 0.032,
+                    noiseFloor: noisyFloor,
+                    playbackActive: true,
+                    nowMs: Double(index * 20),
+                    frameDurationMs: 20,
+                    whisperSafe: true,
+                    coalescePreRoll: false,
+                    applyBoundaryFade: false,
+                    fullDuplexAec: true
+                )
+            )
+            aecOpened = result.gateOpen
+            if index < 2 {
+                #expect(!result.gateOpen, "Full-duplex AEC barge-in must require the 60ms playback onset")
+            }
+        }
+        #expect(aecOpened, "0.032 barge-in must open above the 0.028 full-duplex AEC ceiling")
+
+        // Explicit dev overrides bypass the production caps and keep their higher thresholds.
+        let idleOverrideGate = LiveSpeechGate(
+            initialConfig: LiveSpeechGateConfig(idleRmsMin: 0.03, hangoverMs: 0, preRollMs: 0, minOnsetMs: 40)
+        )
+        var idleOverrideOpened = false
+        for index in 0..<10 {
+            let result = idleOverrideGate.evaluateFrame(
+                gateInput(
+                    pcmBase64: frame,
+                    silenceBase64: silence,
+                    frameRms: 0.032,
+                    noiseFloor: noisyFloor,
+                    nowMs: Double(index * 20),
+                    frameDurationMs: 20,
+                    whisperSafe: true,
+                    coalescePreRoll: false,
+                    applyBoundaryFade: false
+                )
+            )
+            if result.gateOpen { idleOverrideOpened = true }
+        }
+        #expect(!idleOverrideOpened, "Explicit idleRmsMin override must not be capped at 0.018")
+
+        let playbackOverrideGate = LiveSpeechGate(
+            initialConfig: LiveSpeechGateConfig(
+                playbackRmsMin: 0.03,
+                hangoverMs: 0,
+                preRollMs: 0,
+                minOnsetMs: 40
+            )
+        )
+        var playbackOverrideOpened = false
+        for index in 0..<10 {
+            let result = playbackOverrideGate.evaluateFrame(
+                gateInput(
+                    pcmBase64: frame,
+                    silenceBase64: silence,
+                    frameRms: 0.032,
+                    noiseFloor: noisyFloor,
+                    playbackActive: true,
+                    nowMs: Double(index * 20),
+                    frameDurationMs: 20,
+                    whisperSafe: true,
+                    coalescePreRoll: false,
+                    applyBoundaryFade: false,
+                    fullDuplexAec: true
+                )
+            )
+            if result.gateOpen { playbackOverrideOpened = true }
+        }
+        #expect(!playbackOverrideOpened, "Explicit playbackRmsMin override must not be capped at 0.028")
+
+        // Frozen contract: a 0.0029 floor still yields 0.003915 threshold and blocks 0.0038 speech.
+        let softGate = LiveSpeechGate(initialConfig: config)
+        var softOpened = false
+        for index in 0..<10 {
+            let result = softGate.evaluateFrame(
+                gateInput(
+                    pcmBase64: frame,
+                    silenceBase64: silence,
+                    frameRms: 0.0038,
+                    noiseFloor: 0.0029,
+                    nowMs: Double(index * 20),
+                    frameDurationMs: 20,
+                    whisperSafe: true,
+                    coalescePreRoll: false,
+                    applyBoundaryFade: false
+                )
+            )
+            if result.gateOpen { softOpened = true }
+        }
+        #expect(!softOpened, "0.0029 noise floor must still block 0.0038 soft speech until meter reset")
+    }
 }

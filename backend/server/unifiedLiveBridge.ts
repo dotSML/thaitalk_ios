@@ -2714,10 +2714,19 @@ export async function connectUnifiedLiveBridge(
         awaitingFinalizeEmitEmpty = false;
         dispatchValidatedTurn(turn, turnId, lane);
       },
-      onEmptyTurnComplete: (turnId) => {
+      onEmptyTurnComplete: (turnId, lane) => {
         if (isAborted()) return;
         clearProvisionalStateForTurn(turnId);
+        translator.onTurnDropped?.(lane, turnId);
         emitTurnComplete(true, turnId);
+      },
+      onTurnDiscarded: (turnId, lane) => {
+        clearProvisionalStateForTurn(turnId);
+        translator.onTurnDropped?.(lane, turnId);
+      },
+      onLaneIdle: (lane) => {
+        translator.onLaneIdle?.(lane);
+        notifySttTurnIdleIfIdle();
       },
       onEchoDropped: (turn, turnId, lane) => {
         clearProvisionalStateForTurn(turnId);

@@ -2363,3 +2363,73 @@ test('SonioxLanguageLaneRouter gatheringMode caps coalescer maxTotalHoldMs at 25
   assert.equal(h.dispatched[0]?.turn.text, 'Ma tahan kohvi palun');
   h.router.dispose();
 });
+
+test('SonioxLanguageLaneRouter reports onLaneIdle after provisional retraction, passes lane ids to empty/discard callbacks, and wires onLaneIdle/onTurnDiscarded', () => {
+  let nowMs = 1000;
+  let nextTimerId = 1;
+  const timers = new Map<number, { fireAt: number; fn: () => void }>();
+  const idleLanes: SonioxLaneId[] = [];
+  const emptyCompleted: Array<{ turnId: number; lane?: SonioxLaneId }> = [];
+  const discarded: Array<{ turnId: number; lane: SonioxLaneId }> = [];
+  const provisionals: Array<{ text: string; turnId: number; lane?: SonioxLaneId }> = [];
+  const router = new SonioxLanguageLaneRouter({
+    direction: 'auto',
+    partnerLang: 'en',
+    turnMode: 'auto',
+    now: () => nowMs,
+    setTimer: (fn, ms) => {
+      const id = nextTimerId++;
+      timers.set(id, { fireAt: nowMs + ms, fn });
+      return id;
+    },
+    clearTimer: (handle) => {
+      timers.delete(handle as number);
+    },
+    callbacks: {
+      onInputTranscript: () => {},
+      onProvisionalTranscript: (text, turnId, lane) =>
+        provisionals.push({ text, turnId, lane }),
+      onDispatchTurn: () => {},
+      onEmptyTurnComplete: (turnId, lane) =>
+        emptyCompleted.push({ turnId, lane }),
+      onTurnDiscarded: (turnId, lane) => discarded.push({ turnId, lane }),
+      onLaneIdle: (lane) => idleLanes.push(lane),
+    },
+  });
+  try {
+    router.pushMessage({
+      tokens: [{ text: 'Hel', is_final: false, language: 'en' }],
+    });
+    assert.deepEqual(provisionals.at(-1), {
+      text: 'Hel',
+      turnId: 1,
+      lane: 'partner',
+    });
+    idleLanes.length = 0;
+    router.pushMessage({ tokens: [] });
+    assert.equal(
+      idleLanes.includes('partner'),
+      true,
+      'retracted provisional token must report partner lane idle'
+    );
+    assert.equal(router.hasPendingText(), false);
+
+    // Stray third-language-only frame leaves both lanes idle without emitting speech.
+    idleLanes.length = 0;
+    router.pushMessage({
+      tokens: [{ text: 'xin chào', is_final: false, language: 'vi' }],
+    });
+    assert.ok(idleLanes.includes('partner'));
+    assert.ok(idleLanes.includes('th'));
+
+    // Discarded coalesced turn notifies onTurnDiscarded with the lane id.
+    router.forceFlush(false);
+    assert.deepEqual(discarded, [{ turnId: 1, lane: 'partner' }]);
+
+    // Empty completion notifies onEmptyTurnComplete with the lane id.
+    router.forceFlush(true);
+    assert.equal(emptyCompleted.at(-1)?.lane, 'partner');
+  } finally {
+    router.dispose();
+  }
+});

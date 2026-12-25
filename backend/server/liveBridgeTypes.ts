@@ -563,6 +563,8 @@ export interface LiveTurnTranslator {
   ) => void;
   /** Called when `SonioxLanguageLaneRouter` drops an utterance as speaker echo. */
   onEchoDropped?: (lane: SonioxLaneId, turnId: number) => void;
+  /** Called when a lane has no pending ASR text or active coalesced turn. */
+  onLaneIdle?: (lane: SonioxLaneId) => void;
   /** Called when shared input hygiene / oscillation breaker drops a completed turn before translation. */
   onTurnDropped?: (lane: SonioxLaneId | undefined, turnId: number) => void;
   /** Translates & speaks a hygiene-validated completed turn. */

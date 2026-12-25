@@ -275,6 +275,13 @@ public final class LiveSpeechGate: Sendable {
     private static let defaultIdleRmsMin = 0.0055
     private static let whisperSafeIdleFloorMult = 1.35
     private static let defaultIdleFloorMult = 1.65
+    /// Upper bound for the whisper-safe floor-derived idle threshold. A noisy-room meter can
+    /// ratchet `noiseFloor` up to 0.045; without this cap the resulting 0.060+ threshold locks
+    /// out normal tabletop / across-the-table speech. Explicit dev overrides bypass the cap.
+    private static let whisperSafeIdleRmsCeiling = 0.018
+    /// Upper bound for the AEC-aware full-duplex playback barge-in threshold (uncapped
+    /// `noiseFloor * 2.0` reaches 0.090 in a noisy room). Explicit overrides bypass the cap.
+    private static let fullDuplexAecPlaybackRmsCeiling = 0.028
     private static let rejectedNoisePenaltyMs = 20.0
     private static let maximumConsecutiveSoftMs = 500.0
 
@@ -367,12 +374,28 @@ public final class LiveSpeechGate: Sendable {
             effectiveActiveThreshold = max(playbackRmsMin, safeFloor * playbackFloorMult)
         } else if fullDuplexAecPlaybackActive {
             let aecPlaybackRmsMin = overridePlaybackRmsMin ?? Self.fullDuplexAecPlaybackRmsMin
-            effectiveActiveThreshold = max(
+            let floorDerivedThreshold = max(
                 aecPlaybackRmsMin,
                 safeFloor * Self.fullDuplexAecPlaybackFloorMult
             )
+            if overridePlaybackRmsMin == nil {
+                effectiveActiveThreshold = min(
+                    Self.fullDuplexAecPlaybackRmsCeiling,
+                    floorDerivedThreshold
+                )
+            } else {
+                effectiveActiveThreshold = floorDerivedThreshold
+            }
         } else {
-            effectiveActiveThreshold = max(idleRmsMin, safeFloor * idleFloorMult)
+            let floorDerivedThreshold = max(idleRmsMin, safeFloor * idleFloorMult)
+            if input.whisperSafe, overrideIdleRmsMin == nil, overrideIdleFloorMult == nil {
+                effectiveActiveThreshold = min(
+                    Self.whisperSafeIdleRmsCeiling,
+                    floorDerivedThreshold
+                )
+            } else {
+                effectiveActiveThreshold = floorDerivedThreshold
+            }
         }
 
         let preRollScale = safeSampleRate / Self.referenceSampleRate

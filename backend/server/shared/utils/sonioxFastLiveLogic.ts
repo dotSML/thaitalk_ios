@@ -13,6 +13,7 @@ import {
 } from './sonioxLiveLogic.ts';
 import {
   classifySonioxTokenLane,
+  isStrayThirdLanguageNoiseToken,
   type SonioxLaneId,
 } from './sonioxDuplexLogic.ts';
 import {
@@ -571,6 +572,14 @@ export function segmentSonioxFastFrameTokens(
       if (sawBoundary) {
         sawPostBoundaryTranslation = true;
       }
+      continue;
+    }
+
+    if (isStrayThirdLanguageNoiseToken(tok, partnerLang)) {
+      // Forward the token untouched so `SonioxLanguageLaneRouter` still counts
+      // `onStrayNoiseTokens` and strips it, without marking any lane active or
+      // disturbing speaker-change / boundary segmentation.
+      currentOriginalTokens.push(tok);
       continue;
     }
 
@@ -1247,6 +1256,21 @@ export class FastLiveTranslationCoordinator {
   }
 
   /**
+   * Called when a lane has no pending ASR text and no active coalesced turn
+   * (e.g. after `tokens: []` retraction or stray-noise filtering). Leaves the
+   * lane cleanly idle so proactive STT rotation / memory refresh can proceed.
+   */
+  noteLaneIdle(laneId: SonioxLaneId): void {
+    const lane = this.lanes.get(laneId);
+    if (!lane) return;
+    if (lane.activeUnheldTurnId !== null || lane.dispatched !== null) return;
+    lane.hasActiveSpeech = false;
+    lane.pendingTranslation = '';
+    lane.pendingTranslationUpdatedAt = 0;
+    lane.emittedPreviewForPending = '';
+  }
+
+  /**
    * Called when `SonioxLanguageLaneRouter` emits an unheld `inputTranscript` delta for `turnId`.
    * Signals that this lane has real speech (not echo-held) and seals any previous dispatched
    * turn that was still waiting on trailing translation tokens.
@@ -1308,6 +1332,13 @@ export class FastLiveTranslationCoordinator {
 
     if (lane.activeUnheldTurnId !== turnId) {
       lane.suppressOrphanDeltaUntilMs = 0;
+      if (
+        lane.activeTtsOpenedTurnId !== null &&
+        lane.activeTtsOpenedTurnId !== turnId
+      ) {
+        const cancelledTtsTurnId = lane.activeTtsOpenedTurnId;
+        this.callbacks.onCancelTurnTts?.(cancelledTtsTurnId);
+      }
       lane.activeUnheldTurnId = turnId;
       lane.activeTtsOpenedTurnId = null;
       lane.emittedTtsPrefixLen = 0;

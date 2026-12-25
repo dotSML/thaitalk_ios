@@ -1475,10 +1475,13 @@ final class AudioSessionCoordinator {
         onHardwareMuteChanged?(muted)
     }
 
-    private func handleInterruption(typeRaw: UInt?, optionsRaw: UInt) {
+    func handleInterruption(typeRaw: UInt?, optionsRaw: UInt) {
         guard let typeRaw, let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
         switch type {
         case .began:
+            // Invalidate any in-flight sessionIOQueue hardware apply so it cannot complete
+            // after interruption began and falsely mark the session active/configured again.
+            _ = bumpHardwareOpGeneration()
             isSessionConfiguredForEffectiveProfile = false
             isSessionActive = false
             onInterruptionChanged?(true, false)

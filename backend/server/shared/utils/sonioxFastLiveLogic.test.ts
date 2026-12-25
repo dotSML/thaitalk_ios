@@ -2099,3 +2099,102 @@ test('FastLiveTranslationCoordinator clears S1 pendingTranslation on S2 start an
   immediateEmpty.coordinator.noteInputEmitted('partner', 5, langs, 'speaker-2');
   assert.deepEqual(immediateEmpty.events, ['empty:4']);
 });
+
+test('FastLiveTranslationCoordinator clears retracted provisional activity via noteLaneIdle and segmentSonioxFastFrameTokens ignores stray third-language originals', () => {
+  const h = createCoordinatorHarness();
+
+  // Stray third-language original tokens are forwarded for router telemetry/filtering
+  // without marking any lane active or disturbing speaker tracking.
+  const strayOnly = segmentSonioxFastFrameTokens(
+    [
+      { text: 'xin chào', is_final: false, language: 'vi' },
+      { text: 'Gracias', is_final: true, language: 'es' },
+    ],
+    'en',
+    true
+  );
+  assert.equal(strayOnly.segments.length, 1);
+  assert.deepEqual(strayOnly.segments[0]?.activeSpeechLanes, []);
+  const mixed = segmentSonioxFastFrameTokens(
+    [
+      { text: 'Hello', is_final: true, language: 'en', translation_status: 'original' },
+      { text: 'xin chào', is_final: true, language: 'vi' },
+      { text: '<end>', is_final: true },
+    ],
+    'en',
+    true
+  );
+  assert.equal(mixed.segments.length, 1);
+  assert.deepEqual(mixed.segments[0]?.activeSpeechLanes, ['partner']);
+  assert.deepEqual(
+    mixed.segments[0]?.originalTokens.map((tok) => tok.text),
+    ['Hello', 'xin chào', '<end>']
+  );
+
+  // Provisional non-final tokens activate the lane; retraction clears it via noteLaneIdle.
+  const provisional = segmentSonioxFastFrameTokens(
+    [{ text: 'Hel', is_final: false, language: 'en' }],
+    'en',
+    true
+  );
+  assert.deepEqual(provisional.segments[0]?.activeSpeechLanes, ['partner']);
+  for (const speechLane of provisional.segments[0]?.activeSpeechLanes ?? []) {
+    h.coordinator.noteLaneSpeechActivity(speechLane);
+  }
+  assert.equal(h.coordinator.isIdle(), false);
+  h.coordinator.noteLaneIdle('partner');
+  assert.equal(h.coordinator.isIdle(), true);
+
+  // Echo-held pending translation with no active unheld/dispatched turn is also cleared.
+  h.coordinator.noteLaneSpeechActivity('th');
+  h.coordinator.pushTranslationDelta('th', 'Echoed pending');
+  assert.equal(h.coordinator.isIdle(), false);
+  h.coordinator.noteLaneIdle('th');
+  assert.equal(h.coordinator.isIdle(), true);
+  h.events.length = 0;
+  h.coordinator.pushTranslationDelta('th', 'stale orphan');
+  assert.deepEqual(h.events, []);
+
+  // noteLaneIdle must not clear a genuinely active unheld turn.
+  h.coordinator.noteInputEmitted('th', 9, {
+    sourceLang: 'th',
+    targetLang: 'en',
+  });
+  assert.equal(h.coordinator.isIdle(), false);
+  h.coordinator.noteLaneIdle('th');
+  assert.equal(h.coordinator.isIdle(), false);
+});
+
+test('FastLiveTranslationCoordinator noteInputEmitted cancels an open simultaneous TTS turn before switching turns', () => {
+  const h = createCoordinatorHarness({ simultaneousEnabled: true });
+  h.coordinator.noteInputEmitted('th', 1, {
+    sourceLang: 'th',
+    targetLang: 'en',
+  });
+  h.coordinator.pushTranslationDelta(
+    'th',
+    'Let us go to the market today, then',
+    { sourceLang: 'th', targetLang: 'en' }
+  );
+  assert.ok(
+    h.events.some((event) => event.startsWith('tts-start:1:')),
+    `expected turn 1 simultaneous TTS to open, got ${JSON.stringify(h.events)}`
+  );
+
+  h.coordinator.noteInputEmitted('th', 2, {
+    sourceLang: 'th',
+    targetLang: 'en',
+  });
+  const cancelIndex = h.events.indexOf('tts-cancel:1');
+  assert.ok(
+    cancelIndex >= 0,
+    `expected turn 1 TTS cancellation, got ${JSON.stringify(h.events)}`
+  );
+  const turn2StartIndex = h.events.findIndex((event) =>
+    event.startsWith('tts-start:2:')
+  );
+  assert.ok(
+    turn2StartIndex === -1 || cancelIndex < turn2StartIndex,
+    `turn 1 TTS must cancel before turn 2 TTS opens: ${JSON.stringify(h.events)}`
+  );
+});

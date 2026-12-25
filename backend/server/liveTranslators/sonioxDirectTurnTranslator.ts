@@ -1459,6 +1459,21 @@ export function createSonioxDirectTurnTranslator(
       });
 
       state.fallbackInFlight = false;
+      if (
+        usedPolished &&
+        !directValid &&
+        !state.completed &&
+        !state.userCancelled &&
+        !host.isClosedOrAborted()
+      ) {
+        // Mid-stream guardrail rejection may have cancelled corrupted direct TTS;
+        // the clean rescued polished text is allowed to speak again unless the
+        // user explicitly cancelled playback for this turn.
+        state.ttsAbortController = new AbortController();
+        state.ttsStarted = false;
+        state.ttsSettled = false;
+        host.unmarkTurnAudioCancelled?.(state.turnId);
+      }
       if (!canStreamVoiceForState(state)) {
         finalizeTurnNow(state, !state.emittedAnyOutput);
         return;
@@ -2290,6 +2305,17 @@ export function createSonioxDirectTurnTranslator(
     },
     onSttStreamReset: () => {
       fastCoordinator.flushAll();
+      for (const state of Array.from(turnStates.values())) {
+        if (
+          !state.completed &&
+          state.enqueuedAt === undefined &&
+          !state.fallbackInFlight &&
+          !state.textFinished &&
+          !state.ttsStarted
+        ) {
+          finalizeTurnNow(state, true);
+        }
+      }
       fastCoordinator.reset();
       lastSpeakerByLane.clear();
       lastOrigSpeakerByLane.clear();
@@ -2383,6 +2409,9 @@ export function createSonioxDirectTurnTranslator(
       fastCoordinator.noteEchoDropped(lane, turnId);
       fastCoordinator.noteTurnRejected(lane, turnId);
       cleanupDroppedTurnState(turnId);
+    },
+    onLaneIdle: (lane) => {
+      fastCoordinator.noteLaneIdle(lane);
     },
     onTurnDropped: (lane, turnId) => {
       const resolvedLane = lane ?? (laneMode ? 'partner' : 'all');

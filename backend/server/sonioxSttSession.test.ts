@@ -11,7 +11,9 @@ import {
 import { SONIOX_TTS_EU_WS_URL, SONIOX_TTS_GLOBAL_WS_URL } from './shared/utils/sonioxFastLiveLogic.ts';
 import { SonioxLanguageLaneRouter } from './shared/utils/sonioxDuplexLogic.ts';
 import {
+  SONIOX_STT_HARD_ROTATE_AFTER_MS,
   SONIOX_STT_MAX_PROCESSING_LAG_MS,
+  SONIOX_STT_ZERO_TOKEN_SPEECH_STALL_MS,
   SonioxSttSession,
   resetSonioxSttRegionPreferenceForTests,
 } from './sonioxSttSession.ts';
@@ -5352,5 +5354,391 @@ test('SonioxSttSession sends agent_text queued during native reconnect handshake
     releaseReconnect();
     session?.close();
     await scenario.close();
+  }
+});
+
+test('SonioxSttSession preserves native recovery metadata when periodic rotation aborts for speech during handshake', async () => {
+  let delayedPongWs: WebSocket | null = null;
+  const scenario = await createSttScenarioServer({
+    onPing: (ws) => {
+      if (ws === delayedPongWs) return;
+      ws.send(JSON.stringify({ type: 'pong' }));
+    },
+    onFreshStart: (ws) => {
+      delayedPongWs = ws;
+      setTimeout(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'pong' }));
+        }
+      }, 60);
+    },
+  });
+  let session: SonioxSttSession | null = null;
+  try {
+    const commits: string[] = [];
+    session = await SonioxSttSession.connect({
+      apiKey: 'sk_test_periodic_abort_metadata',
+      inputSampleRate: 16000,
+      ambientNoisy: false,
+      isAborted: () => false,
+      buildStartConfig: makeSttStartConfig,
+      candidateUrls: [`ws://127.0.0.1:${scenario.port}/transcribe-websocket`],
+      connectTimeoutMs: 400,
+      verifyTimeoutMs: 300,
+      hedgeDelayMs: 10,
+      pingIntervalMs: 100_000,
+      staleTimeoutMs: 10_000,
+      refreshIdleDelayMs: 5,
+      maxSessionMs: 30,
+      maxRecoveryBufferFrames: 64,
+    });
+    session.start(
+      makeBasicSttHandlers({
+        onBeforeSocketCommit: (reason) => commits.push(reason),
+      })
+    );
+    await waitForCondition(
+      () =>
+        scenario.startPayloads.length === 1 &&
+        session?.['reconnectToken'] === 'tok-1',
+      1_000,
+      'initial reconnect metadata captured'
+    );
+    const initialReconnectUrl = session['reconnectUrl'];
+    assert.equal(
+      initialReconnectUrl,
+      `ws://127.0.0.1:${scenario.port}/reconnect?r=1`
+    );
+    session['streamOpenedAt'] = Date.now() - 100;
+    session.notifyTurnIdle();
+    await waitForCondition(
+      () => scenario.startPayloads.length >= 2,
+      1_000,
+      'periodic replacement handshake started'
+    );
+    const loudPcm = Buffer.alloc(640, 0);
+    for (let i = 0; i + 1 < loudPcm.length; i += 2) {
+      loudPcm.writeInt16LE(12_000, i);
+    }
+    session.sendAudioPcm16(loudPcm);
+    await waitForCondition(
+      () =>
+        session?.['pendingPeriodicFreshRotation'] === true &&
+        session?.['recycleInFlight'] === false,
+      2_000,
+      'periodic replacement rejected due to speech'
+    );
+    assert.deepEqual(commits, []);
+    assert.equal(session['reconnectToken'], 'tok-1');
+    assert.equal(session['reconnectUrl'], initialReconnectUrl);
+
+    // The still-active old socket retained usable native recovery metadata.
+    scenario.records[0]!.ws.terminate();
+    await waitForCondition(
+      () => scenario.reconnectCommands.length === 1,
+      2_000,
+      'native reconnect uses preserved metadata'
+    );
+    assert.equal(scenario.reconnectCommands[0]?.reconnect_token, 'tok-1');
+  } finally {
+    session?.close();
+    await scenario.close();
+  }
+});
+
+test('SonioxSttSession preserves native recovery metadata when config-change memory refresh aborts for speech during handshake', async () => {
+  let delayedPongWs: WebSocket | null = null;
+  const scenario = await createSttScenarioServer({
+    onPing: (ws) => {
+      if (ws === delayedPongWs) return;
+      ws.send(JSON.stringify({ type: 'pong' }));
+    },
+    onFreshStart: (ws) => {
+      delayedPongWs = ws;
+      setTimeout(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'pong' }));
+        }
+      }, 60);
+    },
+  });
+  let session: SonioxSttSession | null = null;
+  try {
+    let speakerName = 'Sten';
+    const commits: string[] = [];
+    session = await SonioxSttSession.connect({
+      apiKey: 'sk_test_memory_abort_metadata',
+      inputSampleRate: 16000,
+      ambientNoisy: false,
+      isAborted: () => false,
+      buildStartConfig: () =>
+        buildSonioxLiveStartConfig({
+          direction: 'auto',
+          partnerLang: 'en',
+          turnMode: 'auto',
+          tone: 'couple',
+          enSpeakerName: speakerName,
+          thSpeakerName: 'Ploy',
+          recentContext: [],
+          speakerMemory: { vocabulary: [], corrections: [] },
+        }),
+      candidateUrls: [`ws://127.0.0.1:${scenario.port}/transcribe-websocket`],
+      connectTimeoutMs: 400,
+      verifyTimeoutMs: 300,
+      hedgeDelayMs: 10,
+      pingIntervalMs: 100_000,
+      staleTimeoutMs: 10_000,
+      refreshIdleDelayMs: 60,
+      maxSessionMs: 60_000,
+      maxRecoveryBufferFrames: 64,
+    });
+    session.start(
+      makeBasicSttHandlers({
+        onBeforeSocketCommit: (reason) => commits.push(reason),
+      })
+    );
+    await waitForCondition(
+      () =>
+        scenario.startPayloads.length === 1 &&
+        session?.['reconnectToken'] === 'tok-1',
+      1_000,
+      'initial reconnect metadata captured'
+    );
+    const initialReconnectUrl = session['reconnectUrl'];
+    speakerName = 'ChangedName';
+    session.scheduleMemoryRefresh();
+    await waitForCondition(
+      () => scenario.startPayloads.length >= 2,
+      2_000,
+      'config-change replacement handshake started'
+    );
+    assert.match(
+      JSON.stringify(scenario.startPayloads[1]?.context ?? ''),
+      /ChangedName/
+    );
+    assert.equal(scenario.startPayloads[1]?.reconnect_token, undefined);
+    const loudPcm = Buffer.alloc(640, 0);
+    for (let i = 0; i + 1 < loudPcm.length; i += 2) {
+      loudPcm.writeInt16LE(12_000, i);
+    }
+    session.sendAudioPcm16(loudPcm);
+    await waitForCondition(
+      () =>
+        session?.['pendingMemoryRefresh'] === true &&
+        session?.['recycleInFlight'] === false,
+      2_000,
+      'config-change memory refresh rejected due to speech'
+    );
+    assert.deepEqual(commits, []);
+    assert.equal(session['reconnectToken'], 'tok-1');
+    assert.equal(session['reconnectUrl'], initialReconnectUrl);
+  } finally {
+    session?.close();
+    await scenario.close();
+  }
+});
+
+test('SonioxSttSession hard-rotates a busy stream after hardRotateAfterMs despite continuous loud speech', async () => {
+  assert.equal(SONIOX_STT_HARD_ROTATE_AFTER_MS, 10 * 60 * 1000);
+  let delayedPongWs: WebSocket | null = null;
+  const scenario = await createSttScenarioServer({
+    onFirstStart: (ws) => ws.send(JSON.stringify({ type: 'pong' })),
+    onPing: (ws) => {
+      if (ws === delayedPongWs) return;
+      ws.send(JSON.stringify({ type: 'pong' }));
+    },
+    onFreshStart: (ws) => {
+      delayedPongWs = ws;
+      setTimeout(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'pong' }));
+        }
+      }, 50);
+    },
+  });
+  let session: SonioxSttSession | null = null;
+  let audioTimer: ReturnType<typeof setInterval> | null = null;
+  try {
+    const commits: string[] = [];
+    session = await SonioxSttSession.connect({
+      apiKey: 'sk_test_hard_rotate',
+      inputSampleRate: 16000,
+      ambientNoisy: false,
+      isAborted: () => false,
+      buildStartConfig: makeSttStartConfig,
+      candidateUrls: [`ws://127.0.0.1:${scenario.port}/transcribe-websocket`],
+      connectTimeoutMs: 400,
+      verifyTimeoutMs: 300,
+      hedgeDelayMs: 10,
+      pingIntervalMs: 15,
+      staleTimeoutMs: 10_000,
+      asrStallTimeoutMs: 10_000,
+      refreshIdleDelayMs: 500,
+      maxSessionMs: 30,
+      hardRotateAfterMs: 120,
+      maxRecoveryBufferFrames: 128,
+      maxBufferedBytes: 512_000,
+    });
+    session.start(
+      makeBasicSttHandlers({
+        onBeforeSocketCommit: (reason) => commits.push(reason),
+      })
+    );
+    await waitForCondition(
+      () => scenario.startPayloads.length === 1,
+      1_000,
+      'hard rotate initial start'
+    );
+    const loudPcm = Buffer.alloc(640, 0);
+    for (let i = 0; i + 1 < loudPcm.length; i += 2) {
+      loudPcm.writeInt16LE(12_000, i);
+    }
+    audioTimer = setInterval(() => {
+      session?.sendAudioPcm16(loudPcm);
+    }, 10);
+    session.sendAudioPcm16(loudPcm);
+    // Past maxSessionMs but below hardRotateAfterMs: continuous room chatter
+    // has no quiet gap, so periodic rotation must still wait.
+    session['streamOpenedAt'] = Date.now() - 35;
+    await new Promise((resolve) => setTimeout(resolve, 35));
+    assert.equal(
+      scenario.startPayloads.length,
+      1,
+      'quiet-gated periodic rotation must wait below hardRotateAfterMs'
+    );
+    assert.equal(commits.length, 0);
+    await waitForCondition(
+      () =>
+        scenario.startPayloads.length >= 2 &&
+        commits.includes('periodic-session-refresh'),
+      2_000,
+      'hard periodic rotation under continuous speech'
+    );
+    assert.deepEqual(commits, ['periodic-session-refresh']);
+    assert.equal(scenario.startPayloads[1]?.reconnect_token, undefined);
+    assert.equal(scenario.startPayloads[1]?.last_request, undefined);
+  } finally {
+    if (audioTimer) clearInterval(audioTimer);
+    session?.close();
+    await scenario.close();
+  }
+});
+
+test('SonioxSttSession recycles sustained loud speech with advancing total_audio_proc_ms and zero tokens', async () => {
+  assert.equal(SONIOX_STT_ZERO_TOKEN_SPEECH_STALL_MS, 45_000);
+  const startPayloads: Array<Record<string, unknown>> = [];
+  const healthEvents: Array<Record<string, unknown>> = [];
+  let latestWs: WebSocket | null = null;
+  let procMessagesSent = 0;
+
+  const server = await startTestWebSocketServer((ws) => {
+    latestWs = ws;
+    ws.on('message', (raw, isBinary) => {
+      if (isBinary) return;
+      const text = wsRawDataToUtf8(raw);
+      if (!text.startsWith('{')) return;
+      const msg = JSON.parse(text) as Record<string, unknown>;
+      if (msg.model) {
+        startPayloads.push(msg);
+        ws.send(JSON.stringify({ type: 'pong' }));
+        return;
+      }
+      if (msg.type === 'ping') {
+        ws.send(JSON.stringify({ type: 'pong' }));
+      }
+    });
+  });
+  const { port, sockets } = server;
+  let session: SonioxSttSession | null = null;
+  let audioTimer: ReturnType<typeof setInterval> | null = null;
+  let procTimer: ReturnType<typeof setInterval> | null = null;
+  try {
+    session = await connectTestSttSession(port, {
+      apiKey: 'sk_test_zero_token_stall',
+      pingIntervalMs: 15,
+      staleTimeoutMs: 10_000,
+      asrStallTimeoutMs: 10_000,
+      zeroTokenSpeechStallTimeoutMs: 120,
+      maxSessionMs: 60_000,
+      refreshIdleDelayMs: 5,
+      maxBufferedBytes: 512_000,
+    });
+    session.start(
+      makeBasicSttHandlers({
+        onHealthEvent: (event) =>
+          healthEvents.push(event as Record<string, unknown>),
+      })
+    );
+    await waitForCondition(
+      () => startPayloads.length >= 1,
+      1_000,
+      'zero-token initial start'
+    );
+    const loudPcm = Buffer.alloc(640, 0);
+    for (let i = 0; i + 1 < loudPcm.length; i += 2) {
+      loudPcm.writeInt16LE(12_000, i);
+    }
+    let procMs = 0;
+    procTimer = setInterval(() => {
+      procMs += 20;
+      procMessagesSent += 1;
+      if (latestWs?.readyState === WebSocket.OPEN) {
+        latestWs.send(
+          JSON.stringify({ tokens: [], total_audio_proc_ms: procMs })
+        );
+      }
+    }, 15);
+    audioTimer = setInterval(() => {
+      session?.sendAudioPcm16(loudPcm);
+    }, 15);
+    await waitForCondition(
+      () =>
+        sockets.length >= 2 &&
+        startPayloads.length >= 2 &&
+        healthEvents.some(
+          (event) =>
+            event.code === 'asr_stall' &&
+            typeof event.message === 'string' &&
+            event.message.includes('stopped producing text')
+        ),
+      2_000,
+      'zero-token loud speech stall recycle'
+    );
+    assert.ok(
+      procMessagesSent >= 5,
+      'total_audio_proc_ms must have advanced while loud speech produced zero tokens'
+    );
+    const zeroTokenStall = healthEvents.find(
+      (event) =>
+        event.code === 'asr_stall' &&
+        typeof event.message === 'string' &&
+        event.message.includes('stopped producing text')
+    );
+    assert.equal(zeroTokenStall?.severity, 'warn');
+    assert.equal(
+      zeroTokenStall?.message,
+      'Speech recognition stopped producing text — reconnecting microphone stream.'
+    );
+    assert.match(
+      typeof zeroTokenStall?.detail === 'string'
+        ? zeroTokenStall.detail
+        : '',
+      /^zeroTokenSpeechGapMs=\d+$/
+    );
+    assert.equal(
+      healthEvents.some(
+        (event) =>
+          typeof event.detail === 'string' &&
+          event.detail.includes('silentProcGapMs=')
+      ),
+      false,
+      'advancing total_audio_proc_ms must keep the 12s asr_stall path quiet'
+    );
+    assert.equal(startPayloads[1]?.reconnect_token, undefined);
+  } finally {
+    if (procTimer) clearInterval(procTimer);
+    if (audioTimer) clearInterval(audioTimer);
+    session?.close();
+    await server.close();
   }
 });

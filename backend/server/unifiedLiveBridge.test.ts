@@ -20032,3 +20032,176 @@ test('Gathering Mode enables speaker-change splitting for Thai-source directiona
     await harness.close();
   }
 });
+
+test('Fast Direct retracted provisional token on an idle lane allows periodic-session-refresh rotation', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  const sockets: WebSocket[] = [];
+  const startPayloads: Array<Record<string, unknown>> = [];
+
+  server.on('upgrade', (_req, socket, head) => {
+    wss.handleUpgrade(_req, socket, head, (ws) => {
+      sockets.push(ws);
+      ws.on('message', (raw) => {
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (msg.model) {
+          startPayloads.push(msg);
+          return;
+        }
+        handleSonioxSttPing(ws, msg);
+      });
+    });
+  });
+  const port = await listenEphemeral(server);
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
+  try {
+    const completes: Array<{ turnId: number; empty: boolean | undefined }> = [];
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_retracted_provisional_rotation',
+      params: makeBaseParams({
+        liveModel: 'soniox_sts_v6',
+        liveTts: 'soniox-tts-rt-v2',
+        direction: 'auto',
+        turnMode: 'auto',
+        textOnly: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => true,
+      onTurnComplete: (empty, turnId) => completes.push({ turnId, empty }),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      sttMaxSessionMs: 90,
+      sttPingIntervalMs: 25,
+      sttRefreshIdleDelayMs: 1,
+    });
+    const ws1 = requireWs(sockets[0] ?? null, 'STT socket 1');
+    // Provisional token activates the partner lane in FastLiveTranslationCoordinator;
+    // explicit tokens: [] retraction must clear activity so isRouterIdle() becomes true
+    // and the next due keepalive rotates onto a fresh STT stream.
+    ws1.send(
+      JSON.stringify({
+        tokens: [{ text: 'Hel', is_final: false, language: 'en' }],
+      })
+    );
+    ws1.send(JSON.stringify({ tokens: [] }));
+    await waitForCondition(
+      () => sockets.length >= 2 && startPayloads.length >= 2,
+      2_500,
+      'periodic rotation after retracted provisional token'
+    );
+    assert.equal(startPayloads[1]?.model, 'stt-rt-v6');
+    assert.equal(startPayloads[1]?.reconnect_token, undefined);
+    assert.equal(startPayloads[1]?.last_request, undefined);
+    assert.equal(completes.length, 0);
+  } finally {
+    controller?.close();
+    for (const ws of sockets) {
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    wss.close();
+    await closeServer(server);
+  }
+});
+
+test('Fast Direct dropped/empty turn cleans up turnStates so turnProgress stops firing', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  let sttWs: WebSocket | null = null;
+  let pingCount = 0;
+
+  server.on('upgrade', (_req, socket, head) => {
+    wss.handleUpgrade(_req, socket, head, (ws) => {
+      sttWs = ws;
+      ws.on('message', (raw) => {
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (msg.type === 'ping') pingCount += 1;
+        handleSonioxSttPing(ws, msg);
+      });
+    });
+  });
+  const port = await listenEphemeral(server);
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
+  try {
+    const completes: Array<{ turnId: number; empty: boolean | undefined }> = [];
+    const progressTurnIds: number[] = [];
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_empty_turn_progress_stop',
+      params: makeBaseParams({
+        liveModel: 'soniox_sts_v6',
+        liveTts: 'soniox-tts-rt-v2',
+        direction: 'en-to-th',
+        turnMode: 'auto',
+        textOnly: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => true,
+      onTurnComplete: (empty, turnId) => completes.push({ turnId, empty }),
+      onTurnProgress: (turnId) => progressTurnIds.push(turnId),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      sttPingIntervalMs: 25,
+      sttStaleTimeoutMs: 10_000,
+    });
+    const ws = requireWs(sttWs, 'STT');
+    // A finalized token creates a turnState via onInputTranscriptEmitted before <end>,
+    // so keepalive ticks emit turnProgress while the turn is still open.
+    ws.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'hmm',
+            is_final: true,
+            language: 'en',
+            confidence: 0.96,
+            start_ms: 0,
+            end_ms: 600,
+          },
+        ],
+      })
+    );
+    await waitForCondition(
+      () => progressTurnIds.length >= 1,
+      1_500,
+      'turnProgress while finalized-turn state is open'
+    );
+    const droppedTurnId = progressTurnIds[0]!;
+    // Completing <end> drops "hmm" as hesitation filler and emits empty turnComplete,
+    // which must remove the turnState so progress heartbeats stop.
+    ws.send(JSON.stringify({ tokens: [{ text: '<end>', is_final: true }] }));
+    await waitForCondition(
+      () => completes.length === 1,
+      2_000,
+      'dropped empty turn completion'
+    );
+    assert.equal(completes[0]?.empty, true);
+    assert.equal(completes[0]?.turnId, droppedTurnId);
+    const pingsBefore = pingCount;
+    progressTurnIds.length = 0;
+    await waitForCondition(
+      () => pingCount >= pingsBefore + 3,
+      1_500,
+      'keepalive ticks after dropped turn'
+    );
+    assert.deepEqual(progressTurnIds, []);
+  } finally {
+    controller?.close();
+    wss.close();
+    await closeServer(server);
+  }
+});

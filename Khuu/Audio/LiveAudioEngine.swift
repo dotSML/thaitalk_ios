@@ -305,7 +305,7 @@ public extension LiveAudioEngineProviding {
 
 // MARK: - Shared Engine State (cross-domain coordination)
 
-enum PlaybackLaneKind: Sendable, Equatable {
+enum PlaybackLaneKind: Sendable, Hashable {
     case speaker
     case earbud
     case both
@@ -377,6 +377,11 @@ struct EngineState {
     /// Monotonic deadline guarded by the state store (same lock as playback lanes).
     var postPlaybackGateUntilMs: Double = 0
     var captureSampleRate: Int = 16_000
+    var captureStartedAtMs: Double = 0
+    var lastCaptureTapAtMs: Double = 0
+    var lastConvertedCaptureFrameAtMs: Double = 0
+    var captureStallRecoveryAttempts: Int = 0
+    var lastCaptureStallRecoveryConvertedFrameAtMs: Double = 0
     var pendingCaptureSamples = AudioCaptureRingBuffer()
     var manualCapturePCM = Data()
     var ownershipLease: AudioEngineOwnershipLease? = nil
@@ -423,6 +428,14 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     private static let inputFormatUnavailableErrorCode = 2
     private static let silencePCM16CacheCapacity = 8
     private static let manualCaptureBufferSeconds = 60
+    private static let defaultCaptureLivenessCheckIntervalMs: Double = 2_500
+    private static let defaultCaptureLivenessStallThresholdMs: Double = 4_500
+    private static let maxCaptureStallRecoveryAttempts = 3
+    private static let maxCaptureRebuildRetryAttempts = 3
+    private static let captureRebuildRetryDelaysMs: [Int] = [150, 300, 600]
+    private static let defaultVpioRecoveryDelayMs: Double = 600
+    private static let defaultVpioRecoveryDeferredRetryDelayMs: Double = 1_500
+    private static let maxVpioSelfHealDeferredRetries = 3
 
     private struct CaptureFrameExtraction {
         let frameCount: Int
@@ -483,11 +496,19 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     private var configReconfigureWorkItem: DispatchWorkItem?
     private var configuredAecIntent: Bool?
     private var captureRetryWorkItem: DispatchWorkItem?
+    private var captureRebuildRetryWorkItem: DispatchWorkItem?
+    private(set) var captureLivenessWatchdogWorkItem: DispatchWorkItem?
+    private var captureLivenessWatchdogToken: UInt64 = 0
     private var vpioRecoveryWorkItem: DispatchWorkItem?
     private var vpioRecoveryAttemptedForCurrentRoute = false
     private var vpioRecoveryToken: UInt64 = 0
     /// Test-only override for the bounded VPIO self-heal delay (defaults to 600 ms).
     internal var vpioRecoveryDelayMsForTesting: Double = 600
+    /// Test-only override for deferred VPIO self-heal retry delay (defaults to 1_500 ms).
+    internal var vpioRecoveryDeferredRetryDelayMsForTesting: Double = 1_500
+    /// Test-only overrides so capture liveness watchdog tests run quickly.
+    internal var captureLivenessCheckIntervalMsForTesting: Double = 2_500
+    internal var captureLivenessStallThresholdMsForTesting: Double = 4_500
 
     // Owned exclusively by dspQueue
     private var cachedSilencePCM16Data: [Int: Data] = [:]
@@ -639,6 +660,58 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         stateStore.withLockUnchecked { $0.isCapturing }
     }
 
+    internal var noiseFloorForTesting: Double {
+        telemetry.noiseFloor
+    }
+
+    @discardableResult
+    internal func updateMeterForTesting(
+        frameRms: Double,
+        sampleCount: Int,
+        clippedSamples: Int = 0,
+        freezeNoiseFloor: Bool = false
+    ) -> Double {
+        telemetry.updateMeter(
+            frameRms: frameRms,
+            sampleCount: sampleCount,
+            clippedSamples: clippedSamples,
+            freezeNoiseFloor: freezeNoiseFloor
+        ).noiseFloor
+    }
+
+    /// Test seam: seeds an active capture epoch without booting CoreAudio hardware.
+    @discardableResult
+    internal func seedActiveCaptureStateForTesting() -> UInt64 {
+        captureRequested.withLock { $0 = true }
+        let gen = captureGeneration.withLock { $0 }
+        let nowMs = currentMonotonicNowMs()
+        stateStore.withLockUnchecked { state in
+            state.isCapturing = true
+            state.isMuted = false
+            state.captureGeneration = gen
+            state.captureStartedAtMs = nowMs
+            state.lastCaptureTapAtMs = 0
+            state.lastConvertedCaptureFrameAtMs = 0
+            state.captureStallRecoveryAttempts = 0
+            state.lastCaptureStallRecoveryConvertedFrameAtMs = 0
+        }
+        return gen
+    }
+
+    /// Test seam: runs the internal rebuild on `audioQueue`.
+    internal func triggerInternalRebuildForTesting() {
+        audioQueue.sync {
+            rebuildEnginePreservingStateOnQueue()
+        }
+    }
+
+    /// Test seam: arms the liveness watchdog on `audioQueue`.
+    internal func armCaptureLivenessWatchdogForTesting() {
+        audioQueue.sync {
+            armCaptureLivenessWatchdogOnQueue()
+        }
+    }
+
     /// Test seam: synchronously runs the generation fence on `audioQueue` for `expectedGeneration`.
     internal func attemptCaptureStartForTesting(expectedGeneration: UInt64) {
         audioQueue.sync {
@@ -757,6 +830,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         configReconfigureWorkItem = nil
         captureRetryWorkItem?.cancel()
         captureRetryWorkItem = nil
+        captureRebuildRetryWorkItem?.cancel()
+        captureRebuildRetryWorkItem = nil
+        cancelCaptureLivenessWatchdogOnQueue()
         cancelVpioRecoveryOnQueue()
         playback.cancelPendingBargeFlushOnQueue(restoreVolume: true)
         playback.cancelPendingFlushWorkItemsOnQueue()
@@ -860,6 +936,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         playback.cancelPendingFlushWorkItemsOnQueue()
         captureRetryWorkItem?.cancel()
         captureRetryWorkItem = nil
+        captureRebuildRetryWorkItem?.cancel()
+        captureRebuildRetryWorkItem = nil
+        cancelCaptureLivenessWatchdogOnQueue()
         capture.clearTapBufferPool()
         telemetry.resetAmbientAnalyzer()
         echoShield.reset()
@@ -870,6 +949,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         let displacedReplay = stateStore.withLockUnchecked { state -> (@Sendable () -> Void)? in
             state.isCapturing = false
             state.isMicModeProbeActive = false
+            state.captureStallRecoveryAttempts = 0
+            state.lastCaptureStallRecoveryConvertedFrameAtMs = 0
             state.captureGeneration &+= 1
             state.pendingCaptureSamples.removeAll(keepingCapacity: false)
             state.speakerLane.resetForFlush()
@@ -1007,7 +1088,13 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             capture.resetHighPassOnDspQueue()
         }
         audioQueue.async { [weak self] in
-            guard let self, let engine = self.engine else { return }
+            guard let self else { return }
+            if muted {
+                self.cancelCaptureLivenessWatchdogOnQueue()
+            } else if self.stateStore.withLockUnchecked({ $0.isCapturing }) {
+                self.armCaptureLivenessWatchdogOnQueue()
+            }
+            guard let engine = self.engine else { return }
             _ = try? KhuuObjCException.perform {
                 if engine.inputNode.isVoiceProcessingEnabled {
                     engine.inputNode.isVoiceProcessingInputMuted = muted
@@ -1222,6 +1309,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 }
                 self.captureRetryWorkItem?.cancel()
                 self.captureRetryWorkItem = nil
+                self.captureRebuildRetryWorkItem?.cancel()
+                self.captureRebuildRetryWorkItem = nil
+                self.cancelCaptureLivenessWatchdogOnQueue()
                 self.capture.removeTap(from: self.engine)
                 self.telemetry.resetAmbientAnalyzer()
                 self.capture.clearTapBufferPool()
@@ -1271,6 +1361,10 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     /// Starts the shared `AVAudioEngine` with VPIO hardware AEC and begins microphone capture.
     public func startCapture(clearManualBuffer: Bool) {
         captureRequested.withLock { $0 = true }
+        stateStore.withLockUnchecked { state in
+            state.captureStallRecoveryAttempts = 0
+            state.lastCaptureStallRecoveryConvertedFrameAtMs = 0
+        }
         let expectedGen = captureGeneration.withLock { generation -> UInt64 in
             generation &+= 1
             return generation
@@ -1341,6 +1435,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     public func clearCapturedTurnAudio() {
         speechGate.reset()
         echoShield.reset()
+        telemetry.resetMeterWindowForNewCapture()
         capture.scheduleIdlePauseResetOnDspQueue()
         playback.clearCapturedTurnPCM()
         let wasResponding = stateStore.withLockUnchecked { state -> Bool in
@@ -1466,6 +1561,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         configReconfigureWorkItem?.cancel()
         configReconfigureWorkItem = nil
         cancelVpioRecoveryOnQueue()
+        cancelCaptureLivenessWatchdogOnQueue()
+        captureRebuildRetryWorkItem?.cancel()
+        captureRebuildRetryWorkItem = nil
         captureRetryWorkItem?.cancel()
         captureRetryWorkItem = nil
         playback.cancelPendingBargeFlushOnQueue(restoreVolume: true)
@@ -1535,7 +1633,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         return outcome
     }
 
-    private func rebuildEnginePreservingStateOnQueue() {
+    internal func rebuildEnginePreservingStateOnQueue(retryAttempt: Int = 0) {
         let (wasCapturing, wasProbe) = stateStore.withLockUnchecked { ($0.isCapturing, $0.isMicModeProbeActive) }
         let captureRestartGen = wasCapturing ? internalCaptureRestartGenerationOnQueue() : nil
         teardownEngineGraphOnQueue(preserveTurnAudio: true)
@@ -1552,9 +1650,160 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 try startMicModeProbeOnQueue()
             }
         } catch {
-            emitEngineError("Audio engine reconfigure failed: \(error.localizedDescription)")
+            if wasCapturing, let captureRestartGen {
+                scheduleRebuildRetryOnQueue(
+                    clearManualBuffer: false,
+                    expectedGeneration: captureRestartGen,
+                    retryAttempt: retryAttempt + 1,
+                    lastError: error
+                )
+            } else {
+                emitEngineError("Audio engine reconfigure failed: \(error.localizedDescription)")
+            }
         }
     }
+
+    private func scheduleRebuildRetryOnQueue(
+        clearManualBuffer: Bool,
+        expectedGeneration: UInt64,
+        retryAttempt: Int,
+        lastError: Error? = nil
+    ) {
+        guard retryAttempt <= Self.maxCaptureRebuildRetryAttempts else {
+            rollbackFailedCaptureStartOnQueue()
+            let reason = lastError?.localizedDescription ?? "Audio hardware route is not ready yet"
+            emitEngineError("Audio engine reconfigure failed: \(reason)")
+            return
+        }
+        captureRebuildRetryWorkItem?.cancel()
+        captureRebuildRetryWorkItem = nil
+        let delayIndex = max(0, min(retryAttempt - 1, Self.captureRebuildRetryDelaysMs.count - 1))
+        let delayMs = Self.captureRebuildRetryDelaysMs[delayIndex]
+        let generationLock = captureGeneration
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            guard let pending = self.captureRebuildRetryWorkItem, !pending.isCancelled else { return }
+            self.captureRebuildRetryWorkItem = nil
+            guard generationLock.withLock({ $0 }) == expectedGeneration else { return }
+            let stillCapturing = self.stateStore.withLockUnchecked { $0.isCapturing }
+            guard stillCapturing else { return }
+            do {
+                _ = try self.ensureEnginePreparedOnQueue()
+                guard generationLock.withLock({ $0 }) == expectedGeneration else { return }
+                let stillCapturingAfterPrepare = self.stateStore.withLockUnchecked { $0.isCapturing }
+                guard stillCapturingAfterPrepare else { return }
+                self.startCaptureOnQueue(
+                    clearManualBuffer: clearManualBuffer,
+                    expectedGeneration: expectedGeneration
+                )
+            } catch {
+                if retryAttempt < Self.maxCaptureRebuildRetryAttempts {
+                    self.scheduleRebuildRetryOnQueue(
+                        clearManualBuffer: clearManualBuffer,
+                        expectedGeneration: expectedGeneration,
+                        retryAttempt: retryAttempt + 1,
+                        lastError: error
+                    )
+                } else {
+                    self.rollbackFailedCaptureStartOnQueue()
+                    self.emitEngineError("Audio engine reconfigure failed: \(error.localizedDescription)")
+                }
+            }
+        }
+        captureRebuildRetryWorkItem = item
+        audioQueue.asyncAfter(deadline: .now() + .milliseconds(delayMs), execute: item)
+    }
+
+    // MARK: - Capture Liveness Watchdog (audioQueue)
+
+    private func armCaptureLivenessWatchdogOnQueue() {
+        cancelCaptureLivenessWatchdogOnQueue()
+        let token = captureLivenessWatchdogToken
+        let rawInterval = captureLivenessCheckIntervalMsForTesting
+        let intervalMs = rawInterval.isFinite
+            ? max(1.0, rawInterval)
+            : Self.defaultCaptureLivenessCheckIntervalMs
+        let item = DispatchWorkItem { [weak self] in
+            self?.captureLivenessWatchdogFiredOnQueue(token: token)
+        }
+        captureLivenessWatchdogWorkItem = item
+        audioQueue.asyncAfter(deadline: .now() + .milliseconds(Int(ceil(intervalMs))), execute: item)
+    }
+
+    private func cancelCaptureLivenessWatchdogOnQueue() {
+        captureLivenessWatchdogWorkItem?.cancel()
+        captureLivenessWatchdogWorkItem = nil
+        captureLivenessWatchdogToken &+= 1
+    }
+
+    private func captureLivenessWatchdogFiredOnQueue(token: UInt64) {
+        guard token == captureLivenessWatchdogToken,
+              let currentItem = captureLivenessWatchdogWorkItem,
+              !currentItem.isCancelled else { return }
+        captureLivenessWatchdogWorkItem = nil
+
+        let nowMs = currentMonotonicNowMs()
+        let snapshot = stateStore.withLockUnchecked { state -> (
+            isCapturing: Bool,
+            isMuted: Bool,
+            captureStartedAtMs: Double,
+            lastConvertedCaptureFrameAtMs: Double,
+            recoveryAttempts: Int
+        ) in
+            let capturing = state.isCapturing
+            let muted = state.isMuted
+            if capturing, !muted, state.captureStallRecoveryAttempts > 0,
+               state.lastConvertedCaptureFrameAtMs > state.lastCaptureStallRecoveryConvertedFrameAtMs {
+                state.captureStallRecoveryAttempts = 0
+                state.lastCaptureStallRecoveryConvertedFrameAtMs = state.lastConvertedCaptureFrameAtMs
+            }
+            return (
+                capturing,
+                muted,
+                state.captureStartedAtMs,
+                state.lastConvertedCaptureFrameAtMs,
+                state.captureStallRecoveryAttempts
+            )
+        }
+        guard snapshot.isCapturing, !snapshot.isMuted else { return }
+        if captureRetryWorkItem != nil || captureRebuildRetryWorkItem != nil {
+            armCaptureLivenessWatchdogOnQueue()
+            return
+        }
+
+        let rawThreshold = captureLivenessStallThresholdMsForTesting
+        let stallThresholdMs = rawThreshold.isFinite
+            ? max(0.0, rawThreshold)
+            : Self.defaultCaptureLivenessStallThresholdMs
+        let lastProgressMs = max(snapshot.captureStartedAtMs, snapshot.lastConvertedCaptureFrameAtMs)
+        let engineHealthy = engine?.isRunning ?? false
+        let stalled = !engineHealthy || (nowMs - lastProgressMs) >= stallThresholdMs
+        if !stalled {
+            armCaptureLivenessWatchdogOnQueue()
+            return
+        }
+
+        if snapshot.recoveryAttempts < Self.maxCaptureStallRecoveryAttempts {
+            let nextAttempt = snapshot.recoveryAttempts + 1
+            stateStore.withLockUnchecked { state in
+                state.captureStallRecoveryAttempts = nextAttempt
+                state.lastCaptureStallRecoveryConvertedFrameAtMs = state.lastConvertedCaptureFrameAtMs
+            }
+            Self.logger.warning(
+                "Capture liveness stalled (engineRunning=\(engineHealthy, privacy: .public)); rebuilding engine graph (attempt \(nextAttempt, privacy: .public)/\(Self.maxCaptureStallRecoveryAttempts, privacy: .public))"
+            )
+            rebuildEnginePreservingStateOnQueue()
+            let shouldRearm = stateStore.withLockUnchecked { $0.isCapturing && !$0.isMuted }
+            if shouldRearm, captureRebuildRetryWorkItem == nil {
+                armCaptureLivenessWatchdogOnQueue()
+            }
+        } else {
+            Self.logger.warning("Capture liveness recovery attempts exhausted; rolling back capture state")
+            rollbackFailedCaptureStartOnQueue()
+            emitEngineError("Microphone capture stopped responding. Tap to restart.")
+        }
+    }
+
 
     func ensureEnginePreparedOnQueue() throws -> AVAudioEngine {
         // Drain any queued AVAudioSession configure/activate work before touching AVAudioEngine
@@ -1935,12 +2184,17 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
 
     /// Bounded, latched self-heal: if the current route silently declined VPIO while AEC was
     /// desired, retry a graph rebuild at most once (600 ms later) once capture is idle-safe.
+    /// Active TTS playback defers the check up to 3 times instead of burning the one-shot latch.
     private func scheduleVpioSelfHealIfNeededOnQueue() {
         guard !vpioRecoveryAttemptedForCurrentRoute, vpioRecoveryWorkItem == nil else { return }
         vpioRecoveryAttemptedForCurrentRoute = true
+        scheduleVpioSelfHealCheckOnQueue(deferredRetriesUsed: 0)
+    }
+
+    private func scheduleVpioSelfHealCheckOnQueue(deferredRetriesUsed: Int) {
         vpioRecoveryToken &+= 1
         let token = vpioRecoveryToken
-        let delayMs = max(0, vpioRecoveryDelayMsForTesting)
+        let delayMs = vpioSelfHealDelayMsOnQueue(forDeferredRetry: deferredRetriesUsed > 0)
         let item = DispatchWorkItem { [weak self] in
             guard let self, self.vpioRecoveryToken == token else { return }
             self.vpioRecoveryWorkItem = nil
@@ -1964,13 +2218,40 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             }
             guard snapshot.isCapturing,
                   !snapshot.isMuted,
-                  !snapshot.isVoiceProcessingActive,
-                  !snapshot.playbackActive else { return }
+                  !snapshot.isVoiceProcessingActive else { return }
+            if snapshot.playbackActive {
+                guard deferredRetriesUsed < Self.maxVpioSelfHealDeferredRetries else {
+                    Self.logger.notice("VPIO self-heal giving up after deferred retries during active playback")
+                    return
+                }
+                Self.logger.notice("VPIO self-heal deferred during active playback (retry \(deferredRetriesUsed + 1, privacy: .public)/\(Self.maxVpioSelfHealDeferredRetries, privacy: .public))")
+                self.scheduleVpioSelfHealCheckOnQueue(deferredRetriesUsed: deferredRetriesUsed + 1)
+                return
+            }
             Self.logger.notice("VPIO self-heal rebuilding engine graph (desired AEC active, VPIO inactive)")
             self.rebuildEnginePreservingStateOnQueue()
         }
         vpioRecoveryWorkItem = item
         audioQueue.asyncAfter(deadline: .now() + .milliseconds(Int(delayMs)), execute: item)
+    }
+
+    private func vpioSelfHealDelayMsOnQueue(forDeferredRetry: Bool) -> Int {
+        let rawPrimary = vpioRecoveryDelayMsForTesting
+        let primary = rawPrimary.isFinite
+            ? max(0.0, rawPrimary)
+            : Self.defaultVpioRecoveryDelayMs
+        if !forDeferredRetry {
+            return Int(ceil(primary))
+        }
+        // A fast test override applies to deferred retries too so tests do not wait 1.5 s.
+        if primary < Self.defaultVpioRecoveryDelayMs {
+            return Int(ceil(primary))
+        }
+        let rawDeferred = vpioRecoveryDeferredRetryDelayMsForTesting
+        let deferred = rawDeferred.isFinite
+            ? max(0.0, rawDeferred)
+            : Self.defaultVpioRecoveryDeferredRetryDelayMs
+        return Int(ceil(deferred))
     }
 
     private func recoverAfterConfigurationChangeOnQueue() {
@@ -1981,6 +2262,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
 
         // Remove any stale tap BEFORE starting the engine after a hardware format change.
         playback.cancelPendingBargeFlushOnQueue(restoreVolume: true)
+        cancelCaptureLivenessWatchdogOnQueue()
+        captureRebuildRetryWorkItem?.cancel()
+        captureRebuildRetryWorkItem = nil
         captureRetryWorkItem?.cancel()
         captureRetryWorkItem = nil
         capture.removeTap(from: eng)
@@ -2090,6 +2374,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             telemetry.configureAmbientAnalyzer(format: targetFormat)
 
             let (nextGeneration, cutoffHz) = stateStore.withLockUnchecked { state -> (UInt64, Double) in
+                let wasAlreadyCapturing = state.isCapturing
                 state.captureGeneration &+= 1
                 state.isCapturing = true
                 state.isMicModeProbeActive = false
@@ -2100,6 +2385,10 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 state.externalPlaybackEndedAtMs = 0
                 state.forcedHoldUntilMs = 0
                 state.postPlaybackGateUntilMs = 0
+                if !wasAlreadyCapturing {
+                    state.captureStallRecoveryAttempts = 0
+                    state.lastCaptureStallRecoveryConvertedFrameAtMs = 0
+                }
                 if clearManualBuffer {
                     state.manualCapturePCM.removeAll(keepingCapacity: false)
                 }
@@ -2135,6 +2424,12 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 poolCapacity: poolCapacity,
                 generation: nextGeneration
             )
+            let captureStartedAtMs = currentMonotonicNowMs()
+            stateStore.withLockUnchecked { state in
+                state.captureStartedAtMs = captureStartedAtMs
+                state.lastCaptureTapAtMs = 0
+                state.lastConvertedCaptureFrameAtMs = 0
+            }
             // Voice processing can reconfigure the I/O unit right after start and leave the engine
             // stopped; make sure the engine is pulling audio once the tap is attached.
             if !eng.isRunning {
@@ -2154,6 +2449,10 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             stateStore.withLockUnchecked { state in
                 state.isRunning = eng.isRunning
                 state.isVoiceProcessingActive = vpioActiveNow
+            }
+            let isMutedNow = stateStore.withLockUnchecked { $0.isMuted }
+            if !isMutedNow {
+                armCaptureLivenessWatchdogOnQueue()
             }
             Self.logger.notice("Capture tap installed: \(hwFormat.sampleRate, privacy: .public) Hz / \(hwFormat.channelCount, privacy: .public) ch, tap=\(tapFrames, privacy: .public) frames, running=\(eng.isRunning, privacy: .public), vpio=\(vpioActiveNow, privacy: .public)")
             // Always publish the freshly observed VPIO state so ConversationViewModel can
@@ -2177,6 +2476,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     private func rollbackFailedCaptureStartOnQueue() {
         captureRetryWorkItem?.cancel()
         captureRetryWorkItem = nil
+        captureRebuildRetryWorkItem?.cancel()
+        captureRebuildRetryWorkItem = nil
+        cancelCaptureLivenessWatchdogOnQueue()
         capture.removeTap(from: engine)
         telemetry.resetAmbientAnalyzer()
         capture.clearTapBufferPool()
@@ -2185,6 +2487,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         let nextGen = stateStore.withLockUnchecked { state -> UInt64 in
             state.isCapturing = false
             state.isMicModeProbeActive = false
+            state.captureStallRecoveryAttempts = 0
+            state.lastCaptureStallRecoveryConvertedFrameAtMs = 0
             state.captureGeneration &+= 1
             state.pendingCaptureSamples.removeAll(keepingCapacity: false)
             return state.captureGeneration
@@ -2303,6 +2607,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
 
     private func stopCaptureOnQueue() {
         cancelVpioRecoveryOnQueue()
+        cancelCaptureLivenessWatchdogOnQueue()
+        captureRebuildRetryWorkItem?.cancel()
+        captureRebuildRetryWorkItem = nil
         captureRetryWorkItem?.cancel()
         captureRetryWorkItem = nil
         capture.removeTap(from: engine)
@@ -2312,6 +2619,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             state.isCapturing = false
             state.isVoiceProcessingActive = false
             state.isMicModeProbeActive = false
+            state.captureStallRecoveryAttempts = 0
+            state.lastCaptureStallRecoveryConvertedFrameAtMs = 0
             state.captureGeneration &+= 1
             state.pendingCaptureSamples.removeAll(keepingCapacity: false)
             return state.captureGeneration
@@ -2324,6 +2633,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         telemetry.resetMeterForNewSession()
         telemetry.resetAmbientAnalyzer()
         cancelVpioRecoveryOnQueue()
+        cancelCaptureLivenessWatchdogOnQueue()
+        captureRebuildRetryWorkItem?.cancel()
+        captureRebuildRetryWorkItem = nil
         vpioRecoveryAttemptedForCurrentRoute = false
         capture.clearTapBufferPool()
         captureRetryWorkItem?.cancel()
@@ -2331,6 +2643,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         let nextGen = stateStore.withLockUnchecked { state -> UInt64 in
             state.isCapturing = false
             state.isMicModeProbeActive = false
+            state.captureStallRecoveryAttempts = 0
+            state.lastCaptureStallRecoveryConvertedFrameAtMs = 0
             state.playbackEndedAtMs = 0
             state.externalPlaybackEndedAtMs = 0
             state.forcedHoldUntilMs = 0

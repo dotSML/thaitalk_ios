@@ -2280,6 +2280,140 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertEqual(env.ws.probeLivenessCount, probeBefore)
     }
 
+    // MARK: - Capture self-healing on ready and route changes
+
+    func testReadyRestartsStoppedAutoLiveCaptureUnlessMutedOrInterrupted() async {
+        // Dead capture while Auto Live is visibly active: .ready must heal it.
+        do {
+            let env = makeEnv()
+            defer { env.cleanup() }
+            let vm = env.vm
+
+            await vm.startAutoLive()
+            env.engine.setCapturing(false)
+            let startBefore = env.engine.startCaptureCount
+
+            env.ws.onFrame?(readyFrame())
+            let listened = await waitUntil { vm.liveState == .listening }
+            XCTAssertTrue(listened, ".ready must still enter .listening")
+            XCTAssertEqual(
+                env.engine.startCaptureCount,
+                startBefore + 1,
+                ".ready must restart capture when Auto Live is active and capture stopped"
+            )
+        }
+
+        // Muted Auto Live must not restart capture on .ready.
+        do {
+            let env = makeEnv()
+            defer { env.cleanup() }
+            let vm = env.vm
+
+            await vm.startAutoLive()
+            env.ws.onFrame?(readyFrame())
+            let listened = await waitUntil { vm.liveState == .listening }
+            XCTAssertTrue(listened)
+            vm.setMicMuted(true)
+            env.engine.setCapturing(false)
+            let startBefore = env.engine.startCaptureCount
+
+            env.ws.onFrame?(readyFrame())
+            try? await Task.sleep(for: .milliseconds(30))
+            XCTAssertEqual(
+                env.engine.startCaptureCount,
+                startBefore,
+                "Muted Auto Live must not restart capture on .ready"
+            )
+        }
+
+        // Interrupted Auto Live must not restart capture on .ready.
+        do {
+            let env = makeEnv()
+            defer { env.cleanup() }
+            let vm = env.vm
+
+            await vm.startAutoLive()
+            env.ws.onFrame?(readyFrame())
+            let listened = await waitUntil { vm.liveState == .listening }
+            XCTAssertTrue(listened)
+            vm.handleAudioInterruption(began: true, shouldResume: true)
+            env.engine.setCapturing(false)
+            let startBefore = env.engine.startCaptureCount
+
+            env.ws.onFrame?(readyFrame())
+            try? await Task.sleep(for: .milliseconds(30))
+            XCTAssertEqual(
+                env.engine.startCaptureCount,
+                startBefore,
+                "Interrupted Auto Live must not restart capture on .ready"
+            )
+        }
+    }
+
+    func testAudioRouteChangeRestartsStoppedAutoLiveCaptureUnlessMutedOrInterrupted() async {
+        do {
+            let env = makeEnv()
+            defer { env.cleanup() }
+            let vm = env.vm
+
+            await vm.startAutoLive()
+            env.ws.onFrame?(readyFrame())
+            let listened = await waitUntil { vm.liveState == .listening }
+            XCTAssertTrue(listened)
+            env.engine.setCapturing(false)
+            let startBefore = env.engine.startCaptureCount
+
+            vm.handleAudioRouteDidChange()
+            XCTAssertEqual(
+                env.engine.startCaptureCount,
+                startBefore + 1,
+                "Route change must restart capture when Auto Live is active and capture stopped"
+            )
+        }
+
+        do {
+            let env = makeEnv()
+            defer { env.cleanup() }
+            let vm = env.vm
+
+            await vm.startAutoLive()
+            env.ws.onFrame?(readyFrame())
+            let listened = await waitUntil { vm.liveState == .listening }
+            XCTAssertTrue(listened)
+            vm.setMicMuted(true)
+            env.engine.setCapturing(false)
+            let startBefore = env.engine.startCaptureCount
+
+            vm.handleAudioRouteDidChange()
+            XCTAssertEqual(
+                env.engine.startCaptureCount,
+                startBefore,
+                "Muted Auto Live must not restart capture on route change"
+            )
+        }
+
+        do {
+            let env = makeEnv()
+            defer { env.cleanup() }
+            let vm = env.vm
+
+            await vm.startAutoLive()
+            env.ws.onFrame?(readyFrame())
+            let listened = await waitUntil { vm.liveState == .listening }
+            XCTAssertTrue(listened)
+            vm.handleAudioInterruption(began: true, shouldResume: true)
+            env.engine.setCapturing(false)
+            let startBefore = env.engine.startCaptureCount
+
+            vm.handleAudioRouteDidChange()
+            XCTAssertEqual(
+                env.engine.startCaptureCount,
+                startBefore,
+                "Interrupted Auto Live must not restart capture on route change"
+            )
+        }
+    }
+
     // MARK: - Sprint 3 Issue 7: Double-tap Stop Live & scheduled restart race
 
     func testDoubleTapToggleAutoLiveStopsWithoutImmediateRestart() async {

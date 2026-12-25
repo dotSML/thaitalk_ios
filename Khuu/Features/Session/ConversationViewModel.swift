@@ -57,6 +57,7 @@ public final class ConversationViewModel {
     @ObservationIgnored private var stalePruneTask: Task<Void, Never>?
     @ObservationIgnored private var isStartingAutoLive = false
     @ObservationIgnored private var isAutoLivePausedForOffline = false
+    @ObservationIgnored private nonisolated(unsafe) var offlineRetryTask: Task<Void, Never>?
     @ObservationIgnored private var lastUserToggleStopUptime: Double = 0
     @ObservationIgnored private let wsCallbackEpoch = KhuuStateLock<UInt64>(initialState: 0)
     @ObservationIgnored private let audioCallbackEpoch = KhuuStateLock<UInt64>(initialState: 0)
@@ -384,7 +385,8 @@ public final class ConversationViewModel {
             stopReplay: { [weak self] in self?.stopReplay() },
             isPlayingLiveAudio: { [weak self] in self?.isPlayingLiveAudio ?? false },
             hasReplayingTurn: { [weak self] in self?.transcriptStage.replayingTurnId != nil },
-            clearReplayingTurn: { [weak self] in self?.transcriptStage.replayingTurnId = nil }
+            clearReplayingTurn: { [weak self] in self?.transcriptStage.replayingTurnId = nil },
+            isAutoLivePausedForOffline: { [weak self] in self?.isAutoLivePausedForOffline ?? false }
         )
         transcriptStage.configure(
             settings: { [weak self] in self?.settings ?? UserSettings() },
@@ -897,6 +899,13 @@ public final class ConversationViewModel {
 
     public func handleNetworkBecameOnline() {
         sessionConnection.handleNetworkBecameOnline()
+        if isAutoLivePausedForOffline, liveMode == "auto" {
+            // Keep a bounded retry armed until `.ready` arrives in case the immediate
+            // reconnect on network-up hits a transient DNS/TLS error.
+            startOfflineRetryLoop()
+        } else {
+            cancelOfflineRetryTask()
+        }
     }
 
     /// NWPathMonitor offline transition: pause Auto Live capture immediately instead of
@@ -926,6 +935,7 @@ public final class ConversationViewModel {
         isStartingAutoLive = true
         defer { isStartingAutoLive = false }
         isAutoLivePausedForOffline = false
+        cancelOfflineRetryTask()
         invalidatePendingManualStart()
 
         if settings.liveModel == .appleOffline {
@@ -1110,6 +1120,7 @@ public final class ConversationViewModel {
         isManualFallbackInFlight = false
         pendingManualFallback = nil
         isAutoLivePausedForOffline = false
+        cancelOfflineRetryTask()
         pendingDeactivateAfterPlayback = false
         sessionConnection.cancelPendingDeactivateSafetyTimer()
 
@@ -1457,6 +1468,7 @@ public final class ConversationViewModel {
         wasGateOpenLastFrame = false
         resetTransientDiagnostics()
         isAutoLivePausedForOffline = false
+        cancelOfflineRetryTask()
         setIdleTimerDisabled(false)
         refreshInboundAudioGate(resetTurnState: true)
         syncCarPlayAppBridge(snapshot: nil)
@@ -1961,11 +1973,23 @@ public final class ConversationViewModel {
                 state.turnTargetOrder.removeAll(keepingCapacity: true)
             }
             clearCompletedOrRejectedTurnIds()
+            cancelOfflineRetryTask()
             if isAutoLivePausedForOffline {
                 isAutoLivePausedForOffline = false
                 _ = audioRoute.ensureActive(profile: desiredCaptureProfile, intent: .tabletopFarField)
                 audioEngine.setMuted(false)
                 audioEngine.startCapture(clearManualBuffer: false)
+            } else if liveMode == "auto",
+                      !isMicMuted,
+                      !isInterrupted,
+                      !capturePausedByInterruption,
+                      !audioEngine.isCapturing {
+                // Capture stopped silently (async activation failure or route/VPIO rollback)
+                // while Auto Live stayed active. Heal it so "Listening" is never dead capture.
+                _ = audioRoute.ensureActive(profile: desiredCaptureProfile, intent: .tabletopFarField)
+                if audioRoute.isSessionActive {
+                    audioEngine.startCapture(clearManualBuffer: false)
+                }
             }
             refreshInboundAudioGate()
             if liveMode == "auto" {
@@ -2760,6 +2784,43 @@ public final class ConversationViewModel {
             errorMessage = "You're offline. Waiting for network."
         }
         refreshInboundAudioGate()
+        startOfflineRetryLoop()
+    }
+
+    /// Bounded periodic retry for the stuck-reconnecting dead-end: when Auto Live was paused
+    /// for offline but `NWPathMonitor` is already `.satisfied`, `onBecameOnline` never fires
+    /// again. Retrying forces a fresh socket until `.ready` or cancellation by lifecycle.
+    private func startOfflineRetryLoop() {
+        cancelOfflineRetryTask()
+        offlineRetryTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .seconds(8))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, let self else { return }
+                guard self.isAutoLivePausedForOffline, self.liveMode == "auto" else { return }
+                let canRetry: Bool
+                if let monitor = self.networkMonitor {
+                    canRetry = monitor.isConnected
+                } else {
+                    canRetry = true
+                }
+                guard canRetry else { continue }
+                self.ws.updateOptions(self.buildSessionStartOptions(direction: .auto, turnMode: "auto"))
+                self.ws.forceReconnect(reason: .networkChanged)
+            }
+        }
+    }
+
+    private func cancelOfflineRetryTask() {
+        offlineRetryTask?.cancel()
+        offlineRetryTask = nil
+    }
+
+    deinit {
+        offlineRetryTask?.cancel()
     }
 
     private func runManualVoiceTurnFallback(speaker: LanguageCode, wavBase64: String?, expectedGen: UInt64) async {

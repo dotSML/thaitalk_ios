@@ -2664,3 +2664,153 @@ test('sonioxDirectTurnTranslator Gathering polish falls back to isolated sourceT
     translator.dispose();
   }
 });
+
+test('sonioxDirectTurnTranslator onTurnDropped stops turnProgress for empty/discarded turns and onSttStreamReset settles never-dispatched stale state', () => {
+  const params = makeParams({
+    liveModel: 'soniox-direct',
+    liveTts: 'soniox-tts-rt-v2',
+    textOnly: true,
+  });
+  const harness = createHostHarness(params);
+  const translator = createSonioxDirectTurnTranslator(
+    harness.host,
+    makeOptions(harness)
+  );
+  try {
+    translator.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    translator.onInputTranscriptEmitted?.('all', 2, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    harness.progress.length = 0;
+    translator.emitTurnProgressTick();
+    assert.deepEqual(harness.progress, [1, 2]);
+
+    // Empty/discarded turn completion invokes onTurnDropped(lane, turnId), removing
+    // the orphaned turnState so heartbeats stop for that turn.
+    translator.onTurnDropped?.('all', 1);
+    harness.progress.length = 0;
+    translator.emitTurnProgressTick();
+    assert.deepEqual(harness.progress, [2]);
+
+    // A socket swap must settle/remove never-dispatched turnStates as well.
+    translator.onSttStreamReset?.('periodic-session-refresh');
+    harness.progress.length = 0;
+    translator.emitTurnProgressTick();
+    assert.deepEqual(harness.progress, []);
+    assert.deepEqual(harness.completes, [{ turnId: 2, empty: true }]);
+  } finally {
+    translator.dispose();
+  }
+});
+
+test('sonioxDirectTurnTranslator Gathering simultaneous polish rescue unmarks cancelled audio, resets ttsStarted, and speaks polished text', async () => {
+  const params = makeParams({
+    direction: 'en-to-th',
+    partnerLang: 'en',
+    turnMode: 'auto',
+    liveModel: 'soniox_gemini_polish',
+    liveTts: 'soniox-tts-rt-v2',
+    simultaneousSpeech: true,
+    gatheringMode: true,
+    textOnly: false,
+  });
+  const harness = createHostHarness(params);
+  const restoreKey = withEnvValue(
+    'GEMINI_API_KEY',
+    'test_gathering_polish_rescue_voice_key'
+  );
+  const restoreFetch = withMockFetch(async () =>
+    new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    status: 'translated',
+                    source_lang: 'en',
+                    target_lang: 'th',
+                    translation: 'สวัสดีครับ',
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    )
+  );
+  const translator = createSonioxDirectTurnTranslator(
+    harness.host,
+    makeOptions(harness, {
+      canUseGeminiFallback: () => true,
+      trailingSettleMs: 15,
+      maxSettleMs: 80,
+      streamTextTranslation: async () => makeStreamResult('unused'),
+    })
+  );
+  try {
+    resetGeminiTextCooldownForTesting();
+    translator.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    feedTokens(translator, [
+      translationToken(
+        'สวัสดีทุกคนครับผมดีใจมากที่ได้พบคุณทุกคนในวันนี้,',
+        { language: 'th', source_language: 'en' }
+      ),
+    ]);
+    await waitForCondition(
+      () => harness.tts.starts.length === 1,
+      2_000,
+      'mid-turn simultaneous TTS start'
+    );
+    const corruptedStart = harness.tts.starts[0]!;
+    assert.equal(corruptedStart.turnId, 1);
+
+    translator.onTurnDispatched(makeTask(1, 'Hello everyone'));
+    await waitForCondition(
+      () => harness.tts.starts.length === 2,
+      3_000,
+      'rescued polished TTS start'
+    );
+    assert.equal(harness.markCancelledCalls.includes(1), true);
+    assert.equal(harness.unmarkCancelledCalls.includes(1), true);
+    assert.equal(harness.cancelledTurnIds.has(1), false);
+    const rescuedStart = harness.tts.starts[1]!;
+    assert.equal(rescuedStart.turnId, 1);
+    assert.equal(rescuedStart.initialText, 'สวัสดีครับ');
+    assert.ok(
+      harness.replaces.some(
+        (entry) => entry.turnId === 1 && entry.text === 'สวัสดีครับ'
+      )
+    );
+
+    rescuedStart.onAudio(makePcmBase64());
+    rescuedStart.onDone({ hadError: false, receivedAudio: true });
+    await waitForCondition(
+      () => harness.completes.length === 1,
+      2_000,
+      'rescued polished completion'
+    );
+    assert.equal(harness.completes[0]?.empty, false);
+    assert.equal(harness.finals.at(-1)?.text, 'สวัสดีครับ');
+    assert.ok(
+      harness.polishOutcomes.some(
+        (entry) => entry.turnId === 1 && entry.outcome === 'rescued_guardrail'
+      )
+    );
+  } finally {
+    restoreFetch();
+    restoreKey();
+    resetGeminiTextCooldownForTesting();
+    translator.dispose();
+  }
+});

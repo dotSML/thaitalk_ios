@@ -1283,11 +1283,15 @@ export interface SonioxLaneRouterCallbacks {
     turnId: number,
     lane: SonioxLaneId
   ) => void;
-  onEmptyTurnComplete: (turnId: number) => void;
+  onEmptyTurnComplete: (turnId: number, lane?: SonioxLaneId) => void;
+  /** Called when a coalesced turn is discarded without dispatching or completing. */
+  onTurnDiscarded?: (turnId: number, lane: SonioxLaneId) => void;
   /** Called (for logging) when a held turn is silently dropped as speaker echo. */
   onEchoDropped?: (turn: CompletedSonioxTurn, turnId: number, lane: SonioxLaneId) => void;
   /** Optional notification whenever non-control speech tokens arrive for a lane. */
   onTurnActivity?: (lane: SonioxLaneId) => void;
+  /** Optional notification when a lane has no pending ASR text or active turn. */
+  onLaneIdle?: (lane: SonioxLaneId) => void;
   /** Optional zero-PII counter for explicitly-tagged third-language noise tokens filtered out. */
   onStrayNoiseTokens?: (count: number) => void;
 }
@@ -1708,7 +1712,7 @@ export class SonioxLanguageLaneRouter {
       // If captions were already streamed to the client (e.g. early release or cross-lane),
       // emit an empty turnComplete so the client clears the stale live preview bubble.
       if (!st?.held) {
-        this.callbacks.onEmptyTurnComplete(turnId);
+        this.callbacks.onEmptyTurnComplete(turnId, lane.id);
       }
       return;
     }
@@ -1732,7 +1736,17 @@ export class SonioxLanguageLaneRouter {
     }
     // The client never saw held captions for this turn -> nothing to settle
     if (st?.held) return;
-    this.callbacks.onEmptyTurnComplete(turnId);
+    this.callbacks.onEmptyTurnComplete(turnId, lane.id);
+  }
+
+  private notifyLaneIdleIfIdle(lane: LaneState): void {
+    // A retracted provisional token can leave coalescer.currentAsrTurnId set even
+    // though the assembler has no pending text and no coalescer hold remains.
+    // Mirror the router's idle predicate so that lane can be reported idle.
+    if (lane.assembler.hasPendingText() || lane.coalescer.hasPendingHold()) {
+      return;
+    }
+    this.callbacks.onLaneIdle?.(lane.id);
   }
 
   private handleLaneDiscarded(lane: LaneState, turnId: number): void {
@@ -1741,6 +1755,7 @@ export class SonioxLanguageLaneRouter {
       lane.turnFirstActivityAt = 0;
       lane.turnSawProvisional = false;
     }
+    this.callbacks.onTurnDiscarded?.(turnId, lane.id);
   }
 
   // --- token routing -------------------------------------------------------
@@ -2176,6 +2191,7 @@ export class SonioxLanguageLaneRouter {
         lane.turnFirstActivityAt = 0;
         lane.turnSawProvisional = false;
       }
+      this.notifyLaneIdleIfIdle(lane);
       return result;
     }
 
@@ -2209,6 +2225,7 @@ export class SonioxLanguageLaneRouter {
             lane.turnSawProvisional = false;
           }
         }
+        this.notifyLaneIdleIfIdle(lane);
       }
       return result;
     }
@@ -2237,6 +2254,7 @@ export class SonioxLanguageLaneRouter {
             lane.turnSawProvisional = false;
           }
         }
+        this.notifyLaneIdleIfIdle(lane);
         continue;
       }
       const speechTokens = laneTokens.filter(
@@ -2265,6 +2283,7 @@ export class SonioxLanguageLaneRouter {
         lane.turnFirstActivityAt = 0;
         lane.turnSawProvisional = false;
       }
+      this.notifyLaneIdleIfIdle(lane);
     }
 
     this.flushIdleLanesDuringCrossTalk(now);

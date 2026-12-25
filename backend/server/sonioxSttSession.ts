@@ -32,8 +32,11 @@ const STT_REFRESH_POLL_MS = 250;
 const STT_REFRESH_MAX_WAIT_MS = 15_000;
 const SONIOX_STT_MAX_SESSION_MS = 3 * 60 * 1000;
 const SONIOX_STT_SOFT_ROTATE_AFTER_MS = 6 * 60 * 1000;
+export const SONIOX_STT_HARD_ROTATE_AFTER_MS = 10 * 60 * 1000;
 const SONIOX_STT_PERIODIC_ROTATE_QUIET_MS = 700;
 const SONIOX_STT_SOFT_ROTATE_QUIET_MS = 400;
+export const SONIOX_LOUD_SPEECH_RMS_THRESHOLD = 0.015;
+export const SONIOX_STT_ZERO_TOKEN_SPEECH_STALL_MS = 45_000;
 const SONIOX_STT_TEARDOWN_TIMEOUT_MS = 300;
 const SONIOX_STT_RECONNECT_TOKEN_MAX_CHARS = 4096;
 const SONIOX_STT_RECONNECT_URL_MAX_CHARS = 4096;
@@ -926,6 +929,8 @@ export interface SonioxSttSessionOptions {
   maxBufferedBytes?: number;
   logPrefix?: string;
   maxSessionMs?: number;
+  hardRotateAfterMs?: number;
+  zeroTokenSpeechStallTimeoutMs?: number;
   teardownTimeoutMs?: number;
   reconnectHandshakeTimeoutMs?: number;
   maxRecoveryBufferFrames?: number;
@@ -981,6 +986,8 @@ export class SonioxSttSession implements LiveSttSession {
   private readonly maxBufferedBytes: number;
   private readonly logPrefix: string;
   private readonly maxSessionMs: number;
+  private readonly hardRotateAfterMs: number;
+  private readonly zeroTokenSpeechStallTimeoutMs: number;
   private readonly teardownTimeoutMs: number;
   private readonly reconnectHandshakeTimeoutMs: number;
   private readonly maxRecoveryBufferFrames: number;
@@ -1015,8 +1022,11 @@ export class SonioxSttSession implements LiveSttSession {
   private lastTotalAudioProcMs = 0;
   private lastMessageAt: number;
   private lastSpeechOrProcAt: number;
+  private lastTokenAt: number;
   private activeAudioStreamStartedAt: number | null = null;
   private lastNonSilentAudioSentAt = 0;
+  private loudSpeechStreamStartedAt: number | null = null;
+  private lastLoudSpeechAudioSentAt = 0;
   private nonSilentAudioFrameSeq = 0;
   private recycleInFlight = false;
   private highProcessingLagTicks = 0;
@@ -1071,6 +1081,22 @@ export class SonioxSttSession implements LiveSttSession {
       options.maxSessionMs > 0
         ? options.maxSessionMs
         : SONIOX_STT_MAX_SESSION_MS;
+    this.hardRotateAfterMs =
+      typeof options.hardRotateAfterMs === 'number' &&
+      Number.isFinite(options.hardRotateAfterMs) &&
+      options.hardRotateAfterMs > 0
+        ? Math.max(this.maxSessionMs, Math.round(options.hardRotateAfterMs))
+        : Math.max(this.maxSessionMs, SONIOX_STT_HARD_ROTATE_AFTER_MS);
+    this.zeroTokenSpeechStallTimeoutMs =
+      typeof options.zeroTokenSpeechStallTimeoutMs === 'number' &&
+      Number.isFinite(options.zeroTokenSpeechStallTimeoutMs)
+        ? options.zeroTokenSpeechStallTimeoutMs <= 0
+          ? 0
+          : Math.max(
+              1,
+              Math.round(options.zeroTokenSpeechStallTimeoutMs)
+            )
+        : SONIOX_STT_ZERO_TOKEN_SPEECH_STALL_MS;
     this.teardownTimeoutMs =
       typeof options.teardownTimeoutMs === 'number' &&
       Number.isFinite(options.teardownTimeoutMs) &&
@@ -1104,6 +1130,7 @@ export class SonioxSttSession implements LiveSttSession {
     const now = Date.now();
     this.lastMessageAt = now;
     this.lastSpeechOrProcAt = now;
+    this.lastTokenAt = now;
     this.streamOpenedAt = now;
   }
 
@@ -1386,6 +1413,14 @@ export class SonioxSttSession implements LiveSttSession {
         this.nonSilentAudioFrameSeq += 1;
         if (this.activeAudioStreamStartedAt === null) {
           this.activeAudioStreamStartedAt = now;
+        }
+        if (
+          isNonSilentPcm16Buffer(payload, SONIOX_LOUD_SPEECH_RMS_THRESHOLD)
+        ) {
+          this.lastLoudSpeechAudioSentAt = now;
+          if (this.loudSpeechStreamStartedAt === null) {
+            this.loudSpeechStreamStartedAt = now;
+          }
         }
       }
     } catch {
@@ -1733,9 +1768,14 @@ export class SonioxSttSession implements LiveSttSession {
     if (procAdvanced) {
       this.lastTotalAudioProcMs = msg.total_audio_proc_ms!;
     }
+    const now = Date.now();
     if (hasTokens || procAdvanced) {
-      this.lastSpeechOrProcAt = Date.now();
+      this.lastSpeechOrProcAt = now;
       this.activeAudioStreamStartedAt = null;
+    }
+    if (hasTokens) {
+      this.lastTokenAt = now;
+      this.loudSpeechStreamStartedAt = null;
     }
     if (msg.finished === true) {
       this.receivedFinished = true;
@@ -1860,12 +1900,19 @@ export class SonioxSttSession implements LiveSttSession {
     const routerIdle = this.isRouterIdle();
     if (!routerIdle) return false;
     if (this.isPlaybackOrAgentTextActive()) return false;
+    const hardAged =
+      now - this.streamOpenedAt >= this.hardRotateAfterMs;
     const lastSilentGap = this.getLastSilentGapMs(now);
-    const requiredQuietMs = this.getPeriodicRotateRequiredQuietMs(now);
+    const requiredQuietMs = hardAged
+      ? 0
+      : this.getPeriodicRotateRequiredQuietMs(now);
     if (lastSilentGap < requiredQuietMs) return false;
     this.pendingPeriodicFreshRotation = false;
     this.clearPeriodicRotateTimer();
-    void this.recycleSocket('periodic-session-refresh', { freshStream: true });
+    void this.recycleSocket('periodic-session-refresh', {
+      freshStream: true,
+      ...(hardAged ? { hardAged: true } : {}),
+    });
     return true;
   }
 
@@ -1878,6 +1925,13 @@ export class SonioxSttSession implements LiveSttSession {
       return;
     }
     const now = Date.now();
+    const loudSpeechFreshnessMs = Math.max(this.pingIntervalMs * 3, 10_000);
+    if (
+      this.loudSpeechStreamStartedAt !== null &&
+      now - this.lastLoudSpeechAudioSentAt > loudSpeechFreshnessMs
+    ) {
+      this.loudSpeechStreamStartedAt = null;
+    }
 
     // Deaf-ASR output-gap stall detection: active non-silent audio streaming > 12s with
     // zero token or `total_audio_proc_ms` progress (even if `pong` frames keep arriving).
@@ -1905,6 +1959,34 @@ export class SonioxSttSession implements LiveSttSession {
         severity: 'warn',
         message: 'Speech recognition stalled — reconnecting microphone stream.',
         detail: `silentProcGapMs=${now - this.lastSpeechOrProcAt}`,
+      });
+      void this.recycleSocket('asr_stall', { freshStream: true });
+      return;
+    }
+
+    // Sustained loud-speech zero-token stall detection: `total_audio_proc_ms`
+    // keeps advancing (so the 12s check above stays quiet), yet Soniox never
+    // emits any tokens for continuous loud speech. Use a higher threshold and
+    // require recent loud audio so intermittent noise does not accumulate.
+    const zeroTokenStallTimeoutMs = this.zeroTokenSpeechStallTimeoutMs;
+    if (
+      zeroTokenStallTimeoutMs > 0 &&
+      this.loudSpeechStreamStartedAt !== null &&
+      now - this.lastLoudSpeechAudioSentAt <= loudSpeechFreshnessMs &&
+      now - this.loudSpeechStreamStartedAt >= zeroTokenStallTimeoutMs &&
+      now - this.lastTokenAt >= zeroTokenStallTimeoutMs
+    ) {
+      console.warn(
+        `${this.logPrefix} Sustained loud speech produced zero tokens for ${
+          now - this.lastTokenAt
+        }ms; recycling Soniox WebSocket.`
+      );
+      this.handlers?.onHealthEvent({
+        code: 'asr_stall',
+        severity: 'warn',
+        message:
+          'Speech recognition stopped producing text — reconnecting microphone stream.',
+        detail: `zeroTokenSpeechGapMs=${now - this.lastTokenAt}`,
       });
       void this.recycleSocket('asr_stall', { freshStream: true });
       return;
@@ -2250,7 +2332,10 @@ export class SonioxSttSession implements LiveSttSession {
     this.lastTotalAudioProcMs = 0;
     this.lastMessageAt = now;
     this.lastSpeechOrProcAt = now;
+    this.lastTokenAt = now;
     this.activeAudioStreamStartedAt = null;
+    this.loudSpeechStreamStartedAt = null;
+    this.lastLoudSpeechAudioSentAt = 0;
     this.highProcessingLagTicks = 0;
     this.streamOpenedAt = now;
     this.pendingPeriodicFreshRotation = false;
@@ -2337,12 +2422,12 @@ export class SonioxSttSession implements LiveSttSession {
         !this.reconnectUrl
       ) {
         allowNativeRecovery = false;
-        this.resetRecoveryState();
       }
-    } else {
-      // Never let an abandoned stream's resume metadata leak into a fresh stream.
-      this.resetRecoveryState();
     }
+    // Do NOT wipe oldWs recovery metadata here: fresh-stream rotation could
+    // still abort during its handshake (speech started / router became busy),
+    // and the still-live old socket must retain its native reconnect metadata
+    // until `installFreshConnection` actually commits the replacement stream.
 
     return { allowNativeRecovery, freshCandidateConfig };
   }
@@ -2386,11 +2471,13 @@ export class SonioxSttSession implements LiveSttSession {
       allowBusyAudio?: boolean;
       requestedAt?: number;
       freshStream?: boolean;
+      hardAged?: boolean;
     }
   ): Promise<void> {
     if (this.closed || this.isAborted() || this.recycleInFlight) return;
     this.recycleInFlight = true;
     const freshRequested = Boolean(recycleOptions?.freshStream);
+    const hardAged = Boolean(recycleOptions?.hardAged);
     const recoveryState = this.prepareRecycleRecoveryState(freshRequested);
     const allowNativeRecovery = recoveryState.allowNativeRecovery;
     let freshCandidateConfig = recoveryState.freshCandidateConfig;
@@ -2400,8 +2487,16 @@ export class SonioxSttSession implements LiveSttSession {
     const lastNonSilentAtStart = this.lastNonSilentAudioSentAt;
 
     try {
+      if (reason === 'periodic-session-refresh' && hardAged) {
+        // Busy-room hard rotation keeps oldWs live while the replacement
+        // handshake runs; capture audio sent in the meantime so the committed
+        // fresh stream can replay it without a microphone gap.
+        this.beginFreshReplayCapture();
+      }
+
       if (reason === 'asr_stall') {
         this.activeAudioStreamStartedAt = null;
+        this.loudSpeechStreamStartedAt = null;
         this.retireOldSocket(oldWs, false);
         // Queue microphone audio during the replacement handshake instead of
         // dropping it; `installFreshConnection` replays buffered frames.
@@ -2427,8 +2522,9 @@ export class SonioxSttSession implements LiveSttSession {
         }
         if (this.closed || this.isAborted()) return;
         // A recovery handshake rejected/timed out: fall back to a normal fresh stream.
+        // Keep oldWs recovery metadata until the fresh fallback actually commits
+        // (an aborted/failed fresh handshake must leave oldWs able to reconnect).
         freshCandidateConfig = sanitizeSonioxStartConfig(this.buildStartConfig());
-        this.resetRecoveryStatePreservingQueuedFrames();
       }
 
       const freshConfig =
@@ -2468,20 +2564,30 @@ export class SonioxSttSession implements LiveSttSession {
       }
 
       if (reason === 'periodic-session-refresh') {
-        const requiredQuietMs = this.getPeriodicRotateRequiredQuietMs(
-          Date.now()
-        );
-        const speechStartedDuringHandshake =
-          this.hasSpeechStartedDuringHandshake(
-            nonSilentSeqAtStart,
-            lastNonSilentAtStart,
-            requiredQuietMs
+        if (hardAged) {
+          if (!this.isRouterIdle() || this.isPlaybackOrAgentTextActive()) {
+            nextConn.detachEarlyListeners();
+            terminateSocketQuietly(nextConn.ws);
+            this.freshReplayFromSeq = null;
+            this.pendingPeriodicFreshRotation = true;
+            return;
+          }
+        } else {
+          const requiredQuietMs = this.getPeriodicRotateRequiredQuietMs(
+            Date.now()
           );
-        if (speechStartedDuringHandshake) {
-          nextConn.detachEarlyListeners();
-          terminateSocketQuietly(nextConn.ws);
-          this.pendingPeriodicFreshRotation = true;
-          return;
+          const speechStartedDuringHandshake =
+            this.hasSpeechStartedDuringHandshake(
+              nonSilentSeqAtStart,
+              lastNonSilentAtStart,
+              requiredQuietMs
+            );
+          if (speechStartedDuringHandshake) {
+            nextConn.detachEarlyListeners();
+            terminateSocketQuietly(nextConn.ws);
+            this.pendingPeriodicFreshRotation = true;
+            return;
+          }
         }
       }
 
@@ -2516,6 +2622,7 @@ export class SonioxSttSession implements LiveSttSession {
         );
       }
     } finally {
+      this.freshReplayFromSeq = null;
       this.recycleInFlight = false;
       if (!this.closed && !this.isAborted() && this.pendingMemoryRefresh) {
         this.scheduleMemoryRefresh();

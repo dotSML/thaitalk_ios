@@ -1,7 +1,7 @@
 {
   "name": "khuu",
   "private": true,
-  "version": "1.9.118",
+  "version": "1.9.119",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
