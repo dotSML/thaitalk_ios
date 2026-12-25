@@ -104,6 +104,7 @@ interface DirectTurnRuntimeState {
   firstAudioAt?: number;
   streamedSimultaneous?: boolean;
   gatheringSpeakerId?: string;
+  wasSpeakerSplit?: boolean;
   usedFallback?: boolean;
   fallbackModel?: string;
   fallbackTtftMs?: number;
@@ -279,6 +280,7 @@ export function createSonioxDirectTurnTranslator(
   });
   let lastFastLane: SonioxLaneId = laneMode ? 'partner' : 'all';
   const lastSpeakerByLane = new Map<SonioxLaneId, string>();
+  const lastOrigSpeakerByLane = new Map<SonioxLaneId, string>();
 
   const turnSourceTextById = new Map<number, string>();
   const turnStates = new Map<number, DirectTurnRuntimeState>();
@@ -358,6 +360,7 @@ export function createSonioxDirectTurnTranslator(
         fallbackInFlight: false,
         completed: false,
         guardrailRejected: false,
+        wasSpeakerSplit: false,
         textAbortController: new AbortController(),
         ttsAbortController: new AbortController(),
       };
@@ -1266,6 +1269,12 @@ export function createSonioxDirectTurnTranslator(
         sourceLang,
       });
       const directValid = directVerdict.ok;
+      const forceSpeakerIsolationPolish =
+        isPolishMode &&
+        (state.wasSpeakerSplit === true ||
+          (host.gatheringMode &&
+            !directValid &&
+            directVerdict.reason === 'length_ratio'));
       // Measure against `total_audio_proc_ms` (advances during endpoints) instead of
       // `final_audio_proc_ms`, which stalls for the 1500ms endpoint silence pause and
       // caused almost every healthy turn to shed Gemini polish.
@@ -1275,7 +1284,8 @@ export function createSonioxDirectTurnTranslator(
       // does not drop it back to raw Soniox direct translation.
       const polishLagBudgetMs =
         host.params.partnerLang === 'et' ? 2_500 : 1_800;
-      const shouldShedPolish = currentLagMs > polishLagBudgetMs;
+      const shouldShedPolish =
+        !forceSpeakerIsolationPolish && currentLagMs > polishLagBudgetMs;
       const canPolish =
         canAttemptGeminiRegisterPolish() &&
         Boolean(state.sourceText.trim()) &&
@@ -1284,6 +1294,7 @@ export function createSonioxDirectTurnTranslator(
         canAttemptTextFallbackTranslation() &&
         host.getDevConfig().allowModelFallback;
       const isTrivialTargetSkip =
+        !forceSpeakerIsolationPolish &&
         directValid &&
         targetLang !== 'th' &&
         isTrivialNonThaiBackchannel(directText);
@@ -1948,12 +1959,14 @@ export function createSonioxDirectTurnTranslator(
 
     // Preserve Gemini register polish rescue for guardrail-length-invalid direct
     // drafts on healthy polish turns; loops/structural invalidity still take the
-    // fail-closed fallback/reject path below.
+    // fail-closed fallback/reject path below. Gathering polish always routes
+    // length_ratio-invalid direct drafts through polish/fallback so cross-speaker
+    // glued Soniox translations are never emitted.
     const canTryPolishRescue =
       isPolishMode &&
       !state.guardrailRejected &&
-      !isSimultaneousActive() &&
-      !state.ttsStarted &&
+      (host.gatheringMode ||
+        (!isSimultaneousActive() && !state.ttsStarted)) &&
       Boolean(sourceLang && targetLang && cleanFull) &&
       finalGuardrail !== null &&
       !finalGuardrail.ok &&
@@ -2134,6 +2147,19 @@ export function createSonioxDirectTurnTranslator(
       return;
     }
     if (state.sourceText.trim()) {
+      if (
+        state.wasSpeakerSplit === true &&
+        isPolishMode &&
+        state.sourceLang &&
+        state.targetLang &&
+        canAttemptGeminiRegisterPolish() &&
+        !host.isClosedOrAborted()
+      ) {
+        // Speaker 1's isolated source text must never be dropped just because
+        // Soniox's embedded translation did not finish before Speaker 2 began.
+        void runPolishAndSpeak(state, '', state.sourceLang, state.targetLang);
+        return;
+      }
       if (isPolishMode) {
         host.noteTurnPolishOutcome?.(turnId, 'rescued_invalid');
       }
@@ -2266,6 +2292,7 @@ export function createSonioxDirectTurnTranslator(
       fastCoordinator.flushAll();
       fastCoordinator.reset();
       lastSpeakerByLane.clear();
+      lastOrigSpeakerByLane.clear();
       lastFastLane = laneMode ? 'partner' : 'all';
     },
     isFastCoordinatorIdle: () => fastCoordinator.isIdle(),
@@ -2291,9 +2318,20 @@ export function createSonioxDirectTurnTranslator(
         rawTokens,
         host.params.partnerLang,
         laneMode,
-        lastFastLane
+        lastFastLane,
+        {
+          splitOnSpeakerChange:
+            host.gatheringMode && host.params.turnMode === 'auto',
+          initialSpeakerByLane: lastOrigSpeakerByLane,
+        }
       );
       lastFastLane = segmented.lastLane;
+      if (segmented.lastSpeakerByLane) {
+        lastOrigSpeakerByLane.clear();
+        for (const [lane, speaker] of segmented.lastSpeakerByLane) {
+          lastOrigSpeakerByLane.set(lane, speaker);
+        }
+      }
 
       for (const segment of segmented.segments) {
         if (host.isClosedOrAborted()) return;
@@ -2334,7 +2372,12 @@ export function createSonioxDirectTurnTranslator(
       if (laneSpeaker && !state.gatheringSpeakerId) {
         state.gatheringSpeakerId = laneSpeaker;
       }
-      fastCoordinator.noteInputEmitted(resolvedLane, turnId, langs);
+      fastCoordinator.noteInputEmitted(
+        resolvedLane,
+        turnId,
+        langs,
+        laneSpeaker
+      );
     },
     onEchoDropped: (lane, turnId) => {
       fastCoordinator.noteEchoDropped(lane, turnId);
@@ -2360,6 +2403,7 @@ export function createSonioxDirectTurnTranslator(
       state.targetLang = targetLang;
       state.sourceText = task.cleanedOriginal;
       state.enqueuedAt = task.enqueuedAt;
+      state.wasSpeakerSplit = task.turn.reason === 'speaker_change';
       if (task.gatheringSpeakerId) {
         state.gatheringSpeakerId = task.gatheringSpeakerId;
       } else if (!state.gatheringSpeakerId) {
@@ -2373,6 +2417,8 @@ export function createSonioxDirectTurnTranslator(
         sourceLang,
         targetLang,
         immediateFinalize: task.turn.reason === 'finalize',
+        speakerId: state.gatheringSpeakerId,
+        reason: task.turn.reason,
       });
     },
     emitTurnProgressTick: () => {
@@ -2486,6 +2532,7 @@ export function createSonioxDirectTurnTranslator(
       turnStates.clear();
       turnSourceTextById.clear();
       finalizedTurnIds.clear();
+      lastOrigSpeakerByLane.clear();
       fastCoordinator.reset();
     },
   };

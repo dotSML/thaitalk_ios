@@ -371,6 +371,12 @@ export interface FastFrameSegment {
 export interface FastFrameSegmentedResult {
   segments: FastFrameSegment[];
   lastLane: SonioxLaneId;
+  lastSpeakerByLane?: Map<SonioxLaneId, string>;
+}
+
+export interface SegmentSonioxFastFrameOptions {
+  splitOnSpeakerChange?: boolean;
+  initialSpeakerByLane?: ReadonlyMap<SonioxLaneId, string>;
 }
 
 function classifyOriginalTokenLane(
@@ -505,8 +511,21 @@ export function segmentSonioxFastFrameTokens(
   tokens: SonioxStreamToken[],
   partnerLang: PartnerLanguage,
   laneMode: boolean,
-  fallbackLane: SonioxLaneId = laneMode ? 'partner' : 'all'
+  fallbackLane: SonioxLaneId = laneMode ? 'partner' : 'all',
+  splitOrOptions?: boolean | SegmentSonioxFastFrameOptions,
+  initialSpeakerByLaneArg?: ReadonlyMap<SonioxLaneId, string>
 ): FastFrameSegmentedResult {
+  const splitOnSpeakerChange =
+    typeof splitOrOptions === 'boolean'
+      ? splitOrOptions
+      : splitOrOptions?.splitOnSpeakerChange === true;
+  const initialSpeakerByLane =
+    typeof splitOrOptions === 'boolean'
+      ? initialSpeakerByLaneArg
+      : splitOrOptions?.initialSpeakerByLane;
+  const activeOrigSpeakerByLane = new Map<SonioxLaneId, string>(
+    initialSpeakerByLane ?? []
+  );
   const segments: FastFrameSegment[] = [];
   let lastLane: SonioxLaneId = laneMode ? fallbackLane : 'all';
 
@@ -562,7 +581,37 @@ export function segmentSonioxFastFrameTokens(
       }
       currentOriginalTokens.push(tok);
       sawBoundary = true;
+      // Reset active speaker tracking at utterance boundaries so the next
+      // utterance starts fresh instead of bleeding its speaker identity.
+      activeOrigSpeakerByLane.clear();
       continue;
+    }
+
+    const classifiedLane = classifyOriginalTokenLane(
+      tok,
+      partnerLang,
+      laneMode
+    );
+    if (splitOnSpeakerChange && tok.is_final && FAST_SPEECH_CHAR_RE.test(text)) {
+      const speaker =
+        typeof tok.speaker === 'string' ? tok.speaker.trim() : '';
+      if (speaker) {
+        const speechLane: SonioxLaneId = laneMode
+          ? classifiedLane ?? lastLane
+          : 'all';
+        const prevSpeaker = activeOrigSpeakerByLane.get(speechLane);
+        if (
+          prevSpeaker &&
+          prevSpeaker !== speaker &&
+          (currentOriginalTokens.length > 0 ||
+            currentTranslationsByLane.size > 0)
+        ) {
+          // Flush Speaker 1's originals + translations BEFORE appending
+          // Speaker 2's opening original token so Turn 1 seals cleanly.
+          flushSegment();
+        }
+        activeOrigSpeakerByLane.set(speechLane, speaker);
+      }
     }
 
     // A non-boundary original token after `<end>`/`<fin>`, OR after leading translation
@@ -578,7 +627,6 @@ export function segmentSonioxFastFrameTokens(
     }
 
     currentOriginalTokens.push(tok);
-    const classifiedLane = classifyOriginalTokenLane(tok, partnerLang, laneMode);
     if (classifiedLane) {
       lastLane = classifiedLane;
     }
@@ -591,7 +639,7 @@ export function segmentSonioxFastFrameTokens(
   }
 
   flushSegment();
-  return { segments, lastLane };
+  return { segments, lastLane, lastSpeakerByLane: activeOrigSpeakerByLane };
 }
 
 /**
@@ -871,6 +919,8 @@ interface DispatchedFastTurnState {
   maxSettleMs: number;
   settleTimer: TimerHandle | null;
   waitTimer: TimerHandle | null;
+  speakerId?: string;
+  isSpeakerSplit?: boolean;
 }
 
 interface FastLaneTranslationState {
@@ -881,6 +931,7 @@ interface FastLaneTranslationState {
   activeTtsOpenedTurnId: number | null;
   emittedTtsPrefixLen: number;
   emittedPreviewForPending: string;
+  activeSpeakerId: string | undefined;
   dispatched: DispatchedFastTurnState | null;
   suppressEchoUntilMs: number;
   suppressOrphanDeltaUntilMs: number;
@@ -907,6 +958,12 @@ interface RecentlyFlushedFastTurn {
   targetLang: LanguageCode;
   text: string;
   flushedAt: number;
+}
+
+function normalizeFastSpeakerId(speakerId?: string): string | undefined {
+  if (typeof speakerId !== 'string') return undefined;
+  const trimmed = speakerId.trim();
+  return trimmed ? trimmed : undefined;
 }
 
 /**
@@ -1024,6 +1081,7 @@ export class FastLiveTranslationCoordinator {
         activeTtsOpenedTurnId: null,
         emittedTtsPrefixLen: 0,
         emittedPreviewForPending: '',
+        activeSpeakerId: undefined,
         dispatched: null,
         suppressEchoUntilMs: 0,
         suppressOrphanDeltaUntilMs: 0,
@@ -1083,13 +1141,34 @@ export class FastLiveTranslationCoordinator {
     }
   }
 
-  private finalizeDispatchedTurn(laneId: SonioxLaneId): void {
+  private finalizeDispatchedTurn(
+    laneId: SonioxLaneId,
+    options?: { suppressRecentlyFlushed?: boolean }
+  ): void {
     const lane = this.getLane(laneId);
     const d = lane.dispatched;
     if (!d) return;
     lane.dispatched = null;
     this.clearDispatchedTimers(d);
+    const speakerChangedFromLane =
+      d.speakerId !== undefined &&
+      lane.activeSpeakerId !== undefined &&
+      d.speakerId !== lane.activeSpeakerId &&
+      (lane.hasActiveSpeech || lane.activeUnheldTurnId !== null);
+    const isSpeakerSplitActive =
+      d.isSpeakerSplit === true &&
+      (lane.hasActiveSpeech ||
+        lane.activeUnheldTurnId !== null ||
+        (d.speakerId !== undefined &&
+          lane.activeSpeakerId !== undefined &&
+          d.speakerId !== lane.activeSpeakerId));
+    const suppressRecentlyFlushed =
+      options?.suppressRecentlyFlushed === true ||
+      speakerChangedFromLane ||
+      isSpeakerSplitActive;
     if (this.rejectedTurnIds.has(d.turnId)) {
+      this.recentlyFlushedByLane.delete(laneId);
+    } else if (suppressRecentlyFlushed) {
       this.recentlyFlushedByLane.delete(laneId);
     } else {
       this.recentlyFlushedByLane.set(laneId, {
@@ -1155,7 +1234,14 @@ export class FastLiveTranslationCoordinator {
     const lane = this.getLane(laneId);
     lane.suppressEchoUntilMs = 0;
     if (lane.dispatched) {
-      this.finalizeDispatchedTurn(laneId);
+      const isSpeakerSplit = lane.dispatched.isSpeakerSplit === true;
+      const speakerChanged =
+        lane.dispatched.speakerId !== undefined &&
+        lane.activeSpeakerId !== undefined &&
+        lane.dispatched.speakerId !== lane.activeSpeakerId;
+      this.finalizeDispatchedTurn(laneId, {
+        suppressRecentlyFlushed: isSpeakerSplit || speakerChanged,
+      });
     }
     lane.hasActiveSpeech = true;
   }
@@ -1168,16 +1254,56 @@ export class FastLiveTranslationCoordinator {
   noteInputEmitted(
     laneId: SonioxLaneId,
     turnId: number,
-    langs?: { sourceLang: LanguageCode; targetLang: LanguageCode }
+    langs?: { sourceLang: LanguageCode; targetLang: LanguageCode },
+    speakerId?: string
   ): void {
+    const normalizedSpeakerId = normalizeFastSpeakerId(speakerId);
     this.recentlyFlushedByLane.delete(laneId);
     const lane = this.getLane(laneId);
     lane.suppressEchoUntilMs = 0;
     lane.hasActiveSpeech = true;
 
+    const priorDispatched = lane.dispatched;
+    const priorActiveUnheldTurnId = lane.activeUnheldTurnId;
+    const priorActiveSpeakerId = lane.activeSpeakerId;
+    const dispatchedIsDifferentTurn =
+      priorDispatched !== null && priorDispatched.turnId !== turnId;
+    const speakerChanged =
+      normalizedSpeakerId !== undefined &&
+      priorActiveSpeakerId !== normalizedSpeakerId;
+    const justFinalizedSpeakerSplit =
+      dispatchedIsDifferentTurn && priorDispatched?.isSpeakerSplit === true;
+    const activeTurnIsDifferent =
+      priorActiveUnheldTurnId !== null &&
+      priorActiveUnheldTurnId !== turnId;
+    const differentTurnArrived =
+      activeTurnIsDifferent ||
+      dispatchedIsDifferentTurn ||
+      (priorActiveUnheldTurnId === null &&
+        priorDispatched === null &&
+        priorActiveSpeakerId !== undefined &&
+        speakerChanged);
+
     // A new utterance has started speaking in this lane -> finalize prior turn immediately
-    if (lane.dispatched && lane.dispatched.turnId !== turnId) {
-      this.finalizeDispatchedTurn(laneId);
+    if (dispatchedIsDifferentTurn) {
+      this.finalizeDispatchedTurn(laneId, {
+        suppressRecentlyFlushed: justFinalizedSpeakerSplit || speakerChanged,
+      });
+    }
+    if (normalizedSpeakerId !== undefined) {
+      lane.activeSpeakerId = normalizedSpeakerId;
+    }
+
+    // Speaker change (or a speaker-split dispatched turn just finalized):
+    // NEVER flush leftover pendingTranslation from Speaker 1 onto Speaker 2's
+    // new turnId. Clear it before setting up the new turn.
+    if (
+      differentTurnArrived &&
+      (justFinalizedSpeakerSplit || speakerChanged)
+    ) {
+      lane.pendingTranslation = '';
+      lane.pendingTranslationUpdatedAt = 0;
+      lane.emittedPreviewForPending = '';
     }
 
     if (lane.activeUnheldTurnId !== turnId) {
@@ -1464,13 +1590,35 @@ export class FastLiveTranslationCoordinator {
     sourceLang: LanguageCode;
     targetLang: LanguageCode;
     immediateFinalize?: boolean;
+    speakerId?: string;
+    reason?: string;
   }): void {
-    const { laneId, turnId, sourceLang, targetLang, immediateFinalize = false } =
-      params;
+    const {
+      laneId,
+      turnId,
+      sourceLang,
+      targetLang,
+      immediateFinalize = false,
+      speakerId,
+      reason,
+    } = params;
+    const normalizedSpeakerId = normalizeFastSpeakerId(speakerId);
+    const isSpeakerSplit = reason === 'speaker_change';
     const lane = this.getLane(laneId);
 
     if (lane.dispatched) {
-      this.finalizeDispatchedTurn(laneId);
+      const previousDispatched = lane.dispatched;
+      const previousSpeakerChanged =
+        normalizedSpeakerId !== undefined &&
+        previousDispatched.speakerId !== undefined &&
+        normalizedSpeakerId !== previousDispatched.speakerId;
+      this.finalizeDispatchedTurn(laneId, {
+        suppressRecentlyFlushed:
+          previousDispatched.isSpeakerSplit === true || previousSpeakerChanged,
+      });
+    }
+    if (normalizedSpeakerId !== undefined) {
+      lane.activeSpeakerId = normalizedSpeakerId;
     }
 
     const accumulated = lane.pendingTranslation;
@@ -1493,11 +1641,15 @@ export class FastLiveTranslationCoordinator {
     lane.suppressEchoUntilMs = 0;
 
     const cleanAccumulated = accumulated.trim();
+    const effectiveImmediateFinalize =
+      immediateFinalize ||
+      (isSpeakerSplit && cleanAccumulated.length === 0);
     const unemittedDelta = accumulated.startsWith(alreadyEmitted)
       ? accumulated.slice(alreadyEmitted.length)
       : accumulated;
 
     const nowMs = this.now();
+    const dispatchedSpeakerId = normalizedSpeakerId ?? lane.activeSpeakerId;
     const dispatched: DispatchedFastTurnState = {
       turnId,
       sourceLang,
@@ -1507,14 +1659,18 @@ export class FastLiveTranslationCoordinator {
       ttsFinished: false,
       dispatchedAt: nowMs,
       firstTextAt: cleanAccumulated ? nowMs : 0,
-      trailingSettleMs: immediateFinalize
+      trailingSettleMs: effectiveImmediateFinalize
         ? this.manualFinalizeSettleMs
         : this.trailingSettleMs,
-      maxSettleMs: immediateFinalize
+      maxSettleMs: effectiveImmediateFinalize
         ? this.manualFinalizeMaxSettleMs
         : this.maxSettleMs,
       settleTimer: null,
       waitTimer: null,
+      ...(dispatchedSpeakerId !== undefined
+        ? { speakerId: dispatchedSpeakerId }
+        : {}),
+      ...(isSpeakerSplit ? { isSpeakerSplit: true } : {}),
     };
     lane.dispatched = dispatched;
 
@@ -1553,7 +1709,7 @@ export class FastLiveTranslationCoordinator {
 
     // Even on manual `<fin>`, Soniox's finalized translation tokens frequently arrive
     // 50-300ms after `<fin>` (or in the same frame's post-original translation step).
-    const waitMs = immediateFinalize
+    const waitMs = effectiveImmediateFinalize
       ? this.manualFinalizeWaitEmptyMs
       : this.waitAfterEndMs;
     dispatched.waitTimer = this.setTimer(() => {

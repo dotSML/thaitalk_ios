@@ -10,6 +10,7 @@ import type {
   PartnerProfile,
 } from '../shared/types/translator.ts';
 import {
+  SonioxLanguageLaneRouter,
   SpokenAudioTurnSequencer,
   SpokenOutputEchoTracker,
   type SonioxLaneId,
@@ -245,7 +246,7 @@ function createHostHarness(params: SonioxLiveSessionParams): HostHarness {
 
   const host: LiveTranslatorHost = {
     params,
-    gatheringMode: false,
+    gatheringMode: Boolean(params.gatheringMode),
     isClosedOrAborted: () => closed,
     getIsTextOnly: () => Boolean(params.textOnly),
     getTone: () => params.tone,
@@ -2313,6 +2314,353 @@ test('sonioxDirectTurnTranslator detects expanded Thai question endings and clau
       );
     }
   } finally {
+    translator.dispose();
+  }
+});
+
+test('sonioxDirectTurnTranslator Gathering polish splits back-to-back S1/S2 without <end> and never glues translations', async () => {
+  const params = makeParams({
+    direction: 'auto',
+    partnerLang: 'en',
+    turnMode: 'auto',
+    liveModel: 'soniox_gemini_polish',
+    liveTts: 'soniox-tts-rt-v2',
+    textOnly: true,
+    gatheringMode: true,
+  });
+  const harness = createHostHarness(params);
+  const restoreKey = withEnvValue(
+    'GEMINI_API_KEY',
+    'test_gathering_speaker_split_key'
+  );
+  const polishCalls: string[] = [];
+  const restoreFetch = withMockFetch(async (_input, init) => {
+    const body = typeof init?.body === 'string' ? init.body : '';
+    const isSecondSpeaker = body.includes('How much is this');
+    polishCalls.push(isSecondSpeaker ? 's2' : 's1');
+    const translation = isSecondSpeaker
+      ? 'ราคาเท่าไหร่ครับ'
+      : 'สวัสดีทุกคนครับ';
+    return new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    status: 'translated',
+                    source_lang: 'en',
+                    target_lang: 'th',
+                    translation,
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  });
+  const translator = createSonioxDirectTurnTranslator(
+    harness.host,
+    makeOptions(harness, {
+      canUseGeminiFallback: () => true,
+      streamTextTranslation: async () => makeStreamResult('unused'),
+    })
+  );
+  const resolveLaneLangs = (lane?: SonioxLaneId) =>
+    lane
+      ? harness.host.resolveLangPairForLane(lane) ?? {
+          sourceLang: 'en' as const,
+          targetLang: 'th' as const,
+        }
+      : { sourceLang: 'en' as const, targetLang: 'th' as const };
+  const router = new SonioxLanguageLaneRouter({
+    direction: 'auto',
+    partnerLang: 'en',
+    turnMode: 'auto',
+    splitOnSpeakerChange: true,
+    callbacks: {
+      onInputTranscript: (_text, turnId, lane) => {
+        translator.onInputTranscriptEmitted?.(
+          lane ?? 'all',
+          turnId,
+          resolveLaneLangs(lane)
+        );
+      },
+      onDispatchTurn: (turn, turnId, lane) => {
+        translator.onTurnDispatched({
+          turn,
+          turnId,
+          langs: resolveLaneLangs(lane),
+          lane,
+          cleanedOriginal: turn.text,
+          mtInputText: turn.text,
+          ...(turn.speaker ? { gatheringSpeakerId: turn.speaker } : {}),
+          enqueuedAt: Date.now(),
+          sttLagMs: 0,
+        });
+      },
+      onEmptyTurnComplete: () => {},
+    },
+  });
+  try {
+    resetGeminiTextCooldownForTesting();
+    // S1 has NO translation before S2 starts; S2's embedded translation stream
+    // contains the glued S1+S2 Thai text (must be rescued from isolated sourceText).
+    translator.handleRawSttMessage?.(
+      {
+        tokens: [
+          originalToken('Hello everyone', { speaker: 'spk1', language: 'en' }),
+          originalToken('How much is this?', { speaker: 'spk2', language: 'en' }),
+          translationToken(
+            'สวัสดีทุกคนครับผมดีใจมากที่ได้พบคุณทุกคนในวันนี้',
+            { language: 'th', source_language: 'en' }
+          ),
+          translationToken(
+            'ราคาของสิ่งนี้เท่าไหร่ครับรบกวนช่วยบอกให้หน่อยนะครับ',
+            { language: 'th', source_language: 'en' }
+          ),
+          { text: '<end>', is_final: true },
+        ],
+      },
+      (msg) => router.pushMessage(msg)
+    );
+    await waitForCondition(
+      () => harness.completes.length >= 2,
+      3_000,
+      'two Gathering speaker-split turns complete'
+    );
+    assert.equal(harness.completes.length, 2);
+    assert.equal(harness.completes.every((entry) => entry.empty === false), true);
+    const finalByTurn = new Map(
+      harness.finals.map((entry) => [entry.turnId, entry.text])
+    );
+    const turnIds = Array.from(finalByTurn.keys()).sort((a, b) => a - b);
+    assert.equal(turnIds.length, 2);
+    assert.equal(finalByTurn.get(turnIds[0]!), 'สวัสดีทุกคนครับ');
+    assert.equal(finalByTurn.get(turnIds[1]!), 'ราคาเท่าไหร่ครับ');
+    for (const text of finalByTurn.values()) {
+      assert.equal(text.includes('ผมดีใจ'), false);
+      assert.equal(text.includes('ราคาของ'), false);
+    }
+    assert.ok(polishCalls.includes('s1'), 'S1 must be polished from sourceText');
+    assert.ok(polishCalls.includes('s2'), 'S2 must be polished from sourceText');
+    assert.ok(
+      harness.replaces.some(
+        (entry) =>
+          entry.turnId === turnIds[1] && entry.text === 'ราคาเท่าไหร่ครับ'
+      ),
+      'S2 streamed glued caption must be replaced with S2-only translation'
+    );
+  } finally {
+    router.dispose();
+    restoreFetch();
+    restoreKey();
+    resetGeminiTextCooldownForTesting();
+    translator.dispose();
+  }
+});
+
+test('sonioxDirectTurnTranslator Gathering polish speaker-split never sheds polish for lag or trivial backchannels', async () => {
+  const params = makeParams({
+    direction: 'auto',
+    partnerLang: 'en',
+    turnMode: 'auto',
+    liveModel: 'soniox_gemini_polish',
+    liveTts: 'soniox-tts-rt-v2',
+    textOnly: true,
+    gatheringMode: true,
+  });
+  const harness = createHostHarness(params);
+  harness.setSttLagMs(5_000);
+  const restoreKey = withEnvValue(
+    'GEMINI_API_KEY',
+    'test_gathering_speaker_split_no_shed_key'
+  );
+  let polishCalls = 0;
+  const restoreFetch = withMockFetch(async () => {
+    polishCalls += 1;
+    return new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    status: 'translated',
+                    source_lang: 'th',
+                    target_lang: 'en',
+                    translation: 'Certainly, that works.',
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  });
+  const translator = createSonioxDirectTurnTranslator(
+    harness.host,
+    makeOptions(harness, {
+      canUseGeminiFallback: () => true,
+      streamTextTranslation: async () => makeStreamResult('unused'),
+    })
+  );
+  try {
+    resetGeminiTextCooldownForTesting();
+    translator.onInputTranscriptEmitted?.('th', 1, {
+      sourceLang: 'th',
+      targetLang: 'en',
+    });
+    feedTokens(translator, [
+      translationToken('Yes.', { language: 'en', source_language: 'th' }),
+    ]);
+    translator.onTurnDispatched({
+      ...makeTask(
+        1,
+        'ได้เลย',
+        { sourceLang: 'th', targetLang: 'en' },
+        'th'
+      ),
+      turn: { text: 'ได้เลย', reason: 'speaker_change' },
+      gatheringSpeakerId: 'spk1',
+    });
+    await waitForCondition(
+      () => harness.completes.length === 1,
+      2_000,
+      'speaker-split polish completion'
+    );
+    assert.equal(polishCalls, 1);
+    assert.equal(harness.finals.at(-1)?.text, 'Certainly, that works.');
+    assert.equal(harness.completes[0]?.empty, false);
+  } finally {
+    restoreFetch();
+    restoreKey();
+    resetGeminiTextCooldownForTesting();
+    translator.dispose();
+  }
+});
+
+test('sonioxDirectTurnTranslator Gathering polish falls back to isolated sourceText when Gemini polish fails on glued cross-speaker translation', async () => {
+  const params = makeParams({
+    direction: 'auto',
+    partnerLang: 'en',
+    turnMode: 'auto',
+    liveModel: 'soniox_gemini_polish',
+    liveTts: 'soniox-tts-rt-v2',
+    textOnly: true,
+    gatheringMode: true,
+  });
+  const harness = createHostHarness(params);
+  const restoreKey = withEnvValue(
+    'GEMINI_API_KEY',
+    'test_gathering_speaker_split_fallback_key'
+  );
+  const restoreFetch = withMockFetch(async () => {
+    throw new Error('Primary translation request timed out.');
+  });
+  const originalWarn = console.warn;
+  console.warn = () => {};
+  const fallbackSources: string[] = [];
+  const translator = createSonioxDirectTurnTranslator(
+    harness.host,
+    makeOptions(harness, {
+      canUseGeminiFallback: () => true,
+      streamTextTranslation: async (streamParams) => {
+        const source = streamParams.sourceText ?? '';
+        fallbackSources.push(source);
+        return makeStreamResult(
+          source.includes('How much is this')
+            ? 'ราคาเท่าไหร่ครับ'
+            : 'สวัสดีทุกคนครับ'
+        );
+      },
+    })
+  );
+  const resolveLaneLangs = (lane?: SonioxLaneId) =>
+    lane
+      ? harness.host.resolveLangPairForLane(lane) ?? {
+          sourceLang: 'en' as const,
+          targetLang: 'th' as const,
+        }
+      : { sourceLang: 'en' as const, targetLang: 'th' as const };
+  const router = new SonioxLanguageLaneRouter({
+    direction: 'auto',
+    partnerLang: 'en',
+    turnMode: 'auto',
+    splitOnSpeakerChange: true,
+    callbacks: {
+      onInputTranscript: (_text, turnId, lane) => {
+        translator.onInputTranscriptEmitted?.(
+          lane ?? 'all',
+          turnId,
+          resolveLaneLangs(lane)
+        );
+      },
+      onDispatchTurn: (turn, turnId, lane) => {
+        translator.onTurnDispatched({
+          turn,
+          turnId,
+          langs: resolveLaneLangs(lane),
+          lane,
+          cleanedOriginal: turn.text,
+          mtInputText: turn.text,
+          ...(turn.speaker ? { gatheringSpeakerId: turn.speaker } : {}),
+          enqueuedAt: Date.now(),
+          sttLagMs: 0,
+        });
+      },
+      onEmptyTurnComplete: () => {},
+    },
+  });
+  try {
+    resetGeminiTextCooldownForTesting();
+    translator.handleRawSttMessage?.(
+      {
+        tokens: [
+          originalToken('Hello everyone', { speaker: 'spk1', language: 'en' }),
+          originalToken('How much is this?', { speaker: 'spk2', language: 'en' }),
+          translationToken(
+            'สวัสดีทุกคนครับผมดีใจมากที่ได้พบคุณทุกคนในวันนี้',
+            { language: 'th', source_language: 'en' }
+          ),
+          translationToken(
+            'ราคาของสิ่งนี้เท่าไหร่ครับรบกวนช่วยบอกให้หน่อยนะครับ',
+            { language: 'th', source_language: 'en' }
+          ),
+          { text: '<end>', is_final: true },
+        ],
+      },
+      (msg) => router.pushMessage(msg)
+    );
+    await waitForCondition(
+      () => harness.completes.length >= 2,
+      3_000,
+      'two Gathering fallback turns complete'
+    );
+    const finalByTurn = new Map(
+      harness.finals.map((entry) => [entry.turnId, entry.text])
+    );
+    const turnIds = Array.from(finalByTurn.keys()).sort((a, b) => a - b);
+    assert.equal(turnIds.length, 2);
+    assert.equal(finalByTurn.get(turnIds[0]!), 'สวัสดีทุกคนครับ');
+    assert.equal(finalByTurn.get(turnIds[1]!), 'ราคาเท่าไหร่ครับ');
+    assert.deepEqual(
+      fallbackSources.slice().sort(),
+      ['Hello everyone', 'How much is this?'].sort()
+    );
+  } finally {
+    console.warn = originalWarn;
+    router.dispose();
+    restoreFetch();
+    restoreKey();
+    resetGeminiTextCooldownForTesting();
     translator.dispose();
   }
 });
