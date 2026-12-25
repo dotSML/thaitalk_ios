@@ -207,3 +207,40 @@ test('adversarial eval suite rejects all 20 zero-drift violations with calibrate
     assert.ok(verdict.detail && verdict.detail.length > 0);
   }
 });
+
+test('adversarial repetition loops with separators and short n-grams are rejected as repetition_loop', () => {
+  const loops: ReadonlyArray<{
+    sourceText: string;
+    outputText: string;
+    targetLang: 'en' | 'th';
+  }> = [
+    { sourceText: 'Okay', outputText: 'โอเค โอเค โอเค', targetLang: 'th' },
+    { sourceText: 'Okay', outputText: 'โอเค, โอเค, โอเค', targetLang: 'th' },
+    { sourceText: 'Okay', outputText: 'โอเค. โอเค. โอเค.', targetLang: 'th' },
+    { sourceText: 'Okay', outputText: 'ครับ โอเค โอเค โอเค', targetLang: 'th' },
+    {
+      sourceText: 'Hello',
+      outputText: 'Huh? Huh? Huh? Huh?',
+      targetLang: 'en',
+    },
+    {
+      sourceText: 'Thank you',
+      outputText: 'thank you thank you thank you',
+      targetLang: 'en',
+    },
+    {
+      sourceText: 'I am fine',
+      outputText: 'I am fine I am fine I am fine',
+      targetLang: 'en',
+    },
+  ];
+  for (const item of loops) {
+    const verdict = evaluateTranslationGuardrail(item);
+    assert.equal(
+      verdict.ok,
+      false,
+      `Expected rejection for ${item.outputText}: ${JSON.stringify(verdict)}`
+    );
+    assert.equal(verdict.reason, 'repetition_loop', item.outputText);
+  }
+});

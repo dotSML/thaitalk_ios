@@ -75,6 +75,7 @@ interface ActiveLlmTurn {
   ttsAbort: AbortController;
   emittedAnyOutput: boolean;
   audioSuppressed: boolean;
+  playbackCancelled: boolean;
 }
 
 interface LaneMtQueueState {
@@ -201,6 +202,7 @@ export function createLlmTurnTranslator(
       ttsAbort: new AbortController(),
       emittedAnyOutput: false,
       audioSuppressed: host.isTurnAudioCancelled(turnId),
+      playbackCancelled: false,
     };
     activeTextTurns.set(turnId, activeTurn);
     emitProgressForTurnAndQueue(targetLang, turnId);
@@ -336,6 +338,7 @@ export function createLlmTurnTranslator(
     let openingBufferOpen = true;
     let bufferedText = '';
     let accumulatedText = '';
+    let emittedOutputText = '';
     let rejectedEarly = false;
     let guardrailEmitted = false;
     let guardrailRejectionDetail: { reason: string; detail?: string } | null =
@@ -655,7 +658,15 @@ export function createLlmTurnTranslator(
             emitGuardrailRejectionOnce();
           },
           onTextDelta: (delta) => {
-            if (!delta || host.isClosedOrAborted() || rejectedEarly) return;
+            if (
+              !delta ||
+              host.isClosedOrAborted() ||
+              rejectedEarly ||
+              activeTurn.playbackCancelled ||
+              activeTurn.streamAbort.signal.aborted
+            ) {
+              return;
+            }
             if (firstDeltaAt === null) {
               firstDeltaAt = Date.now();
             }
@@ -707,6 +718,7 @@ export function createLlmTurnTranslator(
                 bufferedText = '';
                 activeTurn.emittedAnyOutput = true;
                 host.emitOutputTranscript(toEmit, turnId);
+                emittedOutputText += toEmit;
                 if (useSonioxTtsForTurn && canStreamVoice()) {
                   startStreamingSonioxTts(toEmit, false);
                 }
@@ -714,6 +726,7 @@ export function createLlmTurnTranslator(
             } else {
               activeTurn.emittedAnyOutput = true;
               host.emitOutputTranscript(delta, turnId);
+              emittedOutputText += delta;
               if (useSonioxTtsForTurn && canStreamVoice()) {
                 if (!ttsState.started) {
                   startStreamingSonioxTts(accumulatedText, false);
@@ -768,6 +781,10 @@ export function createLlmTurnTranslator(
       }
 
       if (host.isClosedOrAborted()) return;
+      if (activeTurn.playbackCancelled) {
+        host.emitTurnComplete(!activeTurn.emittedAnyOutput, turnId);
+        return;
+      }
 
       if (streamResult.usedFallback) {
         host.emitHealthEvent({
@@ -785,6 +802,13 @@ export function createLlmTurnTranslator(
       const finalText = deloopedOutput.droppedEntirely
         ? ''
         : deloopedOutput.text;
+      const delayedDeloop = deloopedOutput.hadLoop && !openingBufferOpen;
+      if (delayedDeloop && !finalText) {
+        guardrailRejectionDetail = {
+          reason: 'repetition_loop',
+          detail: 'repeated token span',
+        };
+      }
 
       const finalVerdict = finalText
         ? evaluateLiveOutputGate({
@@ -858,20 +882,29 @@ export function createLlmTurnTranslator(
         if (toEmit) {
           activeTurn.emittedAnyOutput = true;
           host.emitOutputTranscript(toEmit, turnId);
+          emittedOutputText += toEmit;
         }
         if (useSonioxTtsForTurn && canStreamVoice() && finalText.length > 0) {
           startStreamingSonioxTts(finalText, true);
         }
-      } else if (useSonioxTtsForTurn) {
-        if (canStreamVoice()) {
-          if (!ttsState.started && finalText.length > 0) {
-            startStreamingSonioxTts(finalText, true);
-          } else if (ttsState.started && !ttsState.settled) {
-            flushPendingTtsChunks(true);
-            host.getOrCreateSonioxTtsClient().finishText(turnId);
+      } else {
+        if (delayedDeloop && finalText) {
+          const emittedClean = cleanLiveTranscript(emittedOutputText).trim();
+          if (finalText !== emittedClean || finalText !== rawFinalText) {
+            host.replaceOutputTranscript?.(finalText, turnId);
           }
-        } else if (ttsState.started && !ttsState.settled) {
-          host.getExistingSonioxTtsClient()?.cancelTurn(turnId);
+        }
+        if (useSonioxTtsForTurn) {
+          if (canStreamVoice()) {
+            if (!ttsState.started && finalText.length > 0) {
+              startStreamingSonioxTts(finalText, true);
+            } else if (ttsState.started && !ttsState.settled) {
+              flushPendingTtsChunks(true);
+              host.getOrCreateSonioxTtsClient().finishText(turnId);
+            }
+          } else if (ttsState.started && !ttsState.settled) {
+            host.getExistingSonioxTtsClient()?.cancelTurn(turnId);
+          }
         }
       }
 
@@ -1250,6 +1283,8 @@ export function createLlmTurnTranslator(
         const targetActive = activeTextTurns.get(turnId);
         if (targetActive) {
           targetActive.audioSuppressed = true;
+          targetActive.playbackCancelled = true;
+          targetActive.streamAbort.abort();
           targetActive.ttsAbort.abort();
         }
         if (host.audioSequencer.speakingTurnId === null) {

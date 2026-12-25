@@ -60,7 +60,8 @@ const LEGACY_UNCONFIDENT_BOH_RE =
 // Spanish filler "vale" is a real, common Estonian word ("wrong / false"); only treat as phantom when partnerLang !== 'et'.
 const NON_ET_ASR_PHANTOM_REGEX = /^(?:vale)[.!?\s]*$/i;
 
-const UNSPACED_THAI_LOOP_RE = /([\u0E00-\u0E7F]{2,16})(?:\s*\1){2,}/g;
+const UNSPACED_THAI_LOOP_RE =
+  /([\u0E00-\u0E7F]{2,16})(?:[\s,.;:!?…—–-]*\1){2,}/gu;
 const UNSPACED_LATIN_LOOP_RE = /([A-Za-zÄÖÜÕäöüõŠŽšž]{3,16})\1{2,}/gi;
 const UNSPACED_LOOP_PUNCTUATION_RE = /[\s.!?,;:"'“”‘’()…]+/g;
 const DEFAULT_PHANTOM_FILTER_CONFIDENCE = 0.72;
@@ -82,7 +83,7 @@ export interface DeloopResult {
  * - Unspaced Thai repeating chunks (`"ขอบคุณขอบคุณขอบคุณ"` -> dropped if whole turn,
  *   or stripped/collapsed when embedded after valid speech)
  * - Unspaced Latin repeating chunks (`"youyouyou"`)
- * - 1-to-4 word n-gram repetition loops (`"thank you thank you thank you"`, `"ค่ะ ค่ะ ค่ะ ค่ะ"`)
+ * - 1-to-8 word n-gram repetition loops (`"thank you thank you thank you"`, `"ค่ะ ค่ะ ค่ะ ค่ะ"`)
  * - Trailing hallucination loops after valid preceding speech (`"Let us go you you you"` -> `"Let us go"`).
  */
 function processUnspacedLoops(
@@ -157,7 +158,7 @@ export function deloopTranscript(text: string): DeloopResult {
     return { text: '', hadLoop: true, droppedEntirely: true };
   }
 
-  // Step 2: Check 1..4 word consecutive n-gram repetition loops (>= 3 consecutive occurrences)
+  // Step 2: Check 1..8 word consecutive n-gram repetition loops (>= 3 consecutive occurrences)
   const rawWords = current.split(/\s+/).filter(Boolean);
   if (rawWords.length >= 3) {
     const normWords = rawWords.map(normalizeLoopWord);
@@ -169,7 +170,7 @@ export function deloopTranscript(text: string): DeloopResult {
     while (i < rawWords.length) {
       let matchedN = 0;
       let matchedRepeats = 0;
-      const maxN = Math.min(4, Math.floor((rawWords.length - i) / 3));
+      const maxN = Math.min(8, Math.floor((rawWords.length - i) / 3));
 
       for (let n = 1; n <= maxN; n++) {
         // Require at least one non-empty normalized word in the n-gram
@@ -241,9 +242,18 @@ export function deloopTranscript(text: string): DeloopResult {
   };
 }
 
-/** Detects ASR/LLM silence/noise hallucination loops (unspaced Thai, single-word, or 1-4 word n-gram loops). */
+/** Detects ASR/LLM silence/noise hallucination loops (unspaced Thai, single-word, or 1-8 word n-gram loops). */
 export function isRepeatedTokenHallucinationLoop(cleaned: string): boolean {
   return deloopTranscript(cleaned).droppedEntirely;
+}
+
+/**
+ * Returns true when text contains any ASR/LLM repetition loop — either a whole
+ * utterance loop or an embedded/trailing loop after valid speech (e.g.
+ * `"ครับ โอเค โอเค โอเค"`).
+ */
+export function hasTranscriptRepetitionLoop(text: string): boolean {
+  return deloopTranscript(text).hadLoop;
 }
 
 export interface ConfidenceGatedPhantomOptions {

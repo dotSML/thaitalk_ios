@@ -160,7 +160,8 @@ test('evaluateLiveOutputGate uses guardrailSourceText only for guardrail length/
   );
   assert.equal(rescuedVerdict.ok, true);
 
-  // Without targetLang the guardrail (and its override) is skipped entirely.
+  // Without targetLang the guardrail still runs with an empty target code
+  // (so loops/glosses cannot bypass), while clean output still passes.
   const noTargetVerdict = evaluateLiveOutputGate(
     gateParams({
       outputText: 'Clean English output here',
@@ -186,6 +187,69 @@ test('evaluateLiveOutputGate uses guardrailSourceText only for guardrail length/
   );
   assert.equal(echoUsesSourceText.ok, false);
   assert.equal(echoUsesSourceText.reason, 'echo');
+});
+
+test('evaluateLiveOutputGate catches repetition loops and trailing glosses even without targetLang', () => {
+  const loops = [
+    'โอเค โอเค โอเค',
+    'โอเค, โอเค, โอเค',
+    'โอเค. โอเค. โอเค.',
+    'ครับ โอเค โอเค โอเค',
+    'Huh? Huh? Huh? Huh?',
+    'thank you thank you thank you',
+    'I am fine I am fine I am fine',
+  ];
+  for (const outputText of loops) {
+    const verdict = evaluateLiveOutputGate(
+      gateParams({
+        outputText,
+        sourceText: 'Okay',
+        targetLang: undefined,
+        partnerLang: 'en',
+        isFinal: false,
+      })
+    );
+    assert.equal(verdict.ok, false, `Expected loop rejection for ${outputText}`);
+    assert.equal(verdict.reason, 'repetition_loop', outputText);
+  }
+
+  // Embedded/trailing loops are rejected by the transcript scanner even when
+  // the guardrail source-exemption path would otherwise let them through.
+  const embedded = evaluateLiveOutputGate(
+    gateParams({
+      outputText: 'ครับ โอเค โอเค โอเค',
+      sourceText: 'Okay',
+      targetLang: undefined,
+      partnerLang: 'en',
+      isFinal: false,
+    })
+  );
+  assert.equal(embedded.ok, false);
+  assert.equal(embedded.reason, 'repetition_loop');
+
+  // A source that itself repeats 3x is allowed to translate literally.
+  const sourceTriple = evaluateLiveOutputGate(
+    gateParams({
+      outputText: 'ไม่ ไม่ ไม่!',
+      sourceText: 'No, no, no!',
+      targetLang: undefined,
+      partnerLang: 'en',
+      isFinal: false,
+    })
+  );
+  assert.equal(sourceTriple.ok, true, JSON.stringify(sourceTriple));
+
+  const gloss = evaluateLiveOutputGate(
+    gateParams({
+      outputText: 'สวัสดีครับ (ใช้กับผู้ชาย)',
+      sourceText: 'Hello there my friend',
+      targetLang: undefined,
+      partnerLang: 'en',
+      isFinal: false,
+    })
+  );
+  assert.equal(gloss.ok, false);
+  assert.equal(gloss.reason, 'parenthetical_gloss');
 });
 
 test('shouldReleaseLiveOutputBuffer handles missing targetLang and failed gates before target-language release checks', () => {

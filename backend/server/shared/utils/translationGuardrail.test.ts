@@ -618,8 +618,8 @@ test('TranslationGuardrail n-gram loop guard enforces span and normalization bou
     'Please tell me what happened at the meeting this afternoon because I was late.';
   const cases: Array<[string, boolean]> = [
     ['one two three four one two three four one two three four', false],
-    ['a b c a b c a b c a b c', true],
-    ['a b c a b c a b c', true],
+    ['a b c a b c a b c a b c', false],
+    ['a b c a b c a b c', false],
     ['One, two three four! one two three four one two three four', false],
     ['a b c d a b c d', true],
     ['a b c d e a b c d e a b c d e', false],
@@ -647,6 +647,53 @@ test('TranslationGuardrail n-gram loop guard enforces span and normalization bou
   });
   assert.equal(threeUnspaced.ok, false);
   assert.equal(threeUnspaced.reason, 'repetition_loop');
+});
+
+test('TranslationGuardrail catches separator/punctuation Thai loops and short multi-word n-gram loops', () => {
+  const loops: Array<[string, string, 'en' | 'th']> = [
+    ['Okay', 'โอเค โอเค โอเค', 'th'],
+    ['Okay', 'โอเค, โอเค, โอเค', 'th'],
+    ['Okay', 'โอเค. โอเค. โอเค.', 'th'],
+    ['Okay', 'ครับ โอเค โอเค โอเค', 'th'],
+    ['Hello', 'Huh? Huh? Huh? Huh?', 'en'],
+    ['Thank you', 'thank you thank you thank you', 'en'],
+    ['I am fine', 'I am fine I am fine I am fine', 'en'],
+    ['How are you doing today, my friend?', 'สบายดี ไหม สบายดี ไหม สบายดี ไหม', 'th'],
+  ];
+  for (const [sourceText, outputText, targetLang] of loops) {
+    const verdict = evaluateTranslationGuardrail({
+      sourceText,
+      outputText,
+      targetLang,
+    });
+    assert.equal(
+      verdict.ok,
+      false,
+      `Expected loop rejection for ${outputText}: ${JSON.stringify(verdict)}`
+    );
+    assert.equal(verdict.reason, 'repetition_loop', outputText);
+  }
+});
+
+test('TranslationGuardrail preserves legitimate emphasis, unspaced pairs, and source-driven triple repetition', () => {
+  const legitimate: Array<[string, string, 'en' | 'th']> = [
+    ['Hello friend', 'สวัสดี สวัสดี', 'th'],
+    ['Thank you so much', 'มากๆ', 'th'],
+    ['Hello', 'hellohello', 'en'],
+    ['No, no, no!', 'ไม่ ไม่ ไม่!', 'th'],
+  ];
+  for (const [sourceText, outputText, targetLang] of legitimate) {
+    const verdict = evaluateTranslationGuardrail({
+      sourceText,
+      outputText,
+      targetLang,
+    });
+    assert.equal(
+      verdict.ok,
+      true,
+      `Expected pass for ${sourceText} -> ${outputText}: ${JSON.stringify(verdict)}`
+    );
+  }
 });
 
 test('TranslationGuardrail handles empty/abbreviated codes, TH->ET expansion boundaries, and descriptions', () => {

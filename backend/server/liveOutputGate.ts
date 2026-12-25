@@ -4,6 +4,7 @@ import type {
   PartnerLanguage,
 } from './shared/types/translator.ts';
 import {
+  hasTranscriptRepetitionLoop,
   isInterpreterMetaCommentary,
   isSameLanguageEcho,
 } from './shared/utils/liveTranscriptLogic.ts';
@@ -72,25 +73,31 @@ export function evaluateLiveOutputGate(
     return reject('empty_output', 'empty output');
   }
 
-  if (params.targetLang) {
-    const guardrail = evaluateTranslationGuardrail({
-      sourceText:
-        params.guardrailSourceText ?? params.sourceText ?? '',
-      outputText: output,
-      targetLang: params.targetLang,
-      ...(params.sourceLang ? { sourceLang: params.sourceLang } : {}),
-    });
-    if (!guardrail.ok) {
-      return reject(
-        guardrail.reason ?? 'meta_commentary',
-        guardrail.detail
-      );
-    }
+  // Always run the translation guardrail even when targetLang is absent so
+  // repetition loops and trailing glosses can never bypass the gate.
+  const source = params.sourceText ?? '';
+  const guardrail = evaluateTranslationGuardrail({
+    sourceText: params.guardrailSourceText ?? params.sourceText ?? '',
+    outputText: output,
+    targetLang: params.targetLang ?? '',
+    ...(params.sourceLang ? { sourceLang: params.sourceLang } : {}),
+  });
+  if (!guardrail.ok) {
+    return reject(guardrail.reason ?? 'meta_commentary', guardrail.detail);
+  }
+
+  // Reject embedded/trailing repetition loops even when the translation
+  // guardrail's source-exemption path did not flag them, unless the source
+  // itself contains a repetition loop.
+  if (
+    hasTranscriptRepetitionLoop(output) &&
+    !hasTranscriptRepetitionLoop(source)
+  ) {
+    return reject('repetition_loop', 'repeated token span');
   }
 
   const effectivePartnerLang: PartnerLanguage =
     params.partnerLang ?? (params.targetLang === 'et' ? 'et' : 'en');
-  const source = params.sourceText ?? '';
 
   if (isInterpreterMetaCommentary(output, source, effectivePartnerLang)) {
     return reject('meta_commentary', 'interpreter meta-commentary');

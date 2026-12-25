@@ -1164,3 +1164,132 @@ test('llmTurnTranslator streaming text failure reports provider auth/config erro
     translator.dispose();
   }
 });
+
+test('llmTurnTranslator replaces already-emitted caption when trailing loop is stripped on final', async () => {
+  const params = makeParams({ textOnly: true });
+  const harness = createHostHarness(params);
+  const translator = createLlmTurnTranslator(
+    harness.host,
+    makeOptions(harness, {
+      streamTextTranslation: async (streamParams) => {
+        streamParams.onTextDelta('สวัสดีครับ โอเค');
+        return makeTextResult('สวัสดีครับ โอเค โอเค โอเค');
+      },
+    })
+  );
+  try {
+    translator.onTurnDispatched(
+      makeTask(1, 'Okay, that sounds good to me.')
+    );
+    await waitForCondition(
+      () => harness.completes.length === 1,
+      2_000,
+      'trailing deloop replacement completion'
+    );
+    assert.deepEqual(harness.outputs, [
+      { text: 'สวัสดีครับ โอเค', turnId: 1 },
+    ]);
+    assert.deepEqual(harness.replaces, [
+      { text: 'สวัสดีครับ', turnId: 1 },
+    ]);
+    assert.equal(harness.finals.at(-1)?.text, 'สวัสดีครับ');
+    assert.deepEqual(harness.completes, [{ turnId: 1, empty: false }]);
+    assert.equal(harness.guardrail.length, 0);
+  } finally {
+    translator.dispose();
+  }
+});
+
+test('llmTurnTranslator rejects a whole-output repetition loop on final, cancels TTS, and emits a guardrail event', async () => {
+  const params = makeParams({ liveTts: 'soniox-tts-rt-v2' });
+  const harness = createHostHarness(params);
+  const translator = createLlmTurnTranslator(
+    harness.host,
+    makeOptions(harness, {
+      streamTextTranslation: async (streamParams) => {
+        streamParams.onTextDelta('โอเค โอเค');
+        return makeTextResult('โอเค โอเค โอเค');
+      },
+    })
+  );
+  try {
+    translator.onTurnDispatched(
+      makeTask(1, 'Okay, that sounds good to me.')
+    );
+    await waitForCondition(
+      () => harness.completes.length === 1,
+      2_000,
+      'whole-output loop rejection completion'
+    );
+    assert.deepEqual(harness.outputs, [{ text: 'โอเค โอเค', turnId: 1 }]);
+    assert.equal(harness.replaces.length, 0);
+    assert.equal(harness.guardrail.length, 1);
+    assert.equal(harness.guardrail[0]?.turnId, 1);
+    assert.equal(harness.guardrail[0]?.targetLang, 'th');
+    assert.equal(harness.guardrail[0]?.reason, 'repetition_loop');
+    assert.equal(harness.guardrail[0]?.action, 'rejected');
+    assert.equal(harness.cancelledTurnIds.has(1), true);
+    assert.equal(harness.tts.starts.length, 1);
+    assert.deepEqual(harness.tts.cancelTurns, [1]);
+    assert.deepEqual(harness.completes, [{ turnId: 1, empty: true }]);
+    assert.equal(harness.finals.length, 0);
+  } finally {
+    translator.dispose();
+  }
+});
+
+test('llmTurnTranslator scoped cancel aborts the active text stream and suppresses late output transcripts', async () => {
+  const params = makeParams({ textOnly: true });
+  const harness = createHostHarness(params);
+  let streamSignal: AbortSignal | undefined;
+  let streamIsAborted: (() => boolean) | undefined;
+  let emitDelta: ((delta: string) => void) | undefined;
+  let resolveStream:
+    | ((result: StreamLiveTextTranslationResult) => void)
+    | undefined;
+  const translator = createLlmTurnTranslator(
+    harness.host,
+    makeOptions(harness, {
+      streamTextTranslation: async (streamParams) => {
+        streamSignal = streamParams.signal;
+        streamIsAborted = streamParams.isAborted;
+        emitDelta = streamParams.onTextDelta;
+        return new Promise<StreamLiveTextTranslationResult>((resolve) => {
+          resolveStream = resolve;
+        });
+      },
+    })
+  );
+  try {
+    translator.onTurnDispatched(
+      makeTask(1, 'Hello there, how are you doing today?')
+    );
+    await waitForCondition(
+      () =>
+        streamSignal !== undefined &&
+        streamIsAborted !== undefined &&
+        emitDelta !== undefined &&
+        resolveStream !== undefined,
+      2_000,
+      'pending text stream'
+    );
+    assert.equal(streamSignal?.aborted, false);
+    translator.onCancelPlayback?.(1);
+    assert.equal(streamSignal?.aborted, true);
+    assert.equal(streamIsAborted?.(), true);
+    emitDelta?.('สวัสดีครับ');
+    assert.equal(harness.outputs.length, 0);
+    resolveStream?.(makeTextResult('สวัสดีครับ'));
+    await waitForCondition(
+      () => harness.completes.length === 1,
+      2_000,
+      'cancelled text turn completion'
+    );
+    assert.equal(harness.outputs.length, 0);
+    assert.equal(harness.replaces.length, 0);
+    assert.equal(harness.finals.length, 0);
+    assert.deepEqual(harness.completes, [{ turnId: 1, empty: true }]);
+  } finally {
+    translator.dispose();
+  }
+});

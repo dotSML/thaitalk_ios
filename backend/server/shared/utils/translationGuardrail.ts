@@ -90,7 +90,8 @@ const TH_META_PHRASES: ReadonlyArray<string> = [
   'หมายเหตุ',
 ];
 
-const UNSPACED_THAI_LOOP_RE = /([\u0E00-\u0E7F]{2,16})(?:\s*\1){2,}/u;
+const UNSPACED_THAI_LOOP_RE =
+  /([\u0E00-\u0E7F]{2,16})(?:[\s,.;:!?…—–-]*\1){2,}/u;
 const UNSPACED_LATIN_LOOP_RE =
   /([A-Za-zÄÖÜÕŠŽäöüõšž]{3,16})\1{2,}/iu;
 const TRAILING_PARENTHETICAL_RE = /\([^()]*\)\s*[.!?…]*$/u;
@@ -235,11 +236,8 @@ function sourceAsksAboutLanguage(sourceLower: string): boolean {
   );
 }
 
-function hasRepeatingNgramLoop(output: string): boolean {
-  if (UNSPACED_THAI_LOOP_RE.test(output)) return true;
-  if (UNSPACED_LATIN_LOOP_RE.test(output)) return true;
-
-  const tokens = output
+function normalizeGuardrailLoopTokens(value: string): string[] {
+  return value
     .trim()
     .split(/\s+/)
     .map((token) =>
@@ -248,10 +246,45 @@ function hasRepeatingNgramLoop(output: string): boolean {
         .replace(/^[.!?,;:"'“”‘’()[\]…]+|[.!?,;:"'“”‘’()[\]…]+$/g, '')
     )
     .filter(Boolean);
-  if (tokens.length < 12) return false;
+}
+
+function hasTripleIdenticalSingleTokens(tokens: readonly string[]): boolean {
+  let runLength = 1;
+  for (let i = 1; i < tokens.length; i += 1) {
+    if (tokens[i] === tokens[i - 1]) {
+      runLength += 1;
+      if (runLength >= 3) return true;
+    } else {
+      runLength = 1;
+    }
+  }
+  return false;
+}
+
+function hasRepeatingNgramLoop(output: string, source = ''): boolean {
+  const tokens = normalizeGuardrailLoopTokens(output);
+  const sourceTrimmed = source.trim();
+  const sourceTokens = sourceTrimmed
+    ? normalizeGuardrailLoopTokens(sourceTrimmed)
+    : [];
+  const sourceHasTripleSingle = hasTripleIdenticalSingleTokens(sourceTokens);
+
+  if (UNSPACED_THAI_LOOP_RE.test(output)) {
+    // Allow a literal translation of genuinely 3x-repeated emphatic source
+    // speech (e.g. "No, no, no!" -> "ไม่ ไม่ ไม่!") while still rejecting
+    // unspaced or embedded Thai baseline loops.
+    const isSpacedSingleTriple =
+      tokens.length === 3 &&
+      tokens[0] === tokens[1] &&
+      tokens[1] === tokens[2];
+    if (!(sourceHasTripleSingle && isSpacedSingleTriple)) return true;
+  }
+  if (UNSPACED_LATIN_LOOP_RE.test(output)) return true;
+
+  if (tokens.length < 3) return false;
 
   const maxSpan = Math.min(8, Math.floor(tokens.length / 3));
-  for (let span = 4; span <= maxSpan; span += 1) {
+  for (let span = 1; span <= maxSpan; span += 1) {
     for (let start = 0; start + span * 3 <= tokens.length; start += 1) {
       let repeats = 1;
       while (
@@ -262,7 +295,20 @@ function hasRepeatingNgramLoop(output: string): boolean {
       ) {
         repeats += 1;
       }
-      if (repeats >= 3) return true;
+      if (span >= 2) {
+        if (repeats >= 3) return true;
+        continue;
+      }
+      if (repeats >= 4) return true;
+      if (
+        repeats >= 3 &&
+        sourceTrimmed.length > 0 &&
+        !sourceHasTripleSingle &&
+        (scalarLength(tokens[start]!) >= 2 ||
+          /[\u0E00-\u0E7F]/u.test(tokens[start]!))
+      ) {
+        return true;
+      }
     }
   }
   return false;
@@ -590,9 +636,10 @@ function checkTrailingGlosses(params: {
 
 function checkRepetitionLoop(params: {
   output: string;
+  source: string;
   target: string;
 }): TranslationGuardrailResult | null {
-  const { output, target } = params;
+  const { output, source, target } = params;
   // 4. Decoder-loop guard: compression ratio + repeated >=4-token spans.
   // Thai UTF-8 uses 3-byte scalars over a narrow range, so natural Thai has
   // higher gzip ratios than Latin; keep the ceiling calibrated per target.
@@ -618,7 +665,7 @@ function checkRepetitionLoop(params: {
       // Compression is unavailable in some runtimes; n-gram loop check still runs.
     }
   }
-  if (hasRepeatingNgramLoop(output)) {
+  if (hasRepeatingNgramLoop(output, source)) {
     return {
       ok: false,
       reason: 'repetition_loop',
@@ -692,7 +739,7 @@ export function evaluateTranslationGuardrail(
   });
   if (trailingGlossResult) return trailingGlossResult;
 
-  const repetitionLoopResult = checkRepetitionLoop({ output, target });
+  const repetitionLoopResult = checkRepetitionLoop({ output, source, target });
   if (repetitionLoopResult) return repetitionLoopResult;
 
   return { ok: true };

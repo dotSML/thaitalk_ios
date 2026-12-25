@@ -5,6 +5,7 @@ import {
   HARD_NON_SPEECH_PHANTOM_RE,
   deloopTranscript,
   detectPrimaryLanguage,
+  hasTranscriptRepetitionLoop,
   isConfidenceGatedPhantom,
   isForeignOrNoiseHallucination,
   isLikelyPlaybackEcho,
@@ -295,9 +296,9 @@ test('deloopTranscript enforces n-gram span boundaries, punctuation normalizatio
   assert.deepEqual(
     deloopTranscript('a b c d e a b c d e a b c d e'),
     {
-      text: 'a b c d e a b c d e a b c d e',
-      hadLoop: false,
-      droppedEntirely: false,
+      text: '',
+      hadLoop: true,
+      droppedEntirely: true,
     }
   );
   assert.deepEqual(deloopTranscript('Thank you! thank YOU, thank you?'), {
@@ -344,6 +345,67 @@ test('deloopTranscript enforces n-gram span boundaries, punctuation normalizatio
     hadLoop: false,
     droppedEntirely: false,
   });
+});
+
+test('deloopTranscript catches punctuated Thai loops and 5-8 word n-gram loops while hasTranscriptRepetitionLoop detects whole and embedded loops', () => {
+  assert.deepEqual(deloopTranscript('โอเค โอเค โอเค'), {
+    text: '',
+    hadLoop: true,
+    droppedEntirely: true,
+  });
+  assert.deepEqual(deloopTranscript('โอเค, โอเค, โอเค'), {
+    text: '',
+    hadLoop: true,
+    droppedEntirely: true,
+  });
+  assert.deepEqual(deloopTranscript('โอเค. โอเค. โอเค.'), {
+    text: '',
+    hadLoop: true,
+    droppedEntirely: true,
+  });
+  assert.deepEqual(deloopTranscript('ครับ โอเค โอเค โอเค'), {
+    text: 'ครับ',
+    hadLoop: true,
+    droppedEntirely: false,
+  });
+  assert.deepEqual(
+    deloopTranscript(
+      'one two three four five six seven eight one two three four five six seven eight one two three four five six seven eight'
+    ),
+    { text: '', hadLoop: true, droppedEntirely: true }
+  );
+  assert.deepEqual(
+    deloopTranscript('ok go now a b c d e a b c d e a b c d e'),
+    { text: 'ok go now', hadLoop: true, droppedEntirely: false }
+  );
+
+  for (const loop of [
+    'โอเค โอเค โอเค',
+    'โอเค, โอเค, โอเค',
+    'โอเค. โอเค. โอเค.',
+    'ครับ โอเค โอเค โอเค',
+    'Huh? Huh? Huh? Huh?',
+    'thank you thank you thank you',
+    'I am fine I am fine I am fine',
+  ]) {
+    assert.equal(
+      hasTranscriptRepetitionLoop(loop),
+      true,
+      `Expected repetition loop for ${loop}`
+    );
+  }
+  for (const legitimate of [
+    'สวัสดี สวัสดี',
+    'มากๆ',
+    'hellohello',
+    'Clean translation only',
+  ]) {
+    assert.equal(
+      hasTranscriptRepetitionLoop(legitimate),
+      false,
+      `Expected no repetition loop for ${legitimate}`
+    );
+  }
 });
 
 test('isConfidenceGatedPhantom enforces threshold, custom cutoff, and short-auto boundaries', () => {
