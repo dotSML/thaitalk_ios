@@ -520,6 +520,7 @@ export interface LiveTranslatorHost {
   ) => void;
   readonly isTurnAudioCancelled: (turnId: number) => boolean;
   readonly markTurnAudioCancelled: (turnId: number) => void;
+  readonly unmarkTurnAudioCancelled?: (turnId: number) => void;
   readonly pruneCancelledTurnIds: () => void;
   readonly clearClientPlaybackDeadline: () => void;
   readonly resolveLangPairForLane: (

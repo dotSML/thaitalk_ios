@@ -4443,6 +4443,18 @@ test('SonioxSttSession recovery buffer enforces frame/byte caps and sendAudioBas
       callbacks.push(pcm.length)
     );
     assert.deepEqual(callbacks, [2, 262_144]);
+    // Unpadded 349,528-char base64 decodes to 262,146 bytes (> 262,144 ceiling)
+    // and MUST be rejected despite matching the base64 character-length cap.
+    const unpaddedOversize = 'A'.repeat(349_528);
+    session.sendAudioBase64(unpaddedOversize, (pcm) =>
+      callbacks.push(pcm.length)
+    );
+    const oneByteOverPadding = Buffer.alloc(262_145, 0x41).toString('base64');
+    assert.equal(oneByteOverPadding.length, 349_528);
+    session.sendAudioBase64(oneByteOverPadding, (pcm) =>
+      callbacks.push(pcm.length)
+    );
+    assert.deepEqual(callbacks, [2, 262_144]);
     await waitForCondition(
       () =>
         scenario.records[1]!.binaryFrames.some(

@@ -1615,7 +1615,7 @@ test('Fast Live validators reject Thai/Latin repetition loops mid-stream and fin
     assert.equal(
       isInvalidFastTranslationMidStream({
         outputText: bad,
-        sourceText: 'Okay okay okay',
+        sourceText: 'Okay',
         targetLang: 'th',
         partnerLang: 'en',
       }),
@@ -1625,7 +1625,7 @@ test('Fast Live validators reject Thai/Latin repetition loops mid-stream and fin
     assert.equal(
       isInvalidFastTranslationFinal({
         outputText: bad,
-        sourceText: 'Okay okay okay',
+        sourceText: 'Okay',
         targetLang: 'th',
         partnerLang: 'en',
       }),
@@ -1654,6 +1654,138 @@ test('Fast Live validators reject Thai/Latin repetition loops mid-stream and fin
       partnerLang: 'en',
     }),
     true
+  );
+});
+
+test('Fast Live validators exempt faithful source-driven repeated interjections but keep mismatched loops rejected', () => {
+  const faithfulRepeated: Array<[string, string]> = [
+    ['No, no, no!', 'ไม่ ไม่ ไม่!'],
+    ['No, no, no!', 'ไม่ ไม่ ไม่ ครับ'],
+    ['No, no, no, no!', 'ไม่ ไม่ ไม่ ไม่!'],
+  ];
+  for (const [sourceText, outputText] of faithfulRepeated) {
+    assert.equal(
+      isInvalidFastTranslationMidStream({
+        outputText,
+        sourceText,
+        targetLang: 'th',
+        partnerLang: 'en',
+      }),
+      false,
+      `midstream faithful repeated interjection must pass: ${sourceText} -> ${outputText}`
+    );
+    assert.equal(
+      isInvalidFastTranslationFinal({
+        outputText,
+        sourceText,
+        targetLang: 'th',
+        partnerLang: 'en',
+      }),
+      false,
+      `final faithful repeated interjection must pass: ${sourceText} -> ${outputText}`
+    );
+  }
+  // More output repetitions than the source run, or a non-matching source span,
+  // must still be rejected as decoder loops.
+  assert.equal(
+    isInvalidFastTranslationMidStream({
+      outputText: 'ไม่ ไม่ ไม่ ไม่!',
+      sourceText: 'No, no, no!',
+      targetLang: 'th',
+      partnerLang: 'en',
+    }),
+    true
+  );
+  assert.equal(
+    isInvalidFastTranslationFinal({
+      outputText: 'ไม่ ไม่ ไม่',
+      sourceText: 'No, no, no! yes please',
+      targetLang: 'th',
+      partnerLang: 'en',
+    }),
+    true
+  );
+});
+
+test('FastLiveTranslationCoordinator scoped noteEchoDropped suppresses orphan deltas without blocking earlier valid turn deltas', () => {
+  const h = createCoordinatorHarness();
+  h.coordinator.noteInputEmitted('th', 1, {
+    sourceLang: 'th',
+    targetLang: 'en',
+  });
+  h.coordinator.pushTranslationDelta('th', 'Valid turn', {
+    sourceLang: 'th',
+    targetLang: 'en',
+  });
+  h.coordinator.onTurnDispatched({
+    laneId: 'th',
+    turnId: 1,
+    sourceLang: 'th',
+    targetLang: 'en',
+  });
+  h.coordinator.noteEchoDropped('th', 2);
+  // Earlier valid dispatched turn still receives its own trailing translation delta.
+  h.coordinator.pushTranslationDelta('th', ' continues', {
+    sourceLang: 'th',
+    targetLang: 'en',
+  });
+  assert.ok(
+    h.events.includes('out:1: continues'),
+    `expected valid dispatched turn delta, got ${JSON.stringify(h.events)}`
+  );
+
+  const orphan = createCoordinatorHarness();
+  orphan.coordinator.noteInputEmitted('th', 1, {
+    sourceLang: 'th',
+    targetLang: 'en',
+  });
+  orphan.coordinator.pushTranslationDelta('th', 'Valid turn', {
+    sourceLang: 'th',
+    targetLang: 'en',
+  });
+  orphan.coordinator.onTurnDispatched({
+    laneId: 'th',
+    turnId: 1,
+    sourceLang: 'th',
+    targetLang: 'en',
+  });
+  orphan.coordinator.noteEchoDropped('th', 2);
+  const lane = (
+    orphan.coordinator as unknown as {
+      lanes: Map<
+        string,
+        { hasActiveSpeech: boolean; pendingTranslation: string }
+      >;
+    }
+  ).lanes.get('th');
+  assert.ok(lane);
+  // Simulate speech activity from the dropped echo utterance so the orphan delta
+  // cannot attach to the dispatched/recent valid turn paths.
+  lane.hasActiveSpeech = true;
+  orphan.events.length = 0;
+  orphan.coordinator.pushTranslationDelta('th', ' ORPHAN', {
+    sourceLang: 'th',
+    targetLang: 'en',
+  });
+  assert.equal(orphan.events.length, 0);
+  assert.equal(lane.pendingTranslation, '');
+
+  // Starting a genuinely new turn clears the orphan suppression window immediately.
+  orphan.coordinator.noteInputEmitted('th', 3, {
+    sourceLang: 'th',
+    targetLang: 'en',
+  });
+  orphan.coordinator.pushTranslationDelta('th', 'Clean turn', {
+    sourceLang: 'th',
+    targetLang: 'en',
+  });
+  assert.ok(
+    orphan.events.includes('out:3:Clean turn'),
+    `expected clean new turn delta, got ${JSON.stringify(orphan.events)}`
+  );
+  assert.equal(
+    orphan.events.some((event) => event.includes('ORPHAN')),
+    false
   );
 });
 

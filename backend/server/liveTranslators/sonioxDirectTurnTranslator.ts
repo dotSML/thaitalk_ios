@@ -108,6 +108,7 @@ interface DirectTurnRuntimeState {
   fallbackModel?: string;
   fallbackTtftMs?: number;
   fallbackDurationMs?: number;
+  userCancelled?: boolean;
   textAbortController: AbortController;
   ttsAbortController: AbortController;
 }
@@ -281,6 +282,17 @@ export function createSonioxDirectTurnTranslator(
 
   const turnSourceTextById = new Map<number, string>();
   const turnStates = new Map<number, DirectTurnRuntimeState>();
+  const finalizedTurnIds = new Set<number>();
+  const FINALIZED_TURN_ID_LIMIT = 256;
+  const markTurnFinalized = (turnId: number): void => {
+    finalizedTurnIds.delete(turnId);
+    finalizedTurnIds.add(turnId);
+    while (finalizedTurnIds.size > FINALIZED_TURN_ID_LIMIT) {
+      const oldest = finalizedTurnIds.values().next().value;
+      if (oldest === undefined) break;
+      finalizedTurnIds.delete(oldest);
+    }
+  };
 
   const clearPendingTtsFlushTimer = (state: DirectTurnRuntimeState): void => {
     if (state.pendingTtsFlushTimer) {
@@ -358,7 +370,7 @@ export function createSonioxDirectTurnTranslator(
     host.params.liveModel === 'soniox_sts_v6';
 
   const THAI_QUESTION_END_RE =
-    /(?:ไหม|มั้ย|เหรอ|หรือเปล่า|ป่าว|หรือยัง|รึยัง|อะไร|ที่ไหน|เท่าไหร่|เท่าไร|กี่|\?)\s*(?:ครับ|ค่ะ|คะ)?\s*$/u;
+    /(?:(?:(?:หรือเปล่า|หรือยัง|รึยัง|อย่างไร|ยังไง|เมื่อไหร่|เมื่อไร|เท่าไหร่|เท่าไร|ที่ไหน|ทำไม|อะไร|หรือ|ใคร|ไหม|มั้ย|เหรอ|ป่าว|กี่|[?？])\s*[?？]?\s*(?:ครับผม|ครับ|ค่ะ|คะ)?\s*[?？]?|(?:ครับผม|ครับ|ค่ะ|คะ)\s*[?？]))\s*$/u;
   const isThaiQuestionEnding = (text: string): boolean => {
     const trimmed = text.trim();
     if (!trimmed) return false;
@@ -420,7 +432,12 @@ export function createSonioxDirectTurnTranslator(
           .replace(/นะครับ(?=$|[\s,.!?…,])/g, 'นะคะ')
           .replace(
             /ครับผม(?=$|[\s,.!?…,])/g,
-            questionEnding ? 'คะ' : 'ค่ะ'
+            (match, offset: number, whole: string) => {
+              const isEnding = /^[\s.!?,;:…]*$/u.test(
+                whole.slice(offset + match.length)
+              );
+              return questionEnding && isEnding ? 'คะ' : 'ค่ะ';
+            }
           )
           .replace(
             /ครับ(?=$|[\s,.!?…,])/g,
@@ -557,6 +574,7 @@ export function createSonioxDirectTurnTranslator(
       state.ttsAbortController.abort();
       turnStates.delete(turnId);
     }
+    markTurnFinalized(turnId);
     host.markTurnAudioCancelled(turnId);
     host.audioSequencer.cancelTurn(turnId);
     host.getExistingSonioxTtsClient()?.cancelTurn(turnId);
@@ -597,6 +615,8 @@ export function createSonioxDirectTurnTranslator(
     empty: boolean | undefined
   ) => {
     if (state.completed) return;
+    markTurnFinalized(state.turnId);
+    fastCoordinator.noteTurnRejected(resolveLaneForState(state), state.turnId);
     clearTurnTtsTimers(state);
     state.completed = true;
     turnSourceTextById.delete(state.turnId);
@@ -1270,7 +1290,7 @@ export function createSonioxDirectTurnTranslator(
 
       const handleDirectGuardrailFailure = (): boolean => {
         if (directValid) return false;
-        host.emitGuardrailEvent({
+        emitDirectGuardrailEventOnce(state, {
           turnId: state.turnId,
           targetLang,
           reason: directVerdict.reason ?? 'meta_commentary',
@@ -1347,7 +1367,7 @@ export function createSonioxDirectTurnTranslator(
                   : undefined;
               polishOutcome = directValid ? 'polished' : 'rescued_guardrail';
             } else {
-              host.emitGuardrailEvent({
+              emitDirectGuardrailEventOnce(state, {
                 turnId: state.turnId,
                 targetLang,
                 reason: polishedVerdict.reason ?? 'meta_commentary',
@@ -1358,7 +1378,7 @@ export function createSonioxDirectTurnTranslator(
           }
         } catch (polishErr) {
           if (polishErr instanceof TranslationGuardrailError) {
-            host.emitGuardrailEvent({
+            emitDirectGuardrailEventOnce(state, {
               turnId: state.turnId,
               targetLang,
               reason: polishErr.reason,
@@ -1382,6 +1402,11 @@ export function createSonioxDirectTurnTranslator(
 
       if (state.completed || host.isClosedOrAborted()) return;
       if (!usedPolished && !directValid) {
+        if (canRescueViaFallbackText) {
+          host.noteTurnPolishOutcome?.(state.turnId, 'rescued_invalid');
+          handOffToFallbackText();
+          return;
+        }
         host.noteTurnPolishOutcome?.(state.turnId, 'failed_polish');
         finalizeTurnNow(state, true);
         return;
@@ -1567,7 +1592,7 @@ export function createSonioxDirectTurnTranslator(
           })
         : null;
       if (fallbackGuardrail && !fallbackGuardrail.ok) {
-        host.emitGuardrailEvent({
+        emitDirectGuardrailEventOnce(state, {
           turnId: state.turnId,
           targetLang,
           reason: fallbackGuardrail.reason ?? 'meta_commentary',
@@ -1616,6 +1641,19 @@ export function createSonioxDirectTurnTranslator(
         originalText: state.sourceText,
         translatedText: cleanFallback,
       });
+
+      if (
+        !state.completed &&
+        !state.userCancelled &&
+        !host.isClosedOrAborted()
+      ) {
+        // Mid-stream guardrail rejection may have cancelled corrupted direct TTS;
+        // the clean rescued fallback text is allowed to speak again unless the
+        // user explicitly cancelled playback for this turn.
+        state.ttsAbortController = new AbortController();
+        state.ttsSettled = false;
+        host.unmarkTurnAudioCancelled?.(state.turnId);
+      }
 
       if (!canStreamVoiceForState(state)) {
         finalizeTurnNow(state, false);
@@ -1689,7 +1727,7 @@ export function createSonioxDirectTurnTranslator(
   const initialFastTuning = resolveFastSettleTuning();
 
   const onOutputTranscript: FastTranslationCoordinatorCallbacks['onOutputTranscript'] = (delta, turnId, langs) => {
-    if (host.isClosedOrAborted() || !delta) return;
+    if (host.isClosedOrAborted() || !delta || finalizedTurnIds.has(turnId)) return;
     const state = getOrCreateTurnState(turnId);
     if (state.completed || state.guardrailRejected) return;
     const resolved = langs ?? host.getTurnLanguages(turnId);
@@ -1727,7 +1765,7 @@ export function createSonioxDirectTurnTranslator(
     }
   };
   const onStartTts: FastTranslationCoordinatorCallbacks['onStartTts'] = ({ turnId, sourceLang, targetLang, initialText }) => {
-    if (host.isClosedOrAborted()) return;
+    if (host.isClosedOrAborted() || finalizedTurnIds.has(turnId)) return;
     const state = getOrCreateTurnState(turnId);
     if (state.completed || state.guardrailRejected) return;
 
@@ -1776,7 +1814,7 @@ export function createSonioxDirectTurnTranslator(
     startSonioxTtsStream(state, fixedInitial, false);
   };
   const onAppendTts: FastTranslationCoordinatorCallbacks['onAppendTts'] = (turnId, delta) => {
-    if (host.isClosedOrAborted() || !delta) return;
+    if (host.isClosedOrAborted() || !delta || finalizedTurnIds.has(turnId)) return;
     const state = turnStates.get(turnId);
     if (!state || state.completed || state.guardrailRejected || !state.targetLang) return;
     if (!state.ttsStarted && isPolishMode && !isSimultaneousActive()) return;
@@ -1871,7 +1909,7 @@ export function createSonioxDirectTurnTranslator(
     flushPendingSonioxTtsChunks(state, false);
   };
   const onFinishTts: FastTranslationCoordinatorCallbacks['onFinishTts'] = (turnId, fullText) => {
-    if (host.isClosedOrAborted()) return;
+    if (host.isClosedOrAborted() || finalizedTurnIds.has(turnId)) return;
     const state = turnStates.get(turnId);
     if (!state || state.completed) return;
 
@@ -2064,7 +2102,7 @@ export function createSonioxDirectTurnTranslator(
     maybeCompleteOrFallbackTts(state);
   };
   const onTurnEmpty: FastTranslationCoordinatorCallbacks['onTurnEmpty'] = (turnId, langs) => {
-    if (host.isClosedOrAborted()) return;
+    if (host.isClosedOrAborted() || finalizedTurnIds.has(turnId)) return;
     const state = getOrCreateTurnState(turnId);
     if (state.completed) return;
     state.sourceLang = langs.sourceLang;
@@ -2282,6 +2320,7 @@ export function createSonioxDirectTurnTranslator(
       }
     },
     onInputTranscriptEmitted: (lane, turnId, langs) => {
+      if (finalizedTurnIds.has(turnId)) return;
       const resolvedLane: SonioxLaneId =
         lane ?? (laneMode ? 'partner' : 'all');
       if (langs) {
@@ -2309,6 +2348,7 @@ export function createSonioxDirectTurnTranslator(
       cleanupDroppedTurnState(turnId);
     },
     onTurnDispatched: (task) => {
+      if (finalizedTurnIds.has(task.turnId)) return;
       const resolvedLane: SonioxLaneId =
         task.lane ?? (laneMode ? 'partner' : 'all');
       const { sourceLang, targetLang } = task.langs;
@@ -2350,6 +2390,7 @@ export function createSonioxDirectTurnTranslator(
           host.markTurnAudioCancelled(id);
           const state = turnStates.get(id);
           if (state) {
+            state.userCancelled = true;
             resetTurnTtsCancelState(state, {
               abort: true,
               markCancelled: false,
@@ -2357,6 +2398,7 @@ export function createSonioxDirectTurnTranslator(
           }
         }
         for (const state of turnStates.values()) {
+          state.userCancelled = true;
           resetTurnTtsCancelState(state, {
             abort: true,
             markCancelled: true,
@@ -2391,6 +2433,7 @@ export function createSonioxDirectTurnTranslator(
         sonioxTtsClient?.cancelTurn(turnId);
         const scopedState = turnStates.get(turnId);
         if (scopedState) {
+          scopedState.userCancelled = true;
           resetTurnTtsCancelState(scopedState, {
             abort: true,
             markCancelled: false,
@@ -2414,6 +2457,7 @@ export function createSonioxDirectTurnTranslator(
           sonioxTtsClient?.cancelTurn(id);
           const state = turnStates.get(id);
           if (state) {
+            state.userCancelled = true;
             resetTurnTtsCancelState(state, {
               abort: true,
               markCancelled: false,
@@ -2421,6 +2465,7 @@ export function createSonioxDirectTurnTranslator(
           }
         }
         for (const state of turnStates.values()) {
+          state.userCancelled = true;
           resetTurnTtsCancelState(state, {
             abort: true,
             markCancelled: true,
@@ -2440,6 +2485,7 @@ export function createSonioxDirectTurnTranslator(
       }
       turnStates.clear();
       turnSourceTextById.clear();
+      finalizedTurnIds.clear();
       fastCoordinator.reset();
     },
   };

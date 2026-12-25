@@ -15684,6 +15684,7 @@ test('Soniox Gemini Polish rescues a guardrail-failed direct draft via polishReg
   const port = await listenEphemeral(server);
   const restoreGeminiKey = withGeminiKey('test_polish_guardrail_key');
   let fetchCalls = 0;
+  let fallbackTextCalls = 0;
   const restoreMockFetch = withMockFetch(async () => {
     fetchCalls += 1;
     const translation =
@@ -15739,6 +15740,18 @@ test('Soniox Gemini Polish rescues a guardrail-failed direct draft via polishReg
       onRuntimeClose: () => {},
       sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
       canUseGeminiFallback: () => true,
+      streamTextTranslation: async () => {
+        fallbackTextCalls += 1;
+        return {
+          producedOutput: true,
+          fullText:
+            'สวัสดีครับ — This phrase carries a warm Thai nuance that softens the refusal.',
+          model: 'gemini-4-helium',
+          usedFallback: false,
+          ttftMs: 1,
+          durationMs: 1,
+        };
+      },
       manualFinalizeSettleMs: 40,
       manualFinalizeMaxSettleMs: 120,
       manualFinalizeWaitEmptyMs: 300,
@@ -15755,10 +15768,12 @@ test('Soniox Gemini Polish rescues a guardrail-failed direct draft via polishReg
       `expected fallback guardrail event, got ${JSON.stringify(guardrailEvents)}`
     );
 
-    // Turn 2: both direct draft and polish output fail; must reject with empty completion.
+    // Turn 2: both direct draft and polish output fail; fallback text is attempted
+    // and also fails validation, so the turn rejects with an empty completion.
     controller.onActivityEnd();
     await waitForCondition(() => completes.length === 2, 2_500, 'both-fail polish turn complete');
     assert.equal(finalizeCount, 2);
+    assert.equal(fallbackTextCalls, 1);
     assert.equal(completes[1]?.empty, true);
     assert.equal(fetchCalls, 2);
   } finally {
@@ -19485,6 +19500,285 @@ test('Voice-selection matrix: Soniox pipelines with combined voiceAutoMatch=true
     );
     assert.equal(result.enrollments.length, 2);
     assert.equal(result.cloneReadyCount(), 2);
+  }
+});
+
+test('Unified Live opening agent_text pre-seed is grapheme-safe for Thai combining clusters and emoji surrogate pairs', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const thaiBases = 'กขฃคฅฆงจฉชซฌญฎฏฐ';
+  assert.equal(thaiBases.length, 16);
+  const cases: Array<{
+    direction: 'en-to-th' | 'th-to-en';
+    sourceText: string;
+    sourceLang: 'en' | 'th';
+    targetLang: 'en' | 'th';
+    outputText: string;
+    expectedPrefix: string;
+  }> = [
+    {
+      direction: 'en-to-th',
+      sourceText:
+        'Please tell me everything that happened during the meeting this afternoon because I missed it.',
+      sourceLang: 'en',
+      targetLang: 'th',
+      outputText: `${thaiBases}\u0E48ข้าวครับ`,
+      expectedPrefix: thaiBases.slice(0, 15),
+    },
+    {
+      direction: 'th-to-en',
+      sourceText:
+        'วันนี้ฉันตื่นเช้ามากเพราะต้องไปส่งเพื่อนที่สนามบินแต่เช้าและจะกลับบ้านตอนเย็น',
+      sourceLang: 'th',
+      targetLang: 'en',
+      outputText: 'abcdefghijklmno😀 hello',
+      expectedPrefix: 'abcdefghijklmno',
+    },
+  ];
+
+  for (const entry of cases) {
+    const server = http.createServer();
+    const wss = new WebSocketServer({ noServer: true });
+    const sttFrames: Array<Record<string, unknown>> = [];
+    let sttWs: WebSocket | null = null;
+    server.on('upgrade', (_req, socket, head) => {
+      wss.handleUpgrade(_req, socket, head, (ws) => {
+        sttWs = ws;
+        ws.on('message', (raw) => {
+          const text = wsRawDataToUtf8(raw);
+          if (!text.startsWith('{')) return;
+          const msg = JSON.parse(text) as Record<string, unknown>;
+          sttFrames.push(msg);
+          handleSonioxSttPing(ws, msg);
+        });
+      });
+    });
+    const port = await listenEphemeral(server);
+    let controller: SonioxLiveBridgeController | null = null;
+    try {
+      controller = await connectUnifiedLiveBridge({
+        apiKey: 'sk_test_grapheme_preseed',
+        params: makeBaseParams({
+          liveModel: 'soniox-direct',
+          liveTts: 'gemini-3.8-tts',
+          direction: entry.direction,
+          partnerLang: 'en',
+          turnMode: 'auto',
+        }),
+        isAborted: () => false,
+        onInputTranscript: () => {},
+        onOutputTranscript: () => {},
+        onAudioChunk: () => true,
+        onTurnComplete: () => {},
+        onRuntimeError: () => {},
+        onRuntimeClose: () => {},
+        sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+        trailingSettleMs: 30,
+        maxSettleMs: 120,
+        waitAfterEndMs: 30,
+        canUseGeminiFallback: () => true,
+        streamNativeSpeech: async (p) => {
+          p.onAudioChunk(makeFakePcmBase64(480, 0x24));
+          return {
+            emittedAudio: true,
+            totalBytes: 480,
+            chunkCount: 1,
+            model: 'gemini-3.8-flash-tts',
+          };
+        },
+      });
+      requireWs(sttWs, 'STT').send(
+        JSON.stringify({
+          tokens: [
+            {
+              text: entry.sourceText,
+              is_final: true,
+              language: entry.sourceLang,
+              translation_status: 'original',
+            },
+            { text: '<end>', is_final: true },
+            {
+              text: entry.outputText,
+              is_final: true,
+              language: entry.targetLang,
+              source_language: entry.sourceLang,
+              translation_status: 'translation',
+            },
+          ],
+        })
+      );
+      await waitForCondition(
+        () => sttFrames.some((frame) => frame.type === 'agent_text'),
+        2_000,
+        `grapheme-safe agent_text pre-seed (${entry.targetLang})`
+      );
+      const preseed = sttFrames.find((frame) => frame.type === 'agent_text');
+      assert.equal(preseed?.end_of_segment, false);
+      assert.equal(preseed?.text, entry.expectedPrefix);
+      assert.equal(String(preseed?.text).length <= 16, true);
+    } finally {
+      controller?.close();
+      wss.close();
+      await closeServer(server);
+    }
+  }
+});
+
+test('Unified Live replaceOutputTranscript keeps a matching agent_text prefix cursor after guardrail rescue without duplicate resend', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  const sttFrames: Array<Record<string, unknown>> = [];
+  let sttWs: WebSocket | null = null;
+  server.on('upgrade', (req, socket, head) => {
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      if (req.url?.includes('tts')) {
+        ws.on('message', (raw) => {
+          const msg = JSON.parse(wsRawDataToUtf8(raw)) as Record<string, unknown>;
+          if (
+            typeof msg.text === 'string' &&
+            typeof msg.stream_id === 'string'
+          ) {
+            ws.send(
+              JSON.stringify({
+                stream_id: msg.stream_id,
+                audio: makeFakePcmBase64(480, 0x33),
+                audio_end: msg.text_end === true,
+              })
+            );
+          }
+        });
+        return;
+      }
+      sttWs = ws;
+      ws.on('message', (raw) => {
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        sttFrames.push(msg);
+        handleSonioxSttPing(ws, msg);
+      });
+    });
+  });
+  const port = await listenEphemeral(server);
+  let controller: SonioxLiveBridgeController | null = null;
+  try {
+    const outputEvents: Array<{
+      text: string;
+      turnId: number;
+      replaceText?: string;
+    }> = [];
+    const completes: Array<{ turnId: number; empty: boolean | undefined }> = [];
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_replace_prefix_cursor',
+      params: makeBaseParams({
+        liveModel: 'soniox-direct',
+        liveTts: 'soniox-tts-rt-v2',
+        direction: 'en-to-th',
+        partnerLang: 'en',
+        turnMode: 'auto',
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: (text, turnId, _langs, options) =>
+        outputEvents.push({ text, turnId, replaceText: options?.replaceText }),
+      onAudioChunk: () => true,
+      onTurnComplete: (empty, turnId) => completes.push({ turnId, empty }),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      ttsCandidateUrls: [`ws://127.0.0.1:${port}/tts-websocket`],
+      trailingSettleMs: 120,
+      maxSettleMs: 300,
+      waitAfterEndMs: 100,
+      canUseGeminiFallback: () => true,
+      streamTextTranslation: async () => ({
+        producedOutput: true,
+        fullText: 'สวัสดีครับ',
+        model: 'gemini-4-helium',
+      }),
+    });
+    requireWs(sttWs, 'STT').send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'Hello okay okay okay',
+            is_final: true,
+            language: 'en',
+            translation_status: 'original',
+          },
+          { text: '<end>', is_final: true },
+          {
+            text: 'สวัสดี',
+            is_final: true,
+            language: 'th',
+            source_language: 'en',
+            translation_status: 'translation',
+          },
+        ],
+      })
+    );
+    const agentFrames = () =>
+      sttFrames.filter((frame) => frame.type === 'agent_text');
+    await waitForCondition(
+      () => agentFrames().length === 1,
+      2_000,
+      'opening agent_text pre-seed before rescue'
+    );
+    assert.equal(agentFrames()[0]?.text, 'สวัสดี');
+    assert.equal(agentFrames()[0]?.end_of_segment, false);
+
+    requireWs(sttWs, 'STT').send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: ' โอเค โอเค โอเค',
+            is_final: true,
+            language: 'th',
+            source_language: 'en',
+            translation_status: 'translation',
+          },
+        ],
+      })
+    );
+    await waitForCondition(
+      () => completes.length === 1,
+      3_000,
+      'guardrail rescue turn complete'
+    );
+    const replaceEvent = outputEvents.find(
+      (event) => event.replaceText === 'สวัสดีครับ'
+    );
+    assert.ok(replaceEvent, 'Expected replaceOutputTranscript rescue event');
+    assert.equal(completes[0]?.empty, false);
+    // Matching prefix kept the cursor intact: no end_of_segment close and no
+    // duplicate opening pre-seed for the rescued text.
+    assert.equal(agentFrames().length, 1);
+    assert.equal(
+      agentFrames().some((frame) => frame.end_of_segment === true),
+      false
+    );
+
+    controller.onPlaybackProgress?.({
+      turnId: replaceEvent.turnId,
+      playedMs: 1_000,
+      durationMs: 1_000,
+      characterIndex: 100,
+      audioEnded: false,
+    });
+    await waitForCondition(
+      () => agentFrames().length === 2,
+      1_000,
+      'suffix-only agent_text progress after rescue'
+    );
+    assert.deepEqual(agentFrames()[1], {
+      type: 'agent_text',
+      text: 'ครับ',
+      end_of_segment: false,
+    });
+  } finally {
+    controller?.close();
+    wss.close();
+    await closeServer(server);
   }
 });
 

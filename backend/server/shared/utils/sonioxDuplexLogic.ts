@@ -82,6 +82,7 @@ const ECHO_OSCILLATION_WINDOW_MS = 8_000;
 const ECHO_OSCILLATION_MIN_CONTAINMENT = 0.65;
 const ECHO_OSCILLATION_MIN_REVERSE_CONTAINMENT = 0.7;
 const ECHO_EXACT_SHORT_OUTPUT_TAIL_MS = 650;
+const ECHO_EXACT_SHORT_OSCILLATION_WINDOW_MS = 2_000;
 
 /**
  * Returns true when a Soniox token carries an explicit third-language tag outside
@@ -149,9 +150,17 @@ export function detectEchoOscillation(
   if (!compactNext || !compactPrev) return false;
 
   // Exact normalized match of the entire just-spoken short output is speaker
-  // feedback (e.g. "โอเค" -> echo -> "โอเค"), never a protected quick reply.
-  if (compactNext === compactPrev) return true;
-  if (SHORT_QUICK_REPLY_RE.test(trimmedNext)) return false;
+  // feedback (e.g. "โอเค" -> echo -> "โอเค"), never a protected quick reply —
+  // but only inside the tight acoustic feedback window so a genuine human quick
+  // reply 2.5-8s later still passes.
+  const isShortQuickReply = SHORT_QUICK_REPLY_RE.test(trimmedNext);
+  if (compactNext === compactPrev) {
+    return (
+      !isShortQuickReply ||
+      elapsedMs <= ECHO_EXACT_SHORT_OSCILLATION_WINDOW_MS
+    );
+  }
+  if (isShortQuickReply) return false;
   if (compactNext.length < 4 || compactPrev.length < 4) return false;
 
   const forward = computeEchoContainment(trimmedNext, trimmedPrev);
