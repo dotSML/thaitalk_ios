@@ -2004,8 +2004,8 @@ struct PostParityGatheringTests {
 
         #expect(registry.resolveEffectiveSpeakerId(rawSpeaker: " Guest\nOne ", nowMs: nil) == "Guest One")
         #expect(registry.resolveEffectiveSpeakerId(rawSpeaker: nil, nowMs: 50_000) == "Guest One")
-        #expect(registry.resolveEffectiveSpeakerId(rawSpeaker: nil, nowMs: 56_000) == "Guest One")
-        #expect(registry.resolveEffectiveSpeakerId(rawSpeaker: nil, nowMs: 56_001) == "1")
+        #expect(registry.resolveEffectiveSpeakerId(rawSpeaker: nil, nowMs: 52_500) == "Guest One")
+        #expect(registry.resolveEffectiveSpeakerId(rawSpeaker: nil, nowMs: 52_501) == "1")
         #expect(registry.resolveEffectiveSpeakerId(rawSpeaker: nil, nowMs: 49_999) == "1")
 
         _ = registry.recordSpeakerSpeech(
@@ -2014,8 +2014,8 @@ struct PostParityGatheringTests {
             sampleRate: 16_000,
             nowMs: 60_000
         )
-        #expect(registry.resolveEffectiveSpeakerId(rawSpeaker: nil, nowMs: 66_000) == "spk_recorded")
-        #expect(registry.resolveEffectiveSpeakerId(rawSpeaker: nil, nowMs: 66_001) == "1")
+        #expect(registry.resolveEffectiveSpeakerId(rawSpeaker: nil, nowMs: 62_500) == "spk_recorded")
+        #expect(registry.resolveEffectiveSpeakerId(rawSpeaker: nil, nowMs: 62_501) == "1")
 
         registry.reset()
         #expect(registry.getAllProfiles().isEmpty)

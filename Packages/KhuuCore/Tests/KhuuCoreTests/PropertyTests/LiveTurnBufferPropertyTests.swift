@@ -240,7 +240,14 @@ struct LiveTurnBufferPropertyTests {
                 if let wpm, wpm.isFinite { entry.speakingRateWpm = wpm }
                 if let speakerId {
                     let trimmed = speakerId.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty { entry.speakerId = trimmed }
+                    if !trimmed.isEmpty {
+                        if let existing = entry.speakerId, !existing.isEmpty, existing != trimmed {
+                            entry.speakerLabel = nil
+                            entry.speakerColorIndex = nil
+                            entry.speakerVoiceStatus = nil
+                        }
+                        entry.speakerId = trimmed
+                    }
                 }
                 if let speakerLabel {
                     let trimmed = speakerLabel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -328,6 +335,11 @@ struct LiveTurnBufferPropertyTests {
                     }
                 } else {
                     let drained = model.allOrdered
+                    let distinctSpeakers = Set(
+                        drained.compactMap {
+                            $0.speakerId?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        }.filter { !$0.isEmpty }
+                    )
                     func expectedCombinedInput(_ entry: ShadowTurn) -> String {
                         let trimmedInput = entry.trimmedInput
                         let trimmedProvisional = entry.trimmedProvisional
@@ -339,36 +351,60 @@ struct LiveTurnBufferPropertyTests {
                         ).separator
                         return trimmedInput + separator + trimmedProvisional
                     }
-                    let expectedInput = drained.map(expectedCombinedInput).filter { !$0.isEmpty }.joined(separator: " ")
-                    let expectedOutput = drained.map(\.trimmedOutput).filter { !$0.isEmpty }.joined(separator: " ")
-                    if completed.input != expectedInput {
-                        problems.append("drain input=\(PropGen.preview(completed.input)) expected=\(PropGen.preview(expectedInput))")
-                    }
-                    if completed.output != expectedOutput {
-                        problems.append("drain output=\(PropGen.preview(completed.output)) expected=\(PropGen.preview(expectedOutput))")
-                    }
-                    if completed.volatileTailText != "" {
-                        problems.append("drain left volatile tail")
-                    }
-                    // Both single-turn and multi-turn drains must clamp uncertain spans
-                    // to the trimmed combined input length.
-                    if let spans = completed.uncertainSpans {
-                        let length = completed.input.utf16.count
-                        if spans.contains(where: { $0.start < 0 || $0.end < $0.start || $0.end > length }) {
-                            problems.append("drained spans out of bounds length=\(length) spans=\(spans.count)")
+                    if drained.count > 1 && distinctSpeakers.count > 1 {
+                        let oldest = drained[0]
+                        model.turns.removeValue(forKey: oldest.turnId)
+                        model.order.removeAll { $0 == oldest.turnId }
+                        if completed.turnId != oldest.turnId {
+                            problems.append("multi-speaker drain turnId=\(completed.turnId) expected=\(oldest.turnId)")
                         }
-                    }
-                    model.turns.removeAll()
-                    model.order.removeAll()
-                    if !drained.isEmpty {
-                        let expectedTurnId: Int
-                        if drained.count == 1 {
-                            expectedTurnId = drained[0].turnId
-                        } else {
-                            expectedTurnId = requested ?? drained.last!.turnId
+                        if completed.input != expectedCombinedInput(oldest) {
+                            problems.append("multi-speaker drain input=\(PropGen.preview(completed.input)) expected=\(PropGen.preview(expectedCombinedInput(oldest)))")
                         }
-                        if completed.turnId != expectedTurnId {
-                            problems.append("drain turnId=\(completed.turnId) expected=\(expectedTurnId)")
+                        if completed.output != oldest.trimmedOutput {
+                            problems.append("multi-speaker drain output=\(PropGen.preview(completed.output)) expected=\(PropGen.preview(oldest.trimmedOutput))")
+                        }
+                        if completed.volatileTailText != "" {
+                            problems.append("multi-speaker drain left volatile tail")
+                        }
+                        if let spans = completed.uncertainSpans {
+                            let length = completed.input.utf16.count
+                            if spans.contains(where: { $0.start < 0 || $0.end < $0.start || $0.end > length }) {
+                                problems.append("multi-speaker drained spans out of bounds length=\(length)")
+                            }
+                        }
+                    } else {
+                        let expectedInput = drained.map(expectedCombinedInput).filter { !$0.isEmpty }.joined(separator: " ")
+                        let expectedOutput = drained.map(\.trimmedOutput).filter { !$0.isEmpty }.joined(separator: " ")
+                        if completed.input != expectedInput {
+                            problems.append("drain input=\(PropGen.preview(completed.input)) expected=\(PropGen.preview(expectedInput))")
+                        }
+                        if completed.output != expectedOutput {
+                            problems.append("drain output=\(PropGen.preview(completed.output)) expected=\(PropGen.preview(expectedOutput))")
+                        }
+                        if completed.volatileTailText != "" {
+                            problems.append("drain left volatile tail")
+                        }
+                        // Both single-turn and multi-turn drains must clamp uncertain spans
+                        // to the trimmed combined input length.
+                        if let spans = completed.uncertainSpans {
+                            let length = completed.input.utf16.count
+                            if spans.contains(where: { $0.start < 0 || $0.end < $0.start || $0.end > length }) {
+                                problems.append("drained spans out of bounds length=\(length) spans=\(spans.count)")
+                            }
+                        }
+                        model.turns.removeAll()
+                        model.order.removeAll()
+                        if !drained.isEmpty {
+                            let expectedTurnId: Int
+                            if drained.count == 1 {
+                                expectedTurnId = drained[0].turnId
+                            } else {
+                                expectedTurnId = requested ?? drained.last!.turnId
+                            }
+                            if completed.turnId != expectedTurnId {
+                                problems.append("drain turnId=\(completed.turnId) expected=\(expectedTurnId)")
+                            }
                         }
                     }
                 }
@@ -592,75 +628,106 @@ struct LiveTurnBufferPropertyTests {
             }
 
             let completed = buffer.completeTurnOrDrain(turnId: nil, drainWhenMissing: false)
-            let trimmedInputs = (1...turnCount).map { inputs[$0]!.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-            let trimmedOutputs = (1...turnCount).map { outputs[$0]!.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-            let expectedInput = trimmedInputs.joined(separator: " ")
-            let expectedOutput = trimmedOutputs.joined(separator: " ")
-
             var problems: [String] = []
-            if completed.input != expectedInput {
-                problems.append("input=\(PropGen.preview(completed.input)) expected=\(PropGen.preview(expectedInput))")
-            }
-            if completed.output != expectedOutput {
-                problems.append("output=\(PropGen.preview(completed.output)) expected=\(PropGen.preview(expectedOutput))")
-            }
-            if completed.turnId != turnCount {
-                problems.append("turnId=\(completed.turnId) expected=\(turnCount)")
-            }
-            if completed.sourceLang != nil || completed.targetLang != nil {
-                problems.append("multi-drain should drop unpaired languages")
-            }
-            if completed.provisionalInput != nil {
-                problems.append("provisionalInput should be nil after drain")
-            }
-            if completed.updatedAtMs != expectedUpdatedAt {
-                problems.append("updatedAt=\(completed.updatedAtMs) expected=\(expectedUpdatedAt)")
-            }
-            let expectedAvg: Double? = confidences.isEmpty ? nil : confidences.reduce(0, +) / Double(confidences.count)
-            if let expectedAvg {
-                if let actual = completed.avgConfidence, abs(actual - expectedAvg) > 1e-9 {
-                    problems.append("avgConfidence=\(actual) expected=\(expectedAvg)")
-                } else if completed.avgConfidence == nil {
-                    problems.append("avgConfidence missing")
+            if Set(storedSpeakerIds.values).count > 1 {
+                // Distinct Gathering speakers must never merge on nil-turn drain; oldest drains first.
+                let expectedInput = inputs[1]!.trimmingCharacters(in: .whitespacesAndNewlines)
+                let expectedOutput = outputs[1]!.trimmingCharacters(in: .whitespacesAndNewlines)
+                if completed.turnId != 1 {
+                    problems.append("multi-speaker turnId=\(completed.turnId) expected=1")
                 }
-            } else if completed.avgConfidence != nil {
-                problems.append("avgConfidence present unexpectedly")
-            }
-            if completed.speakingRateWpm != expectedWpm {
-                problems.append("wpm=\(String(describing: completed.speakingRateWpm)) expected=\(String(describing: expectedWpm))")
-            }
-            let orderedIds = Array(1...turnCount)
-            let speakerTurnId = orderedIds.last {
-                storedSpeakerIds[$0] != nil ||
-                    storedSpeakerLabels[$0] != nil ||
-                    storedColors[$0] != nil ||
-                    storedStatuses[$0] != nil
-            }
-            let expectedSpeakerId = speakerTurnId.flatMap { storedSpeakerIds[$0] }
-            let expectedSpeakerLabel = speakerTurnId.flatMap { storedSpeakerLabels[$0] }
-            let expectedColor = speakerTurnId.flatMap { storedColors[$0] }
-            let expectedStatus = speakerTurnId.flatMap { storedStatuses[$0] }
-            if completed.speakerId != expectedSpeakerId {
-                problems.append("speakerId=\(String(describing: completed.speakerId)) expected=\(String(describing: expectedSpeakerId))")
-            }
-            if completed.speakerLabel != expectedSpeakerLabel {
-                problems.append("speakerLabel=\(String(describing: completed.speakerLabel)) expected=\(String(describing: expectedSpeakerLabel))")
-            }
-            if completed.speakerColorIndex != expectedColor {
-                problems.append("color=\(String(describing: completed.speakerColorIndex)) expected=\(String(describing: expectedColor))")
-            }
-            if completed.speakerVoiceStatus != expectedStatus {
-                problems.append("status=\(String(describing: completed.speakerVoiceStatus)) expected=\(String(describing: expectedStatus))")
-            }
-            let mergedLength = completed.input.utf16.count
-            for span in completed.uncertainSpans ?? [] {
-                if span.start < 0 || span.end < span.start || span.end > mergedLength {
-                    problems.append("span \(span.start)..<\(span.end) out of 0..<\(mergedLength)")
-                    break
+                if completed.input != expectedInput {
+                    problems.append("multi-speaker input=\(PropGen.preview(completed.input)) expected=\(PropGen.preview(expectedInput))")
                 }
-            }
-            if !buffer.getActiveTurns().isEmpty || buffer.hasAnyContent || buffer.getPreview() != nil {
-                problems.append("buffer not empty after drain")
+                if completed.output != expectedOutput {
+                    problems.append("multi-speaker output=\(PropGen.preview(completed.output)) expected=\(PropGen.preview(expectedOutput))")
+                }
+                let expectedRemainingActive = (2...turnCount).filter { id in
+                    !inputs[id]!.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || !outputs[id]!.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                }.count
+                if buffer.getActiveTurns().count != expectedRemainingActive {
+                    problems.append("multi-speaker remaining=\(buffer.getActiveTurns().count) expected=\(expectedRemainingActive)")
+                }
+                if completed.speakerId != storedSpeakerIds[1] {
+                    problems.append("multi-speaker speakerId=\(String(describing: completed.speakerId)) expected=\(String(describing: storedSpeakerIds[1]))")
+                }
+                if let spans = completed.uncertainSpans {
+                    let length = completed.input.utf16.count
+                    if spans.contains(where: { $0.start < 0 || $0.end < $0.start || $0.end > length }) {
+                        problems.append("multi-speaker spans out of bounds")
+                    }
+                }
+            } else {
+                let trimmedInputs = (1...turnCount).map { inputs[$0]!.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                let trimmedOutputs = (1...turnCount).map { outputs[$0]!.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                let expectedInput = trimmedInputs.joined(separator: " ")
+                let expectedOutput = trimmedOutputs.joined(separator: " ")
+
+                if completed.input != expectedInput {
+                    problems.append("input=\(PropGen.preview(completed.input)) expected=\(PropGen.preview(expectedInput))")
+                }
+                if completed.output != expectedOutput {
+                    problems.append("output=\(PropGen.preview(completed.output)) expected=\(PropGen.preview(expectedOutput))")
+                }
+                if completed.turnId != turnCount {
+                    problems.append("turnId=\(completed.turnId) expected=\(turnCount)")
+                }
+                if completed.sourceLang != nil || completed.targetLang != nil {
+                    problems.append("multi-drain should drop unpaired languages")
+                }
+                if completed.provisionalInput != nil {
+                    problems.append("provisionalInput should be nil after drain")
+                }
+                if completed.updatedAtMs != expectedUpdatedAt {
+                    problems.append("updatedAt=\(completed.updatedAtMs) expected=\(expectedUpdatedAt)")
+                }
+                let expectedAvg: Double? = confidences.isEmpty ? nil : confidences.reduce(0, +) / Double(confidences.count)
+                if let expectedAvg {
+                    if let actual = completed.avgConfidence, abs(actual - expectedAvg) > 1e-9 {
+                        problems.append("avgConfidence=\(actual) expected=\(expectedAvg)")
+                    } else if completed.avgConfidence == nil {
+                        problems.append("avgConfidence missing")
+                    }
+                } else if completed.avgConfidence != nil {
+                    problems.append("avgConfidence present unexpectedly")
+                }
+                if completed.speakingRateWpm != expectedWpm {
+                    problems.append("wpm=\(String(describing: completed.speakingRateWpm)) expected=\(String(describing: expectedWpm))")
+                }
+                let orderedIds = Array(1...turnCount)
+                let speakerTurnId = orderedIds.last {
+                    storedSpeakerIds[$0] != nil ||
+                        storedSpeakerLabels[$0] != nil ||
+                        storedColors[$0] != nil ||
+                        storedStatuses[$0] != nil
+                }
+                let expectedSpeakerId = speakerTurnId.flatMap { storedSpeakerIds[$0] }
+                let expectedSpeakerLabel = speakerTurnId.flatMap { storedSpeakerLabels[$0] }
+                let expectedColor = speakerTurnId.flatMap { storedColors[$0] }
+                let expectedStatus = speakerTurnId.flatMap { storedStatuses[$0] }
+                if completed.speakerId != expectedSpeakerId {
+                    problems.append("speakerId=\(String(describing: completed.speakerId)) expected=\(String(describing: expectedSpeakerId))")
+                }
+                if completed.speakerLabel != expectedSpeakerLabel {
+                    problems.append("speakerLabel=\(String(describing: completed.speakerLabel)) expected=\(String(describing: expectedSpeakerLabel))")
+                }
+                if completed.speakerColorIndex != expectedColor {
+                    problems.append("color=\(String(describing: completed.speakerColorIndex)) expected=\(String(describing: expectedColor))")
+                }
+                if completed.speakerVoiceStatus != expectedStatus {
+                    problems.append("status=\(String(describing: completed.speakerVoiceStatus)) expected=\(String(describing: expectedStatus))")
+                }
+                let mergedLength = completed.input.utf16.count
+                for span in completed.uncertainSpans ?? [] {
+                    if span.start < 0 || span.end < span.start || span.end > mergedLength {
+                        problems.append("span \(span.start)..<\(span.end) out of 0..<\(mergedLength)")
+                        break
+                    }
+                }
+                if !buffer.getActiveTurns().isEmpty || buffer.hasAnyContent || buffer.getPreview() != nil {
+                    problems.append("buffer not empty after drain")
+                }
             }
 
             if !problems.isEmpty {
