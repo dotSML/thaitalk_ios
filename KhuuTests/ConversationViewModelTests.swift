@@ -4718,8 +4718,9 @@ final class ConversationViewModelTests: XCTestCase {
         let pcmB = Data(repeating: 0x44, count: 38_400).base64EncodedString() // 800ms
         env.ws.onFrame?(.audio(base64Pcm24k: pcmA, turnId: 1, targetLang: .th))
         env.ws.onFrame?(.audio(base64Pcm24k: pcmB, turnId: 2, targetLang: .en))
-        _ = await assertWaitUntil { env.engine.enqueuedPCM16.count == 2 }
-        XCTAssertEqual(vm.activePlaybackTargetLang, .en)
+        _ = await assertWaitUntil {
+            env.engine.enqueuedPCM16.count == 2 && vm.activePlaybackTargetLang == .en
+        }
 
         env.engine.onPlaybackStateChanged?(PlaybackStateEvent(
             isPlaying: true,
