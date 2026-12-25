@@ -608,3 +608,69 @@ test('prepareLiveTurnCommit recovers Thai prefixes, trusts authoritative codes, 
     null
   );
 });
+
+test('deloopTranscript and hasTranscriptRepetitionLoop respect strictly faithful repeated interjections only with sourceText', () => {
+  const faithful = [
+    ['ไม่ ไม่ ไม่!', 'No, no, no!'],
+    ['ไม่ ไม่ ไม่ ครับ', 'No, no, no!'],
+    ['ไม่ ไม่ ไม่ ไม่!', 'No, no, no, no!'],
+  ] as const;
+  for (const [output, source] of faithful) {
+    assert.deepEqual(deloopTranscript(output, source), {
+      text: output,
+      hadLoop: false,
+      droppedEntirely: false,
+    });
+    assert.equal(hasTranscriptRepetitionLoop(output, source), false, output);
+  }
+
+  // Backward-compatible 1-arg calls still detect the spaced Thai triple.
+  assert.deepEqual(deloopTranscript('ไม่ ไม่ ไม่!'), {
+    text: '',
+    hadLoop: true,
+    droppedEntirely: true,
+  });
+  assert.equal(hasTranscriptRepetitionLoop('ไม่ ไม่ ไม่!'), true);
+
+  // Non-matching shapes are still delooped/rejected even with a repeated source.
+  assert.deepEqual(deloopTranscript('ครับ okay okay okay', 'No, no, no!'), {
+    text: 'ครับ',
+    hadLoop: true,
+    droppedEntirely: false,
+  });
+  assert.equal(
+    hasTranscriptRepetitionLoop('ครับ okay okay okay', 'No, no, no!'),
+    true
+  );
+  assert.deepEqual(
+    deloopTranscript('ไม่ ไม่ ไม่ ไม่ ไม่', 'No, no, no!'),
+    {
+      text: '',
+      hadLoop: true,
+      droppedEntirely: true,
+    }
+  );
+  assert.equal(
+    hasTranscriptRepetitionLoop('ไม่ ไม่ ไม่ ไม่ ไม่', 'No, no, no!'),
+    true
+  );
+  assert.deepEqual(deloopTranscript('โอเค โอเค โอเค', 'Okay'), {
+    text: '',
+    hadLoop: true,
+    droppedEntirely: true,
+  });
+  assert.deepEqual(deloopTranscript('okay okay okay', ''), {
+    text: '',
+    hadLoop: true,
+    droppedEntirely: true,
+  });
+  assert.equal(hasTranscriptRepetitionLoop('okay okay okay', ''), true);
+
+  // Unspaced Thai loops are never exempt even with a repeated source.
+  assert.deepEqual(deloopTranscript('ไม่ไม่ไม่', 'No, no, no!'), {
+    text: '',
+    hadLoop: true,
+    droppedEntirely: true,
+  });
+  assert.equal(hasTranscriptRepetitionLoop('ไม่ไม่ไม่', 'No, no, no!'), true);
+});

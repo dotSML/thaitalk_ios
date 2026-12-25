@@ -244,3 +244,81 @@ test('adversarial repetition loops with separators and short n-grams are rejecte
     assert.equal(verdict.reason, 'repetition_loop', item.outputText);
   }
 });
+
+test('adversarial guardrail prioritizes repetition loops, infers TH->ET nil sourceLang, and enforces strict faithful repeats', () => {
+  const loopBeforeGloss = evaluateTranslationGuardrail({
+    sourceText: 'Hello',
+    outputText: 'สวัสดี—สวัสดี—สวัสดี',
+    targetLang: 'th',
+  });
+  assert.equal(loopBeforeGloss.ok, false);
+  assert.equal(loopBeforeGloss.reason, 'repetition_loop');
+
+  const thaiSource =
+    'วันนี้ฉันตื่นเช้ามากเพราะต้องไปส่งเพื่อนที่สนามบินแต่เช้า';
+  const etOutput =
+    'Täna ärkasin ma väga vara, sest pidin hommikul sõbra lennujaama viima ja seejärel kohe tööle minema, enne kui päike üldse tõusis.';
+  const nilSourceLang = evaluateTranslationGuardrail({
+    sourceText: thaiSource,
+    outputText: etOutput,
+    targetLang: 'et',
+  });
+  assert.equal(nilSourceLang.ok, true, JSON.stringify(nilSourceLang));
+
+  for (const outputText of ['okay,okay,okay', 'okay...okay...okay']) {
+    const verdict = evaluateTranslationGuardrail({
+      sourceText: 'That sounds fine to me.',
+      outputText,
+      targetLang: 'en',
+    });
+    assert.equal(
+      verdict.ok,
+      false,
+      `Expected punctuation-separated loop rejection for ${outputText}: ${JSON.stringify(verdict)}`
+    );
+    assert.equal(verdict.reason, 'repetition_loop', outputText);
+  }
+
+  const faithfulPass = [
+    ['No, no, no!', 'ไม่ ไม่ ไม่!'],
+    ['No, no, no!', 'ไม่ ไม่ ไม่ ครับ'],
+    ['No, no, no, no!', 'ไม่ ไม่ ไม่ ไม่!'],
+  ] as const;
+  for (const [sourceText, outputText] of faithfulPass) {
+    const verdict = evaluateTranslationGuardrail({
+      sourceText,
+      outputText,
+      targetLang: 'th',
+    });
+    assert.equal(
+      verdict.ok,
+      true,
+      `${sourceText} -> ${outputText}: ${JSON.stringify(verdict)}`
+    );
+  }
+
+  const faithfulReject = [
+    ['No, no, no!', 'ครับ okay okay okay'],
+    ['No, no, no!', 'ไม่ ไม่ ไม่ ไม่ ไม่'],
+    ['Okay', 'โอเค โอเค โอเค'],
+    ['', 'okay okay okay'],
+    ['No, no, no!', 'ไม่ไม่ไม่'],
+  ] as const;
+  for (const [sourceText, outputText] of faithfulReject) {
+    const verdict = evaluateTranslationGuardrail({
+      sourceText,
+      outputText,
+      targetLang: 'th',
+    });
+    assert.equal(
+      verdict.ok,
+      false,
+      `${sourceText} -> ${outputText}: ${JSON.stringify(verdict)}`
+    );
+    assert.equal(
+      verdict.reason,
+      'repetition_loop',
+      `${sourceText} -> ${outputText}: ${JSON.stringify(verdict)}`
+    );
+  }
+});

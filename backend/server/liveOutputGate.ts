@@ -13,7 +13,10 @@ import {
   isStaleContextParrotOutput,
   shouldReleaseLiveOpeningBuffer,
 } from './shared/utils/sonioxLiveLogic.ts';
-import { evaluateTranslationGuardrail } from './shared/utils/translationGuardrail.ts';
+import {
+  evaluateTranslationGuardrail,
+  isFaithfulRepeatedInterjection,
+} from './shared/utils/translationGuardrail.ts';
 
 /** Maximum time audio may be held waiting for a matching validated transcript. */
 export const LIVE_AUDIO_HOLD_BUDGET_MS = 400;
@@ -87,12 +90,9 @@ export function evaluateLiveOutputGate(
   }
 
   // Reject embedded/trailing repetition loops even when the translation
-  // guardrail's source-exemption path did not flag them, unless the source
-  // itself contains a repetition loop.
-  if (
-    hasTranscriptRepetitionLoop(output) &&
-    !hasTranscriptRepetitionLoop(source)
-  ) {
+  // guardrail did not flag them, unless the output is a strictly shape-matched
+  // literal translation of a repeated source interjection.
+  if (hasTranscriptRepetitionLoop(output, source)) {
     return reject('repetition_loop', 'repeated token span');
   }
 
@@ -121,6 +121,7 @@ export function evaluateLiveOutputGate(
 
   if (
     params.targetLang &&
+    !isFaithfulRepeatedInterjection(output, source) &&
     isInvalidLiveTranslationOutput({
       outputText: output,
       sourceText: source,

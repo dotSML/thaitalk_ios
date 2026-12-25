@@ -798,12 +798,21 @@ export function createLlmTurnTranslator(
       const rawFinalText = cleanLiveTranscript(
         streamResult.fullText || accumulatedText
       ).trim();
-      const deloopedOutput = deloopTranscript(rawFinalText);
+      const deloopedOutput = deloopTranscript(rawFinalText, mtInputText);
       const finalText = deloopedOutput.droppedEntirely
         ? ''
         : deloopedOutput.text;
       const delayedDeloop = deloopedOutput.hadLoop && !openingBufferOpen;
-      if (delayedDeloop && !finalText) {
+      if (
+        openingBufferOpen &&
+        (deloopedOutput.droppedEntirely ||
+          (deloopedOutput.hadLoop && !finalText))
+      ) {
+        guardrailRejectionDetail = {
+          reason: 'repetition_loop',
+          detail: 'repetition loop detected in final output',
+        };
+      } else if (delayedDeloop && !finalText) {
         guardrailRejectionDetail = {
           reason: 'repetition_loop',
           detail: 'repeated token span',
@@ -890,7 +899,7 @@ export function createLlmTurnTranslator(
       } else {
         if (delayedDeloop && finalText) {
           const emittedClean = cleanLiveTranscript(emittedOutputText).trim();
-          if (finalText !== emittedClean || finalText !== rawFinalText) {
+          if (emittedClean.length > 0 && finalText !== emittedClean) {
             host.replaceOutputTranscript?.(finalText, turnId);
           }
         }
@@ -1299,11 +1308,15 @@ export function createLlmTurnTranslator(
           const queuedActive = activeTextTurns.get(id);
           if (queuedActive) {
             queuedActive.audioSuppressed = true;
+            queuedActive.playbackCancelled = true;
+            queuedActive.streamAbort.abort();
             queuedActive.ttsAbort.abort();
           }
         }
         for (const active of activeTextTurns.values()) {
           active.audioSuppressed = true;
+          active.playbackCancelled = true;
+          active.streamAbort.abort();
           host.markTurnAudioCancelled(active.turnId);
           active.ttsAbort.abort();
         }

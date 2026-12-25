@@ -336,3 +336,69 @@ test('decodedBase64ByteLength clamps malformed and excessive padding edge length
     );
   }
 });
+
+test('evaluateLiveOutputGate enforces strict faithful repeated-interjection exemption and transcript loop scope', () => {
+  const faithfulPass = [
+    ['No, no, no!', 'ไม่ ไม่ ไม่!'],
+    ['No, no, no!', 'ไม่ ไม่ ไม่ ครับ'],
+    ['No, no, no, no!', 'ไม่ ไม่ ไม่ ไม่!'],
+  ] as const;
+  for (const [sourceText, outputText] of faithfulPass) {
+    const verdict = evaluateLiveOutputGate(
+      gateParams({
+        outputText,
+        sourceText,
+        targetLang: 'th',
+        partnerLang: 'en',
+        isFinal: true,
+      })
+    );
+    assert.equal(
+      verdict.ok,
+      true,
+      `${sourceText} -> ${outputText}: ${JSON.stringify(verdict)}`
+    );
+  }
+
+  const faithfulReject = [
+    ['No, no, no!', 'ครับ okay okay okay'],
+    ['No, no, no!', 'ไม่ ไม่ ไม่ ไม่ ไม่'],
+    ['Okay', 'โอเค โอเค โอเค'],
+    ['', 'okay okay okay'],
+    ['No, no, no!', 'ไม่ไม่ไม่'],
+  ] as const;
+  for (const [sourceText, outputText] of faithfulReject) {
+    const verdict = evaluateLiveOutputGate(
+      gateParams({
+        outputText,
+        sourceText,
+        targetLang: sourceText ? 'th' : undefined,
+        partnerLang: 'en',
+        isFinal: true,
+      })
+    );
+    assert.equal(
+      verdict.ok,
+      false,
+      `${sourceText} -> ${outputText}: ${JSON.stringify(verdict)}`
+    );
+    assert.equal(
+      verdict.reason,
+      'repetition_loop',
+      `${sourceText} -> ${outputText}: ${JSON.stringify(verdict)}`
+    );
+  }
+
+  // A looping source no longer globally skips the gate's transcript loop check.
+  const nonFaithfulAgainstLoopingSource = evaluateLiveOutputGate(
+    gateParams({
+      outputText: 'a a a b b b',
+      sourceText: 'No, no, no!',
+      targetLang: undefined,
+      partnerLang: 'en',
+      isFinal: false,
+    })
+  );
+  assert.equal(nonFaithfulAgainstLoopingSource.ok, false);
+  assert.equal(nonFaithfulAgainstLoopingSource.reason, 'repetition_loop');
+});

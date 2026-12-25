@@ -1293,3 +1293,151 @@ test('llmTurnTranslator scoped cancel aborts the active text stream and suppress
     translator.dispose();
   }
 });
+
+test('llmTurnTranslator preserves strictly faithful repeated interjections on final', async () => {
+  const params = makeParams({ textOnly: true });
+  const harness = createHostHarness(params);
+  const translator = createLlmTurnTranslator(
+    harness.host,
+    makeOptions(harness, {
+      streamTextTranslation: async () => makeTextResult('ไม่ ไม่ ไม่!'),
+    })
+  );
+  try {
+    translator.onTurnDispatched(makeTask(1, 'No, no, no!'));
+    await waitForCondition(
+      () => harness.completes.length === 1,
+      2_000,
+      'faithful repeated interjection completion'
+    );
+    assert.deepEqual(harness.outputs, [
+      { text: 'ไม่ ไม่ ไม่!', turnId: 1 },
+    ]);
+    assert.equal(harness.replaces.length, 0);
+    assert.equal(harness.finals.at(-1)?.text, 'ไม่ ไม่ ไม่!');
+    assert.equal(harness.guardrail.length, 0);
+    assert.deepEqual(harness.completes, [{ turnId: 1, empty: false }]);
+  } finally {
+    translator.dispose();
+  }
+});
+
+test('llmTurnTranslator emits guardrail event when opening-buffer final output is an entire repetition loop', async () => {
+  const params = makeParams({ textOnly: true });
+  const harness = createHostHarness(params);
+  const translator = createLlmTurnTranslator(
+    harness.host,
+    makeOptions(harness, {
+      streamTextTranslation: async () => makeTextResult('โอเค โอเค โอเค'),
+    })
+  );
+  try {
+    translator.onTurnDispatched(makeTask(1, 'Okay, that sounds good to me.'));
+    await waitForCondition(
+      () => harness.completes.length === 1,
+      2_000,
+      'whole opening-buffer loop rejection completion'
+    );
+    assert.equal(harness.outputs.length, 0);
+    assert.equal(harness.replaces.length, 0);
+    assert.equal(harness.finals.length, 0);
+    assert.equal(harness.guardrail.length, 1);
+    assert.equal(harness.guardrail[0]?.turnId, 1);
+    assert.equal(harness.guardrail[0]?.targetLang, 'th');
+    assert.equal(harness.guardrail[0]?.reason, 'repetition_loop');
+    assert.equal(
+      harness.guardrail[0]?.detail,
+      'repetition loop detected in final output'
+    );
+    assert.equal(harness.guardrail[0]?.action, 'rejected');
+    assert.deepEqual(harness.completes, [{ turnId: 1, empty: true }]);
+  } finally {
+    translator.dispose();
+  }
+});
+
+test('llmTurnTranslator skips redundant caption replacement when emitted text already matches delooped final', async () => {
+  const params = makeParams({ textOnly: true });
+  const harness = createHostHarness(params);
+  const translator = createLlmTurnTranslator(
+    harness.host,
+    makeOptions(harness, {
+      streamTextTranslation: async (streamParams) => {
+        streamParams.onTextDelta('สวัสดีครับ');
+        return makeTextResult('สวัสดีครับ โอเค โอเค โอเค');
+      },
+    })
+  );
+  try {
+    translator.onTurnDispatched(makeTask(1, 'Hello, how are you?'));
+    await waitForCondition(
+      () => harness.completes.length === 1,
+      2_000,
+      'non-redundant replacement completion'
+    );
+    assert.deepEqual(harness.outputs, [
+      { text: 'สวัสดีครับ', turnId: 1 },
+    ]);
+    assert.equal(harness.replaces.length, 0);
+    assert.equal(harness.finals.at(-1)?.text, 'สวัสดีครับ');
+    assert.deepEqual(harness.completes, [{ turnId: 1, empty: false }]);
+  } finally {
+    translator.dispose();
+  }
+});
+
+test('llmTurnTranslator unscoped cancel aborts the active text stream and suppresses late output transcripts', async () => {
+  const params = makeParams({ textOnly: true });
+  const harness = createHostHarness(params);
+  let streamSignal: AbortSignal | undefined;
+  let streamIsAborted: (() => boolean) | undefined;
+  let emitDelta: ((delta: string) => void) | undefined;
+  let resolveStream:
+    | ((result: StreamLiveTextTranslationResult) => void)
+    | undefined;
+  const translator = createLlmTurnTranslator(
+    harness.host,
+    makeOptions(harness, {
+      streamTextTranslation: async (streamParams) => {
+        streamSignal = streamParams.signal;
+        streamIsAborted = streamParams.isAborted;
+        emitDelta = streamParams.onTextDelta;
+        return new Promise<StreamLiveTextTranslationResult>((resolve) => {
+          resolveStream = resolve;
+        });
+      },
+    })
+  );
+  try {
+    translator.onTurnDispatched(
+      makeTask(1, 'Hello there, how are you doing today?')
+    );
+    await waitForCondition(
+      () =>
+        streamSignal !== undefined &&
+        streamIsAborted !== undefined &&
+        emitDelta !== undefined &&
+        resolveStream !== undefined,
+      2_000,
+      'pending text stream for unscoped cancel'
+    );
+    assert.equal(streamSignal?.aborted, false);
+    translator.onCancelPlayback?.();
+    assert.equal(streamSignal?.aborted, true);
+    assert.equal(streamIsAborted?.(), true);
+    emitDelta?.('สวัสดีครับ');
+    assert.equal(harness.outputs.length, 0);
+    resolveStream?.(makeTextResult('สวัสดีครับ'));
+    await waitForCondition(
+      () => harness.completes.length === 1,
+      2_000,
+      'globally cancelled text turn completion'
+    );
+    assert.equal(harness.outputs.length, 0);
+    assert.equal(harness.replaces.length, 0);
+    assert.equal(harness.finals.length, 0);
+    assert.deepEqual(harness.completes, [{ turnId: 1, empty: true }]);
+  } finally {
+    translator.dispose();
+  }
+});

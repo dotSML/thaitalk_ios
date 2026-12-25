@@ -236,51 +236,83 @@ function sourceAsksAboutLanguage(sourceLower: string): boolean {
   );
 }
 
+const THAI_POLITE_PARTICLES: ReadonlySet<string> = new Set([
+  'ครับ',
+  'ค่ะ',
+  'คะ',
+  'นะ',
+  'นะครับ',
+  'นะคะ',
+  'จ้า',
+  'ครับผม',
+]);
+
 function normalizeGuardrailLoopTokens(value: string): string[] {
   return value
     .trim()
-    .split(/\s+/)
+    .split(/(?:\s|[,;—–…]|\.{2,})+/u)
     .map((token) =>
       token
         .toLowerCase()
-        .replace(/^[.!?,;:"'“”‘’()[\]…]+|[.!?,;:"'“”‘’()[\]…]+$/g, '')
+        .replace(
+          /^[.!?,;:"'“”‘’()[\]…—–-]+|[.!?,;:"'“”‘’()[\]…—–-]+$/g,
+          ''
+        )
     )
     .filter(Boolean);
 }
 
-function hasTripleIdenticalSingleTokens(tokens: readonly string[]): boolean {
+function maxConsecutiveSingleTokenRun(tokens: readonly string[]): number {
+  if (tokens.length === 0) return 0;
+  let maxRun = 1;
   let runLength = 1;
   for (let i = 1; i < tokens.length; i += 1) {
     if (tokens[i] === tokens[i - 1]) {
       runLength += 1;
-      if (runLength >= 3) return true;
+      if (runLength > maxRun) maxRun = runLength;
     } else {
       runLength = 1;
     }
   }
-  return false;
+  return maxRun;
+}
+
+/**
+ * Strictly recognizes a literal 3x/4x repeated interjection translation (e.g.
+ * "No, no, no!" -> "ไม่ ไม่ ไม่!") where the source itself is a short repeated
+ * interjection and the output core is an identical-token run no longer than the
+ * source run. Allows at most one trailing Thai polite particle.
+ */
+export function isFaithfulRepeatedInterjection(
+  output: string,
+  source: string
+): boolean {
+  const sourceTokens = normalizeGuardrailLoopTokens(source);
+  if (sourceTokens.length < 3) return false;
+  const sourceMaxRun = maxConsecutiveSingleTokenRun(sourceTokens);
+  if (sourceMaxRun < 3 || sourceTokens.length > sourceMaxRun + 1) {
+    return false;
+  }
+
+  const outputTokens = normalizeGuardrailLoopTokens(output);
+  const lastToken = outputTokens[outputTokens.length - 1];
+  const coreOutput =
+    lastToken !== undefined && THAI_POLITE_PARTICLES.has(lastToken)
+      ? outputTokens.slice(0, -1)
+      : outputTokens;
+  if (coreOutput.length < 3 || coreOutput.length > 4) return false;
+  const firstToken = coreOutput[0];
+  if (!coreOutput.every((token) => token === firstToken)) return false;
+  return coreOutput.length <= sourceMaxRun;
 }
 
 function hasRepeatingNgramLoop(output: string, source = ''): boolean {
-  const tokens = normalizeGuardrailLoopTokens(output);
-  const sourceTrimmed = source.trim();
-  const sourceTokens = sourceTrimmed
-    ? normalizeGuardrailLoopTokens(sourceTrimmed)
-    : [];
-  const sourceHasTripleSingle = hasTripleIdenticalSingleTokens(sourceTokens);
+  if (isFaithfulRepeatedInterjection(output, source)) return false;
 
-  if (UNSPACED_THAI_LOOP_RE.test(output)) {
-    // Allow a literal translation of genuinely 3x-repeated emphatic source
-    // speech (e.g. "No, no, no!" -> "ไม่ ไม่ ไม่!") while still rejecting
-    // unspaced or embedded Thai baseline loops.
-    const isSpacedSingleTriple =
-      tokens.length === 3 &&
-      tokens[0] === tokens[1] &&
-      tokens[1] === tokens[2];
-    if (!(sourceHasTripleSingle && isSpacedSingleTriple)) return true;
-  }
+  if (UNSPACED_THAI_LOOP_RE.test(output)) return true;
   if (UNSPACED_LATIN_LOOP_RE.test(output)) return true;
 
+  const tokens = normalizeGuardrailLoopTokens(output);
   if (tokens.length < 3) return false;
 
   const maxSpan = Math.min(8, Math.floor(tokens.length / 3));
@@ -302,8 +334,6 @@ function hasRepeatingNgramLoop(output: string, source = ''): boolean {
       if (repeats >= 4) return true;
       if (
         repeats >= 3 &&
-        sourceTrimmed.length > 0 &&
-        !sourceHasTripleSingle &&
         (scalarLength(tokens[start]!) >= 2 ||
           /[\u0E00-\u0E7F]/u.test(tokens[start]!))
       ) {
@@ -699,7 +729,10 @@ export function evaluateTranslationGuardrail(
     .trim()
     .toLowerCase()
     .slice(0, TARGET_LANG_PREFIX_CHARS);
-  const isThaiToEstonian = target === 'et' && sourceLang === 'th';
+  const isThaiToEstonian =
+    target === 'et' &&
+    (sourceLang === 'th' ||
+      (!sourceLang && /[\u0E00-\u0E7F]/u.test(source)));
 
   // 1. Piecewise length-ratio ceiling (EN->TH / TH->EN calibrated).
   // Thai is compact and unspaced while Estonian is agglutinative with longer
@@ -732,15 +765,15 @@ export function evaluateTranslationGuardrail(
   });
   if (metaCommentaryResult) return metaCommentaryResult;
 
+  const repetitionLoopResult = checkRepetitionLoop({ output, source, target });
+  if (repetitionLoopResult) return repetitionLoopResult;
+
   const trailingGlossResult = checkTrailingGlosses({
     source,
     output,
     outputLength: outLen,
   });
   if (trailingGlossResult) return trailingGlossResult;
-
-  const repetitionLoopResult = checkRepetitionLoop({ output, source, target });
-  if (repetitionLoopResult) return repetitionLoopResult;
 
   return { ok: true };
 }
