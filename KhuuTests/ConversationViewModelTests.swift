@@ -524,6 +524,19 @@ final class ConversationViewModelTests: XCTestCase {
         return true
     }
 
+    @discardableResult
+    private func assertWaitUntil(
+        timeoutMs: Int = 2_000,
+        pollMs: Int = 10,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        _ condition: () -> Bool
+    ) async -> Bool {
+        let met = await waitUntil(timeoutMs: timeoutMs, pollMs: pollMs, condition)
+        XCTAssertTrue(met, file: file, line: line)
+        return met
+    }
+
     func testCorrectTurnReLooksUpIndexAfterAwaitAndDoesNotCrashWhenCleared() async {
         let env = makeEnv()
         defer { env.cleanup() }
@@ -4091,5 +4104,459 @@ final class ConversationViewModelTests: XCTestCase {
         vm.syncAudioConfig()
         XCTAssertEqual(env.engine.lastConfig?.idleSilencePauseMs ?? 0, 8_000, accuracy: 0.001)
         XCTAssertEqual(env.engine.lastConfig?.whisperSafe, true)
+    }
+
+    // MARK: - Guardrail, Barge-In, Repetition Loop & Playback Progress Hardening
+
+    func testGuardrailFallbackPreservesBufferedCaptionAndAudioWhileRejectedFlushesAndBlocks() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.autoPlayAudio = true
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(readyFrame(
+            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
+            liveModel: .sonioxStsV6,
+            liveTts: .sonioxTtsRtV2,
+            engine: "soniox_sts_v6",
+            engineSubMode: "direct_s2s"
+        ))
+        let ready = await waitUntil { vm.liveState == .listening }
+        XCTAssertTrue(ready)
+
+        env.ws.onFrame?(outputTranscriptFrame(text: "สวัสดี", segmentId: "s1"))
+        let pcm = Data(repeating: 0x22, count: 640).base64EncodedString()
+        env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 1, targetLang: .th))
+        let queued = await waitUntil {
+            env.engine.enqueuedPCM16.contains(where: { $0.turnId == 1 })
+                && vm.activePlaybackTargetLang == .th
+        }
+        XCTAssertTrue(queued)
+        XCTAssertEqual(vm.activeTurns.first?.output, "สวัสดี")
+
+        // Mark playback as started so the tracker has an open turn to cancel later.
+        env.engine.onPlaybackStateChanged?(PlaybackStateEvent(
+            isPlaying: true,
+            isSpeakerAudible: true,
+            remainingMs: 20,
+            hardwareTailMs: 120
+        ))
+        let playbackStarted = await waitUntil { vm.isPlayingLiveAudio }
+        XCTAssertTrue(playbackStarted)
+
+        env.ws.onFrame?(.guardrailEvent(
+            turnId: 1,
+            reason: "meta_commentary",
+            detail: nil,
+            action: "fallback",
+            targetLang: .th,
+            atMs: 100
+        ))
+        let fallbackHandled = await waitUntil { vm.diagnostics.guardrailRejectCount == 1 }
+        XCTAssertTrue(fallbackHandled)
+        XCTAssertEqual(
+            vm.activeTurns.first?.output,
+            "สวัสดี",
+            "fallback guardrail must preserve the rescued caption"
+        )
+        XCTAssertEqual(env.engine.flushPlaybackCount, 0, "fallback must not flush rescue audio")
+        XCTAssertEqual(vm.activePlaybackTargetLang, .th)
+        let endedBeforeReject = env.ws.sentFrames.contains { frame in
+            if case .playbackProgress(let turnId, _, _, _, _, let audioEnded) = frame {
+                return turnId == 1 && audioEnded
+            }
+            return false
+        }
+        XCTAssertFalse(endedBeforeReject, "fallback must not cancel playback progress")
+
+        // The rescued turnId remains eligible on the inbound fast path.
+        env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 1, targetLang: .th))
+        let rescuedChunkQueued = await waitUntil {
+            env.engine.enqueuedPCM16.filter { $0.turnId == 1 }.count == 2
+        }
+        XCTAssertTrue(rescuedChunkQueued, "fallback guardrail must not block rescued audio")
+
+        env.ws.onFrame?(.guardrailEvent(
+            turnId: 1,
+            reason: "meta_commentary",
+            detail: nil,
+            action: "rejected",
+            targetLang: .th,
+            atMs: 120
+        ))
+        let rejectedHandled = await waitUntil { env.engine.flushPlaybackCount == 1 }
+        XCTAssertTrue(rejectedHandled)
+        XCTAssertNil(vm.activePlaybackTargetLang)
+        XCTAssertTrue(vm.activeTurns.allSatisfy { $0.output.isEmpty }, "rejected guardrail must clear captions immediately")
+        let endedAfterReject = env.ws.sentFrames.contains { frame in
+            if case .playbackProgress(let turnId, _, _, _, _, let audioEnded) = frame {
+                return turnId == 1 && audioEnded
+            }
+            return false
+        }
+        XCTAssertTrue(endedAfterReject, "rejected guardrail must close playback progress")
+
+        let enqueuedCountAfterReject = env.engine.enqueuedPCM16.count
+        env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 1, targetLang: .th))
+        env.ws.onFrame?(outputTranscriptFrame(text: "Ghost", segmentId: "s1"))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(env.engine.enqueuedPCM16.count, enqueuedCountAfterReject)
+        XCTAssertTrue(vm.activeTurns.allSatisfy { $0.output.isEmpty })
+    }
+
+    func testInterruptLivePlaybackBlocksTurnsClearsCaptionsAndSendsTerminalProgress() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.autoPlayAudio = true
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(readyFrame(
+            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
+            liveModel: .sonioxStsV6,
+            liveTts: .sonioxTtsRtV2,
+            engine: "soniox_sts_v6",
+            engineSubMode: "simultaneous"
+        ))
+        _ = await assertWaitUntil { vm.liveState == .listening }
+
+        env.ws.onFrame?(outputTranscriptFrame(text: "สวัสดี", turnId: 1, turnSeq: 1, segmentId: "s1"))
+        env.ws.onFrame?(outputTranscriptFrame(
+            text: "Hello",
+            turnId: 2,
+            sourceLang: .th,
+            targetLang: .en,
+            turnSeq: 2,
+            segmentId: "s2"
+        ))
+        let pcm = Data(repeating: 0x33, count: 640).base64EncodedString()
+        env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 1, targetLang: .th))
+        env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 2, targetLang: .en))
+        let queuedBoth = await waitUntil {
+            env.engine.enqueuedPCM16.count == 2 && vm.activePlaybackTargetLang == .en
+        }
+        XCTAssertTrue(queuedBoth)
+        XCTAssertEqual(vm.activeTurns.map(\.turnId), [1, 2])
+
+        env.engine.onPlaybackStateChanged?(PlaybackStateEvent(
+            isPlaying: true,
+            isSpeakerAudible: true,
+            remainingMs: 40,
+            hardwareTailMs: 120
+        ))
+        _ = await assertWaitUntil { vm.isPlayingLiveAudio }
+        let progressStarted = await waitUntil(timeoutMs: 1_500) {
+            let startedIds = Set(env.ws.sentFrames.compactMap { frame -> Int? in
+                if case .playbackProgress(let turnId, _, _, _, _, _) = frame {
+                    return turnId
+                }
+                return nil
+            })
+            return startedIds.contains(1) && startedIds.contains(2)
+        }
+        XCTAssertTrue(progressStarted)
+
+        let flushBefore = env.engine.flushPlaybackCount
+        vm.interruptLivePlayback()
+        XCTAssertEqual(env.engine.flushPlaybackCount, flushBefore + 1)
+        XCTAssertNil(vm.activePlaybackTargetLang)
+        XCTAssertTrue(vm.activeTurns.allSatisfy { $0.output.isEmpty }, "Barge-in must clear runaway captions immediately")
+        XCTAssertTrue(env.ws.sentFrames.contains { frame in
+            if case .cancelPlayback = frame { return true }
+            return false
+        })
+
+        let endedTurnIds: Set<Int> = Set(env.ws.sentFrames.compactMap { frame -> Int? in
+            if case .playbackProgress(let turnId, _, _, _, _, let audioEnded) = frame,
+               audioEnded,
+               let turnId {
+                return turnId
+            }
+            return nil
+        })
+        XCTAssertTrue(endedTurnIds.contains(1), "interrupt must send terminal progress for turn 1")
+        XCTAssertTrue(endedTurnIds.contains(2), "interrupt must send terminal progress for turn 2")
+
+        let enqueuedAfterInterrupt = env.engine.enqueuedPCM16.count
+        env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 1, targetLang: .th))
+        env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 2, targetLang: .en))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(
+            env.engine.enqueuedPCM16.count,
+            enqueuedAfterInterrupt,
+            "Late audio for interrupted turns must be blocked"
+        )
+    }
+
+    func testOutputTranscriptRepetitionLoopFlushesAudioCancelsPlaybackAndCleansCaption() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.autoPlayAudio = true
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(readyFrame(
+            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
+            liveModel: .sonioxStsV6,
+            liveTts: .sonioxTtsRtV2,
+            engine: "soniox_sts_v6",
+            engineSubMode: "direct_s2s"
+        ))
+        _ = await assertWaitUntil { vm.liveState == .listening }
+
+        env.ws.onFrame?(outputTranscriptFrame(
+            text: "โอเค โอเค โอเค โอเค",
+            turnId: 1,
+            turnSeq: 1,
+            segmentId: "s1"
+        ))
+        let flushed = await waitUntil { env.engine.flushPlaybackCount >= 1 }
+        XCTAssertTrue(flushed)
+        XCTAssertTrue(env.ws.sentFrames.contains { frame in
+            if case .cancelPlayback(let turnId) = frame { return turnId == 1 }
+            return false
+        })
+        XCTAssertTrue(
+            vm.activeTurns.allSatisfy { !$0.output.contains("โอเค") },
+            "Dropped repetition loop must be cleared from captions"
+        )
+
+        let enqueuedBefore = env.engine.enqueuedPCM16.count
+        let pcm = Data(repeating: 0x55, count: 640).base64EncodedString()
+        env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 1, targetLang: .th))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(
+            env.engine.enqueuedPCM16.count,
+            enqueuedBefore,
+            "Loop-rejected turn audio must be blocked"
+        )
+
+        env.ws.onFrame?(outputTranscriptFrame(
+            text: "Hello ขอบคุณขอบคุณขอบคุณ",
+            turnId: 2,
+            turnSeq: 2,
+            segmentId: "s2"
+        ))
+        let repaired = await waitUntil {
+            vm.activeTurns.contains { $0.turnId == 2 && $0.output == "Hello" }
+        }
+        XCTAssertTrue(repaired, "Trailing repetition tail must be trimmed to the valid prefix")
+        XCTAssertGreaterThanOrEqual(env.engine.flushPlaybackCount, 2)
+        XCTAssertTrue(env.ws.sentFrames.contains { frame in
+            if case .cancelPlayback(let turnId) = frame { return turnId == 2 }
+            return false
+        })
+    }
+
+    func testLateOutputTranscriptAndAudioAfterTurnCompleteCannotResurrectGhostTurn() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.autoPlayAudio = true
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(readyFrame(
+            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
+            liveModel: .sonioxStsV6,
+            liveTts: .sonioxTtsRtV2,
+            engine: "soniox_sts_v6",
+            engineSubMode: "direct_s2s"
+        ))
+        _ = await assertWaitUntil { vm.liveState == .listening }
+
+        env.ws.onFrame?(outputTranscriptFrame(text: "สวัสดี", turnId: 1, turnSeq: 1, segmentId: "s1"))
+        env.ws.onFrame?(turnCompleteFrame(turnId: 1, turnSeq: 1, segmentId: "s1"))
+        let committed = await waitUntil { vm.turns.count == 1 && vm.activeTurns.isEmpty }
+        XCTAssertTrue(committed)
+
+        env.ws.onFrame?(outputTranscriptFrame(text: "Ghost", turnId: 1, turnSeq: 1, segmentId: "s1"))
+        let pcm = Data(repeating: 0x66, count: 640).base64EncodedString()
+        env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 1, targetLang: .th))
+        try? await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(vm.turns.count, 1)
+        XCTAssertEqual(vm.turns.first?.translatedText, "สวัสดี")
+        XCTAssertTrue(vm.activeTurns.isEmpty, "Late output after turnComplete must not resurrect a ghost turn")
+        XCTAssertTrue(env.engine.enqueuedPCM16.isEmpty, "Late audio after turnComplete must stay blocked")
+
+        env.ws.onFrame?(outputTranscriptFrame(text: "สบายดีไหม", turnId: 2, turnSeq: 2, segmentId: "s2"))
+        let nextTurn = await waitUntil {
+            vm.activeTurns.contains { $0.turnId == 2 && $0.output == "สบายดีไหม" }
+        }
+        XCTAssertTrue(nextTurn)
+    }
+
+    func testTurnCompleteKeepsTranslatingWhileLivePlaybackOrOutputActive() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(readyFrame(
+            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
+            liveModel: .sonioxStsV6,
+            liveTts: .sonioxTtsRtV2,
+            engine: "soniox_sts_v6",
+            engineSubMode: "simultaneous"
+        ))
+        _ = await assertWaitUntil { vm.liveState == .listening }
+
+        env.ws.onFrame?(outputTranscriptFrame(text: "สวัสดี", turnId: 1, turnSeq: 1, segmentId: "s1"))
+        env.engine.onPlaybackStateChanged?(PlaybackStateEvent(
+            isPlaying: true,
+            isSpeakerAudible: true,
+            remainingMs: 20,
+            hardwareTailMs: 120
+        ))
+        _ = await assertWaitUntil { vm.isPlayingLiveAudio }
+        env.ws.onFrame?(turnCompleteFrame(turnId: 1, turnSeq: 1, segmentId: "s1"))
+        _ = await assertWaitUntil { vm.turns.count == 1 }
+        XCTAssertEqual(
+            vm.liveState,
+            .translating,
+            "Active playback must keep auto live in .translating after turnComplete"
+        )
+
+        env.engine.onPlaybackStateChanged?(PlaybackStateEvent(
+            isPlaying: false,
+            isSpeakerAudible: false,
+            remainingMs: 0,
+            hardwareTailMs: 120
+        ))
+        _ = await assertWaitUntil { !vm.isPlayingLiveAudio }
+
+        env.ws.onFrame?(outputTranscriptFrame(text: "สบายดีไหม", turnId: 2, turnSeq: 2, segmentId: "s2"))
+        env.ws.onFrame?(turnCompleteFrame(turnId: 2, turnSeq: 2, segmentId: "s2"))
+        let listening = await waitUntil { vm.liveState == .listening }
+        XCTAssertTrue(listening, "turnComplete with no playback/output must return to .listening")
+    }
+
+    func testPlaybackProgressTicksImmediatelyAndEndsBeforePlaybackStateWithTurnId() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.autoPlayAudio = true
+        XCTAssertEqual(ConversationViewModel.playbackProgressTickIntervalMs, 100)
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(readyFrame(
+            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
+            liveModel: .sonioxStsV6,
+            liveTts: .sonioxTtsRtV2,
+            engine: "soniox_sts_v6",
+            engineSubMode: "simultaneous"
+        ))
+        _ = await assertWaitUntil { vm.liveState == .listening }
+
+        env.ws.onFrame?(outputTranscriptFrame(text: "สวัสดี", turnId: 1, turnSeq: 1, segmentId: "s1"))
+        // 12,000 bytes @ 24 kHz PCM16 = 250 ms so the 100 ms loop cannot finish before turnComplete.
+        let pcm = Data(repeating: 0x77, count: 12_000).base64EncodedString()
+        env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 1, targetLang: .th))
+        _ = await assertWaitUntil {
+            vm.activePlaybackTargetLang == .th && env.engine.enqueuedPCM16.count == 1
+        }
+
+        env.engine.onPlaybackStateChanged?(PlaybackStateEvent(
+            isPlaying: true,
+            isSpeakerAudible: true,
+            remainingMs: 250,
+            hardwareTailMs: 120
+        ))
+        _ = await assertWaitUntil { vm.isPlayingLiveAudio }
+        let immediateProgress = env.ws.sentFrames.contains { frame in
+            if case .playbackProgress(let turnId, let playedMs, let durationMs, let text, _, let audioEnded) = frame {
+                return turnId == 1
+                    && (playedMs ?? -1) < (durationMs ?? 0)
+                    && durationMs == 250
+                    && text == "สวัสดี"
+                    && !audioEnded
+            }
+            return false
+        }
+        XCTAssertTrue(immediateProgress, "Playback start must emit an immediate progress tick carrying current text")
+
+        env.ws.onFrame?(turnCompleteFrame(turnId: 1, turnSeq: 1, segmentId: "s1"))
+        _ = await assertWaitUntil { vm.turns.count == 1 }
+
+        env.engine.onPlaybackStateChanged?(PlaybackStateEvent(
+            isPlaying: false,
+            isSpeakerAudible: false,
+            remainingMs: 0,
+            hardwareTailMs: 120
+        ))
+        _ = await assertWaitUntil { !vm.isPlayingLiveAudio }
+
+        let frames = env.ws.sentFrames
+        let endedIndex = frames.lastIndex { frame in
+            if case .playbackState(let state, let turnId, _, _, _) = frame {
+                return state == "ended" && turnId == 1
+            }
+            return false
+        }
+        XCTAssertNotNil(endedIndex, "Ended playbackState must include the single active turnId")
+        let progressIndex = frames.lastIndex { frame in
+            if case .playbackProgress(let turnId, _, _, let text, _, let audioEnded) = frame {
+                return turnId == 1 && text == "สวัสดี" && audioEnded
+            }
+            return false
+        }
+        XCTAssertNotNil(progressIndex)
+        if let endedIndex, let progressIndex {
+            XCTAssertLessThan(
+                progressIndex,
+                endedIndex,
+                "Terminal playback_progress must be sent before ended playbackState"
+            )
+        }
+    }
+
+    func testStandaloneHistoryReplayDoesNotSendLivePlaybackStateFrames() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(readyFrame())
+        _ = await assertWaitUntil { vm.liveState == .listening }
+
+        vm.replayingTurnId = "turn-history"
+        env.engine.setHasPendingLivePlayback(false)
+        env.engine.onPlaybackStateChanged?(PlaybackStateEvent(
+            isPlaying: true,
+            isSpeakerAudible: true,
+            remainingMs: 500,
+            hardwareTailMs: 120
+        ))
+        _ = await assertWaitUntil { vm.isPlayingLiveAudio }
+        env.engine.onPlaybackStateChanged?(PlaybackStateEvent(
+            isPlaying: false,
+            isSpeakerAudible: false,
+            remainingMs: 0,
+            hardwareTailMs: 120
+        ))
+        _ = await assertWaitUntil { !vm.isPlayingLiveAudio }
+        try? await Task.sleep(for: .milliseconds(20))
+
+        let playbackStates = env.ws.sentFrames.compactMap { frame -> String? in
+            if case .playbackState(let state, _, _, _, _) = frame { return state }
+            return nil
+        }
+        XCTAssertTrue(
+            playbackStates.isEmpty,
+            "Standalone history WAV replay must not send live playbackState frames, got \(playbackStates)"
+        )
+
+        vm.replayingTurnId = nil
+        env.engine.onPlaybackStateChanged?(PlaybackStateEvent(
+            isPlaying: true,
+            isSpeakerAudible: true,
+            remainingMs: 100,
+            hardwareTailMs: 120
+        ))
+        _ = await assertWaitUntil { vm.isPlayingLiveAudio }
+        XCTAssertTrue(env.ws.sentFrames.contains { frame in
+            if case .playbackState(let state, _, _, _, _) = frame { return state == "started" }
+            return false
+        })
     }
 }

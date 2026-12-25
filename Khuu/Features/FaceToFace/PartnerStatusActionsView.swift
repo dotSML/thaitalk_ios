@@ -21,6 +21,7 @@ public struct PartnerStatusActionsView: View {
     public let isAutoLiveActive: Bool
     public let liveState: LiveStreamState
     public let isPlayingLiveAudio: Bool
+    public let activePlaybackTargetLang: LanguageCode?
     public let isManualActiveForThisPane: Bool
     public let isManualBusyElsewhere: Bool
     public let isManualTranslating: Bool
@@ -56,6 +57,7 @@ public struct PartnerStatusActionsView: View {
         isAutoLiveActive: Bool,
         liveState: LiveStreamState,
         isPlayingLiveAudio: Bool,
+        activePlaybackTargetLang: LanguageCode? = nil,
         isManualActiveForThisPane: Bool,
         isManualBusyElsewhere: Bool,
         isManualTranslating: Bool,
@@ -89,6 +91,7 @@ public struct PartnerStatusActionsView: View {
         self.isAutoLiveActive = isAutoLiveActive
         self.liveState = liveState
         self.isPlayingLiveAudio = isPlayingLiveAudio
+        self.activePlaybackTargetLang = activePlaybackTargetLang
         self.isManualActiveForThisPane = isManualActiveForThisPane
         self.isManualBusyElsewhere = isManualBusyElsewhere
         self.isManualTranslating = isManualTranslating
@@ -148,6 +151,19 @@ public struct PartnerStatusActionsView: View {
             return ""
         }
         return "\(parts.current)/\(parts.total)"
+    }
+
+    /// True only for the pane whose target language matches the live preview AND is the
+    /// pane currently receiving/speaking active playback (when the active target is known).
+    nonisolated static func showsSpeakingTranslation(
+        isPlayingLiveAudio: Bool,
+        livePreviewTargetLang: LanguageCode?,
+        activePlaybackTargetLang: LanguageCode?,
+        paneLang: LanguageCode
+    ) -> Bool {
+        guard isPlayingLiveAudio, livePreviewTargetLang == paneLang else { return false }
+        guard let activePlaybackTargetLang else { return true }
+        return activePlaybackTargetLang == paneLang
     }
 
     private var displayPositionLabel: String {
@@ -621,7 +637,12 @@ public struct PartnerStatusActionsView: View {
             .accessibilityValue(copy.a11yValueMuted)
             .accessibilityHint(copy.a11yResumeMicHint)
             .accessibilityAddTraits(.isSelected)
-        } else if isPlayingLiveAudio && livePreview?.targetLang == lang {
+        } else if Self.showsSpeakingTranslation(
+            isPlayingLiveAudio: isPlayingLiveAudio,
+            livePreviewTargetLang: livePreview?.targetLang,
+            activePlaybackTargetLang: activePlaybackTargetLang,
+            paneLang: lang
+        ) {
             Button(action: onInterruptLive) {
                 HStack(spacing: 5) {
                     Image(systemName: "speaker.wave.2.fill")

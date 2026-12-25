@@ -219,20 +219,47 @@ public struct PartnerPaneView: View {
         return txt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : txt
     }
 
+    /// True only when this pane is the one receiving/speaking active playback. When
+    /// `activePlaybackTargetLang` is known, the other pane must not also light up green.
+    nonisolated static func isReceivingOrSpeaking(
+        livePreview: LiveTurnSnapshot?,
+        paneLang: LanguageCode,
+        isPlayingLiveAudio: Bool,
+        activePlaybackTargetLang: LanguageCode?
+    ) -> Bool {
+        if let activePlaybackTargetLang, activePlaybackTargetLang != paneLang {
+            return false
+        }
+        if let live = livePreview, live.targetLang == paneLang {
+            return !live.output.isEmpty || isPlayingLiveAudio
+        }
+        return isPlayingLiveAudio
+    }
+
     private var borderState: PaneBorderState {
         if isManualActiveForThisPane && liveState == .speaking {
             return .recording
         }
         if isAutoLiveActive {
             if let live = livePreview {
-                if live.targetLang == lang && (!live.output.isEmpty || isPlayingLiveAudio) {
+                if Self.isReceivingOrSpeaking(
+                    livePreview: live,
+                    paneLang: lang,
+                    isPlayingLiveAudio: isPlayingLiveAudio,
+                    activePlaybackTargetLang: activePlaybackTargetLang
+                ) {
                     return .receivingOrSpeaking
                 }
                 if live.sourceLang == lang {
                     return .autoSpeakingHere
                 }
             }
-            if isPlayingLiveAudio {
+            if Self.isReceivingOrSpeaking(
+                livePreview: nil,
+                paneLang: lang,
+                isPlayingLiveAudio: isPlayingLiveAudio,
+                activePlaybackTargetLang: activePlaybackTargetLang
+            ) {
                 return .receivingOrSpeaking
             }
             return .autoIdle
@@ -336,6 +363,7 @@ public struct PartnerPaneView: View {
             isAutoLiveActive: isAutoLiveActive,
             liveState: liveState,
             isPlayingLiveAudio: isPlayingLiveAudio,
+            activePlaybackTargetLang: activePlaybackTargetLang,
             isManualActiveForThisPane: isManualActiveForThisPane,
             isManualBusyElsewhere: isManualBusyElsewhere,
             isManualTranslating: isManualTranslating,

@@ -71,7 +71,10 @@ public final class ConversationViewModel {
     @ObservationIgnored private var wasGateOpenLastFrame = false
     @ObservationIgnored private var playbackProgressTask: Task<Void, Never>?
     @ObservationIgnored private var playbackProgressTracker = LivePlaybackProgressTracker()
+    @ObservationIgnored private var completedOrRejectedTurnIds: [Int] = []
     internal static let streamStallThresholdMs: Double = 6_000
+    internal static let playbackProgressTickIntervalMs: Int = 100
+    private static let maxCompletedOrRejectedTurnIds = 64
 
     // MARK: - Zero-PII persisted usage telemetry (no @Observable overhead)
     @ObservationIgnored private var sessionTelemetryActive = false
@@ -1260,11 +1263,25 @@ public final class ConversationViewModel {
     }
 
     public func interruptLivePlayback() {
+        // Block every active/tracked turn so late in-flight KPT1/JSON audio frames cannot
+        // restart playback after the user barges in.
+        let activeSnapshots = turnBuffer.getActiveTurns()
+        let blockedTurnIds = activeSnapshots.map(\.turnId) + playbackProgressTracker.pendingTurnIds
+        InboundAudioFastPath.blockTurns(blockedTurnIds, gate: inboundAudioGate)
         audioEngine.flushLivePlayback()
         stopReplay()
         haptics?.play(.bargeInInterrupt)
-        if let ended = playbackProgressTracker.cancelTurn(turnId: nil) {
-            sendPlaybackProgressUpdates([ended])
+        for snapshot in activeSnapshots
+        where !snapshot.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            turnBuffer.interruptTurn(snapshot.turnId)
+        }
+        activeTurns = turnBuffer.getActiveTurns()
+        activePlaybackTargetLang = nil
+        playbackProgressTask?.cancel()
+        playbackProgressTask = nil
+        let endedUpdates = playbackProgressTracker.cancelAllTurns()
+        if !endedUpdates.isEmpty {
+            sendPlaybackProgressUpdates(endedUpdates)
         }
         if isAutoLiveActive {
             ws.send(.cancelPlayback(turnId: nil))
@@ -1374,6 +1391,7 @@ public final class ConversationViewModel {
         sessionConnection.cancelPendingDeactivateSafetyTimer()
         sessionConnection.resetRuntimeEchoLeakState()
         playbackProgressTracker.reset()
+        clearCompletedOrRejectedTurnIds()
         activePlaybackTargetLang = nil
         isHoldingFinalizedTurn = false
         sessionConnection.resetStreamWatchdog()
@@ -1537,31 +1555,22 @@ public final class ConversationViewModel {
             Task { @MainActor [weak self] in
                 guard let self,
                       self.audioCallbackEpoch.withLock({ $0 }) == callbackEpoch else { return }
+                let isStandaloneReplayOnly = self.transcriptStage.replayingTurnId != nil
+                    && !self.audioEngine.hasPendingLivePlayback
+                    && self.activePlaybackTargetLang == nil
                 self.isPlayingLiveAudio = event.isPlaying
                 self.diagnostics.playbackUnderrunCount = event.underrunCount
                 if self.isAutoLiveActive {
                     self.syncCarPlaySurfaces(immediate: false)
                 }
-                if self.isAutoLiveActive || self.liveMode == "manual" {
-                    let shouldNotifyServer = event.isSpeakerAudible || !event.isPlaying
-                    if shouldNotifyServer {
-                        self.ws.send(
-                            .playbackState(
-                                state: event.isSpeakerAudible ? "started" : "ended",
-                                turnId: nil,
-                                remainingMs: event.remainingMs,
-                                hardwareTailMs: event.hardwareTailMs,
-                                startsInMs: nil
-                            )
-                        )
-                    }
-                }
                 let playbackNowMs = ProcessInfo.processInfo.systemUptime * 1000.0
+                let pendingTurnIds = self.playbackProgressTracker.pendingTurnIds
+                let singleTurnId = pendingTurnIds.count == 1 ? pendingTurnIds.first : nil
                 if event.isPlaying {
                     let updates = self.playbackProgressTracker.setPlaybackActive(true, nowMs: playbackNowMs)
                     self.sendPlaybackProgressUpdates(updates)
                     if self.playbackProgressTracker.hasPendingTurns {
-                        self.startPlaybackProgressLoop()
+                        self.ensurePlaybackProgressLoopRunning()
                     }
                 } else {
                     self.playbackProgressTask?.cancel()
@@ -1570,6 +1579,20 @@ public final class ConversationViewModel {
                     self.sendPlaybackProgressUpdates(endedUpdates)
                     self.activePlaybackTargetLang = nil
                     self.sessionConnection.maybeDeactivateAfterTrailingPlayback()
+                }
+                if !isStandaloneReplayOnly && (self.isAutoLiveActive || self.liveMode == "manual") {
+                    let shouldNotifyServer = event.isSpeakerAudible || !event.isPlaying
+                    if shouldNotifyServer {
+                        self.ws.send(
+                            .playbackState(
+                                state: event.isSpeakerAudible ? "started" : "ended",
+                                turnId: singleTurnId,
+                                remainingMs: event.remainingMs,
+                                hardwareTailMs: event.hardwareTailMs,
+                                startsInMs: nil
+                            )
+                        )
+                    }
                 }
             }
             },
@@ -1769,6 +1792,7 @@ public final class ConversationViewModel {
                 self.audioEngine.flushLivePlayback()
                 self.audioEngine.clearCapturedTurnAudio()
                 self.sessionConnection.resetRuntimeEchoLeakState()
+                self.clearCompletedOrRejectedTurnIds()
                 let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
                 if attempt == 1, nowMs - self.lastConnectionWarningHapticAtMs >= 20_000 {
                     self.lastConnectionWarningHapticAtMs = nowMs
@@ -1928,6 +1952,7 @@ public final class ConversationViewModel {
                 state.turnTargetLang.removeAll(keepingCapacity: true)
                 state.turnTargetOrder.removeAll(keepingCapacity: true)
             }
+            clearCompletedOrRejectedTurnIds()
             if isAutoLivePausedForOffline {
                 isAutoLivePausedForOffline = false
                 _ = audioRoute.ensureActive(profile: desiredCaptureProfile, intent: .tabletopFarField)
@@ -2065,6 +2090,7 @@ public final class ConversationViewModel {
             let text, let turnId, let sourceLang, let targetLang,
             let turnSeq, let segmentId, let replaceText
         ):
+            if isTurnCompletedOrRejected(turnId) { return }
             if !text.isEmpty || replaceText?.isEmpty == false {
                 noteTurnTelemetryOutput(turnId: turnId, atMs: telemetryNowMs())
             }
@@ -2093,7 +2119,7 @@ public final class ConversationViewModel {
             if let replaceText, !replaceText.isEmpty {
                 // Backend polish replaced directText with the exact spoken text; atomically
                 // resync the buffered caption + playback-progress echo text.
-                turnBuffer.replaceOutput(
+                let updated = turnBuffer.replaceOutput(
                     text: replaceText,
                     turnId: turnId,
                     sourceLang: sourceLang,
@@ -2102,10 +2128,10 @@ public final class ConversationViewModel {
                 if turnSeq != nil || segmentId != nil {
                     turnBuffer.setTurnIdentity(turnId: turnId, turnSeq: turnSeq, segmentId: segmentId)
                 }
-                playbackProgressTracker.updateText(turnId: turnId, text: replaceText)
+                playbackProgressTracker.updateText(turnId: turnId, text: updated.output)
                 activeTurns = turnBuffer.getActiveTurns()
             } else {
-                turnBuffer.appendOutput(
+                let updated = turnBuffer.appendOutput(
                     text: text,
                     turnId: turnId,
                     sourceLang: sourceLang,
@@ -2115,12 +2141,14 @@ public final class ConversationViewModel {
                 if turnSeq != nil || segmentId != nil {
                     turnBuffer.setTurnIdentity(turnId: turnId, turnSeq: turnSeq, segmentId: segmentId)
                 }
+                playbackProgressTracker.updateText(turnId: turnId, text: updated.output)
                 if isFinalToken {
                     activeTurns = turnBuffer.getActiveTurns()
                 } else {
                     scheduleVolatileCaptionFlush()
                 }
             }
+            applyRepetitionLoopDefenseIfNeeded(turnId: turnId, targetLang: targetLang)
             if diagnostics.firstAudioLatencyMs == nil {
                 if let committedAt = lastTurnCommitMonotonicMs {
                     let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
@@ -2135,6 +2163,7 @@ public final class ConversationViewModel {
             }
 
         case .audio(let base64Pcm24k, let turnId, let targetLang):
+            if isTurnCompletedOrRejected(turnId) { return }
             if !base64Pcm24k.isEmpty {
                 noteTurnTelemetryAudio(turnId: turnId, atMs: telemetryNowMs())
             }
@@ -2162,6 +2191,7 @@ public final class ConversationViewModel {
             let avgConf, let spans, _, let spkId, let spkLabel, let spkColor, let spkVoice, let telemetry,
             let turnSeq, let segmentId
         ):
+            markTurnCompletedOrRejected(turnId)
             beginTurnTelemetryIfNeeded(turnId: turnId)
             lastTurnCommitMonotonicMs = nil
             let completed = turnBuffer.completeTurnOrDrain(
@@ -2288,7 +2318,13 @@ public final class ConversationViewModel {
                     stopLiveSession(flushPlayback: false, deactivateAudioSession: true, endReason: "manual_turn_complete")
                 }
             } else if liveMode == "auto" {
-                updateLiveState(isMicMuted ? .muted : .listening)
+                if isMicMuted {
+                    updateLiveState(.muted)
+                } else if isPlayingLiveAudio || turnBuffer.hasAnyOutput {
+                    updateLiveState(.translating)
+                } else {
+                    updateLiveState(.listening)
+                }
                 syncCarPlaySurfaces(immediate: true)
             }
 
@@ -2301,16 +2337,31 @@ public final class ConversationViewModel {
             }
             activeTurns = turnBuffer.getActiveTurns()
 
-        case .guardrailEvent(let turnId, let reason, _, let action, _, _):
+        case .guardrailEvent(let turnId, let reason, _, let action, let targetLang, _):
             diagnostics.guardrailRejectCount += 1
             diagnostics.lastGuardrailReason = reason
-            if let turnId {
+            if action == "rejected" {
+                if let turnId {
+                    InboundAudioFastPath.blockTurns([turnId], gate: inboundAudioGate)
+                    markTurnCompletedOrRejected(turnId)
+                }
+                audioEngine.flushLivePlayback()
+                let resolvedTarget = targetLang ?? turnId.flatMap { turnBuffer.getTurn($0)?.targetLang }
+                if let resolvedTarget {
+                    if activePlaybackTargetLang == resolvedTarget {
+                        activePlaybackTargetLang = nil
+                    }
+                } else {
+                    activePlaybackTargetLang = nil
+                }
                 turnBuffer.interruptTurn(turnId)
                 activeTurns = turnBuffer.getActiveTurns()
-                if action == "rejected", let ended = playbackProgressTracker.cancelTurn(turnId: turnId) {
+                if let ended = playbackProgressTracker.cancelTurn(turnId: turnId) {
                     sendPlaybackProgressUpdates([ended])
                 }
             }
+            // action == "fallback" is a rescue with polished/LLM audio for the same turnId:
+            // keep the buffered caption and playback progress so the replacement can land cleanly.
 
         case .health(let event):
             KhuuUsageTelemetry.logHealthEvent(
@@ -2365,6 +2416,7 @@ public final class ConversationViewModel {
         audioFastEnqueued: Bool
     ) {
         sessionConnection.noteServerFrameReceived()
+        guard !isTurnCompletedOrRejected(turnId) else { return }
         if pcmByteCount > 0 {
             noteTurnTelemetryAudio(turnId: turnId, atMs: telemetryNowMs())
         }
@@ -2426,7 +2478,7 @@ public final class ConversationViewModel {
             nowMs: ProcessInfo.processInfo.systemUptime * 1000.0,
             text: outputText
         )
-        startPlaybackProgressLoop()
+        ensurePlaybackProgressLoopRunning(emitImmediateTick: false)
     }
 
     private func sendPlaybackProgressUpdates(_ updates: [LivePlaybackProgressTracker.Update]) {
@@ -2444,11 +2496,19 @@ public final class ConversationViewModel {
         }
     }
 
-    private func startPlaybackProgressLoop() {
+    private func ensurePlaybackProgressLoopRunning(emitImmediateTick: Bool = true) {
+        if emitImmediateTick {
+            let immediateUpdates = playbackProgressTracker.tick(
+                nowMs: ProcessInfo.processInfo.systemUptime * 1000.0
+            )
+            if !immediateUpdates.isEmpty {
+                sendPlaybackProgressUpdates(immediateUpdates)
+            }
+        }
         guard playbackProgressTask == nil else { return }
         playbackProgressTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(250))
+                try? await Task.sleep(for: .milliseconds(Self.playbackProgressTickIntervalMs))
                 guard !Task.isCancelled, let self else { break }
                 let updates = self.playbackProgressTracker.tick(
                     nowMs: ProcessInfo.processInfo.systemUptime * 1000.0
@@ -2461,6 +2521,66 @@ public final class ConversationViewModel {
             guard !Task.isCancelled else { return }
             self?.playbackProgressTask = nil
         }
+    }
+
+    // MARK: - Repetition-Loop Defense & Ghost Turn Fence
+
+    private func markTurnCompletedOrRejected(_ turnId: Int) {
+        if let idx = completedOrRejectedTurnIds.firstIndex(of: turnId) {
+            completedOrRejectedTurnIds.remove(at: idx)
+        }
+        completedOrRejectedTurnIds.append(turnId)
+        if completedOrRejectedTurnIds.count > Self.maxCompletedOrRejectedTurnIds {
+            completedOrRejectedTurnIds.removeFirst(
+                completedOrRejectedTurnIds.count - Self.maxCompletedOrRejectedTurnIds
+            )
+        }
+    }
+
+    private func isTurnCompletedOrRejected(_ turnId: Int) -> Bool {
+        completedOrRejectedTurnIds.contains(turnId)
+    }
+
+    private func clearCompletedOrRejectedTurnIds() {
+        completedOrRejectedTurnIds.removeAll(keepingCapacity: true)
+    }
+
+    /// Client-side defense-in-depth against runaway translation loops (e.g. `โอเค โอเค โอเค`).
+    /// Stops audio immediately, blocks late chunks for the turn, and repairs or discards captions.
+    private func applyRepetitionLoopDefenseIfNeeded(turnId: Int, targetLang: LanguageCode?) {
+        guard let snapshot = turnBuffer.getTurn(turnId) else { return }
+        let output = snapshot.output
+        guard !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let deloop = LiveTranscriptLogic.deloopTranscript(output)
+        let guardrailReason = TranslationGuardrail.evaluate(
+            sourceText: snapshot.input,
+            outputText: output,
+            targetLang: targetLang?.rawValue ?? ""
+        ).reason
+        guard deloop.hadLoop || guardrailReason == .repetitionLoop else { return }
+
+        InboundAudioFastPath.blockTurns([turnId], gate: inboundAudioGate)
+        markTurnCompletedOrRejected(turnId)
+        audioEngine.flushLivePlayback()
+        ws.send(.cancelPlayback(turnId: turnId))
+        let resolvedTarget = targetLang ?? snapshot.targetLang
+        if let resolvedTarget {
+            if activePlaybackTargetLang == resolvedTarget {
+                activePlaybackTargetLang = nil
+            }
+        } else {
+            activePlaybackTargetLang = nil
+        }
+        if deloop.droppedEntirely {
+            turnBuffer.interruptTurn(turnId)
+        } else {
+            turnBuffer.replaceOutput(text: deloop.text, turnId: turnId)
+            playbackProgressTracker.updateText(turnId: turnId, text: deloop.text)
+        }
+        if let ended = playbackProgressTracker.cancelTurn(turnId: turnId) {
+            sendPlaybackProgressUpdates([ended])
+        }
+        activeTurns = turnBuffer.getActiveTurns()
     }
 
     private func handleSocketDisconnected(reason: String?) {
@@ -3208,8 +3328,11 @@ private enum InboundAudioFastPath {
             closeGate(gate, turnId: turnId)
             return false
 
-        case .guardrailEvent(let turnId, _, _, _, _, _):
-            closeGate(gate, turnId: turnId)
+        case .guardrailEvent(let turnId, _, _, let action, _, _):
+            // "fallback" rescues the same turnId with polished/LLM audio: never block it.
+            if action == "rejected" {
+                closeGate(gate, turnId: turnId)
+            }
             return false
 
         case .turnComplete(
@@ -3299,6 +3422,16 @@ private enum InboundAudioFastPath {
                 for id in state.turnTargetLang.keys {
                     blockTurn(&state, id)
                 }
+            }
+        }
+    }
+
+    /// Blocks a batch of turn ids from the inbound audio fast path (deduplicated, bounded).
+    static func blockTurns(_ turnIds: [Int], gate: KhuuStateLock<InboundAudioGateState>) {
+        guard !turnIds.isEmpty else { return }
+        gate.withLock { state in
+            for turnId in turnIds {
+                blockTurn(&state, turnId)
             }
         }
     }

@@ -1056,20 +1056,32 @@ final class AudioSessionCoordinator {
         }
     }
 
-    private nonisolated static func configureBuiltInMicPolarPattern(session: AVAudioSession, intent: AudioCaptureIntent) throws {
-        guard let builtInMic = session.availableInputs?.first(where: { $0.portType == .builtInMic }),
-              let dataSources = builtInMic.dataSources else { return }
+    /// Polar patterns the built-in mic may try for an intent, in preference order.
+    /// Tabletop far-field capture is strictly omnidirectional: a directional capsule pointed
+    /// upward at the top speaker actively suppresses the softer Thai partner across the table.
+    nonisolated static func desiredPolarPatterns(
+        for intent: AudioCaptureIntent
+    ) -> [AVAudioSession.PolarPattern] {
+        switch intent {
+        case .tabletopFarField:
+            return [.omnidirectional]
+        case .handheldDirectional:
+            return [.cardioid, .subcardioid, .omnidirectional]
+        }
+    }
 
-        let desiredPatterns: [AVAudioSession.PolarPattern]
+    private nonisolated static func configureBuiltInMicPolarPattern(session: AVAudioSession, intent: AudioCaptureIntent) throws {
+        guard let builtInMic = session.availableInputs?.first(where: { $0.portType == .builtInMic }) else {
+            return
+        }
+        let dataSources = builtInMic.dataSources ?? []
+        let desiredPatterns = desiredPolarPatterns(for: intent)
         let orderedSources: [AVAudioSessionDataSourceDescription]
         switch intent {
         case .tabletopFarField:
-            // Prefer omnidirectional; fall back through speech-safe patterns if a mic source
-            // rejects the preferred pattern or data-source switch.
-            desiredPatterns = [.omnidirectional, .subcardioid, .cardioid]
+            // Prefer omnidirectional only; never fall back to a directional capsule.
             orderedSources = prioritizedFarFieldDataSources(dataSources)
         case .handheldDirectional:
-            desiredPatterns = [.cardioid, .subcardioid, .omnidirectional]
             orderedSources = dataSources
         }
 
@@ -1091,10 +1103,17 @@ final class AudioSessionCoordinator {
                 }
             }
         }
+
+        if intent == .tabletopFarField {
+            // No data source accepted omnidirectional. Clear any pinned capsule so iOS's
+            // `.farFieldInput` multi-mic array captures both tabletop speakers symmetrically.
+            try? builtInMic.setPreferredDataSource(nil)
+            try? session.setPreferredInput(builtInMic)
+        }
     }
 
-    /// Prefers built-in mic data sources pointing forward/upward (Front/Top/Upper) over the
-    /// Bottom mic, which can muffle against a table or point only at the phone holder.
+    /// Prefers built-in mic data sources facing straight upward from the table (Front),
+    /// then Top/Upper, over Bottom/Back which can point at the phone holder or table.
     /// Preserves the system ordering as the stable tie-breaker.
     nonisolated static func prioritizedFarFieldDataSources(
         _ dataSources: [AVAudioSessionDataSourceDescription]
@@ -1126,10 +1145,12 @@ final class AudioSessionCoordinator {
         orientation: AVAudioSession.Orientation?,
         location: AVAudioSession.Location?
     ) -> Int {
-        if orientation == .front || orientation == .top {
+        // Front points straight upward from a flat tabletop and is equidistant to both sides.
+        if orientation == .front {
             return 0
         }
-        if location == .upper {
+        // Top/Upper still face forward or upward; Bottom/Back/nil point away from the partner.
+        if orientation == .top || location == .upper {
             return 1
         }
         return 2

@@ -1273,8 +1273,8 @@ final class AudioPipelineHardeningTests: XCTestCase {
         ]) { ($0.orientation, $0.location) }
         XCTAssertEqual(
             ordered.map(\.dataSourceName),
-            ["Front", "Top", "Upper", "Bottom", "Back"],
-            "Far-field tabletop capture must prioritize Front/Top, then Upper, over Bottom/Back"
+            ["Front", "Upper", "Top", "Bottom", "Back"],
+            "Far-field tabletop capture must prioritize Front, then Top/Upper, over Bottom/Back"
         )
 
         // System order remains the stable tie-breaker within each priority tier.
@@ -1285,6 +1285,84 @@ final class AudioPipelineHardeningTests: XCTestCase {
         XCTAssertEqual(
             AudioSessionCoordinator.prioritizedFarFieldOrder([front, top]) { ($0.orientation, $0.location) }.map(\.dataSourceName),
             ["Front", "Top"]
+        )
+        XCTAssertEqual(
+            AudioSessionCoordinator.prioritizedFarFieldOrder([bottom, top, front]) { ($0.orientation, $0.location) }.map(\.dataSourceName),
+            ["Front", "Top", "Bottom"],
+            "Front must outrank both Top and Bottom for flat-tabletop capture"
+        )
+    }
+
+    func testTabletopPolarPatternIsStrictlyOmnidirectionalAndNeverFallsBackToDirectional() {
+        let tabletop = AudioSessionCoordinator.desiredPolarPatterns(for: .tabletopFarField)
+        XCTAssertEqual(tabletop, [.omnidirectional])
+        XCTAssertFalse(tabletop.contains(.cardioid))
+        XCTAssertFalse(tabletop.contains(.subcardioid))
+
+        let handheld = AudioSessionCoordinator.desiredPolarPatterns(for: .handheldDirectional)
+        XCTAssertEqual(handheld, [.cardioid, .subcardioid, .omnidirectional])
+    }
+
+    func testAudioTelemetryPublisherResetMeterWindowForNewCaptureRestoresBaselineFloorAndWindows() {
+        let telemetry = AudioTelemetryPublisher()
+        // Nudge the noise floor upward from the default baseline with near-floor frames.
+        for _ in 0..<100 {
+            _ = telemetry.updateMeter(
+                frameRms: 0.0026,
+                sampleCount: 100,
+                clippedSamples: 0,
+                freezeNoiseFloor: false
+            )
+        }
+        XCTAssertGreaterThan(telemetry.noiseFloor, 0.0025)
+        _ = telemetry.updateMeter(
+            frameRms: 0.002,
+            sampleCount: 100,
+            clippedSamples: 50,
+            freezeNoiseFloor: true
+        )
+
+        telemetry.resetMeterWindowForNewCapture()
+        XCTAssertEqual(telemetry.noiseFloor, 0.0025, accuracy: 0.0001)
+        let after = telemetry.updateMeter(
+            frameRms: 0.02,
+            sampleCount: 100,
+            clippedSamples: 0,
+            freezeNoiseFloor: true
+        )
+        XCTAssertEqual(after.noiseFloor, 0.0025, accuracy: 0.0001)
+        XCTAssertEqual(after.clippingRatio, 0, accuracy: 0.0001)
+    }
+
+    func testLiveAudioEnginePendingLivePlaybackExcludesStandaloneReplayOnly() {
+        XCTAssertFalse(
+            LiveAudioEngine.resolveHasPendingLivePlayback(
+                speakerLaneActive: false,
+                earbudLaneActive: false,
+                bothLaneActive: false,
+                isExternalPlaying: true,
+                hasReplayCompletion: true
+            ),
+            "Standalone WAV replay must not count as pending live playback"
+        )
+        XCTAssertTrue(
+            LiveAudioEngine.resolveHasPendingLivePlayback(
+                speakerLaneActive: false,
+                earbudLaneActive: false,
+                bothLaneActive: false,
+                isExternalPlaying: true,
+                hasReplayCompletion: false
+            ),
+            "External on-device speech still counts as pending playback"
+        )
+        XCTAssertTrue(
+            LiveAudioEngine.resolveHasPendingLivePlayback(
+                speakerLaneActive: true,
+                earbudLaneActive: false,
+                bothLaneActive: false,
+                isExternalPlaying: false,
+                hasReplayCompletion: false
+            )
         )
     }
 

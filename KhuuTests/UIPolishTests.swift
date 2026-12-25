@@ -679,6 +679,92 @@ final class UIPolishTests: XCTestCase {
         )
     }
 
+    func testOnlyActivePlaybackPaneShowsSpeakingStatusWhenTwoTurnsAreActive() {
+        let thPreview = LiveTurnSnapshot(
+            turnId: 1,
+            input: "Hello",
+            output: "สวัสดี",
+            sourceLang: .en,
+            targetLang: .th
+        )
+        let enPreview = LiveTurnSnapshot(
+            turnId: 2,
+            input: "สวัสดี",
+            output: "Hello",
+            sourceLang: .th,
+            targetLang: .en
+        )
+
+        // Thai is actively speaking: only the Thai pane may show "Speaking…".
+        XCTAssertTrue(
+            PartnerStatusActionsView.showsSpeakingTranslation(
+                isPlayingLiveAudio: true,
+                livePreviewTargetLang: thPreview.targetLang,
+                activePlaybackTargetLang: .th,
+                paneLang: .th
+            )
+        )
+        XCTAssertFalse(
+            PartnerStatusActionsView.showsSpeakingTranslation(
+                isPlayingLiveAudio: true,
+                livePreviewTargetLang: enPreview.targetLang,
+                activePlaybackTargetLang: .th,
+                paneLang: .en
+            )
+        )
+        // Legacy/unknown active target still requires the pane's own preview target.
+        XCTAssertTrue(
+            PartnerStatusActionsView.showsSpeakingTranslation(
+                isPlayingLiveAudio: true,
+                livePreviewTargetLang: enPreview.targetLang,
+                activePlaybackTargetLang: nil,
+                paneLang: .en
+            )
+        )
+        XCTAssertFalse(
+            PartnerStatusActionsView.showsSpeakingTranslation(
+                isPlayingLiveAudio: false,
+                livePreviewTargetLang: enPreview.targetLang,
+                activePlaybackTargetLang: .en,
+                paneLang: .en
+            )
+        )
+        XCTAssertFalse(
+            PartnerStatusActionsView.showsSpeakingTranslation(
+                isPlayingLiveAudio: true,
+                livePreviewTargetLang: enPreview.targetLang,
+                activePlaybackTargetLang: nil,
+                paneLang: .th
+            )
+        )
+
+        // Pane border green state follows the same single-active-pane rule.
+        XCTAssertTrue(
+            PartnerPaneView.isReceivingOrSpeaking(
+                livePreview: thPreview,
+                paneLang: .th,
+                isPlayingLiveAudio: true,
+                activePlaybackTargetLang: .th
+            )
+        )
+        XCTAssertFalse(
+            PartnerPaneView.isReceivingOrSpeaking(
+                livePreview: enPreview,
+                paneLang: .en,
+                isPlayingLiveAudio: true,
+                activePlaybackTargetLang: .th
+            )
+        )
+        XCTAssertFalse(
+            PartnerPaneView.isReceivingOrSpeaking(
+                livePreview: nil,
+                paneLang: .en,
+                isPlayingLiveAudio: true,
+                activePlaybackTargetLang: .th
+            )
+        )
+    }
+
     func testTurnAccessibilityLabelsUseTargetLanguageAndPositionComponents() {
         let thTurn = turn(source: .en, target: .th, original: "Hello", translated: "สวัสดี")
         let thListen = KhuuAccessibility.replayLabel(for: thTurn, partnerLanguage: .en)
