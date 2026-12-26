@@ -1287,13 +1287,20 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
 
     // MARK: - Manual Capture Export / Turn Replay Cache
 
+    /// Minimum mono 16-bit PCM bytes for a manual capture export (200 ms floor, with an
+    /// 8 kHz / 3,200-byte lower bound) so accidental quick taps do not export tiny doomed WAVs.
+    nonisolated static func minimumManualExportPcmBytes(sampleRate: Int) -> Int {
+        let resolvedRate = sampleRate > 0 ? sampleRate : 16_000
+        return max(3_200, (resolvedRate * 2 * 200) / 1000)
+    }
+
     public func clearManualCaptureBuffer() {
         stateStore.withLockUnchecked { $0.manualCapturePCM.removeAll(keepingCapacity: false) }
     }
 
     public func exportManualCaptureWavBase64() -> String? {
         let (pcm, rate) = stateStore.withLockUnchecked { ($0.manualCapturePCM, $0.captureSampleRate) }
-        guard pcm.count >= 640 else { return nil }
+        guard pcm.count >= Self.minimumManualExportPcmBytes(sampleRate: rate) else { return nil }
         return PCMCodec.wrapRawPCM16AsWavData(pcm: pcm, sampleRate: rate).base64EncodedString()
     }
 
@@ -1337,7 +1344,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                         return
                     }
                     self.capture.discardDspConverterOnDspQueue()
-                    guard snapshot.pcm.count >= 640 else {
+                    guard snapshot.pcm.count >= Self.minimumManualExportPcmBytes(sampleRate: snapshot.rate) else {
                         continuation.resume(returning: nil)
                         return
                     }

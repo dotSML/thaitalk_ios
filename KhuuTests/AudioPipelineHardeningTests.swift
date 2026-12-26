@@ -611,6 +611,24 @@ final class AudioPipelineHardeningTests: XCTestCase {
         XCTAssertFalse(handheld.contains(.allowBluetoothHFP))
     }
 
+    func testTabletopFarFieldRejectionCacheSuppressesRetriesUntilReset() {
+        defer { AudioSessionCoordinator.resetTabletopFarFieldRejectionCacheForTesting() }
+        AudioSessionCoordinator.resetTabletopFarFieldRejectionCacheForTesting()
+
+        XCTAssertTrue(AudioSessionCoordinator.shouldAttemptTabletopFarField(for: .tabletopFarField))
+        XCTAssertFalse(AudioSessionCoordinator.shouldAttemptTabletopFarField(for: .handheldDirectional))
+
+        AudioSessionCoordinator.markTabletopFarFieldRejected()
+
+        XCTAssertFalse(AudioSessionCoordinator.shouldAttemptTabletopFarField(for: .tabletopFarField))
+        XCTAssertFalse(AudioSessionCoordinator.shouldAttemptTabletopFarField(for: .handheldDirectional))
+
+        AudioSessionCoordinator.resetTabletopFarFieldRejectionCacheForTesting()
+
+        XCTAssertTrue(AudioSessionCoordinator.shouldAttemptTabletopFarField(for: .tabletopFarField))
+        XCTAssertFalse(AudioSessionCoordinator.shouldAttemptTabletopFarField(for: .handheldDirectional))
+    }
+
     func testAmbientSoundTrackerDoesNotTreatChatterAsRejectedNoise() {
         XCTAssertFalse(AmbientSoundTracker.nonSpeechNoiseLabels.contains("chatter"))
 
@@ -1238,6 +1256,12 @@ final class AudioPipelineHardeningTests: XCTestCase {
         engine.resetCaptureHealthCounters()
         XCTAssertEqual(engine.captureHealthSnapshot(), AudioCaptureHealthSnapshot())
         XCTAssertEqual(engine.captureHealthSnapshot(reset: true), AudioCaptureHealthSnapshot())
+    }
+
+    func testMinimumManualExportPcmBytesRequires200msWithFloor() {
+        XCTAssertEqual(LiveAudioEngine.minimumManualExportPcmBytes(sampleRate: 16_000), 6_400)
+        XCTAssertEqual(LiveAudioEngine.minimumManualExportPcmBytes(sampleRate: 8_000), 3_200)
+        XCTAssertEqual(LiveAudioEngine.minimumManualExportPcmBytes(sampleRate: 0), 6_400)
     }
 
     func testCarAudioRouteDetectionTracksCarInputAvailability() {
