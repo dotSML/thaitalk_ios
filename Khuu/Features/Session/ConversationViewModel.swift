@@ -75,9 +75,11 @@ public final class ConversationViewModel {
     @ObservationIgnored private var turnTargetLangById: [Int: LanguageCode] = [:]
     @ObservationIgnored private var completedOrRejectedTurnIds: [Int] = []
     @ObservationIgnored private var explicitlyBlockedTurnIds: [Int] = []
+    @ObservationIgnored private var guardrailRejectedReasonByTurnId: [Int: String] = [:]
     internal static let streamStallThresholdMs: Double = 6_000
     internal static let playbackProgressTickIntervalMs: Int = 100
     private static let maxCompletedOrRejectedTurnIds = 64
+    private static let maxGuardrailRejectedReasonEntries = 64
 
     // MARK: - Zero-PII persisted usage telemetry (no @Observable overhead)
     @ObservationIgnored private var sessionTelemetryActive = false
@@ -89,6 +91,8 @@ public final class ConversationViewModel {
     @ObservationIgnored private var sessionFallbackCount: Int = 0
     @ObservationIgnored private var sessionVpioFlipCount: Int = 0
     @ObservationIgnored private var lastObservedVpioState: Bool?
+    @ObservationIgnored private var hasEstablishedVpioBaseline: Bool = false
+    @ObservationIgnored private var lastLoggedAecStateKey: (vpio: Bool, aecActive: Bool, resent: Bool)?
     @ObservationIgnored private var sessionTelemetrySid: String = ConversationViewModel.makeLocalTelemetrySid()
     /// Last `aecActive` value actually transmitted to the server in this session so a
     /// slow VPIO spin-up after `.ready` always triggers a corrective `.ambientUpdate`.
@@ -108,6 +112,10 @@ public final class ConversationViewModel {
 
     internal var sessionTelemetrySidForTesting: String {
         sessionTelemetrySid
+    }
+
+    internal var sessionVpioFlipCountForTesting: Int {
+        sessionVpioFlipCount
     }
 
     private static func makeLocalTelemetrySid() -> String {
@@ -1409,6 +1417,7 @@ public final class ConversationViewModel {
         sessionConnection.resetRuntimeEchoLeakState()
         playbackProgressTracker.reset()
         clearCompletedOrRejectedTurnIds()
+        guardrailRejectedReasonByTurnId.removeAll(keepingCapacity: true)
         turnTargetLangById.removeAll(keepingCapacity: false)
         activePlaybackTargetLang = nil
         isHoldingFinalizedTurn = false
@@ -1496,8 +1505,8 @@ public final class ConversationViewModel {
         audioMeter.update(level: value)
     }
 
-    private func syncFrameDiagnostics(_ event: CaptureFrameEvent) {
-        sessionConnection.syncFrameDiagnostics(event)
+    private func syncFrameDiagnostics(_ event: CaptureFrameEvent, recordTelemetry: Bool = true) {
+        sessionConnection.syncFrameDiagnostics(event, recordTelemetry: recordTelemetry)
     }
 
     // MARK: - Text Translation, Corrections & Replay
@@ -1684,12 +1693,21 @@ public final class ConversationViewModel {
                             )
                             self.lastSentAecActiveToServer = currentAec
                         }
-                        KhuuUsageTelemetry.logAecState(
-                            vpio: self.audioEngine.isVoiceProcessingActive,
-                            aecActive: currentAec,
-                            resent: didSend,
-                            sid: self.sessionTelemetrySid
-                        )
+                        let vpio = self.audioEngine.isVoiceProcessingActive
+                        let aecStateKey = (vpio: vpio, aecActive: currentAec, resent: didSend)
+                        let shouldLogAecState: Bool = {
+                            guard let previous = self.lastLoggedAecStateKey else { return true }
+                            return previous != aecStateKey
+                        }()
+                        if shouldLogAecState {
+                            self.lastLoggedAecStateKey = aecStateKey
+                            KhuuUsageTelemetry.logAecState(
+                                vpio: vpio,
+                                aecActive: currentAec,
+                                resent: didSend,
+                                sid: self.sessionTelemetrySid
+                            )
+                        }
                     }
                 }
             }
@@ -1888,6 +1906,9 @@ public final class ConversationViewModel {
                 ws.send(.audio(base64Pcm: chunk))
             }
         }
+        // Record every 20 ms capture frame off the MainActor so capture telemetry reflects
+        // the true 50 fps stream rather than the ~10 fps UI-throttled subset.
+        sessionConnection.recordCaptureFrameTelemetry(event)
         guard event.shouldUpdateUI else { return }
         Task { @MainActor [weak self] in
             guard let self,
@@ -1895,7 +1916,7 @@ public final class ConversationViewModel {
                   self.liveMode != nil else { return }
             self.updateAudioLevel(event.levelNormalized)
             self.updateVoiceDetected(event.gateOpen && !event.shielded)
-            self.syncFrameDiagnostics(event)
+            self.syncFrameDiagnostics(event, recordTelemetry: false)
 
             if event.gateOpen && !self.wasGateOpenLastFrame && self.liveMode == "auto" && !self.isMicMuted,
                (self.liveState == .listening || self.liveState == .speaking) {
@@ -1973,6 +1994,7 @@ public final class ConversationViewModel {
                 state.turnTargetOrder.removeAll(keepingCapacity: true)
             }
             clearCompletedOrRejectedTurnIds()
+            guardrailRejectedReasonByTurnId.removeAll(keepingCapacity: true)
             cancelOfflineRetryTask()
             if isAutoLivePausedForOffline {
                 isAutoLivePausedForOffline = false
@@ -2250,6 +2272,8 @@ public final class ConversationViewModel {
             let avgConf, let spans, _, let spkId, let spkLabel, let spkColor, let spkVoice, let telemetry,
             let turnSeq, let segmentId
         ):
+            let wasExplicitlyRejected = turnId > 0 && isTurnCompletedOrRejected(turnId)
+            let rejectedDropReason = guardrailRejectedReasonByTurnId.removeValue(forKey: turnId)
             markTurnCompletedOrRejected(turnId)
             turnTargetLangById.removeValue(forKey: turnId)
             beginTurnTelemetryIfNeeded(turnId: turnId)
@@ -2285,68 +2309,66 @@ public final class ConversationViewModel {
             var didAppendTurn = false
             var logSrcRaw = sourceLang?.rawValue ?? completed.sourceLang?.rawValue ?? "unknown"
             var logTgtRaw = targetLang?.rawValue ?? completed.targetLang?.rawValue ?? "unknown"
-            if !empty {
-                if !cleanIn.isEmpty || !cleanOut.isEmpty {
-                    didAppendTurn = true
-                    let resolvedLangs = LiveTurnLanguageResolver.resolveLanguages(
-                        input: cleanIn,
-                        output: cleanOut,
-                        hintSource: sourceLang ?? completed.sourceLang,
-                        hintTarget: targetLang ?? completed.targetLang,
-                        partner: partnerLangCode,
-                        speaker: liveMode == "manual" ? activeManualSpeaker : nil
-                    )
-                    let src = resolvedLangs.source
-                    let tgt = resolvedLangs.target
-                    logSrcRaw = src.rawValue
-                    logTgtRaw = tgt.rawValue
-                    // When the completion frame names a different speaker, keep its
-                    // speaker tuple self-contained instead of inheriting stale label,
-                    // color, or voice status from the old buffered speaker.
-                    let completionSpeakerChanged = spkId != nil && spkId != completed.speakerId
-                    let resolvedSpeakerId = spkId ?? completed.speakerId
-                    let resolvedSpeakerLabel = completionSpeakerChanged
-                        ? spkLabel
-                        : (spkLabel ?? completed.speakerLabel)
-                    let resolvedSpeakerColor = completionSpeakerChanged
-                        ? spkColor
-                        : (spkColor ?? completed.speakerColorIndex)
-                    let resolvedSpeakerVoice = completionSpeakerChanged
-                        ? spkVoice
-                        : (spkVoice ?? completed.speakerVoiceStatus)
-                    let newTurn = ConversationTurn(
-                        speaker: src,
+            if !empty && !wasExplicitlyRejected && !cleanOut.isEmpty {
+                didAppendTurn = true
+                let resolvedLangs = LiveTurnLanguageResolver.resolveLanguages(
+                    input: cleanIn,
+                    output: cleanOut,
+                    hintSource: sourceLang ?? completed.sourceLang,
+                    hintTarget: targetLang ?? completed.targetLang,
+                    partner: partnerLangCode,
+                    speaker: liveMode == "manual" ? activeManualSpeaker : nil
+                )
+                let src = resolvedLangs.source
+                let tgt = resolvedLangs.target
+                logSrcRaw = src.rawValue
+                logTgtRaw = tgt.rawValue
+                // When the completion frame names a different speaker, keep its
+                // speaker tuple self-contained instead of inheriting stale label,
+                // color, or voice status from the old buffered speaker.
+                let completionSpeakerChanged = spkId != nil && spkId != completed.speakerId
+                let resolvedSpeakerId = spkId ?? completed.speakerId
+                let resolvedSpeakerLabel = completionSpeakerChanged
+                    ? spkLabel
+                    : (spkLabel ?? completed.speakerLabel)
+                let resolvedSpeakerColor = completionSpeakerChanged
+                    ? spkColor
+                    : (spkColor ?? completed.speakerColorIndex)
+                let resolvedSpeakerVoice = completionSpeakerChanged
+                    ? spkVoice
+                    : (spkVoice ?? completed.speakerVoiceStatus)
+                let newTurn = ConversationTurn(
+                    speaker: src,
+                    sourceLang: src,
+                    targetLang: tgt,
+                    originalText: cleanIn,
+                    translatedText: cleanOut,
+                    phonetic: "",
+                    alternatives: [],
+                    tone: settings.defaultTone,
+                    uncertainSpans: spans ?? completed.uncertainSpans,
+                    avgConfidence: avgConf ?? completed.avgConfidence,
+                    speakerId: resolvedSpeakerId,
+                    speakerLabel: resolvedSpeakerLabel,
+                    speakerColorIndex: resolvedSpeakerColor,
+                    speakerVoiceStatus: resolvedSpeakerVoice,
+                    isGatheringTurn: settings.gatheringMode ? true : nil,
+                    turnSeq: turnSeq ?? completed.turnSeq,
+                    segmentId: segmentId ?? completed.segmentId
+                )
+                let isNewTurn = appendTurn(newTurn)
+                if isNewTurn {
+                    holdFinalizedTurnBriefly()
+                    enqueueBackgroundPhoneticEnrich(for: newTurn)
+                    haptics?.play(.translationReceived)
+                }
+                if let capturedPcm, !capturedPcm.isEmpty, !cleanOut.isEmpty {
+                    transcriptStage.cacheCapturedTurnAudio(
+                        pcm: capturedPcm,
                         sourceLang: src,
                         targetLang: tgt,
-                        originalText: cleanIn,
-                        translatedText: cleanOut,
-                        phonetic: "",
-                        alternatives: [],
-                        tone: settings.defaultTone,
-                        uncertainSpans: spans ?? completed.uncertainSpans,
-                        avgConfidence: avgConf ?? completed.avgConfidence,
-                        speakerId: resolvedSpeakerId,
-                        speakerLabel: resolvedSpeakerLabel,
-                        speakerColorIndex: resolvedSpeakerColor,
-                        speakerVoiceStatus: resolvedSpeakerVoice,
-                        isGatheringTurn: settings.gatheringMode ? true : nil,
-                        turnSeq: turnSeq ?? completed.turnSeq,
-                        segmentId: segmentId ?? completed.segmentId
+                        translatedText: cleanOut
                     )
-                    let isNewTurn = appendTurn(newTurn)
-                    if isNewTurn {
-                        holdFinalizedTurnBriefly()
-                        enqueueBackgroundPhoneticEnrich(for: newTurn)
-                        haptics?.play(.translationReceived)
-                    }
-                    if let capturedPcm, !capturedPcm.isEmpty, !cleanOut.isEmpty {
-                        transcriptStage.cacheCapturedTurnAudio(
-                            pcm: capturedPcm,
-                            sourceLang: src,
-                            targetLang: tgt,
-                            translatedText: cleanOut
-                        )
-                    }
                 }
             }
 
@@ -2365,7 +2387,7 @@ public final class ConversationViewModel {
                 timing: timing,
                 nowMs: turnNowMs,
                 underruns: underruns,
-                dropReason: telemetry?.dropReason
+                dropReason: telemetry?.dropReason ?? rejectedDropReason
             )
             if didAppendTurn {
                 sessionTurnCount += 1
@@ -2419,6 +2441,12 @@ public final class ConversationViewModel {
             diagnostics.lastGuardrailReason = reason
             if action == "rejected" {
                 if let turnId {
+                    if guardrailRejectedReasonByTurnId[turnId] == nil,
+                       guardrailRejectedReasonByTurnId.count >= Self.maxGuardrailRejectedReasonEntries,
+                       let evicted = guardrailRejectedReasonByTurnId.keys.first {
+                        guardrailRejectedReasonByTurnId.removeValue(forKey: evicted)
+                    }
+                    guardrailRejectedReasonByTurnId[turnId] = "guardrail_\(reason)"
                     InboundAudioFastPath.blockTurns([turnId], gate: inboundAudioGate)
                     markTurnCompletedOrRejected(turnId, explicit: true)
                     turnTargetLangById.removeValue(forKey: turnId)
@@ -2823,6 +2851,42 @@ public final class ConversationViewModel {
         offlineRetryTask?.cancel()
     }
 
+    /// Zero-PII classification for manual REST fallback failures: strictly controlled
+    /// ASCII enum tokens, never raw error descriptions or server messages.
+    internal nonisolated static func manualFallbackErrorReason(for error: Error) -> String {
+        if let apiError = error as? KhuuAPIError {
+            switch apiError {
+            case .unauthorized:
+                return "http_401"
+            case .httpStatus(let code, _):
+                return (400...599).contains(code) ? "http_\(code)" : "http_error"
+            case .decodingFailed:
+                return "decoding"
+            case .responseTooLarge:
+                return "response_too_large"
+            case .invalidBaseURL:
+                return "invalid_url"
+            case .transport:
+                return "transport"
+            }
+        }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .timedOut:
+                return "timeout"
+            case .notConnectedToInternet,
+                 .networkConnectionLost,
+                 .cannotConnectToHost,
+                 .cannotFindHost,
+                 .dnsLookupFailed:
+                return "offline"
+            default:
+                return "url_error"
+            }
+        }
+        return "error"
+    }
+
     private func runManualVoiceTurnFallback(speaker: LanguageCode, wavBase64: String?, expectedGen: UInt64) async {
         guard !isManualFallbackInFlight, sessionGeneration == expectedGen else { return }
         let startedMs = telemetryNowMs()
@@ -2972,7 +3036,7 @@ public final class ConversationViewModel {
             return
         } catch {
             KhuuUsageTelemetry.logManualFallback(
-                reason: "error",
+                reason: Self.manualFallbackErrorReason(for: error),
                 wavBytes: wavBytes,
                 ok: false,
                 ms: Int(max(0, telemetryNowMs() - startedMs).rounded()),
@@ -3220,7 +3284,10 @@ public final class ConversationViewModel {
         sessionFallbackCount = 0
         sessionVpioFlipCount = 0
         lastObservedVpioState = nil
+        hasEstablishedVpioBaseline = false
+        lastLoggedAecStateKey = nil
         lastSentAecActiveToServer = nil
+        guardrailRejectedReasonByTurnId.removeAll(keepingCapacity: true)
         turnTelemetryById.removeAll(keepingCapacity: true)
         turnTelemetryOrder.removeAll(keepingCapacity: true)
         loggedTurnTelemetryForTesting.removeAll(keepingCapacity: true)
@@ -3236,7 +3303,8 @@ public final class ConversationViewModel {
         sessionStartedAtUptimeMs = nowMs
         connectAttemptStartedAtUptimeMs = nowMs
         diagnostics.wsReconnectCount = 0
-        lastObservedVpioState = vpio
+        lastObservedVpioState = vpio ? true : nil
+        hasEstablishedVpioBaseline = vpio
         sessionTelemetrySid = Self.makeLocalTelemetrySid()
         let micMode: String
         switch audioRoute.effectiveMicrophoneMode {
@@ -3262,6 +3330,13 @@ public final class ConversationViewModel {
 
     private func noteVpioTelemetryIfNeeded() {
         let vpio = audioEngine.isVoiceProcessingActive
+        if !hasEstablishedVpioBaseline {
+            lastObservedVpioState = vpio
+            if vpio {
+                hasEstablishedVpioBaseline = true
+            }
+            return
+        }
         if let previous = lastObservedVpioState, previous != vpio {
             sessionVpioFlipCount += 1
         }

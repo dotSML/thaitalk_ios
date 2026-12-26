@@ -5096,4 +5096,212 @@ final class ConversationViewModelTests: XCTestCase {
         })
     }
 
+    // MARK: - Telemetry & Guardrail Regression Fixes
+
+    func testGuardrailRejectedTurnCompleteDoesNotAppendBlankTranslationAndLogsEmpty() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(readyFrame(
+            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
+            liveModel: .sonioxStsV6,
+            liveTts: .sonioxTtsRtV2,
+            engine: "soniox_sts_v6",
+            engineSubMode: "direct_s2s"
+        ))
+        _ = await assertWaitUntil { vm.liveState == .listening }
+
+        env.ws.onFrame?(inputTranscriptFrame(text: "Hello", turnId: 1, turnSeq: 1, segmentId: "s1"))
+        env.ws.onFrame?(outputTranscriptFrame(text: "สวัสดี", turnId: 1, turnSeq: 1, segmentId: "s1"))
+        _ = await assertWaitUntil {
+            vm.activeTurns.contains { $0.turnId == 1 && $0.output == "สวัสดี" }
+        }
+
+        env.ws.onFrame?(.guardrailEvent(
+            turnId: 1,
+            reason: "meta_commentary",
+            detail: nil,
+            action: "rejected",
+            targetLang: .th,
+            atMs: 100
+        ))
+        _ = await assertWaitUntil { vm.diagnostics.guardrailRejectCount == 1 }
+        _ = await assertWaitUntil { vm.activeTurns.allSatisfy { $0.output.isEmpty } }
+        XCTAssertTrue(
+            vm.activeTurns.contains { $0.turnId == 1 && $0.input == "Hello" },
+            "Rejected guardrail clears output while leaving buffered input intact"
+        )
+
+        env.ws.onFrame?(turnCompleteFrame(empty: false, turnId: 1, turnSeq: 1, segmentId: "s1"))
+        let logged = await waitUntil {
+            vm.loggedTurnTelemetryForTesting.contains { $0.turnId == 1 }
+        }
+        XCTAssertTrue(logged, "Rejected turnComplete must still emit telemetry")
+        XCTAssertTrue(
+            vm.turns.isEmpty,
+            "Guardrail-rejected turn must never append a blank-translation history card"
+        )
+        let record = vm.loggedTurnTelemetryForTesting.first { $0.turnId == 1 }
+        XCTAssertEqual(record?.empty, true, "Rejected turn must log empty=true")
+    }
+
+    func testTurnCompleteWithNonEmptyInputAndEmptyOutputDoesNotAppendBlankTranslation() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(readyFrame())
+        _ = await assertWaitUntil { vm.liveState == .listening }
+
+        env.ws.onFrame?(inputTranscriptFrame(text: "Hello", turnId: 1, turnSeq: 1, segmentId: "s1"))
+        _ = await assertWaitUntil {
+            vm.activeTurns.contains { $0.turnId == 1 && $0.input == "Hello" }
+        }
+
+        env.ws.onFrame?(turnCompleteFrame(empty: false, turnId: 1, turnSeq: 1, segmentId: "s1"))
+        let logged = await waitUntil {
+            vm.loggedTurnTelemetryForTesting.contains { $0.turnId == 1 }
+        }
+        XCTAssertTrue(logged)
+        XCTAssertTrue(
+            vm.turns.isEmpty,
+            "Turn with non-empty input and empty output must not append a blank translation card"
+        )
+        let record = vm.loggedTurnTelemetryForTesting.first { $0.turnId == 1 }
+        XCTAssertEqual(record?.inChars, 5)
+        XCTAssertEqual(record?.outChars, 0)
+        XCTAssertEqual(record?.empty, true)
+    }
+
+    func testAudioThreadCaptureTelemetryCountsBothNonUIAndUIFramesWithoutDoubleCounting() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.startAutoLive()
+        let frameBase64 = Data(repeating: 0x11, count: 640).base64EncodedString()
+        let nonUIFrame = makeCaptureEvent(
+            frames: [frameBase64],
+            sampleRate: 24_000,
+            gateOpen: false,
+            shielded: true,
+            shieldReason: .activePlayback,
+            rejectedNoiseConfidence: 0.8,
+            shouldUpdateUI: false
+        )
+        let uiFrame = makeCaptureEvent(
+            frames: [frameBase64],
+            sampleRate: 24_000,
+            gateOpen: false,
+            shielded: true,
+            shieldReason: .activePlayback,
+            rejectedNoiseConfidence: 0.8,
+            shouldUpdateUI: true
+        )
+        env.engine.onCaptureFrame?(nonUIFrame)
+        env.engine.onCaptureFrame?(uiFrame)
+        let uiProcessed = await waitUntil { vm.diagnostics.sampleRateHz == 24_000 }
+        XCTAssertTrue(uiProcessed, "UI-throttled frame must still reach MainActor diagnostics")
+
+        let counters = vm.sessionConnection.captureTelemetrySnapshot()
+        XCTAssertEqual(counters.captureFramesIn, 2)
+        XCTAssertEqual(counters.captureFramesSent, 2)
+        XCTAssertEqual(counters.gateClosedMs, 40)
+        XCTAssertEqual(counters.shieldedMs, 40)
+        XCTAssertEqual(counters.rejectedNoiseFrames, 2)
+    }
+
+    func testStartupVpioSpinUpDoesNotCountFlipButMidSessionFlipsDo() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        env.engine.setVoiceProcessingActive(false)
+
+        await vm.startAutoLive()
+        XCTAssertEqual(vm.sessionVpioFlipCountForTesting, 0)
+
+        // Startup false -> true is VPIO baseline establishment, not a mid-session flip.
+        env.engine.setVoiceProcessingActive(true)
+        env.engine.emitStateChangeForTesting()
+        _ = await assertWaitUntil { vm.diagnostics.aecActive }
+        XCTAssertEqual(
+            vm.sessionVpioFlipCountForTesting,
+            0,
+            "Startup VPIO spin-up must not be logged as a flip"
+        )
+
+        // Mid-session true -> false -> true flips are real and must be counted.
+        env.engine.setVoiceProcessingActive(false)
+        env.engine.emitStateChangeForTesting()
+        _ = await assertWaitUntil { !vm.diagnostics.aecActive }
+        XCTAssertEqual(vm.sessionVpioFlipCountForTesting, 1)
+
+        env.engine.setVoiceProcessingActive(true)
+        env.engine.emitStateChangeForTesting()
+        _ = await assertWaitUntil { vm.diagnostics.aecActive }
+        XCTAssertEqual(vm.sessionVpioFlipCountForTesting, 2)
+    }
+
+    func testManualFallbackErrorReasonMapsAPIAndURLErrorsToZeroPIITokens() {
+        XCTAssertEqual(
+            ConversationViewModel.manualFallbackErrorReason(for: KhuuAPIError.unauthorized(nil)),
+            "http_401"
+        )
+        XCTAssertEqual(
+            ConversationViewModel.manualFallbackErrorReason(for: KhuuAPIError.unauthorized("token rejected")),
+            "http_401"
+        )
+        XCTAssertEqual(
+            ConversationViewModel.manualFallbackErrorReason(for: KhuuAPIError.httpStatus(422, "bad body")),
+            "http_422"
+        )
+        XCTAssertEqual(
+            ConversationViewModel.manualFallbackErrorReason(for: KhuuAPIError.httpStatus(429, "rate limited")),
+            "http_429"
+        )
+        XCTAssertEqual(
+            ConversationViewModel.manualFallbackErrorReason(for: KhuuAPIError.httpStatus(503, "unavailable")),
+            "http_503"
+        )
+        XCTAssertEqual(
+            ConversationViewModel.manualFallbackErrorReason(for: KhuuAPIError.httpStatus(399, "odd")),
+            "http_error"
+        )
+        XCTAssertEqual(
+            ConversationViewModel.manualFallbackErrorReason(for: KhuuAPIError.httpStatus(600, "odd")),
+            "http_error"
+        )
+        XCTAssertEqual(
+            ConversationViewModel.manualFallbackErrorReason(for: KhuuAPIError.decodingFailed),
+            "decoding"
+        )
+        XCTAssertEqual(
+            ConversationViewModel.manualFallbackErrorReason(for: KhuuAPIError.responseTooLarge(1024)),
+            "response_too_large"
+        )
+        XCTAssertEqual(
+            ConversationViewModel.manualFallbackErrorReason(for: KhuuAPIError.invalidBaseURL),
+            "invalid_url"
+        )
+        XCTAssertEqual(
+            ConversationViewModel.manualFallbackErrorReason(for: KhuuAPIError.transport("opaque detail")),
+            "transport"
+        )
+
+        XCTAssertEqual(ConversationViewModel.manualFallbackErrorReason(for: URLError(.timedOut)), "timeout")
+        XCTAssertEqual(ConversationViewModel.manualFallbackErrorReason(for: URLError(.notConnectedToInternet)), "offline")
+        XCTAssertEqual(ConversationViewModel.manualFallbackErrorReason(for: URLError(.networkConnectionLost)), "offline")
+        XCTAssertEqual(ConversationViewModel.manualFallbackErrorReason(for: URLError(.cannotConnectToHost)), "offline")
+        XCTAssertEqual(ConversationViewModel.manualFallbackErrorReason(for: URLError(.cannotFindHost)), "offline")
+        XCTAssertEqual(ConversationViewModel.manualFallbackErrorReason(for: URLError(.dnsLookupFailed)), "offline")
+        XCTAssertEqual(ConversationViewModel.manualFallbackErrorReason(for: URLError(.badURL)), "url_error")
+        XCTAssertEqual(
+            ConversationViewModel.manualFallbackErrorReason(for: NSError(domain: "test", code: 1)),
+            "error"
+        )
+    }
+
 }

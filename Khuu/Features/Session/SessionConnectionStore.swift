@@ -68,7 +68,9 @@ public final class SessionConnectionStore {
     @ObservationIgnored private var simultaneousEchoRecoveryTask: Task<Void, Never>?
     @ObservationIgnored private var pendingDeactivateSafetyTask: Task<Void, Never>?
     /// Always-on zero-PII capture counters accumulated even when the Dev HUD is hidden.
-    @ObservationIgnored private(set) var captureTelemetry = CaptureTelemetryCounters()
+    /// Lock-backed so audio-thread capture callbacks can record every 20 ms frame without
+    /// hopping to the MainActor (and without getting gated by `shouldUpdateUI`).
+    @ObservationIgnored private let captureTelemetryLock = KhuuStateLock(initialState: CaptureTelemetryCounters())
     @ObservationIgnored let sessionOptionsSnapshot = KhuuStateLock<LiveSessionStartOptions?>(initialState: nil)
 
     @ObservationIgnored private var settingsProvider: @MainActor () -> UserSettings = { UserSettings() }
@@ -308,28 +310,37 @@ public final class SessionConnectionStore {
         diagnostics.isStreamStalled = false
         diagnostics.lastGuardrailReason = nil
         activeHealthBanner = nil
-        captureTelemetry = CaptureTelemetryCounters()
+        captureTelemetryLock.withLock { $0 = CaptureTelemetryCounters() }
         refreshVoiceIsolationWarning()
     }
 
     func captureTelemetrySnapshot() -> CaptureTelemetryCounters {
-        captureTelemetry
+        captureTelemetryLock.withLock { $0 }
     }
 
-    func syncFrameDiagnostics(_ event: CaptureFrameEvent) {
-        // Always-on zero-PII capture counters: accumulate even when the Dev HUD is off so
-        // session_end telemetry remains informative in production.
+    /// Nonisolated, lock-protected capture telemetry accumulation safe to call from the
+    /// audio render/capture thread for every frame (including `shouldUpdateUI == false`).
+    nonisolated func recordCaptureFrameTelemetry(_ event: CaptureFrameEvent) {
         let eventFrames = event.framesPCM16.count + event.framesBase64.count
-        captureTelemetry.captureFramesIn += max(1, eventFrames)
-        captureTelemetry.captureFramesSent += eventFrames
-        if !event.gateOpen {
-            captureTelemetry.gateClosedMs += 20
+        let gateClosedDelta = event.gateOpen ? 0 : 20
+        let shieldedDelta = event.shielded ? 20 : 0
+        let rejectedNoiseDelta = event.rejectedNoiseConfidence >= 0.62 ? 1 : 0
+        captureTelemetryLock.withLock { counters in
+            counters.captureFramesIn += max(1, eventFrames)
+            counters.captureFramesSent += eventFrames
+            counters.gateClosedMs += gateClosedDelta
+            counters.shieldedMs += shieldedDelta
+            counters.rejectedNoiseFrames += rejectedNoiseDelta
         }
-        if event.shielded {
-            captureTelemetry.shieldedMs += 20
-        }
-        if event.rejectedNoiseConfidence >= 0.62 {
-            captureTelemetry.rejectedNoiseFrames += 1
+    }
+
+    func syncFrameDiagnostics(_ event: CaptureFrameEvent, recordTelemetry: Bool = true) {
+        // Always-on zero-PII capture counters: accumulate even when the Dev HUD is off so
+        // session_end telemetry remains informative in production. Audio-thread callers
+        // record every frame up front and pass `recordTelemetry: false` here so UI frames
+        // are not double-counted.
+        if recordTelemetry {
+            recordCaptureFrameTelemetry(event)
         }
         let hudVisible = devSettings.enabled && devSettings.showHud
         guard hudVisible else {
