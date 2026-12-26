@@ -4,6 +4,8 @@ import {
   ECHO_DROP_MIN_SCORE,
   ECHO_RELEASE_MIN_CHARS_TH,
   LANE_IDLE_FLUSH_MS,
+  LANE_IDLE_STALE_EXPIRY_MS,
+  LANE_STALE_CROSS_TALK_FLUSH_MS,
   SonioxLanguageLaneRouter,
   SpokenAudioTurnSequencer,
   SpokenOutputEchoTracker,
@@ -12,6 +14,7 @@ import {
   detectEchoOscillation,
   isStrayThirdLanguageNoiseToken,
   shouldUseLanguageLanes,
+  type EchoGuard,
   type SonioxLaneId,
 } from './sonioxDuplexLogic.ts';
 import type { CompletedSonioxTurn } from './sonioxLiveLogic.ts';
@@ -38,6 +41,7 @@ function createRouterHarness(opts?: {
     lane?: SonioxLaneId,
     speakerId?: string
   ) => void;
+  onLaneIdle?: (lane: SonioxLaneId) => void;
 }) {
   let nowMs = 1000;
   let nextTimerId = 1;
@@ -92,6 +96,7 @@ function createRouterHarness(opts?: {
       ...(opts?.onTurnActivity
         ? { onTurnActivity: opts.onTurnActivity }
         : {}),
+      ...(opts?.onLaneIdle ? { onLaneIdle: opts.onLaneIdle } : {}),
     },
   });
 
@@ -2432,4 +2437,240 @@ test('SonioxLanguageLaneRouter reports onLaneIdle after provisional retraction, 
   } finally {
     router.dispose();
   }
+});
+
+test('lane router stale cross-talk flush settles a lane stuck with a dangling provisional token after 8s', () => {
+  const h = createRouterHarness({ onProvisionalTranscript: () => {} });
+  h.router.pushMessage({
+    tokens: [{ text: 'สวัสดี', is_final: false, language: 'th' }],
+  });
+  assert.equal(h.router.hasPendingText(), true);
+  assert.equal(h.dispatched.length, 0);
+
+  for (let sec = 1; sec <= 8; sec++) {
+    h.advance(1000);
+    h.router.pushMessage({
+      tokens: [
+        { text: `partner${sec}`, is_final: false, language: 'en' },
+        // Soniox re-sends the still-non-final Thai token while the partner talks.
+        { text: 'สวัสดี', is_final: false, language: 'th' },
+      ],
+    });
+    if (sec < 8) {
+      assert.equal(
+        h.dispatched.length,
+        0,
+        `th lane must not flush before ${LANE_STALE_CROSS_TALK_FLUSH_MS}ms (sec=${sec})`
+      );
+    }
+  }
+  assert.equal(h.dispatched.length, 1);
+  assert.equal(h.dispatched[0]?.lane, 'th');
+  assert.equal(h.dispatched[0]?.turn.text, 'สวัสดี');
+  h.router.dispose();
+
+  const hMixed = createRouterHarness({ onProvisionalTranscript: () => {} });
+  hMixed.router.pushMessage({
+    tokens: [
+      { text: 'ไปกินข้าว', is_final: true, language: 'th' },
+      { text: 'กัน', is_final: false, language: 'th' },
+    ],
+  });
+  assert.equal(hMixed.dispatched.length, 0);
+  for (let sec = 1; sec <= 8; sec++) {
+    hMixed.advance(1000);
+    hMixed.router.pushMessage({
+      tokens: [
+        { text: `hello partner ${sec}`, is_final: false, language: 'en' },
+        { text: 'กัน', is_final: false, language: 'th' },
+      ],
+    });
+    if (sec < 8) {
+      assert.equal(hMixed.dispatched.length, 0);
+    }
+  }
+  assert.equal(hMixed.dispatched.length, 1);
+  assert.equal(hMixed.dispatched[0]?.lane, 'th');
+  assert.equal(hMixed.dispatched[0]?.turn.text, 'ไปกินข้าวกัน');
+  hMixed.router.dispose();
+});
+
+test('Auto Live idle-lane timer expires a dangling provisional turn at 12s and notifies idle', () => {
+  const idleLanes: SonioxLaneId[] = [];
+  const h = createRouterHarness({
+    onProvisionalTranscript: () => {},
+    onLaneIdle: (lane) => idleLanes.push(lane),
+  });
+  h.router.pushMessage({
+    tokens: [{ text: 'stray', is_final: false, language: 'en' }],
+  });
+  assert.equal(h.router.hasPendingText(), true);
+  assert.equal(h.pendingTimerCount(), 1);
+  idleLanes.length = 0;
+
+  h.advance(LANE_IDLE_STALE_EXPIRY_MS - 1);
+  assert.equal(h.router.hasPendingText(), true);
+  assert.equal(h.emptyCompleted.length, 0);
+  h.advance(1);
+  assert.equal(h.router.hasPendingText(), false);
+  assert.deepEqual(h.emptyCompleted, [1]);
+  assert.ok(idleLanes.includes('partner'));
+  assert.equal(h.pendingTimerCount(), 0);
+  h.router.dispose();
+});
+
+test('Auto Live pre-append stale-gap check settles a 50s-old provisional turn before new speech gets a fresh turnId and firstAt', () => {
+  let nowMs = 1000;
+  let nextTimerId = 1;
+  const timers = new Map<number, () => void>();
+  const provisionals: Array<{
+    text: string;
+    turnId: number;
+    lane?: SonioxLaneId;
+  }> = [];
+  const inputs: Array<{
+    text: string;
+    turnId: number;
+    lane?: SonioxLaneId;
+  }> = [];
+  const dispatched: Array<{
+    turnId: number;
+    text: string;
+    lane: SonioxLaneId;
+  }> = [];
+  const emptyCompleted: number[] = [];
+  const echoSinceMs: number[] = [];
+  const echoGuard: EchoGuard = {
+    isEchoRisk: () => false,
+    echoScore: () => 0,
+    shouldDropAsEcho: (_lane, _text, sinceMs) => {
+      echoSinceMs.push(sinceMs);
+      return false;
+    },
+  };
+  const router = new SonioxLanguageLaneRouter({
+    direction: 'auto',
+    partnerLang: 'en',
+    turnMode: 'auto',
+    now: () => nowMs,
+    setTimer: (fn) => {
+      const id = nextTimerId++;
+      timers.set(id, fn);
+      return id;
+    },
+    clearTimer: (handle) => {
+      timers.delete(handle as number);
+    },
+    echoGuard,
+    callbacks: {
+      onInputTranscript: (text, turnId, lane) =>
+        inputs.push({ text, turnId, lane }),
+      onProvisionalTranscript: (text, turnId, lane) =>
+        provisionals.push({ text, turnId, lane }),
+      onDispatchTurn: (turn, turnId, lane) =>
+        dispatched.push({ turnId, text: turn.text, lane }),
+      onEmptyTurnComplete: (turnId) => emptyCompleted.push(turnId),
+    },
+  });
+  try {
+    router.pushMessage({
+      tokens: [{ text: 'stray', is_final: false, language: 'en' }],
+    });
+    assert.deepEqual(provisionals.at(-1), {
+      text: 'stray',
+      turnId: 1,
+      lane: 'partner',
+    });
+
+    // Simulate 50s of silence without the scheduled idle timer firing.
+    nowMs = 1000 + 50_000;
+    router.pushMessage({
+      tokens: [
+        { text: 'Hello', is_final: true, language: 'en' },
+        { text: '<end>', is_final: true },
+      ],
+    });
+
+    // The old provisional turn is settled first, then new speech gets a brand-new turn.
+    assert.deepEqual(emptyCompleted, [1]);
+    assert.deepEqual(
+      inputs.find((entry) => entry.text === 'Hello'),
+      { text: 'Hello', turnId: 2, lane: 'partner' }
+    );
+    assert.equal(dispatched.length, 1);
+    assert.equal(dispatched[0]?.turnId, 2);
+    assert.equal(dispatched[0]?.text, 'Hello');
+    assert.equal(echoSinceMs.at(-1), 51_000);
+  } finally {
+    router.dispose();
+  }
+});
+
+test('Manual mode is not prematurely expired by the Auto idle-stale timer', () => {
+  const h = createRouterHarness({
+    turnMode: 'manual',
+    onProvisionalTranscript: () => {},
+  });
+  h.router.pushMessage({
+    tokens: [
+      { text: 'Hello', is_final: true, language: 'en' },
+      { text: ' there', is_final: false, language: 'en' },
+    ],
+  });
+  assert.equal(h.router.hasPendingText(), true);
+  assert.equal(h.pendingTimerCount(), 0);
+
+  h.advance(LANE_IDLE_STALE_EXPIRY_MS * 3);
+  assert.equal(h.router.hasPendingText(), true);
+  assert.equal(h.dispatched.length, 0);
+  assert.equal(h.emptyCompleted.length, 0);
+
+  h.router.markPendingFlush();
+  h.router.pushMessage({ tokens: [{ text: '<fin>', is_final: true }] });
+  assert.equal(h.dispatched.length, 1);
+  assert.equal(h.dispatched[0]?.turn.text, 'Hello there');
+  h.router.dispose();
+});
+
+test('dispose and abortOnClose clear all idle timers with zero stray callbacks', () => {
+  const idleA: SonioxLaneId[] = [];
+  const hA = createRouterHarness({
+    onProvisionalTranscript: () => {},
+    onLaneIdle: (lane) => idleA.push(lane),
+  });
+  hA.router.pushMessage({
+    tokens: [{ text: 'Hel', is_final: false, language: 'en' }],
+  });
+  assert.ok(hA.pendingTimerCount() > 0);
+  hA.router.dispose();
+  assert.equal(hA.pendingTimerCount(), 0);
+  const idleBeforeA = idleA.length;
+  const emptyBeforeA = hA.emptyCompleted.length;
+  const dispatchedBeforeA = hA.dispatched.length;
+  hA.advance(LANE_IDLE_STALE_EXPIRY_MS * 2);
+  assert.equal(hA.pendingTimerCount(), 0);
+  assert.equal(idleA.length, idleBeforeA);
+  assert.equal(hA.emptyCompleted.length, emptyBeforeA);
+  assert.equal(hA.dispatched.length, dispatchedBeforeA);
+
+  const idleB: SonioxLaneId[] = [];
+  const hB = createRouterHarness({
+    onProvisionalTranscript: () => {},
+    onLaneIdle: (lane) => idleB.push(lane),
+  });
+  hB.router.pushMessage({
+    tokens: [{ text: 'Hel', is_final: false, language: 'en' }],
+  });
+  assert.ok(hB.pendingTimerCount() > 0);
+  hB.router.abortOnClose();
+  assert.equal(hB.pendingTimerCount(), 0);
+  // abortOnClose synchronously settles the open turn; no callbacks may fire afterwards.
+  const idleBeforeB = idleB.length;
+  const emptyBeforeB = hB.emptyCompleted.length;
+  const transcriptsBeforeB = hB.transcripts.length;
+  hB.advance(LANE_IDLE_STALE_EXPIRY_MS * 2);
+  assert.equal(hB.pendingTimerCount(), 0);
+  assert.equal(idleB.length, idleBeforeB);
+  assert.equal(hB.emptyCompleted.length, emptyBeforeB);
+  assert.equal(hB.transcripts.length, transcriptsBeforeB);
 });

@@ -33,6 +33,10 @@ type SpeechLaneId = Exclude<SonioxLaneId, 'all'>;
 
 /** A lane with finalized text that went quiet while the other lane keeps talking flushes after this. */
 export const LANE_IDLE_FLUSH_MS = 1500;
+/** A lane with any pending text (including a dangling provisional token) flushes during cross-talk after this. */
+export const LANE_STALE_CROSS_TALK_FLUSH_MS = 8_000;
+/** An idle Auto Live lane with open pending text expires after this silence gap. */
+export const LANE_IDLE_STALE_EXPIRY_MS = 12_000;
 /** The other lane counts as "still talking" if it produced tokens this recently. */
 export const LANE_OTHER_ACTIVE_WINDOW_MS = 700;
 /** Held (echo-risk) captions are released early once this many compact chars clearly differ from playback. */
@@ -1312,6 +1316,17 @@ export interface SonioxLaneRouterOptions {
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
   laneIdleFlushMs?: number;
+  staleCrossTalkFlushMs?: number;
+  idleStaleExpiryMs?: number;
+}
+
+function resolvePositiveMsOption(
+  value: number | undefined,
+  fallback: number
+): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? Math.round(value)
+    : fallback;
 }
 
 export type SonioxLanguageLaneRouterOptions = SonioxLaneRouterOptions;
@@ -1330,6 +1345,8 @@ interface LaneState {
   assembler: SonioxLiveTurnAssembler;
   coalescer: SonioxAutoTurnCoalescer;
   lastTokenAt: number;
+  lastProvisionalTokenSignature: string;
+  idleTimerHandle: unknown;
   turnFirstActivityAt: number;
   turnSawProvisional: boolean;
 }
@@ -1366,6 +1383,11 @@ export class SonioxLanguageLaneRouter {
   private readonly now: () => number;
   private readonly defaultLaneIdleFlushMs: number;
   private laneIdleFlushMs: number;
+  private staleCrossTalkFlushMs: number;
+  private readonly idleStaleExpiryMs: number;
+  private readonly setTimerFn: (fn: () => void, ms: number) => unknown;
+  private readonly clearTimerFn: (handle: unknown) => void;
+  private lifecycleClosed = false;
   private readonly lanes: LaneState[];
   private readonly captions = new Map<number, CaptionState>();
   private readonly activeSpeakerLane = new Map<string, SpeechLaneId>();
@@ -1386,6 +1408,25 @@ export class SonioxLanguageLaneRouter {
     this.now = options.now ?? (() => Date.now());
     this.defaultLaneIdleFlushMs = options.laneIdleFlushMs ?? LANE_IDLE_FLUSH_MS;
     this.laneIdleFlushMs = this.defaultLaneIdleFlushMs;
+    this.staleCrossTalkFlushMs = resolvePositiveMsOption(
+      options.staleCrossTalkFlushMs,
+      LANE_STALE_CROSS_TALK_FLUSH_MS
+    );
+    this.idleStaleExpiryMs = resolvePositiveMsOption(
+      options.idleStaleExpiryMs,
+      LANE_IDLE_STALE_EXPIRY_MS
+    );
+    const customSetTimer = options.setTimer;
+    this.setTimerFn =
+      customSetTimer ??
+      ((fn, ms) => {
+        const handle = setTimeout(fn, ms);
+        (handle as { unref?: () => void })?.unref?.();
+        return handle;
+      });
+    this.clearTimerFn =
+      options.clearTimer ??
+      ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
 
     const laneIds: SonioxLaneId[] = this.laneMode ? ['partner', 'th'] : ['all'];
     this.lanes = laneIds.map((id) => {
@@ -1407,6 +1448,8 @@ export class SonioxLanguageLaneRouter {
         id,
         assembler,
         lastTokenAt: 0,
+        lastProvisionalTokenSignature: '',
+        idleTimerHandle: null,
         turnFirstActivityAt: 0,
         turnSawProvisional: false,
         coalescer: null as unknown as SonioxAutoTurnCoalescer,
@@ -1675,6 +1718,8 @@ export class SonioxLanguageLaneRouter {
     if (!lane.assembler.hasPendingText()) {
       lane.turnFirstActivityAt = 0;
       lane.turnSawProvisional = false;
+      lane.lastProvisionalTokenSignature = '';
+      this.clearLaneIdleTimer(lane);
     } else if (lane.turnFirstActivityAt > 0 && lane.turnFirstActivityAt <= firstAt) {
       // Next turn already has provisional tokens in the assembler: advance its onset clock
       // so Turn N+1 never inherits Turn N's stale echo timestamp.
@@ -1733,6 +1778,8 @@ export class SonioxLanguageLaneRouter {
     if (!lane.assembler.hasPendingText()) {
       lane.turnFirstActivityAt = 0;
       lane.turnSawProvisional = false;
+      lane.lastProvisionalTokenSignature = '';
+      this.clearLaneIdleTimer(lane);
     }
     // The client never saw held captions for this turn -> nothing to settle
     if (st?.held) return;
@@ -1740,6 +1787,9 @@ export class SonioxLanguageLaneRouter {
   }
 
   private notifyLaneIdleIfIdle(lane: LaneState): void {
+    if (!lane.assembler.hasPendingText()) {
+      this.clearLaneIdleTimer(lane);
+    }
     // A retracted provisional token can leave coalescer.currentAsrTurnId set even
     // though the assembler has no pending text and no coalescer hold remains.
     // Mirror the router's idle predicate so that lane can be reported idle.
@@ -1754,8 +1804,148 @@ export class SonioxLanguageLaneRouter {
     if (!lane.assembler.hasPendingText()) {
       lane.turnFirstActivityAt = 0;
       lane.turnSawProvisional = false;
+      lane.lastProvisionalTokenSignature = '';
+      this.clearLaneIdleTimer(lane);
     }
     this.callbacks.onTurnDiscarded?.(turnId, lane.id);
+  }
+
+  private clearLaneIdleTimer(lane: LaneState): void {
+    if (lane.idleTimerHandle !== null) {
+      this.clearTimerFn(lane.idleTimerHandle);
+      lane.idleTimerHandle = null;
+    }
+  }
+
+  private clearAllLaneIdleTimers(): void {
+    for (const lane of this.lanes) {
+      this.clearLaneIdleTimer(lane);
+    }
+  }
+
+  private noteLaneSpeechTokens(
+    lane: LaneState,
+    speechTokens: SonioxStreamToken[],
+    now: number
+  ): void {
+    if (speechTokens.length === 0) return;
+    if (this.turnMode === 'auto') {
+      const provisionalTokens = speechTokens.filter((t) => !t.is_final);
+      const hasFinalSpeech = provisionalTokens.length < speechTokens.length;
+      const provisionalSignature = provisionalTokens
+        .map(
+          (t) =>
+            `${t.language || t.source_language || ''}\u0000${t.text || ''}`
+        )
+        .join('\u0001');
+      const provisionalChanged =
+        provisionalSignature !== lane.lastProvisionalTokenSignature;
+      if (provisionalChanged) {
+        lane.lastProvisionalTokenSignature = provisionalSignature;
+      }
+      if (hasFinalSpeech || provisionalChanged) {
+        lane.lastTokenAt = now;
+      }
+    }
+    if (lane.turnFirstActivityAt === 0) {
+      lane.turnFirstActivityAt = now;
+    }
+    if (speechTokens.some((t) => !t.is_final)) {
+      lane.turnSawProvisional = true;
+    }
+    this.callbacks.onTurnActivity?.(lane.id);
+  }
+
+  private settleStaleLane(
+    lane: LaneState,
+    options: { includeProvisional: boolean; emitEmptyIfMissing: boolean }
+  ): void {
+    this.clearLaneIdleTimer(lane);
+    let completed: CompletedSonioxTurn | null = null;
+    if (lane.assembler.hasPendingText()) {
+      if (options.includeProvisional) {
+        completed = lane.assembler.forceFlushNow();
+      } else if (lane.assembler.hasFinalizedText()) {
+        completed = lane.assembler.flushFinalizedNow();
+        lane.assembler.clearProvisional();
+      } else {
+        lane.assembler.clearProvisional();
+      }
+    }
+    if (completed && completed.text.trim()) {
+      lane.coalescer.handleCompletedTurn(
+        { ...completed, reason: 'endpoint' },
+        false
+      );
+    } else if (lane.coalescer.hasActiveAsrTurn()) {
+      lane.coalescer.handleCompletedTurn(null, options.emitEmptyIfMissing);
+    }
+    lane.turnFirstActivityAt = 0;
+    lane.turnSawProvisional = false;
+    lane.lastProvisionalTokenSignature = '';
+    this.notifyLaneIdleIfIdle(lane);
+  }
+
+  private expireStaleLane(lane: LaneState): void {
+    this.settleStaleLane(lane, {
+      includeProvisional: false,
+      emitEmptyIfMissing: true,
+    });
+    if (lane.coalescer.hasPendingHold()) {
+      lane.coalescer.flushPendingNow();
+      this.notifyLaneIdleIfIdle(lane);
+    }
+  }
+
+  private expireStaleLaneBeforeAppend(lane: LaneState, now: number): void {
+    if (this.turnMode !== 'auto' || this.lifecycleClosed) return;
+    if (lane.lastTokenAt <= 0) return;
+    if (now - lane.lastTokenAt < this.idleStaleExpiryMs) return;
+    if (
+      !lane.assembler.hasPendingText() &&
+      !lane.coalescer.hasActiveAsrTurn()
+    ) {
+      this.clearLaneIdleTimer(lane);
+      return;
+    }
+    this.expireStaleLane(lane);
+  }
+
+  private syncLaneIdleTimer(lane: LaneState, now: number): void {
+    if (
+      this.lifecycleClosed ||
+      this.turnMode !== 'auto' ||
+      !lane.assembler.hasPendingText() ||
+      lane.lastTokenAt <= 0
+    ) {
+      this.clearLaneIdleTimer(lane);
+      return;
+    }
+    this.clearLaneIdleTimer(lane);
+    const delayMs = Math.max(
+      0,
+      lane.lastTokenAt + this.idleStaleExpiryMs - now
+    );
+    lane.idleTimerHandle = this.setTimerFn(() => {
+      lane.idleTimerHandle = null;
+      if (
+        this.lifecycleClosed ||
+        this.turnMode !== 'auto' ||
+        !lane.assembler.hasPendingText()
+      ) {
+        this.clearLaneIdleTimer(lane);
+        return;
+      }
+      const fireNow = this.now();
+      if (
+        lane.lastTokenAt <= 0 ||
+        fireNow - lane.lastTokenAt < this.idleStaleExpiryMs
+      ) {
+        this.syncLaneIdleTimer(lane, fireNow);
+        return;
+      }
+      this.expireStaleLane(lane);
+    }, delayMs);
   }
 
   // --- token routing -------------------------------------------------------
@@ -2152,6 +2342,9 @@ export class SonioxLanguageLaneRouter {
       if (!lane) return result;
       const now = this.now();
       const hasTokensArray = Array.isArray(msg.tokens);
+      if (hasTokensArray) {
+        this.expireStaleLaneBeforeAppend(lane, now);
+      }
       const rawTokens = hasTokensArray ? msg.tokens! : [];
       // Manual & directional streams share the strict third-language allowlist too.
       const filteredTokens = rawTokens.filter(
@@ -2169,13 +2362,7 @@ export class SonioxLanguageLaneRouter {
           t.translation_status !== 'translation'
       );
       if (speechTokens.length > 0) {
-        if (lane.turnFirstActivityAt === 0) {
-          lane.turnFirstActivityAt = now;
-        }
-        if (speechTokens.some((t) => !t.is_final)) {
-          lane.turnSawProvisional = true;
-        }
-        this.callbacks.onTurnActivity?.(lane.id);
+        this.noteLaneSpeechTokens(lane, speechTokens, now);
       }
       // Never synthesize `tokens: []` for metadata-only frames (`msg.tokens === undefined`):
       // the assembler would treat an explicit empty token array as a provisional retraction
@@ -2187,10 +2374,14 @@ export class SonioxLanguageLaneRouter {
       result.completedTurn = Boolean(assembled.completedTurn);
       result.receivedFinalizeAck = assembled.receivedFinalizeAck;
       lane.coalescer.handleAssembleResult(assembled);
+      if (!lane.assembler.hasPendingText()) {
+        lane.lastProvisionalTokenSignature = '';
+      }
       if (!lane.assembler.hasPendingText() && !lane.coalescer.hasActiveAsrTurn()) {
         lane.turnFirstActivityAt = 0;
         lane.turnSawProvisional = false;
       }
+      this.syncLaneIdleTimer(lane, now);
       this.notifyLaneIdleIfIdle(lane);
       return result;
     }
@@ -2201,6 +2392,11 @@ export class SonioxLanguageLaneRouter {
     }
     const tokens = msg.tokens;
     if (tokens.length === 0) {
+      if (this.turnMode === 'auto') {
+        for (const lane of this.lanes) {
+          this.expireStaleLaneBeforeAppend(lane, now);
+        }
+      }
       // Explicit empty token array: forward to each lane assembler so provisional
       // captions retract cleanly (the assembler distinguishes [] from undefined).
       for (const lane of this.lanes) {
@@ -2209,6 +2405,9 @@ export class SonioxLanguageLaneRouter {
         if (assembled.completedTurn) result.completedTurn = true;
         if (assembled.receivedFinalizeAck) result.receivedFinalizeAck = true;
         lane.coalescer.handleAssembleResult(assembled);
+        if (!lane.assembler.hasPendingText()) {
+          lane.lastProvisionalTokenSignature = '';
+        }
         if (!lane.assembler.hasPendingText() && !lane.coalescer.hasActiveAsrTurn()) {
           const preserveEchoOnset =
             lane.turnFirstActivityAt > 0 &&
@@ -2225,16 +2424,23 @@ export class SonioxLanguageLaneRouter {
             lane.turnSawProvisional = false;
           }
         }
+        this.syncLaneIdleTimer(lane, now);
         this.notifyLaneIdleIfIdle(lane);
       }
       return result;
     }
 
+    if (this.turnMode === 'auto') {
+      for (const lane of this.lanes) {
+        this.expireStaleLaneBeforeAppend(lane, now);
+      }
+    }
     const split = this.splitTokens(tokens);
     for (const lane of this.lanes) {
       const laneTokens = split.get(lane.id) ?? [];
       if (laneTokens.length === 0) {
         lane.assembler.clearProvisional();
+        lane.lastProvisionalTokenSignature = '';
         if (!lane.assembler.hasPendingText() && !lane.coalescer.hasActiveAsrTurn()) {
           // Do not wipe a provisional echo onset timestamp on a single empty-lane frame
           // while playback echo risk is active, or finalizing echo in the next frame gets
@@ -2254,6 +2460,7 @@ export class SonioxLanguageLaneRouter {
             lane.turnSawProvisional = false;
           }
         }
+        this.syncLaneIdleTimer(lane, now);
         this.notifyLaneIdleIfIdle(lane);
         continue;
       }
@@ -2265,24 +2472,21 @@ export class SonioxLanguageLaneRouter {
           t.translation_status !== 'translation'
       );
       if (speechTokens.length > 0) {
-        lane.lastTokenAt = now;
-        if (lane.turnFirstActivityAt === 0) {
-          lane.turnFirstActivityAt = now;
-        }
-        if (speechTokens.some((t) => !t.is_final)) {
-          lane.turnSawProvisional = true;
-        }
-        this.callbacks.onTurnActivity?.(lane.id);
+        this.noteLaneSpeechTokens(lane, speechTokens, now);
       }
       const assembled = lane.assembler.pushMessage({ tokens: laneTokens });
       if (assembled.inputDelta) result.hadInputDelta = true;
       if (assembled.completedTurn) result.completedTurn = true;
       if (assembled.receivedFinalizeAck) result.receivedFinalizeAck = true;
       lane.coalescer.handleAssembleResult(assembled);
+      if (!lane.assembler.hasPendingText()) {
+        lane.lastProvisionalTokenSignature = '';
+      }
       if (!lane.assembler.hasPendingText() && !lane.coalescer.hasActiveAsrTurn()) {
         lane.turnFirstActivityAt = 0;
         lane.turnSawProvisional = false;
       }
+      this.syncLaneIdleTimer(lane, now);
       this.notifyLaneIdleIfIdle(lane);
     }
 
@@ -2305,7 +2509,12 @@ export class SonioxLanguageLaneRouter {
         !lane.assembler.hasProvisionalText() &&
         lane.lastTokenAt > 0 &&
         now - lane.lastTokenAt >= this.laneIdleFlushMs;
-      if (!laneQuiet) continue;
+      const laneStale =
+        lane.lastTokenAt > 0 &&
+        now - lane.lastTokenAt >= this.staleCrossTalkFlushMs &&
+        (lane.assembler.hasPendingText() ||
+          lane.coalescer.hasActiveAsrTurn());
+      if (!laneQuiet && !laneStale) continue;
       // Never let unconfirmed loudspeaker echo leaking into `other` lane prematurely
       // slice a real speaker's mid-sentence pause in `lane`.
       const otherInUnconfirmedEchoRisk =
@@ -2321,10 +2530,23 @@ export class SonioxLanguageLaneRouter {
         other.assembler.hasProvisionalText() ||
         (other.lastTokenAt > 0 && now - other.lastTokenAt < LANE_OTHER_ACTIVE_WINDOW_MS);
       if (!otherActive) continue;
-      const flushed = lane.assembler.flushFinalizedNow();
-      if (flushed) {
-        lane.coalescer.handleCompletedTurn({ ...flushed, reason: 'endpoint' }, false);
+      if (laneQuiet) {
+        const flushed = lane.assembler.flushFinalizedNow();
+        if (flushed) {
+          lane.coalescer.handleCompletedTurn(
+            { ...flushed, reason: 'endpoint' },
+            false
+          );
+        }
+        if (!lane.assembler.hasPendingText()) {
+          this.clearLaneIdleTimer(lane);
+        }
+        continue;
       }
+      this.settleStaleLane(lane, {
+        includeProvisional: true,
+        emitEmptyIfMissing: true,
+      });
     }
   }
 
@@ -2356,6 +2578,7 @@ export class SonioxLanguageLaneRouter {
    * no stale coalescer timer outlives the socket swap and later bursts turns.
    */
   flushBeforeSocketSwap(emitEmptyIfMissing = false): void {
+    this.clearAllLaneIdleTimers();
     if (this.hasPendingText() || this.hasPendingHold()) {
       this.forceFlush(emitEmptyIfMissing);
     } else if (emitEmptyIfMissing) {
@@ -2363,6 +2586,7 @@ export class SonioxLanguageLaneRouter {
     }
     this.flushPendingNow();
     this.flushPendingNow();
+    this.clearAllLaneIdleTimers();
   }
 
   /**
@@ -2371,6 +2595,7 @@ export class SonioxLanguageLaneRouter {
    * single empty completion is emitted (matching single-assembler behaviour).
    */
   handleMissingTurn(emitEmptyIfMissing: boolean): void {
+    this.clearAllLaneIdleTimers();
     if (!this.laneMode) {
       this.lanes[0]?.coalescer.handleCompletedTurn(null, emitEmptyIfMissing);
       return;
@@ -2389,6 +2614,7 @@ export class SonioxLanguageLaneRouter {
 
   /** Local fallback when Soniox never acknowledges a finalize request. */
   forceFlush(emitEmptyIfMissing: boolean): void {
+    this.clearAllLaneIdleTimers();
     if (!this.laneMode) {
       const lane = this.lanes[0];
       if (!lane) return;
@@ -2409,23 +2635,30 @@ export class SonioxLanguageLaneRouter {
     if (!handled) {
       this.lanes[0]?.coalescer.handleCompletedTurn(null, emitEmptyIfMissing);
     }
+    this.clearAllLaneIdleTimers();
   }
 
   abortOnClose(): void {
+    this.lifecycleClosed = true;
+    this.clearAllLaneIdleTimers();
     for (const lane of this.lanes) {
       lane.coalescer.abortOnClose();
       lane.turnFirstActivityAt = 0;
       lane.turnSawProvisional = false;
+      lane.lastProvisionalTokenSignature = '';
     }
     this.captions.clear();
     this.activeSpeakerLane.clear();
   }
 
   dispose(): void {
+    this.lifecycleClosed = true;
+    this.clearAllLaneIdleTimers();
     for (const lane of this.lanes) {
       lane.coalescer.dispose();
       lane.turnFirstActivityAt = 0;
       lane.turnSawProvisional = false;
+      lane.lastProvisionalTokenSignature = '';
     }
     this.captions.clear();
     this.activeSpeakerLane.clear();
