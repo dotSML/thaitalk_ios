@@ -1841,6 +1841,83 @@ test('sonioxDirectTurnTranslator polish fallback rescue replaces already-streame
   }
 });
 
+test('sonioxDirectTurnTranslator forces empty completion for unrescued guardrail rejection after partial output while rescued turns stay non-empty', async () => {
+  const runLoopRejectionTurn = async (fallbackOutcome: 'throws' | 'rescues') => {
+    const params = makeParams({
+      liveModel: 'soniox_gemini_polish',
+      liveTts: 'soniox-tts-rt-v2',
+      textOnly: true,
+    });
+    const harness = createHostHarness(params);
+    const originalWarn = console.warn;
+    if (fallbackOutcome === 'throws') {
+      console.warn = () => {};
+    }
+    const translator = createSonioxDirectTurnTranslator(
+      harness.host,
+      makeOptions(harness, {
+        canUseGeminiFallback: () => true,
+        trailingSettleMs: 20,
+        maxSettleMs: 80,
+        waitAfterEndMs: 20,
+        streamTextTranslation: async () => {
+          if (fallbackOutcome === 'throws') {
+            throw new Error('fallback unavailable');
+          }
+          return makeStreamResult('สวัสดีครับ', { model: 'claude-haiku-5-5' });
+        },
+      })
+    );
+    try {
+      translator.onInputTranscriptEmitted?.('all', 1, {
+        sourceLang: 'en',
+        targetLang: 'th',
+      });
+      translator.onTurnDispatched(makeTask(1, 'Hello okay okay okay'));
+      feedTokens(translator, [translationToken('สวัสดี', { language: 'th' })]);
+      await waitForCondition(
+        () => harness.outputs.length > 0,
+        2_000,
+        `${fallbackOutcome} partial direct output emitted`
+      );
+      feedTokens(translator, [
+        translationToken(' โอเค โอเค โอเค', { language: 'th' }),
+      ]);
+      await waitForCondition(
+        () => harness.completes.length === 1,
+        3_000,
+        `${fallbackOutcome} guardrail rejection completion`
+      );
+      assert.equal(
+        harness.outputs.some((entry) => entry.text === 'สวัสดี'),
+        true,
+        'partial direct output must stream before guardrail rejection'
+      );
+      if (fallbackOutcome === 'throws') {
+        assert.equal(
+          harness.completes[0]?.empty,
+          true,
+          'unrescued guardrail rejection must complete empty'
+        );
+        assert.equal(harness.finals.length, 0);
+      } else {
+        assert.equal(
+          harness.completes[0]?.empty,
+          false,
+          'rescued guardrail turn must remain non-empty'
+        );
+        assert.equal(harness.finals.at(-1)?.text, 'สวัสดีครับ');
+      }
+    } finally {
+      console.warn = originalWarn;
+      translator.dispose();
+    }
+  };
+
+  await runLoopRejectionTurn('throws');
+  await runLoopRejectionTurn('rescues');
+});
+
 test('sonioxDirectTurnTranslator fast Thai register fix maps female questions to คะ, statements to ค่ะ, and never appends endings mid-delta', async () => {
   const profile: PartnerProfile = {
     register: 'formal',
