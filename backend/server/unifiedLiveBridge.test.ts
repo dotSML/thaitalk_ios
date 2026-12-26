@@ -16231,6 +16231,146 @@ test('live bridge emits zero-PII session_start, turn (polished/skipped_trivial/r
   }
 });
 
+test('live bridge propagates guardrail dropReason for unrescued turnComplete while rescued turns keep dropReason null', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  const finalizeQueue: Array<Array<Record<string, unknown>>> = [];
+  let sttWs: WebSocket | null = null;
+  server.on('upgrade', (_req, socket, head) => {
+    wss.handleUpgrade(_req, socket, head, (ws) => {
+      sttWs = ws;
+      ws.on('message', (raw) => {
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        handleSonioxSttPing(ws, msg);
+        if (msg.type === 'finalize') {
+          const tokens = finalizeQueue.shift() ?? [];
+          ws.send(JSON.stringify({ tokens }));
+        }
+      });
+    });
+  });
+  const port = await listenEphemeral(server);
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null =
+    null;
+  try {
+    const completes: Array<{
+      turnId: number;
+      empty?: boolean;
+      meta?: LiveTurnCompleteMeta;
+    }> = [];
+    const guardrailEvents: Array<{
+      turnId?: number;
+      reason: string;
+      action: string;
+    }> = [];
+    let fallbackCalls = 0;
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_guardrail_drop_reason',
+      params: makeBaseParams({
+        liveModel: 'soniox-direct',
+        liveTts: 'soniox-tts-rt-v2',
+        direction: 'en-to-th',
+        turnMode: 'manual',
+        textOnly: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: (empty, turnId, meta) =>
+        completes.push({
+          turnId,
+          empty: empty === true,
+          meta,
+        }),
+      onGuardrailEvent: (event) => guardrailEvents.push(event),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      canUseGeminiFallback: () => true,
+      streamTextTranslation: async () => {
+        fallbackCalls += 1;
+        // Turn 1: the fallback also fails guardrail validation (unrescued).
+        // Turn 2: a clean replacement rescues the rejected direct draft.
+        return {
+          producedOutput: true,
+          fullText:
+            fallbackCalls === 1
+              ? 'As an AI, I cannot translate that.'
+              : 'สวัสดีครับ',
+        };
+      },
+      manualFinalizeSettleMs: 20,
+      manualFinalizeMaxSettleMs: 100,
+      manualFinalizeWaitEmptyMs: 150,
+    });
+    await waitForCondition(() => sttWs !== null, 2_000, 'STT socket');
+
+    const makeLoopTurnTokens = (): Array<Record<string, unknown>> => [
+      {
+        text: 'Hello',
+        is_final: true,
+        language: 'en',
+        translation_status: 'original',
+      },
+      {
+        text: 'สวัสดีครับ',
+        is_final: true,
+        language: 'th',
+        source_language: 'en',
+        translation_status: 'translation',
+      },
+      {
+        text: ' โอเค โอเค โอเค',
+        is_final: true,
+        language: 'th',
+        source_language: 'en',
+        translation_status: 'translation',
+      },
+      { text: '<fin>', is_final: true },
+    ];
+    const runTurn = async (expectedTurns: number) => {
+      finalizeQueue.push(makeLoopTurnTokens());
+      controller!.onActivityEnd();
+      await waitForCondition(
+        () => completes.length >= expectedTurns,
+        2_500,
+        `guardrail telemetry turn ${expectedTurns} complete`
+      );
+    };
+
+    await runTurn(1);
+    assert.equal(completes[0]?.empty, true);
+    const rejectedTelemetry = completes[0]?.meta?.telemetry as
+      | Record<string, unknown>
+      | undefined;
+    assert.equal(
+      rejectedTelemetry?.dropReason,
+      'guardrail_repetition_loop'
+    );
+    assert.ok(
+      guardrailEvents.some((event) => event.reason === 'repetition_loop'),
+      'guardrail rejection must be recorded'
+    );
+    assert.equal(controller.getUsageStats?.().droppedTurns, 1);
+
+    await runTurn(2);
+    assert.equal(completes[1]?.empty, false);
+    const rescuedTelemetry = completes[1]?.meta?.telemetry as
+      | Record<string, unknown>
+      | undefined;
+    assert.equal(rescuedTelemetry?.dropReason, null);
+    assert.equal(controller.getUsageStats?.().droppedTurns, 1);
+  } finally {
+    controller?.close();
+    wss.close();
+    await closeServer(server);
+  }
+});
+
 test('Echo oscillation breaker marks echoDrop on turn telemetry and increments session_end echoDrops once', async () => {
   resetSonioxSttRegionPreferenceForTests();
   const server = http.createServer();

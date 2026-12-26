@@ -1488,7 +1488,22 @@ export async function connectUnifiedLiveBridge(
       const turnGuardrailReason = guardrailReasonByTurn.get(turnId);
       const turnClauseSeals = clauseSealsByTurn.get(turnId) ?? 0;
       const echoDrop = echoDroppedTurnIds.has(turnId);
-      const turnDropReason = storedTelemetry?.dropReason ?? null;
+      const sanitizedGuardrailReason = turnGuardrailReason
+        ? turnGuardrailReason
+            .toLowerCase()
+            .replace(/[^a-z0-9_-]+/g, '_')
+            .replace(/^_+|_+$/g, '')
+        : '';
+      const guardrailDropReason = turnGuardrailReason
+        ? `guardrail_${sanitizedGuardrailReason || 'rejected'}`
+        : null;
+      const turnDropReason =
+        storedTelemetry?.dropReason ??
+        (empty
+          ? echoDrop
+            ? 'echo'
+            : guardrailDropReason
+          : null);
       const turnSubMode = resolveUsageSubMode(storedTelemetry);
       const turnSttLagMs =
         storedTelemetry?.sttLagMs ??
@@ -1498,7 +1513,7 @@ export async function connectUnifiedLiveBridge(
         sttLangHist[sourceLang] = (sttLangHist[sourceLang] ?? 0) + 1;
       }
       const dropBreakdownReason =
-        turnDropReason ?? (echoDrop ? 'echo' : turnGuardrailReason ?? null);
+        turnDropReason ?? (empty && echoDrop ? 'echo' : null);
       const dropBreakdown = (usageStats.dropBreakdown ??= {});
       if (dropBreakdownReason) {
         dropBreakdown[dropBreakdownReason] =

@@ -551,6 +551,7 @@ export function createSonioxDirectTurnTranslator(
       ? guard.detail
       : 'invalid mid-stream direct output';
     state.guardrailReason = reason;
+    state.finalTranslatedText = '';
     if (state.ttsStarted && !state.ttsSettled) {
       cancelInFlightSonioxTtsForTurn(state, turnId);
     }
@@ -624,7 +625,18 @@ export function createSonioxDirectTurnTranslator(
     state.completed = true;
     turnSourceTextById.delete(state.turnId);
     turnStates.delete(state.turnId);
-    if (state.finalTranslatedText && !empty) {
+    // Fail-closed guardrail contract: a guardrail-rejected turn may only
+    // complete non-empty when polish/fallback committed a clean replacement
+    // translation. Rejected drafts with streamed partial output must never be
+    // finalized as non-empty.
+    const unrescuedGuardrailReject =
+      state.guardrailRejected && !state.finalTranslatedText.trim();
+    const effectiveEmpty = unrescuedGuardrailReject ? true : empty;
+    if (
+      state.finalTranslatedText &&
+      !effectiveEmpty &&
+      !unrescuedGuardrailReject
+    ) {
       host.setFinalOutputText(
         state.turnId,
         state.finalTranslatedText,
@@ -663,7 +675,7 @@ export function createSonioxDirectTurnTranslator(
         timestamp: now,
       });
     }
-    host.emitTurnComplete(empty, state.turnId);
+    host.emitTurnComplete(effectiveEmpty, state.turnId);
   };
 
   const emitValidatedOutput = (state: DirectTurnRuntimeState, delta: string) => {
@@ -1269,6 +1281,11 @@ export function createSonioxDirectTurnTranslator(
         sourceLang,
       });
       const directValid = directVerdict.ok;
+      if (!directValid) {
+        state.guardrailRejected = true;
+        state.guardrailReason = directVerdict.reason ?? 'meta_commentary';
+        state.finalTranslatedText = '';
+      }
       const forceSpeakerIsolationPolish =
         isPolishMode &&
         (state.wasSpeakerSplit === true ||
@@ -1413,6 +1430,8 @@ export function createSonioxDirectTurnTranslator(
 
       if (state.completed || host.isClosedOrAborted()) return;
       if (!usedPolished && !directValid) {
+        state.guardrailRejected = true;
+        state.finalTranslatedText = '';
         if (canRescueViaFallbackText) {
           host.noteTurnPolishOutcome?.(state.turnId, 'rescued_invalid');
           handOffToFallbackText();
@@ -1501,6 +1520,9 @@ export function createSonioxDirectTurnTranslator(
     ) {
       return;
     }
+    // Only a validated clean fallback replacement may be committed as final
+    // output for this turn; never retain a rejected direct draft.
+    state.finalTranslatedText = '';
     if (!state.sourceText.trim() || !state.sourceLang || !state.targetLang) {
       finalizeTurnNow(state, !state.emittedAnyOutput);
       return;
@@ -1637,6 +1659,12 @@ export function createSonioxDirectTurnTranslator(
           partnerLang: host.params.partnerLang,
         })
       ) {
+        state.guardrailRejected = true;
+        state.guardrailReason =
+          fallbackGuardrail && !fallbackGuardrail.ok
+            ? fallbackGuardrail.reason ?? state.guardrailReason ?? 'meta_commentary'
+            : state.guardrailReason ?? 'meta_commentary';
+        state.finalTranslatedText = '';
         finalizeTurnNow(state, true);
         return;
       }
@@ -2009,6 +2037,7 @@ export function createSonioxDirectTurnTranslator(
       const detail = 'invalid final direct output';
       state.guardrailRejected = true;
       state.guardrailReason = reason;
+      state.finalTranslatedText = '';
       state.textFinished = true;
       // Prevent any trailing translation deltas from resurrecting this turn after
       // rejection/fallback replacement.
@@ -2142,7 +2171,15 @@ export function createSonioxDirectTurnTranslator(
     state.textFinished = true;
 
     if (state.emittedAnyOutput) {
-      if (!state.finalTranslatedText) {
+      if (state.guardrailRejected && !state.finalTranslatedText.trim()) {
+        if (state.ttsStarted && !state.ttsSettled) {
+          cancelInFlightSonioxTtsForTurn(state, turnId);
+        }
+        state.finalTranslatedText = '';
+        finalizeTurnNow(state, true);
+        return;
+      }
+      if (!state.guardrailRejected && !state.finalTranslatedText) {
         state.finalTranslatedText = cleanLiveTranscript(
           state.rawSonioxOutput
         ).trim();
