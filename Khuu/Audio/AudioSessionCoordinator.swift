@@ -58,6 +58,10 @@ final class AudioSessionCoordinator {
     nonisolated private static let maxOutputLatencyMs = 480
     nonisolated private static let selfApplySuppressionWindowSeconds: TimeInterval = 0.35
     nonisolated private static let selfMuteSuppressionWindowSeconds: TimeInterval = 0.35
+    /// Per-process cache of whether CoreAudio rejected `.farFieldInput` (`'!pri'`) for
+    /// `.playAndRecord` + `.voiceChat`. Once rejected, subsequent activations skip it entirely
+    /// so they activate in one call without repeated errors or warning spam.
+    nonisolated private static let tabletopFarFieldRejectedLock = OSAllocatedUnfairLock(initialState: false)
     /// Serial FIFO queue for all blocking `AVAudioSession` configure/activate/deactivate calls
     /// so the main thread never stalls on CoreAudio XPC.
     nonisolated static let sessionIOQueue = DispatchQueue(
@@ -523,10 +527,14 @@ final class AudioSessionCoordinator {
             case .dualRouteWhisper:
                 if hasEligibleSecondaryDeviceOnSessionIOQueue(session: session) {
                     do {
+                        let dualRouteOptions: AVAudioSession.CategoryOptions =
+                            shouldAttemptTabletopFarField(for: .tabletopFarField)
+                            ? [.allowBluetoothHFP, .farFieldInput]
+                            : [.allowBluetoothHFP]
                         try session.setCategory(
                             .multiRoute,
                             mode: .dualRoute,
-                            options: [.allowBluetoothHFP, .farFieldInput]
+                            options: dualRouteOptions
                         )
                         try applyPreferred48kIOConfiguration(session: session)
                         try? configureBuiltInMicPolarPattern(session: session, intent: intent)
@@ -788,6 +796,22 @@ final class AudioSessionCoordinator {
         return options
     }
 
+    /// True only when far-field tabletop options are requested and CoreAudio has not already
+    /// rejected `.farFieldInput` in this process.
+    nonisolated static func shouldAttemptTabletopFarField(for intent: AudioCaptureIntent) -> Bool {
+        intent == .tabletopFarField && !tabletopFarFieldRejectedLock.withLock { $0 }
+    }
+
+    /// Records that CoreAudio rejected `.farFieldInput` so future activations skip it.
+    nonisolated static func markTabletopFarFieldRejected() {
+        tabletopFarFieldRejectedLock.withLock { $0 = true }
+    }
+
+    /// Test seam: clears the process-wide `.farFieldInput` rejection cache.
+    nonisolated static func resetTabletopFarFieldRejectionCacheForTesting() {
+        tabletopFarFieldRejectedLock.withLock { $0 = false }
+    }
+
     /// Returns a non-fatal notice when `.farFieldInput` had to fall back, so callers can surface it.
     @discardableResult
     private nonisolated static func configureTabletopSpeakerphone(
@@ -795,16 +819,19 @@ final class AudioSessionCoordinator {
         intent: AudioCaptureIntent
     ) throws -> String? {
         var fallbackNotice: String?
+        let tryFarField = shouldAttemptTabletopFarField(for: intent)
         do {
             try session.setCategory(
                 .playAndRecord,
                 mode: .voiceChat,
-                options: tabletopSpeakerphoneOptions(for: intent)
+                options: tabletopSpeakerphoneOptions(for: intent, includeFarField: tryFarField)
             )
         } catch {
             // Never let a hardware/toolchain rejection of `.farFieldInput` block session activation,
             // but never fall back silently: log + propagate a clear non-fatal notice.
-            guard intent == .tabletopFarField else { throw error }
+            // Only the first rejection is logged; the cache suppresses repeats entirely.
+            guard tryFarField else { throw error }
+            markTabletopFarFieldRejected()
             Self.logger.warning(
                 "Tabletop .farFieldInput rejected (\(error.localizedDescription, privacy: .public)); falling back to standard tabletop category options"
             )
@@ -1028,16 +1055,35 @@ final class AudioSessionCoordinator {
     private nonisolated static func configureCarAudio(session: AVAudioSession) throws {
         let carInput = session.availableInputs?.first(where: { $0.portType == .carAudio })
         var options: AVAudioSession.CategoryOptions = [.defaultToSpeaker]
+        let tryFarField: Bool
         if carInput != nil {
             options.insert(.allowBluetoothHFP)
+            tryFarField = false
         } else {
-            options.insert(.farFieldInput)
+            tryFarField = shouldAttemptTabletopFarField(for: .tabletopFarField)
+            if tryFarField {
+                options.insert(.farFieldInput)
+            }
         }
-        try session.setCategory(
-            .playAndRecord,
-            mode: .voiceChat,
-            options: options
-        )
+        do {
+            try session.setCategory(
+                .playAndRecord,
+                mode: .voiceChat,
+                options: options
+            )
+        } catch {
+            guard tryFarField else { throw error }
+            markTabletopFarFieldRejected()
+            Self.logger.warning(
+                "Car audio .farFieldInput rejected (\(error.localizedDescription, privacy: .public)); falling back to standard category options"
+            )
+            options.remove(.farFieldInput)
+            try session.setCategory(
+                .playAndRecord,
+                mode: .voiceChat,
+                options: options
+            )
+        }
         try applyPreferred48kIOConfiguration(session: session)
         if let carInput {
             try? session.setPreferredInput(carInput)
