@@ -37,6 +37,7 @@ import {
   type SonioxStreamMessage,
 } from '../shared/utils/sonioxLiveLogic.ts';
 import { auditThaiRegister } from '../shared/utils/registerAudit.ts';
+import { parseGlossaryTerms } from '../shared/utils/liveProtocolLogic.ts';
 import { cleanLiveTranscript } from '../shared/utils/translationLogic.ts';
 import {
   resolveEffectiveRegister,
@@ -68,6 +69,15 @@ const POLISH_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
 const SIMULTANEOUS_FIRST_AUDIO_SEAL_MS = 1_100;
 const PENDING_TTS_FLUSH_MS = 550;
 const CONTINUATION_CLAUSE_PUNCT_RE = /[,.!?…;:—–]\s*$/u;
+
+interface DirectTurnLaneBarrier {
+  prevBarrier: Promise<void>;
+  markReady: () => void;
+  prevBarrierPassed: boolean;
+  readyCalled: boolean;
+  readyRequested: boolean;
+  bufferedChunks: string[];
+}
 
 interface DirectTurnRuntimeState {
   turnId: number;
@@ -111,6 +121,8 @@ interface DirectTurnRuntimeState {
   fallbackTtftMs?: number;
   fallbackDurationMs?: number;
   userCancelled?: boolean;
+  laneBarrier?: DirectTurnLaneBarrier;
+  pendingBarrierFinalize?: { empty: boolean | undefined } | null;
   textAbortController: AbortController;
   ttsAbortController: AbortController;
 }
@@ -323,6 +335,10 @@ export function createSonioxDirectTurnTranslator(
     clearTurnTtsTimers(state);
     state.clauseSealed = false;
     state.nextClausePendingText = '';
+    if (state.laneBarrier) {
+      state.laneBarrier.bufferedChunks.length = 0;
+    }
+    signalTurnLaneBarrierReady(state);
     if (options.markCancelled) {
       host.markTurnAudioCancelled(state.turnId);
     }
@@ -372,7 +388,8 @@ export function createSonioxDirectTurnTranslator(
   };
 
   const isFastDirectThaiRegisterAudit =
-    host.params.liveModel === 'soniox_sts_v6';
+    host.params.liveModel === 'soniox_sts_v6' ||
+    host.params.liveModel === 'soniox_gemini_polish';
 
   const THAI_QUESTION_END_RE =
     /(?:(?:(?:หรือเปล่า|หรือยัง|รึยัง|อย่างไร|ยังไง|เมื่อไหร่|เมื่อไร|เท่าไหร่|เท่าไร|ที่ไหน|ทำไม|อะไร|หรือ|ใคร|ไหม|มั้ย|เหรอ|ป่าว|กี่|[?？])\s*[?？]?\s*(?:ครับผม|ครับ|ค่ะ|คะ)?\s*[?？]?|(?:ครับผม|ครับ|ค่ะ|คะ)\s*[?？]))\s*$/u;
@@ -575,6 +592,10 @@ export function createSonioxDirectTurnTranslator(
     const state = turnStates.get(turnId);
     if (state) {
       clearTurnTtsTimers(state);
+      if (state.laneBarrier) {
+        state.laneBarrier.bufferedChunks.length = 0;
+      }
+      signalTurnLaneBarrierReady(state);
       state.completed = true;
       state.textAbortController.abort();
       state.ttsAbortController.abort();
@@ -594,6 +615,89 @@ export function createSonioxDirectTurnTranslator(
     !state.completed &&
     !host.isTurnAudioCancelled(state.turnId) &&
     !state.ttsAbortController.signal.aborted;
+
+  const flushTurnLaneBarrier = (
+    state: DirectTurnRuntimeState,
+    barrier: DirectTurnLaneBarrier
+  ): void => {
+    const chunks = barrier.bufferedChunks.splice(0);
+    if (chunks.length > 0) {
+      if (canStreamVoiceForState(state)) {
+        for (const chunk of chunks) {
+          if (!canStreamVoiceForState(state)) break;
+          host.audioSequencer.pushAudio(state.turnId, chunk);
+        }
+      }
+      barrier.readyRequested = true;
+    }
+    if (barrier.readyRequested && !barrier.readyCalled) {
+      barrier.readyCalled = true;
+      barrier.markReady();
+    }
+    const pendingFinalize = state.pendingBarrierFinalize;
+    if (pendingFinalize) {
+      state.pendingBarrierFinalize = null;
+      finalizeTurnNow(state, pendingFinalize.empty);
+    }
+  };
+
+  const signalTurnLaneBarrierReady = (
+    state: DirectTurnRuntimeState
+  ): void => {
+    const barrier = state.laneBarrier;
+    if (!barrier || barrier.readyCalled) return;
+    if (barrier.prevBarrierPassed) {
+      barrier.readyCalled = true;
+      barrier.markReady();
+      return;
+    }
+    barrier.readyRequested = true;
+  };
+
+  const ensureTurnLaneBarrier = (
+    state: DirectTurnRuntimeState,
+    targetLang: LanguageCode
+  ): DirectTurnLaneBarrier => {
+    if (state.laneBarrier) return state.laneBarrier;
+    const { prevBarrier, markReady } =
+      host.reserveLaneFirstAudioBarrier(targetLang);
+    const barrier: DirectTurnLaneBarrier = {
+      prevBarrier,
+      markReady,
+      prevBarrierPassed: false,
+      readyCalled: false,
+      readyRequested: false,
+      bufferedChunks: [],
+    };
+    state.laneBarrier = barrier;
+    void prevBarrier.then(() => {
+      barrier.prevBarrierPassed = true;
+      flushTurnLaneBarrier(state, barrier);
+    });
+    return barrier;
+  };
+
+  const pushAudioThroughTurnLaneBarrier = (
+    state: DirectTurnRuntimeState,
+    audioBase64: string
+  ): void => {
+    if (!canStreamVoiceForState(state)) return;
+    state.hadAudibleAudio = true;
+    const barrier = state.laneBarrier;
+    if (!barrier) {
+      host.audioSequencer.pushAudio(state.turnId, audioBase64);
+      return;
+    }
+    if (barrier.prevBarrierPassed) {
+      host.audioSequencer.pushAudio(state.turnId, audioBase64);
+      if (!barrier.readyCalled) {
+        barrier.readyCalled = true;
+        barrier.markReady();
+      }
+      return;
+    }
+    barrier.bufferedChunks.push(audioBase64);
+  };
 
   const passesFastPrefixGate = (
     text: string,
@@ -621,6 +725,24 @@ export function createSonioxDirectTurnTranslator(
     empty: boolean | undefined
   ) => {
     if (state.completed) return;
+    const laneBarrier = state.laneBarrier;
+    if (
+      laneBarrier &&
+      !laneBarrier.prevBarrierPassed &&
+      laneBarrier.bufferedChunks.length > 0 &&
+      canStreamVoiceForState(state)
+    ) {
+      if (!state.pendingBarrierFinalize) {
+        state.pendingBarrierFinalize = { empty };
+      }
+      return;
+    }
+    if (laneBarrier && !laneBarrier.prevBarrierPassed) {
+      // Cancelled/closed/empty turns never release buffered audio, but they
+      // must still release the lane barrier once the prior turn settles.
+      laneBarrier.bufferedChunks.length = 0;
+    }
+    signalTurnLaneBarrierReady(state);
     markTurnFinalized(state.turnId);
     fastCoordinator.noteTurnRejected(resolveLaneForState(state), state.turnId);
     clearTurnTtsTimers(state);
@@ -900,41 +1022,10 @@ export function createSonioxDirectTurnTranslator(
       return;
     }
 
-    const { prevBarrier, markReady } = host.reserveLaneFirstAudioBarrier(
-      state.targetLang
-    );
-    let prevBarrierPassed = false;
-    const preBarrierChunks: string[] = [];
-
+    const barrier = ensureTurnLaneBarrier(state, state.targetLang);
     const pushSequenced = (audioBase64: string) => {
-      if (!canStreamVoiceForState(state)) return;
-      state.hadAudibleAudio = true;
-      if (prevBarrierPassed) {
-        host.audioSequencer.pushAudio(state.turnId, audioBase64);
-        markReady();
-        return;
-      }
-      preBarrierChunks.push(audioBase64);
+      pushAudioThroughTurnLaneBarrier(state, audioBase64);
     };
-
-    const flushPreBarrier = () => {
-      prevBarrierPassed = true;
-      if (preBarrierChunks.length === 0) return;
-      const chunks = preBarrierChunks.splice(0);
-      if (!canStreamVoiceForState(state)) {
-        markReady();
-        return;
-      }
-      for (const chunk of chunks) {
-        if (!canStreamVoiceForState(state)) break;
-        host.audioSequencer.pushAudio(state.turnId, chunk);
-      }
-      markReady();
-    };
-
-    void prevBarrier.then(() => {
-      flushPreBarrier();
-    });
 
     state.fallbackInFlight = true;
     try {
@@ -960,11 +1051,10 @@ export function createSonioxDirectTurnTranslator(
         }
       }
 
-      await prevBarrier;
-      flushPreBarrier();
-      markReady();
+      await barrier.prevBarrier;
+      flushTurnLaneBarrier(state, barrier);
     } finally {
-      markReady();
+      signalTurnLaneBarrierReady(state);
       state.fallbackInFlight = false;
       if (!host.isClosedOrAborted()) {
         finalizeTurnNow(state, !state.emittedAnyOutput);
@@ -1080,9 +1170,7 @@ export function createSonioxDirectTurnTranslator(
         state.finalTranslatedText,
         true,
         (chunk) => {
-          if (!canStreamVoiceForState(state)) return;
-          state.hadAudibleAudio = true;
-          host.audioSequencer.pushAudio(state.turnId, chunk);
+          pushAudioThroughTurnLaneBarrier(state, chunk);
         }
       ).finally(() => {
         state.fallbackInFlight = false;
@@ -1167,8 +1255,7 @@ export function createSonioxDirectTurnTranslator(
         if (state.firstAudioAt === undefined) {
           state.firstAudioAt = Date.now();
         }
-        state.hadAudibleAudio = true;
-        host.audioSequencer.pushAudio(state.turnId, audioBase64);
+        pushAudioThroughTurnLaneBarrier(state, audioBase64);
       },
       onDone: ({ hadError, receivedAudio }) => {
         clearTurnTtsTimers(state);
@@ -1258,6 +1345,120 @@ export function createSonioxDirectTurnTranslator(
     }
   };
 
+  const normalizeSourceMatchText = (value: string): string =>
+    value
+      .trim()
+      .toLowerCase()
+      .replace(/[’]/g, "'")
+      .replace(/\s+/g, ' ')
+      .replace(/^[\p{P}\p{S}\s]+|[\p{P}\p{S}\s]+$/gu, '');
+
+  const sourceContainsConfiguredTerm = (
+    normalizedSource: string,
+    rawTerm: string
+  ): boolean => {
+    if (typeof rawTerm !== 'string') return false;
+    const normalizedTerm = normalizeSourceMatchText(rawTerm);
+    if (!normalizedTerm) return false;
+    if (normalizedSource === normalizedTerm) return true;
+    const escaped = normalizedTerm
+      .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      .replace(/\s+/g, '\\s+');
+    return new RegExp(
+      `(?:^|[^\\p{L}\\p{N}])${escaped}(?:$|[^\\p{L}\\p{N}])`,
+      'iu'
+    ).test(normalizedSource);
+  };
+
+  const sourceMatchesConfiguredTermsOrCorrections = (
+    sourceText: string
+  ): boolean => {
+    const normalizedSource = normalizeSourceMatchText(sourceText);
+    if (!normalizedSource) return false;
+    const terms: string[] = [];
+    const profile = host.getPartnerProfile();
+    for (const key of Object.keys(profile?.customGlossary ?? {})) {
+      terms.push(key);
+    }
+    for (const rawGlossary of [
+      host.getSessionGlossary?.(),
+      host.params.sessionGlossary,
+    ]) {
+      if (typeof rawGlossary === 'string' && rawGlossary.trim()) {
+        terms.push(...parseGlossaryTerms(rawGlossary));
+      }
+    }
+    const corrections = host.getEffectiveSpeakerMemory()?.corrections ?? [];
+    for (const correction of corrections) {
+      if (correction?.heard) terms.push(correction.heard);
+      if (correction?.meant) terms.push(correction.meant);
+    }
+    return terms.some((term) =>
+      sourceContainsConfiguredTerm(normalizedSource, term)
+    );
+  };
+
+  const isDirectThaiRegisterCleanForSkip = (
+    directText: string,
+    sourceLang: LanguageCode
+  ): boolean => {
+    if (!directText.trim()) return false;
+    const profile = host.getPartnerProfile();
+    const relationshipPreset = profile?.relationshipPreset;
+    const speakerGender = resolveSonioxFastSpeakerGender({
+      sourceLang,
+      enSpeakerGender: host.getEnSpeakerGender(),
+      thSpeakerGender: host.getThSpeakerGender(),
+    });
+    if (relationshipPreset) {
+      const resolvedRegister = resolveEffectiveRegister({
+        tone: host.getTone(),
+        partnerProfile: profile,
+      });
+      const register: ThaiSpeechRegister =
+        resolvedRegister === 'couple' ? 'casual' : resolvedRegister;
+      const resolvedParticle = resolveEffectiveThaiPoliteParticle({
+        speakerGender,
+        profile,
+      });
+      const politeParticle: 'khrap' | 'kha' | 'none' =
+        resolvedParticle === 'khrap' || resolvedParticle === 'kha'
+          ? resolvedParticle
+          : 'none';
+      const findings = auditThaiRegister({
+        thaiText: directText,
+        speakerGender,
+        relationshipPreset,
+        register,
+        politeParticle,
+      });
+      if (findings.length > 0) return false;
+    }
+    const thaiTokens = directText.normalize('NFC').match(/[\u0E00-\u0E7F]+/gu) ?? [];
+    if (speakerGender === 'male') {
+      if (
+        thaiTokens.some((token) =>
+          ['ค่ะ', 'คะ', 'นะค่ะ', 'นะคะ'].some(
+            (particle) => token === particle || token.endsWith(particle)
+          )
+        )
+      ) {
+        return false;
+      }
+    } else if (speakerGender === 'female') {
+      if (
+        thaiTokens.some((token) =>
+          ['ครับ', 'นะครับ', 'ครับผม'].some(
+            (particle) => token === particle || token.endsWith(particle)
+          )
+        )
+      ) {
+        return false;
+      }
+    }
+    return true;
+  };
+
   const runPolishAndSpeak = async (
     state: DirectTurnRuntimeState,
     directText: string,
@@ -1279,6 +1480,9 @@ export function createSonioxDirectTurnTranslator(
     };
 
     try {
+      if (isPolishMode && !isSimultaneousActive() && !state.ttsStarted) {
+        ensureTurnLaneBarrier(state, targetLang);
+      }
       const directVerdict = evaluateTranslationGuardrail({
         sourceText: state.sourceText,
         outputText: directText,
@@ -1315,11 +1519,22 @@ export function createSonioxDirectTurnTranslator(
       const canRescueViaFallbackText =
         canAttemptTextFallbackTranslation() &&
         host.getDevConfig().allowModelFallback;
-      const isTrivialTargetSkip =
+      const isAutoTargetThaiTrivialSkip =
+        canPolish &&
+        host.params.turnMode === 'auto' &&
+        targetLang === 'th' &&
         !forceSpeakerIsolationPolish &&
         directValid &&
-        targetLang !== 'th' &&
-        isTrivialNonThaiBackchannel(directText);
+        !hasFastTranslationRepetitionLoop(directText) &&
+        isTrivialNonThaiBackchannel(state.sourceText) &&
+        !sourceMatchesConfiguredTermsOrCorrections(state.sourceText) &&
+        isDirectThaiRegisterCleanForSkip(directText, sourceLang);
+      const isTrivialTargetSkip =
+        isAutoTargetThaiTrivialSkip ||
+        (!forceSpeakerIsolationPolish &&
+          directValid &&
+          targetLang !== 'th' &&
+          isTrivialNonThaiBackchannel(directText));
 
       const handleDirectGuardrailFailure = (): boolean => {
         if (directValid) return false;
@@ -1365,8 +1580,15 @@ export function createSonioxDirectTurnTranslator(
           // Estonian pairs automatically route through gemini-4-helium + LOW
           // thinking inside polishRegisterTranslation; give them a wider timeout
           // so mild latency does not prematurely drop back to raw Soniox direct.
+          // Auto-Live keeps polish on a tighter first-audio budget than manual mode.
           const polishLatencyBudgetMs =
-            host.params.partnerLang === 'et' ? 2_600 : 1_800;
+            host.params.turnMode === 'auto'
+              ? host.params.partnerLang === 'et'
+                ? 1_750
+                : 1_150
+              : host.params.partnerLang === 'et'
+                ? 2_600
+                : 1_800;
           const polished = await polishRegisterTranslation({
             sourceText: state.sourceText,
             sourceLang,
@@ -1512,6 +1734,23 @@ export function createSonioxDirectTurnTranslator(
       if (!handedOffToFallback) {
         state.fallbackInFlight = false;
       }
+      // Release the lane barrier on every error/cancel/empty path. When an owned
+      // Soniox TTS stream is still pending, its first audio / done / finalize
+      // path will release it after the audio is actually sequenced.
+      const ownedSonioxTtsStillPending =
+        state.laneBarrier !== undefined &&
+        state.ttsStarted &&
+        !state.ttsSettled &&
+        !state.hadAudibleAudio &&
+        !state.completed &&
+        canStreamVoiceForState(state);
+      const fallbackHandoffOwnsBarrier =
+        handedOffToFallback &&
+        !state.completed &&
+        !host.isClosedOrAborted();
+      if (!ownedSonioxTtsStillPending && !fallbackHandoffOwnsBarrier) {
+        signalTurnLaneBarrierReady(state);
+      }
     }
   };
 
@@ -1523,6 +1762,9 @@ export function createSonioxDirectTurnTranslator(
       state.fallbackInFlight ||
       host.isClosedOrAborted()
     ) {
+      if (!state.fallbackInFlight) {
+        signalTurnLaneBarrierReady(state);
+      }
       return;
     }
     // Only a validated clean fallback replacement may be committed as final
@@ -1724,9 +1966,7 @@ export function createSonioxDirectTurnTranslator(
           state,
           cleanFallback,
           (chunk) => {
-            if (!canStreamVoiceForState(state)) return;
-            state.hadAudibleAudio = true;
-            host.audioSequencer.pushAudio(state.turnId, chunk);
+            pushAudioThroughTurnLaneBarrier(state, chunk);
           }
         );
         if (host.isClosedOrAborted() || state.completed) return;
@@ -1739,9 +1979,7 @@ export function createSonioxDirectTurnTranslator(
           canAttemptGeminiTts()
         ) {
           await runGeminiSpeechForState(state, cleanFallback, true, (chunk) => {
-            if (!canStreamVoiceForState(state)) return;
-            state.hadAudibleAudio = true;
-            host.audioSequencer.pushAudio(state.turnId, chunk);
+            pushAudioThroughTurnLaneBarrier(state, chunk);
           });
         }
         if (!host.isClosedOrAborted()) {
@@ -1765,6 +2003,7 @@ export function createSonioxDirectTurnTranslator(
       }
     } finally {
       state.fallbackInFlight = false;
+      signalTurnLaneBarrierReady(state);
     }
   };
 
@@ -2237,6 +2476,10 @@ export function createSonioxDirectTurnTranslator(
       state.clauseSealed = false;
       state.nextClausePendingText = '';
       state.ttsSettled = true;
+      if (state.laneBarrier) {
+        state.laneBarrier.bufferedChunks.length = 0;
+      }
+      signalTurnLaneBarrierReady(state);
     }
     host.getExistingSonioxTtsClient()?.cancelTurn(turnId);
     host.markTurnAudioCancelled(turnId);
@@ -2639,6 +2882,10 @@ export function createSonioxDirectTurnTranslator(
     dispose: () => {
       for (const state of turnStates.values()) {
         clearTurnTtsTimers(state);
+        if (state.laneBarrier) {
+          state.laneBarrier.bufferedChunks.length = 0;
+        }
+        signalTurnLaneBarrierReady(state);
         state.completed = true;
         state.textAbortController.abort();
         state.ttsAbortController.abort();
