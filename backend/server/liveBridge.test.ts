@@ -3528,6 +3528,80 @@ test('liveBridge forwards valid binary audio frames and rejects malformed ones a
   }
 });
 
+test('liveBridge emits throttled queue_busy health frame on rate_limited binary audio drops', async () => {
+  const warnings: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(String).join(' '));
+  };
+  let rejectedBinaryFrames = 0;
+  try {
+    await withBridgeServer({
+      getSonioxApiKey: () => 'sk_test_valid',
+      getGeminiApiKey: () => 'gm_test_valid',
+      connectUnified: async () => {
+        const base = createMockController('gemini-4-helium').controller;
+        return {
+          ...base,
+          binaryAudio: true,
+          sendBinaryAudioFrame: () => {
+            rejectedBinaryFrames += 1;
+            return {
+              accepted: false,
+              reason: 'rate_limited',
+              retryAfterMs: 250,
+            };
+          },
+        };
+      },
+    }, async (port) => {
+      const frames = await collectWsFrames(
+        port,
+        'liveModel=gemini-4-helium&binaryAudio=1',
+        {
+          onFrame: (parsed, ws) => {
+            if (parsed.type === 'ready') {
+              ws.send(Buffer.from('KPA1'));
+              ws.send(Buffer.from('KPA1'));
+              ws.send(Buffer.from('KPA1'));
+              ws.send(JSON.stringify({ type: 'ping' }));
+            }
+            if (parsed.type === 'pong') {
+              ws.close(1000);
+            }
+          },
+        }
+      );
+
+      const queueBusyFrames = frames.filter(
+        (f) => f.type === 'health' && f.code === 'queue_busy'
+      );
+      assert.equal(rejectedBinaryFrames, 3);
+      assert.equal(
+        queueBusyFrames.length,
+        1,
+        'Expected throttled single queue_busy health frame across burst'
+      );
+      assert.deepEqual(queueBusyFrames[0], {
+        type: 'health',
+        code: 'queue_busy',
+        severity: 'warn',
+        message:
+          'Audio burst exceeded live rate limit — resynchronizing stream.',
+        detail: 'binaryAudio=rate_limited',
+      });
+      assert.ok(
+        warnings.some((line) =>
+          /Dropped binary audio frame \(rate_limited\)/.test(line)
+        ),
+        `Expected rate_limited warning, got: ${warnings.join(' | ')}`
+      );
+    });
+  } finally {
+    console.warn = originalWarn;
+  }
+});
+
 test('liveBridge buffers pre-ready controls with 64 cap, merges gathering speaker updates with 32 key cap, and applies last pre-ready devConfig', async () => {
   const gate = createDeferredGateQueue();
   const tones: string[] = [];
@@ -3650,6 +3724,111 @@ test('liveBridge buffers pre-ready controls with 64 cap, merges gathering speake
     });
     ws.close(1000);
   });
+});
+
+test('liveBridge setup failure while client is open closes with explicit 1011/1008 and logs upstream cause', async () => {
+  const cases: Array<{ thrown: string; expectedCode: number }> = [
+    {
+      thrown: 'gemini_live_translate handshake failed: upstream websocket 503',
+      expectedCode: 1011,
+    },
+    {
+      thrown:
+        'Translation service is not configured on this server (missing GEMINI_API_KEY).',
+      expectedCode: 1008,
+    },
+  ];
+  const errorLogs: string[] = [];
+  const originalError = console.error;
+  console.error = (...args: unknown[]) => {
+    errorLogs.push(args.map(String).join(' '));
+  };
+  try {
+    for (const entry of cases) {
+      errorLogs.length = 0;
+      await withBridgeServer({
+        getSonioxApiKey: () => 'sk_test_valid',
+        getGeminiApiKey: () => 'gm_test_valid',
+        connectUnified: async () => {
+          throw new Error(entry.thrown);
+        },
+      }, async (port) => {
+        const res = await openForClose(port, 'liveModel=gemini-4-helium');
+        assert.equal(res.code, entry.expectedCode);
+        assert.equal(res.messages.length, 1);
+        assert.equal(res.messages[0]?.type, 'error');
+        assert.ok(
+          errorLogs.some(
+            (line) =>
+              line.includes('Session setup failed') &&
+              line.includes(entry.thrown)
+          ),
+          `Expected setup failure error log with upstream cause, got: ${errorLogs.join(' | ')}`
+        );
+      });
+    }
+  } finally {
+    console.error = originalError;
+  }
+});
+
+test('liveBridge suppresses Session setup failed error log when client disconnects mid-setup', async () => {
+  const errorLogs: string[] = [];
+  const infoLogs: string[] = [];
+  const originalError = console.error;
+  const originalInfo = console.info;
+  console.error = (...args: unknown[]) => {
+    errorLogs.push(args.map(String).join(' '));
+  };
+  console.info = (...args: unknown[]) => {
+    infoLogs.push(args.map(String).join(' '));
+  };
+
+  let rejectSetup: ((err: Error) => void) | null = null;
+  let markConnectStarted: (() => void) | null = null;
+  const connectStarted = new Promise<void>((resolve) => {
+    markConnectStarted = resolve;
+  });
+
+  try {
+    await withBridgeServer({
+      getSonioxApiKey: () => 'sk_test_valid',
+      getGeminiApiKey: () => 'gm_test_valid',
+      connectUnified: async () => {
+        markConnectStarted?.();
+        return await new Promise<never>((_resolve, reject) => {
+          rejectSetup = reject;
+        });
+      },
+    }, async (port) => {
+      const ws = new WebSocket(
+        liveWsUrl(port, 'liveModel=gemini-4-helium')
+      );
+      const closed = waitForWsClose(ws);
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+      await connectStarted;
+      ws.close(1000);
+      await closed;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      rejectSetup?.(new Error('gemini_live_translate aborted mid-handshake'));
+      await waitForCondition(
+        () => infoLogs.some((line) => line.includes('Session setup aborted')),
+        1_000,
+        'client-disconnected setup abort log'
+      );
+      assert.equal(
+        errorLogs.some((line) => line.includes('Session setup failed')),
+        false,
+        `Expected no Session setup failed error log, got: ${errorLogs.join(' | ')}`
+      );
+    });
+  } finally {
+    console.error = originalError;
+    console.info = originalInfo;
+  }
 });
 
 test('liveBridge setup catch maps runtime rate-limit, timeout, and generic errors into error frames', async () => {
@@ -3843,7 +4022,7 @@ test('liveBridge max-session-age override kills at 60s with mode-specific error 
   }
 });
 
-test('liveBridge terminates clients after two unanswered keepalive pings with no error frame', async (t) => {
+test('liveBridge terminates clients after two unanswered keepalive pings (50s) with no error frame', async (t) => {
   t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: 60_000_000 });
   const mock = createMockController('gemini-4-helium');
   await withBridgeServer({
@@ -3856,8 +4035,6 @@ test('liveBridge terminates clients after two unanswered keepalive pings with no
       '/ws/live-translate?liveModel=gemini-4-helium'
     );
     await waitForRawReady(raw);
-    t.mock.timers.tick(25_000);
-    await new Promise((resolve) => setImmediate(resolve));
     t.mock.timers.tick(25_000);
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(mock.events.includes('close'), false);
