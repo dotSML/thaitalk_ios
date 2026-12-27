@@ -1195,7 +1195,199 @@ final class WebSocketLifecycleTests: XCTestCase {
         XCTAssertEqual(handoffPruned.filter(\.isAudio).map(\.sequence), [20, 21, 22])
     }
 
+    func testReconnectPruningDropsStaleEphemeralPlaybackControlsInAutoAndManualModes() {
+        let ephemeralPayloads = [
+            #"{"audioEnded":false,"durationMs":900,"playedMs":300,"turnId":1,"type":"playback_progress"}"#,
+            #"{"state":"playing","turnId":1,"type":"playbackState"}"#,
+            #"{"turnId":1,"type":"cancelPlayback"}"#,
+        ]
+        for payload in ephemeralPayloads {
+            XCTAssertTrue(LiveWebSocketClient.isEphemeralSessionControlPayload(payload))
+        }
+        let configPayloads = [
+            #"{"type":"memoryUpdate"}"#,
+            #"{"tone":"couple","type":"toneUpdate"}"#,
+            #"{"type":"genderUpdate"}"#,
+            #"{"muted":false,"type":"voiceOutputUpdate"}"#,
+            #"{"turns":[],"type":"contextSeed"}"#,
+            #"{"type":"partner_profile","partnerProfile":null}"#,
+            #"{"type":"ambientUpdate"}"#,
+            #"{"devConfig":{},"type":"devConfigUpdate"}"#,
+            #"{"speakerId":"s1","type":"gatheringSpeakerUpdate"}"#,
+        ]
+        for payload in configPayloads {
+            XCTAssertFalse(LiveWebSocketClient.isEphemeralSessionControlPayload(payload))
+        }
+
+        var frames: [BufferedOutboundFrame] = [
+            BufferedOutboundFrame(
+                payload: #"{"type":"activityStart"}"#,
+                isAudio: false,
+                isTurnBoundary: true,
+                byteCount: 24,
+                durationMs: 0,
+                sequence: 1
+            ),
+            BufferedOutboundFrame(
+                payload: #"{"type":"toneUpdate"}"#,
+                isAudio: false,
+                isTurnBoundary: false,
+                byteCount: 20,
+                durationMs: 0,
+                sequence: 2
+            ),
+            BufferedOutboundFrame(
+                payload: #"{"type":"memoryUpdate"}"#,
+                isAudio: false,
+                isTurnBoundary: false,
+                byteCount: 22,
+                durationMs: 0,
+                sequence: 3
+            ),
+        ]
+        for (offset, payload) in ephemeralPayloads.enumerated() {
+            frames.append(
+                BufferedOutboundFrame(
+                    payload: payload,
+                    isAudio: false,
+                    isTurnBoundary: false,
+                    byteCount: payload.utf8.count,
+                    durationMs: 0,
+                    sequence: UInt64(offset + 4)
+                )
+            )
+        }
+        for index in 0..<20 {
+            frames.append(
+                BufferedOutboundFrame(
+                    payload: "",
+                    isAudio: true,
+                    byteCount: 3200,
+                    durationMs: 100,
+                    sequence: UInt64(index + 7),
+                    binaryPayload: Data([0x01, 0x02])
+                )
+            )
+        }
+        frames.append(
+            BufferedOutboundFrame(
+                payload: #"{"type":"activityEnd"}"#,
+                isAudio: false,
+                isTurnBoundary: true,
+                byteCount: 22,
+                durationMs: 0,
+                sequence: 27
+            )
+        )
+
+        let pruned = LiveWebSocketClient.pruneStaleAudioFrames(
+            frames,
+            keepMs: LiveWebSocketClient.reconnectAudioKeepMs
+        )
+        XCTAssertEqual(pruned.filter(\.isAudio).count, 15)
+        XCTAssertEqual(pruned.filter(\.isAudio).map(\.sequence), Array(UInt64(12)...UInt64(26)))
+
+        for turnMode in ["auto", "manual"] {
+            let stripped = LiveWebSocketClient.stripStaleTurnBoundaries(
+                pruned,
+                turnMode: turnMode
+            )
+            let controlSequences = stripped.filter { !$0.isAudio }.map(\.sequence)
+            XCTAssertFalse(controlSequences.contains(4))
+            XCTAssertFalse(controlSequences.contains(5))
+            XCTAssertFalse(controlSequences.contains(6))
+            XCTAssertTrue(controlSequences.contains(2))
+            XCTAssertTrue(controlSequences.contains(3))
+            XCTAssertTrue(stripped.contains { $0.payload == #"{"type":"toneUpdate"}"# })
+            XCTAssertTrue(stripped.contains { $0.payload == #"{"type":"memoryUpdate"}"# })
+            XCTAssertEqual(stripped.filter(\.isAudio).map(\.sequence), Array(UInt64(12)...UInt64(26)))
+            if turnMode == "auto" {
+                XCTAssertFalse(stripped.contains { $0.isTurnBoundary })
+            } else {
+                XCTAssertEqual(
+                    stripped.filter { $0.isTurnBoundary }.map(\.sequence),
+                    [1, 27]
+                )
+            }
+        }
+    }
+
+    func testReserveWireSendDelaySecondsKeepsControlFramesBehindPacedAudioFIFO() {
+        let t0 = 1_000.0
+        let interval = 0.005
+        var nextScheduled = 0.0
+        var audioDelays: [Double] = []
+        var audioWireTimes: [Double] = []
+        for _ in 0..<3 {
+            let reservation = LiveWebSocketClient.reserveWireSendDelaySeconds(
+                nowUptime: t0,
+                nextScheduledUptime: nextScheduled,
+                paceAudio: true,
+                minIntervalSeconds: interval
+            )
+            audioDelays.append(reservation.delaySeconds)
+            audioWireTimes.append(t0 + reservation.delaySeconds)
+            nextScheduled = reservation.updatedNextUptime
+        }
+        XCTAssertEqual(audioDelays[0], 0.0, accuracy: 1e-9)
+        XCTAssertEqual(audioDelays[1], 0.005, accuracy: 1e-9)
+        XCTAssertEqual(audioDelays[2], 0.010, accuracy: 1e-9)
+        XCTAssertEqual(audioWireTimes[1] - audioWireTimes[0], interval, accuracy: 1e-9)
+        XCTAssertEqual(audioWireTimes[2] - audioWireTimes[1], interval, accuracy: 1e-9)
+
+        let cancelPayload = try? ClientLiveFrame.cancelPlayback(turnId: 1).encodeJSON()
+        let audioStreamEndPayload = try? ClientLiveFrame.audioStreamEnd.encodeJSON()
+        XCTAssertNotNil(cancelPayload)
+        XCTAssertNotNil(audioStreamEndPayload)
+        XCTAssertTrue(
+            cancelPayload.map { LiveWebSocketClient.isEphemeralSessionControlPayload($0) } ?? false
+        )
+        XCTAssertFalse(
+            audioStreamEndPayload.map { LiveWebSocketClient.isEphemeralSessionControlPayload($0) } ?? true
+        )
+
+        // A .cancelPlayback or .audioStreamEnd control frame dequeued right after three
+        // paced audio frames must never overtake audio #2 or #3 on the wire.
+        var prevSlot = nextScheduled
+        for _ in 0..<2 {
+            let control = LiveWebSocketClient.reserveWireSendDelaySeconds(
+                nowUptime: t0,
+                nextScheduledUptime: prevSlot,
+                paceAudio: false,
+                minIntervalSeconds: interval
+            )
+            XCTAssertGreaterThan(control.delaySeconds, audioDelays[2])
+            let controlWireTime = t0 + control.delaySeconds
+            XCTAssertGreaterThan(controlWireTime, audioWireTimes[1])
+            XCTAssertGreaterThan(controlWireTime, audioWireTimes[2])
+            XCTAssertGreaterThan(control.updatedNextUptime, prevSlot)
+            prevSlot = control.updatedNextUptime
+        }
+
+        // Even if the control arrives slightly after audio #3 was reserved, its absolute
+        // wire-send time still lands strictly after the previously reserved slot.
+        let laterControl = LiveWebSocketClient.reserveWireSendDelaySeconds(
+            nowUptime: t0 + 0.002,
+            nextScheduledUptime: prevSlot,
+            paceAudio: false,
+            minIntervalSeconds: interval
+        )
+        XCTAssertGreaterThan(t0 + 0.002 + laterControl.delaySeconds, prevSlot)
+        XCTAssertGreaterThan(laterControl.updatedNextUptime, prevSlot)
+
+        // When nothing is pending, a control frame still transmits immediately.
+        let idleControl = LiveWebSocketClient.reserveWireSendDelaySeconds(
+            nowUptime: 50,
+            nextScheduledUptime: 0,
+            paceAudio: false,
+            minIntervalSeconds: interval
+        )
+        XCTAssertEqual(idleControl.delaySeconds, 0, accuracy: 1e-9)
+        XCTAssertEqual(idleControl.updatedNextUptime, 50, accuracy: 1e-9)
+    }
+
     func testPreReadyHandshakeGateHoldsQueuedFramesUntilReadyAndRespectsInFlightCap() {
+        XCTAssertEqual(LiveWebSocketClient.maxInFlightSends, 24)
         // Pre-ready `.ready` has not arrived yet: even with in-flight budget available,
         // queued frames must stay buffered behind the handshake gate.
         XCTAssertFalse(
@@ -1208,20 +1400,20 @@ final class WebSocketLifecycleTests: XCTestCase {
             LiveWebSocketClient.canDequeueOutboundFrame(handshakePending: false, inFlightSends: 0)
         )
         XCTAssertTrue(
-            LiveWebSocketClient.canDequeueOutboundFrame(handshakePending: false, inFlightSends: 7)
+            LiveWebSocketClient.canDequeueOutboundFrame(handshakePending: false, inFlightSends: 23)
         )
         XCTAssertFalse(
-            LiveWebSocketClient.canDequeueOutboundFrame(handshakePending: false, inFlightSends: 8)
+            LiveWebSocketClient.canDequeueOutboundFrame(handshakePending: false, inFlightSends: 24)
         )
 
         // Exercise the gate against a real bounded ring: nothing dequeues before ready,
         // then ready clears the gate and dequeues at most maxInFlightSends FIFO frames.
         var buffer = BoundedOutboundRingBuffer(
-            maxFrames: 16,
+            maxFrames: 32,
             maxBytes: 10_000,
             maxDurationMs: 2_000
         )
-        for sequence in 1...10 {
+        for sequence in 1...30 {
             buffer.append(
                 BufferedOutboundFrame(
                     payload: "audio-\(sequence)",
@@ -1243,7 +1435,7 @@ final class WebSocketLifecycleTests: XCTestCase {
             inFlightSends += 1
         }
         XCTAssertTrue(poppedBeforeReady.isEmpty)
-        XCTAssertEqual(buffer.count, 10)
+        XCTAssertEqual(buffer.count, 30)
 
         var poppedAfterReady: [UInt64] = []
         while LiveWebSocketClient.canDequeueOutboundFrame(
@@ -1253,8 +1445,8 @@ final class WebSocketLifecycleTests: XCTestCase {
             poppedAfterReady.append(next.sequence)
             inFlightSends += 1
         }
-        XCTAssertEqual(poppedAfterReady, Array(UInt64(1)...UInt64(8)))
-        XCTAssertEqual(inFlightSends, 8)
-        XCTAssertEqual(buffer.count, 2)
+        XCTAssertEqual(poppedAfterReady, Array(UInt64(1)...UInt64(24)))
+        XCTAssertEqual(inFlightSends, 24)
+        XCTAssertEqual(buffer.count, 6)
     }
 }

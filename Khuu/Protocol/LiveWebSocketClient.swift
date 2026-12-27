@@ -171,7 +171,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
     private static let maxReconnectAttempts = 5
     private static let pingIntervalSeconds: Double = 15.0
     private static let pongTimeoutSeconds: Double = 6.0
-    private static let maxInFlightSends = 8
+    internal static let maxInFlightSends = 24
     private static let backlogAudioMinSendIntervalSeconds: Double = 0.005
     private static let maxBufferedOutboundFrames = ManualTurnResilience.reconnectAudioMaxFrames
     private static let maxBufferedOutboundBytes = ManualTurnResilience.reconnectAudioMaxBytes
@@ -207,7 +207,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         var lastServerErrorMessage: String?
         var inFlightSends: Int = 0
         var handshakePending: Bool = false
-        var nextPacedAudioSendUptime: TimeInterval = 0
+        var nextScheduledWireSendUptime: TimeInterval = 0
         var outboundBuffer = BoundedOutboundRingBuffer(
             maxFrames: LiveWebSocketClient.maxBufferedOutboundFrames,
             maxBytes: LiveWebSocketClient.maxBufferedOutboundBytes,
@@ -336,6 +336,31 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         !handshakePending && inFlightSends < maxInFlightSends
     }
 
+    private static let nonPacedTrailingTieBreakerSeconds: Double = 0.0005
+
+    /// Reserves a monotonic wire-send slot in dequeue order. Backlog audio fills the next
+    /// paced slot (`+minIntervalSeconds`), while control or single live frames advance by a
+    /// sub-millisecond tie-breaker whenever an earlier paced audio frame still owns a future
+    /// slot so GCD timer deadlines never invert FIFO order under float rounding.
+    internal static func reserveWireSendDelaySeconds(
+        nowUptime: Double,
+        nextScheduledUptime: Double,
+        paceAudio: Bool,
+        minIntervalSeconds: Double = LiveWebSocketClient.backlogAudioMinSendIntervalSeconds
+    ) -> (delaySeconds: Double, updatedNextUptime: Double) {
+        let now = max(0, nowUptime)
+        let interval = max(0, minIntervalSeconds)
+        if paceAudio {
+            let slotUptime = max(now, nextScheduledUptime + interval)
+            return (max(0, slotUptime - now), max(now, slotUptime))
+        }
+        if nextScheduledUptime > now {
+            let slotUptime = nextScheduledUptime + nonPacedTrailingTieBreakerSeconds
+            return (slotUptime - now, slotUptime)
+        }
+        return (0, max(now, nextScheduledUptime))
+    }
+
     private func isGenerationCurrent(_ generation: UInt64, requireOpen: Bool = false) -> Bool {
         lock.withLock { state in
             state.activeGeneration == generation && (!requireOpen || !state.isExplicitlyClosed)
@@ -423,7 +448,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.lastPingSentUptime = 0
             state.inFlightSends = 0
             state.handshakePending = false
-            state.nextPacedAudioSendUptime = 0
+            state.nextScheduledWireSendUptime = 0
             state.outboundBuffer.reset()
             state.inFlightFrames.removeAll(keepingCapacity: false)
             state.nextFrameSequence = 0
@@ -498,7 +523,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.lastPingSentUptime = 0
             state.inFlightSends = 0
             state.handshakePending = false
-            state.nextPacedAudioSendUptime = 0
+            state.nextScheduledWireSendUptime = 0
             state.deferredReconnectTask?.cancel()
             state.deferredReconnectTask = nil
             state.currentSessionId = nil
@@ -818,14 +843,40 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         return kept
     }
 
-    /// Drops stale old-session turn-boundary frames (`activityStart`/`activityEnd`/
-    /// `audioStreamEnd`) for Auto reconnects while preserving manual turn boundaries.
+    /// Returns true for ephemeral old-session playback/progress control frames whose turn IDs
+    /// would collide with a fresh server session's restarted turn IDs after reconnect.
+    internal static func isEphemeralSessionControlPayload(_ payload: String) -> Bool {
+        guard let data = payload.data(using: .utf8),
+              let raw = try? JSONSerialization.jsonObject(with: data),
+              let object = raw as? [String: Any],
+              let type = object["type"] as? String else {
+            return false
+        }
+        switch type {
+        case "playback_progress", "playbackState", "cancelPlayback":
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Drops stale old-session ephemeral playback controls (`playback_progress`,
+    /// `playbackState`, `cancelPlayback`) for all reconnects plus Auto-only turn-boundary
+    /// frames (`activityStart`/`activityEnd`/`audioStreamEnd`) while preserving session
+    /// configuration frames and manual turn boundaries.
     internal static func stripStaleTurnBoundaries(
         _ frames: [BufferedOutboundFrame],
         turnMode: String
     ) -> [BufferedOutboundFrame] {
-        guard turnMode == "auto" else { return frames }
-        return frames.filter { !$0.isTurnBoundary }
+        frames.filter { frame in
+            if !frame.isAudio, isEphemeralSessionControlPayload(frame.payload) {
+                return false
+            }
+            if turnMode == "auto", frame.isTurnBoundary {
+                return false
+            }
+            return true
+        }
     }
 
     private static func pruneStaleBufferedAudioLocked(
@@ -838,6 +889,10 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         var kept = pruneStaleAudioFrames(frames, keepMs: keepMs)
         if let turnMode {
             kept = stripStaleTurnBoundaries(kept, turnMode: turnMode)
+        } else {
+            kept = kept.filter { frame in
+                frame.isAudio || !isEphemeralSessionControlPayload(frame.payload)
+            }
         }
         state.outboundBuffer.prepend(contentsOf: kept)
     }
@@ -849,7 +904,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         enum ProbeAction {
             case none
             case reconnectIfAuto
-            case sendPing(URLSessionWebSocketTask, UInt64, TimeInterval)
+            case sendPing(TaskBox, UInt64)
         }
         let now = ProcessInfo.processInfo.systemUptime
         let action: ProbeAction = lock.withLock { state in
@@ -866,11 +921,10 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                 return .none
             }
             if state.livenessProbeTask != nil { return .none }
-            state.lastPingSentUptime = now
-            if state.awaitingPongSinceUptime == nil {
-                state.awaitingPongSinceUptime = now
-            }
-            return .sendPing(task, state.activeGeneration, now)
+            // Reserve the probe slot while the ping waits behind queued sends. The real
+            // timeout task replaces this placeholder once the ping hits the send queue.
+            state.livenessProbeTask = Task<Void, Never> {}
+            return .sendPing(TaskBox(task), state.activeGeneration)
         }
         switch action {
         case .none:
@@ -878,46 +932,60 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         case .reconnectIfAuto:
             forceReconnect(reason: .networkChanged)
             return
-        case .sendPing(let task, let generation, let sentAt):
-            let probeBox = TaskBox(task)
-            let probeTask = Task<Void, Never> { [weak self] in
-                try? await Task.sleep(for: .seconds(Self.livenessProbeTimeoutSeconds))
-                guard !Task.isCancelled, let self else { return }
-                let shouldCancel = self.lock.withLock { state -> Bool in
-                    guard state.activeGeneration == generation else { return false }
-                    if state.task === probeBox.task {
-                        state.livenessProbeTask = nil
+        case .sendPing(let taskBox, let generation):
+            let pingText = (try? ClientLiveFrame.ping.encodeJSON()) ?? #"{"type":"ping"}"#
+            sendCallQueue.async { [weak self] in
+                guard let self else { return }
+                let sentAt: TimeInterval? = self.lock.withLock { state in
+                    guard state.activeGeneration == generation,
+                          !state.isExplicitlyClosed,
+                          state.task === taskBox.task else {
+                        return nil
                     }
-                    guard !state.isExplicitlyClosed,
-                          state.task === probeBox.task,
-                          state.lastFrameReceivedUptime < sentAt else {
+                    let sentAt = ProcessInfo.processInfo.systemUptime
+                    state.lastPingSentUptime = sentAt
+                    if state.awaitingPongSinceUptime == nil {
+                        state.awaitingPongSinceUptime = sentAt
+                    }
+                    return sentAt
+                }
+                guard let sentAt else { return }
+                let probeTask = Task<Void, Never> { [weak self] in
+                    try? await Task.sleep(for: .seconds(Self.livenessProbeTimeoutSeconds))
+                    guard !Task.isCancelled, let self else { return }
+                    let shouldCancel = self.lock.withLock { state -> Bool in
+                        guard state.activeGeneration == generation else { return false }
+                        if state.task === taskBox.task {
+                            state.livenessProbeTask = nil
+                        }
+                        guard !state.isExplicitlyClosed,
+                              state.task === taskBox.task,
+                              state.lastFrameReceivedUptime < sentAt else {
+                            return false
+                        }
+                        return true
+                    }
+                    if shouldCancel {
+                        self.logger.warning("Live WS liveness probe timed out after \(Self.livenessProbeTimeoutSeconds)s; forcing reconnect")
+                        taskBox.task.cancel(with: .goingAway, reason: nil)
+                    }
+                }
+                let stored = self.lock.withLock { state -> Bool in
+                    guard state.activeGeneration == generation,
+                          !state.isExplicitlyClosed,
+                          state.task === taskBox.task else {
                         return false
                     }
+                    state.livenessProbeTask = probeTask
                     return true
                 }
-                if shouldCancel {
-                    self.logger.warning("Live WS liveness probe timed out after \(Self.livenessProbeTimeoutSeconds)s; forcing reconnect")
-                    probeBox.task.cancel(with: .goingAway, reason: nil)
+                guard stored else {
+                    probeTask.cancel()
+                    return
                 }
-            }
-            let stored = lock.withLock { state -> Bool in
-                guard state.activeGeneration == generation,
-                      !state.isExplicitlyClosed,
-                      state.task === task,
-                      state.livenessProbeTask == nil else {
-                    return false
-                }
-                state.livenessProbeTask = probeTask
-                return true
-            }
-            guard stored else {
-                probeTask.cancel()
-                return
-            }
-            if let pingText = try? ClientLiveFrame.ping.encodeJSON() {
-                task.send(.string(pingText)) { [weak self] err in
+                taskBox.task.send(.string(pingText)) { [weak self] err in
                     if let err {
-                        self?.handleSendError(err, task: probeBox.task, generation: generation)
+                        self?.handleSendError(err, task: taskBox.task, generation: generation)
                     }
                 }
             }
@@ -1203,16 +1271,65 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         _ frame: BufferedOutboundFrame,
         box: TaskBox,
         generation: UInt64,
-        useBinary: Bool
+        useBinary: Bool,
+        paceAudio: Bool = false
     ) {
-        sendCallQueue.async { [weak self] in
+        let delaySeconds = reserveWireSendDelay(
+            generation: generation,
+            task: box.task,
+            paceAudio: paceAudio
+        )
+        guard delaySeconds >= 0 else { return }
+        if delaySeconds <= 0 {
+            sendCallQueue.async { [weak self] in
+                guard let self else { return }
+                self.performTransmit(
+                    frame,
+                    box: box,
+                    generation: generation,
+                    useBinary: useBinary
+                )
+            }
+            return
+        }
+        sendCallQueue.asyncAfter(deadline: .now() + delaySeconds) { [weak self] in
             guard let self else { return }
+            let stillCurrent = self.lock.withLock { state in
+                state.activeGeneration == generation
+                    && !state.isExplicitlyClosed
+                    && state.task === box.task
+            }
+            guard stillCurrent else { return }
             self.performTransmit(
                 frame,
                 box: box,
                 generation: generation,
                 useBinary: useBinary
             )
+        }
+    }
+
+    /// Reserves the next slot on the monotonic wire-send timeline under `lock`.
+    private func reserveWireSendDelay(
+        generation: UInt64,
+        task: URLSessionWebSocketTask,
+        paceAudio: Bool
+    ) -> Double {
+        let now = ProcessInfo.processInfo.systemUptime
+        return lock.withLock { state in
+            guard state.activeGeneration == generation,
+                  !state.isExplicitlyClosed,
+                  state.task === task else {
+                return -1
+            }
+            let reservation = Self.reserveWireSendDelaySeconds(
+                nowUptime: now,
+                nextScheduledUptime: state.nextScheduledWireSendUptime,
+                paceAudio: paceAudio,
+                minIntervalSeconds: Self.backlogAudioMinSendIntervalSeconds
+            )
+            state.nextScheduledWireSendUptime = reservation.updatedNextUptime
+            return reservation.delaySeconds
         }
     }
 
@@ -1309,76 +1426,33 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             count + (next.2.isAudio ? 1 : 0)
         }
         let hasAudioBacklog = remainingBufferedAudioFrames > 0 || dequeuedAudioCount > 1
-        var dispatchedFirstAudio = false
         for next in frames {
-            if hasAudioBacklog, next.2.isAudio {
-                if !dispatchedFirstAudio {
-                    dispatchedFirstAudio = true
-                    transmit(
-                        next.2,
-                        box: next.0,
-                        generation: next.1,
-                        useBinary: next.3
-                    )
-                } else {
-                    schedulePacedTransmit(
-                        next.2,
-                        box: next.0,
-                        generation: next.1,
-                        useBinary: next.3
-                    )
-                }
-            } else {
-                transmit(
-                    next.2,
-                    box: next.0,
-                    generation: next.1,
-                    useBinary: next.3
-                )
-            }
+            transmit(
+                next.2,
+                box: next.0,
+                generation: next.1,
+                useBinary: next.3,
+                paceAudio: hasAudioBacklog && next.2.isAudio
+            )
         }
     }
 
     /// Paces backlog audio drain at <= 200 fps (5 ms between paced sends), safely below
-    /// the backend's frozen 250 fps KPA1 ceiling. Monotonic slots are reserved upfront
-    /// under `lock` so frames preserve strict FIFO order without timer-reschedule churn.
+    /// the backend's frozen 250 fps KPA1 ceiling. Monotonic slots are reserved under `lock`
+    /// on the shared wire timeline so later control frames can never overtake paced audio.
     private func schedulePacedTransmit(
         _ frame: BufferedOutboundFrame,
         box: TaskBox,
         generation: UInt64,
         useBinary: Bool
     ) {
-        let now = ProcessInfo.processInfo.systemUptime
-        let delaySeconds: TimeInterval = lock.withLock { state in
-            guard state.activeGeneration == generation,
-                  !state.isExplicitlyClosed,
-                  state.task === box.task else {
-                return -1
-            }
-            let slotUptime = max(
-                now + Self.backlogAudioMinSendIntervalSeconds,
-                state.nextPacedAudioSendUptime
-            )
-            state.nextPacedAudioSendUptime = slotUptime + Self.backlogAudioMinSendIntervalSeconds
-            return max(0, slotUptime - now)
-        }
-        guard delaySeconds >= 0 else { return }
-        let delayMs = max(1, Int((delaySeconds * 1000.0).rounded(.up)))
-        sendCallQueue.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
-            guard let self else { return }
-            let stillCurrent = self.lock.withLock { state in
-                state.activeGeneration == generation
-                    && !state.isExplicitlyClosed
-                    && state.task === box.task
-            }
-            guard stillCurrent else { return }
-            self.performTransmit(
-                frame,
-                box: box,
-                generation: generation,
-                useBinary: useBinary
-            )
-        }
+        transmit(
+            frame,
+            box: box,
+            generation: generation,
+            useBinary: useBinary,
+            paceAudio: true
+        )
     }
 
     private func dropQueuedFrame(
@@ -1555,7 +1629,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.lastPingSentUptime = 0
             state.inFlightSends = 0
             state.handshakePending = true
-            state.nextPacedAudioSendUptime = 0
+            state.nextScheduledWireSendUptime = 0
             state.binaryAudioNegotiated = false
             state.binaryTtsNegotiated = false
             state.currentSessionId = nil
@@ -1927,32 +2001,67 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
 
     private func runPingLoop(task: URLSessionWebSocketTask, generation: UInt64) async {
         let remainingAfterWatchdog = max(1.0, Self.pingIntervalSeconds - Self.pongTimeoutSeconds)
+        let taskBox = TaskBox(task)
         while !Task.isCancelled {
             try? await Task.sleep(for: .seconds(remainingAfterWatchdog))
             if Task.isCancelled { return }
 
-            let sentAt = ProcessInfo.processInfo.systemUptime
-            let activeTask: URLSessionWebSocketTask? = lock.withLock { state in
-                guard state.activeGeneration == generation, !state.isExplicitlyClosed, state.task === task else {
-                    return nil
-                }
-                state.lastPingSentUptime = sentAt
-                state.awaitingPongSinceUptime = sentAt
-                return task
-            }
-            guard let activeTask else { return }
+            let pingText = (try? ClientLiveFrame.ping.encodeJSON()) ?? #"{"type":"ping"}"#
 
-            let activeBox = TaskBox(activeTask)
-            if let pingText = try? ClientLiveFrame.ping.encodeJSON() {
-                activeTask.send(.string(pingText)) { [weak self] err in
-                    if let err {
-                        self?.handleSendError(err, task: activeBox.task, generation: generation)
+            // Route pings through the serial send queue and stamp ping/pong watchdogs only
+            // when `task.send` is actually invoked, so frames queued ahead of the ping cannot
+            // consume its 6s pong budget before the ping hits the socket.
+            let sentAt: TimeInterval? = await withCheckedContinuation {
+                (continuation: CheckedContinuation<TimeInterval?, Never>) in
+                let resumed = OSAllocatedUnfairLock(initialState: false)
+                let finish: @Sendable (TimeInterval?) -> Void = { value in
+                    let shouldResume = resumed.withLock { done -> Bool in
+                        if done { return false }
+                        done = true
+                        return true
+                    }
+                    if shouldResume {
+                        continuation.resume(returning: value)
                     }
                 }
+                sendCallQueue.async { [weak self] in
+                    guard let self else {
+                        finish(nil)
+                        return
+                    }
+                    let sentAt: TimeInterval? = self.lock.withLock { state in
+                        guard state.activeGeneration == generation,
+                              !state.isExplicitlyClosed,
+                              state.task === taskBox.task else {
+                            return nil
+                        }
+                        let now = ProcessInfo.processInfo.systemUptime
+                        state.lastPingSentUptime = now
+                        state.awaitingPongSinceUptime = now
+                        return now
+                    }
+                    guard let sentAt else {
+                        finish(nil)
+                        return
+                    }
+                    taskBox.task.send(.string(pingText)) { [weak self] err in
+                        if let err {
+                            self?.handleSendError(err, task: taskBox.task, generation: generation)
+                        }
+                    }
+                    finish(sentAt)
+                }
             }
+            guard let sentAt else { return }
+            if Task.isCancelled { return }
 
-            // 6s pong watchdog: if no pong arrives within 6s, tear down the dead half-open socket.
-            try? await Task.sleep(for: .seconds(Self.pongTimeoutSeconds))
+            // 6s pong watchdog measured from the actual transmit timestamp, sleeping any
+            // remaining budget left after waiting behind queued frames on sendCallQueue.
+            let elapsed = ProcessInfo.processInfo.systemUptime - sentAt
+            let remainingPongBudget = Self.pongTimeoutSeconds - elapsed
+            if remainingPongBudget > 0 {
+                try? await Task.sleep(for: .seconds(remainingPongBudget))
+            }
             if Task.isCancelled { return }
 
             let timedOut = lock.withLock { state -> Bool in
