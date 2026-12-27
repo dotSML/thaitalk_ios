@@ -124,6 +124,39 @@ public final class ConversationViewModel {
         sessionVpioFlipCount
     }
 
+    internal struct TransientSessionStateSnapshotForTesting {
+        let activeTurnsCount: Int
+        let pendingPlaybackProgressTurnIds: [Int]
+        let isPlaybackProgressTaskRunning: Bool
+        let turnTargetLangById: [Int: LanguageCode]
+        let completedOrRejectedTurnIds: [Int]
+        let guardrailRejectedReasonByTurnId: [Int: String]
+        let pendingConfirmedSpeechFrames: Int
+        let pendingConfirmedSpeechFlushScheduled: Bool
+        let lastTurnCommitMonotonicMs: Double?
+        let wasGateOpenLastFrame: Bool
+    }
+
+    internal var transientSessionStateSnapshotForTesting: TransientSessionStateSnapshotForTesting {
+        let pendingSpeech = pendingConfirmedSpeechFrames.withLock { $0 }
+        return TransientSessionStateSnapshotForTesting(
+            activeTurnsCount: activeTurns.count,
+            pendingPlaybackProgressTurnIds: playbackProgressTracker.pendingTurnIds,
+            isPlaybackProgressTaskRunning: playbackProgressTask != nil,
+            turnTargetLangById: turnTargetLangById,
+            completedOrRejectedTurnIds: completedOrRejectedTurnIds,
+            guardrailRejectedReasonByTurnId: guardrailRejectedReasonByTurnId,
+            pendingConfirmedSpeechFrames: pendingSpeech.frames,
+            pendingConfirmedSpeechFlushScheduled: pendingSpeech.flushScheduled,
+            lastTurnCommitMonotonicMs: lastTurnCommitMonotonicMs,
+            wasGateOpenLastFrame: wasGateOpenLastFrame
+        )
+    }
+
+    internal var handshakeBufferHealthForTesting: ManualHandshakeHealth {
+        handshakeBuffer.health()
+    }
+
     private static func makeLocalTelemetrySid() -> String {
         String(format: "%08x", UInt32.random(in: UInt32.min...UInt32.max))
     }
@@ -1858,7 +1891,7 @@ public final class ConversationViewModel {
                 // re-arm pre-ready buffering, drop stale playback-progress tracking and
                 // old captured TTS audio keyed by reused turn ids, and clear the old
                 // session's echo-leak latch.
-                self.handshakeBuffer.reset(mode: "auto")
+                self.handshakeBuffer.reset(mode: "auto-reconnect")
                 self.playbackProgressTask?.cancel()
                 self.playbackProgressTask = nil
                 self.playbackProgressTracker.reset()
@@ -2043,6 +2076,11 @@ public final class ConversationViewModel {
         playbackProgressTracker.reset()
         activePlaybackTargetLang = nil
         turnTargetLangById.removeAll(keepingCapacity: false)
+        if liveMode == "auto", isPlayingLiveAudio {
+            audioEngine.flushLivePlayback()
+            isPlayingLiveAudio = false
+            ws.send(.cancelPlayback(turnId: nil))
+        }
         if liveMode == "auto",
            liveState == .translating,
            !isPlayingLiveAudio,
@@ -2804,7 +2842,7 @@ public final class ConversationViewModel {
                     turnId: update.turnId,
                     playedMs: update.playedMs,
                     durationMs: update.durationMs,
-                    text: update.text,
+                    text: update.turnId > 0 ? nil : update.text,
                     characterIndex: nil,
                     audioEnded: update.audioEnded
                 )
@@ -3008,6 +3046,21 @@ public final class ConversationViewModel {
         activePlaybackTargetLang = nil
         setIdleTimerDisabled(false)
         updateLiveState(.reconnecting)
+        // A fresh server session after offline recovery restarts turn ids at 1: clear
+        // transient turn/progress state so stale old turns can never collide with new ids.
+        turnBuffer.clear()
+        activeTurns = []
+        transcriptStage.resetTurnSignatures()
+        lastTurnCommitMonotonicMs = nil
+        wasGateOpenLastFrame = false
+        playbackProgressTask?.cancel()
+        playbackProgressTask = nil
+        playbackProgressTracker.reset()
+        pendingConfirmedSpeechFrames.withLock { $0 = PendingConfirmedSpeechFrames() }
+        turnTargetLangById.removeAll(keepingCapacity: false)
+        audioEngine.clearCapturedTurnAudio()
+        clearCompletedOrRejectedTurnIds()
+        guardrailRejectedReasonByTurnId.removeAll(keepingCapacity: true)
         if let reason, !reason.isEmpty {
             errorMessage = reason
         } else {

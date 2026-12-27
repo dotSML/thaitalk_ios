@@ -39,6 +39,7 @@ public final class TranscriptStageStore {
     @ObservationIgnored private var ttsCacheOrder: [String] = []
     @ObservationIgnored private var ttsCacheBytes: Int = 0
     private static let maxTtsCacheBytes = 16 * 1024 * 1024
+    internal static let finalizedTurnHoldMs = 350
 
     @ObservationIgnored private let persistence: LocalPersistence
     @ObservationIgnored private let api: any KhuuAPIProviding
@@ -275,7 +276,7 @@ public final class TranscriptStageStore {
         finalizedHoldTask?.cancel()
         isHoldingFinalizedTurn = true
         finalizedHoldTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(1200))
+            try? await Task.sleep(for: .milliseconds(Self.finalizedTurnHoldMs))
             guard !Task.isCancelled, let self else { return }
             self.isHoldingFinalizedTurn = false
         }

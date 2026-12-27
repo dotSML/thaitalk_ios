@@ -418,7 +418,7 @@ public final class SessionConnectionStore {
         return caps.sttBackends.first(where: { $0.available })?.id ?? currentSettings.liveStt
     }
 
-    private static let simultaneousEchoHoldMs = 20_000
+    private static let simultaneousEchoHoldMs = 8_000
 
     private func savedVoiceId(
         raw: String?,
@@ -772,9 +772,9 @@ public final class SessionConnectionStore {
         lastEchoLeakTriggerUptimeMs = nowUptimeMs
         let cooldownMs: Double
         switch runtimeEchoLeakTriggerCount {
-        case 1: cooldownMs = 15_000
-        case 2: cooldownMs = 25_000
-        default: cooldownMs = 40_000
+        case 1: cooldownMs = 5_000
+        case 2: cooldownMs = 10_000
+        default: cooldownMs = 18_000
         }
         runtimeEchoLeakUntilUptimeMs = nowUptimeMs + cooldownMs
         simultaneousEchoHoldUntilUptimeMs = nowUptimeMs + Double(Self.simultaneousEchoHoldMs)
@@ -864,7 +864,7 @@ public final class SessionConnectionStore {
         cfg.echoPostPlaybackGateMs = AdaptiveEchoShield.postPlaybackGateDefaultMs
         let widen = audioRoute.requiresEchoWidening
         cfg.echoShieldConfig = AdaptiveEchoShieldConfig(
-            decayMinMs: widen ? 540 : AdaptiveEchoShield.decayMinDefaultMs,
+            decayMinMs: widen ? AdaptiveEchoShield.routeWidenedDecayMinDefaultMs : nil,
             decayMaxMs: widen ? 1180 : AdaptiveEchoShield.decayMaxDefaultMs
         )
     }
