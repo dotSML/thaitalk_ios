@@ -36,6 +36,21 @@ struct HardwareApplyOutcome: Sendable {
     let scheduleSharedAirPodsRecheck: Bool
 }
 
+struct RouteSignature: Equatable {
+    let inputPortName: String
+    let outputPortSummary: String
+    let sampleRateHz: Int
+    let isBluetooth: Bool
+    let isCarRoute: Bool
+    let isCarAvailable: Bool
+    let isNarrowband: Bool
+    let topology: DualRouteChannelTopology
+    let effectiveProfile: KhuuAudioProfile
+    let activeMicrophoneMode: AVCaptureDevice.MicrophoneMode
+    let requiresEchoWidening: Bool
+    let isSharedAirPodsStereoReady: Bool
+}
+
 /// Owns the `AVAudioSession` lifecycle: profile configuration, Bluetooth/A2DP route negotiation,
 /// Shared AirPods / CarPlay handoff, hardware input mute, interruption/media-services recovery,
 /// route snapshots, and microphone-mode probe orchestration.
@@ -77,17 +92,6 @@ final class AudioSessionCoordinator {
         guard !Thread.isMainThread else { return }
         sessionIOQueue.sync {}
     }
-    private struct RouteSignature: Equatable {
-        let inputPortName: String
-        let outputPortSummary: String
-        let sampleRateHz: Int
-        let isBluetooth: Bool
-        let isCarRoute: Bool
-        let isCarAvailable: Bool
-        let isNarrowband: Bool
-        let topology: DualRouteChannelTopology
-    }
-
     var activeProfile: KhuuAudioProfile = .tabletopSpeakerphone
     var effectiveProfile: KhuuAudioProfile = .tabletopSpeakerphone
     var activeCaptureIntent: AudioCaptureIntent = .tabletopFarField
@@ -132,6 +136,7 @@ final class AudioSessionCoordinator {
     var sessionActivationOverrideForTesting: ((KhuuAudioProfile, AudioCaptureIntent) -> Bool)? = nil
     /// Test seams for deterministic route-state and clock control on headless CI Simulators.
     var sharedAirPodsRouteStateOverrideForTesting: (() -> AudioRouteController.SharedAirPodsRouteState)? = nil
+    var sharedAirPodsRecheckDelaysMsForTesting: [Int]? = nil
     var eligibleSecondaryDeviceOverrideForTesting: (() -> Bool)? = nil
     var uptimeProviderForTesting: (() -> TimeInterval)? = nil
     /// Deterministic seams for exercising the async `sessionIOQueue` path without CoreAudio hardware.
@@ -942,8 +947,9 @@ final class AudioSessionCoordinator {
     private func scheduleSharedAirPodsRecheck() {
         cancelSharedAirPodsRechecks()
         let generation = sharedAirPodsRecheckGeneration
+        let configuredDelays = sharedAirPodsRecheckDelaysMsForTesting ?? Self.sharedAirPodsRecheckDelaysMs
+        let delaysMs = configuredDelays.isEmpty ? Self.sharedAirPodsRecheckDelaysMs : configuredDelays
         sharedAirPodsRecheckTask = Task { @MainActor [weak self] in
-            let delaysMs = Self.sharedAirPodsRecheckDelaysMs
             for (index, delayMs) in delaysMs.enumerated() {
                 try? await Task.sleep(for: .milliseconds(delayMs))
                 guard let self, !Task.isCancelled,
@@ -982,14 +988,36 @@ final class AudioSessionCoordinator {
                     }
                 case .headphoneConnectedWaitingForStereo:
                     if index == delaysMs.count - 1 {
-                        self.fallbackNotice = "AirPods are on mono call audio (HFP). Stereo split needs A2DP — disconnect and reconnect the AirPods."
+                        let fallbackProfile = Self.sharedAirPodsExhaustionFallbackProfile(
+                            for: resolvedRouteState
+                        )
+                        self.effectiveProfile = fallbackProfile
+                        self.fallbackNotice = fallbackProfile == .headsetEarbuds
+                            ? "AirPods are on mono call audio (HFP). Stereo split needs A2DP — disconnect and reconnect the AirPods."
+                            : "AirPods are on mono call audio (HFP). Connect stereo AirPods or headphones for Shared AirPods; using Speakerphone."
                         self.isSharedAirPodsStereoReady = false
+                        self.isSharedAirPodsSessionConfigured = false
                         self.sharedAirPodsRecheckTask = nil
                         self.refreshRouteSnapshot()
+                        self.isSharedAirPodsStereoReady = false
                         self.onRouteDidChange?()
                     }
                 }
             }
+        }
+    }
+
+    /// Resolves the safe fallback profile when the Shared AirPods A2DP recheck ladder exhausts.
+    /// Mono HFP still has a headset output, so use the isolated headset path; no headset output
+    /// falls all the way back to the tabletop speakerphone.
+    nonisolated static func sharedAirPodsExhaustionFallbackProfile(
+        for routeState: AudioRouteController.SharedAirPodsRouteState
+    ) -> KhuuAudioProfile {
+        switch routeState {
+        case .noHeadphoneOutput:
+            return .tabletopSpeakerphone
+        case .headphoneConnectedWaitingForStereo, .stereoReady:
+            return .headsetEarbuds
         }
     }
 
@@ -999,6 +1027,10 @@ final class AudioSessionCoordinator {
         index: Int
     ) async -> AudioRouteController.SharedAirPodsRouteState? {
         guard routeState == .headphoneConnectedWaitingForStereo, index == 1 else {
+            return routeState
+        }
+        // Route-state test overrides must stay deterministic and never touch real hardware.
+        guard sharedAirPodsRouteStateOverrideForTesting == nil else {
             return routeState
         }
         // One extra negotiation pass for a slow HFP -> A2DP switch.
@@ -1028,6 +1060,8 @@ final class AudioSessionCoordinator {
     }
 
     private func restoreTabletopSpeakerphoneAfterSharedAirPods() {
+        // Route-state test overrides must stay deterministic and never touch real hardware.
+        guard sharedAirPodsRouteStateOverrideForTesting == nil else { return }
         // Preserve the deterministic synchronous test path when activation is overridden.
         guard sessionActivationOverrideForTesting == nil else {
             _ = try? Self.configureTabletopSpeakerphone(
@@ -1216,7 +1250,7 @@ final class AudioSessionCoordinator {
         return session.currentRoute.outputs.contains(where: { outputPorts.contains($0.portType) })
     }
 
-    private func currentRouteSignature() -> RouteSignature {
+    func currentRouteSignature() -> RouteSignature {
         RouteSignature(
             inputPortName: currentInputPortName,
             outputPortSummary: currentOutputPortSummary,
@@ -1225,7 +1259,11 @@ final class AudioSessionCoordinator {
             isCarRoute: isCarAudioRoute,
             isCarAvailable: isCarAudioAvailable,
             isNarrowband: isNarrowbandHardware,
-            topology: dualRouteTopology
+            topology: dualRouteTopology,
+            effectiveProfile: effectiveProfile,
+            activeMicrophoneMode: activeMicrophoneMode,
+            requiresEchoWidening: requiresEchoWidening,
+            isSharedAirPodsStereoReady: isSharedAirPodsStereoReady
         )
     }
 
@@ -1528,6 +1566,7 @@ final class AudioSessionCoordinator {
             // Invalidate any in-flight sessionIOQueue hardware apply so it cannot complete
             // after interruption began and falsely mark the session active/configured again.
             _ = bumpHardwareOpGeneration()
+            cancelSharedAirPodsRechecks()
             isSessionConfiguredForEffectiveProfile = false
             isSessionActive = false
             onInterruptionChanged?(true, false)

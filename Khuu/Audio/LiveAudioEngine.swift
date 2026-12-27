@@ -321,6 +321,10 @@ struct PlaybackLaneState {
     var activeBuffers: Int = 0
     var drainToken: UInt64 = 0
     var flushRetryAttempts: Int = 0
+    /// Cumulative scheduled buffer duration not yet played out, used to size the lane watchdog.
+    var remainingScheduledAudioMs: Double = 0
+    /// Monotonic ms timestamp when `remainingScheduledAudioMs` was last decayed/extended.
+    var scheduledAudioUpdatedAtMs: Double = 0
 
     mutating func resetForFlush() {
         generation &+= 1
@@ -332,6 +336,8 @@ struct PlaybackLaneState {
         activeBuffers = 0
         drainToken &+= 1
         flushRetryAttempts = 0
+        remainingScheduledAudioMs = 0
+        scheduledAudioUpdatedAtMs = 0
     }
 
     var isActive: Bool {
@@ -351,6 +357,7 @@ struct EngineState {
     var dspInFlight: Int = 0
     var modelResponding = false
     var modelRespondingAtMs: Double = 0
+    var modelRespondingFirstSetAtMs: Double? = nil
     var modelRespondingDeadlineMs: Double = 0
     var modelRespondingDeadlineGeneration: UInt64 = 0
     var modelRespondingDeadlineScheduledAtMs: Double = 0
@@ -368,6 +375,9 @@ struct EngineState {
     var replayGeneration: UInt64 = 0
     var pendingReplayCompletion: (@Sendable () -> Void)? = nil
     var isExternalPlaying = false
+    var externalPlaybackDeadlineMs: Double = 0
+    var externalPlaybackDeadlineGeneration: UInt64 = 0
+    var externalPlaybackDeadlineWorkItem: DispatchWorkItem? = nil
     /// True only for explicit standalone history replay (`playWavData` with
     /// `isStandaloneHistoryReplay: true`), which must not count as pending live playback.
     var isStandaloneHistoryReplay = false
@@ -420,11 +430,18 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     private static let defaultModelRespondingTimeoutMs: Double = 2_500.0
     private static let modelRespondingRecheckMs: Double = 200.0
     private static let modelRespondingDeadlineThrottleMs: Double = 400.0
+    /// Absolute lifetime cap so sliding `noteModelProgress` ticks cannot hold `modelResponding`
+    /// true indefinitely when no playback buffers remain pending.
+    static let modelRespondingMaxLifetimeMs: Double = 15_000.0
+    /// Safety cap for external on-device speech whose completion callback was lost.
+    static let externalSpeechSafetyTimeoutMs: Double = 30_000.0
     private static let routeNotReadyErrorCode = 3
     private static let minCaptureTapFrames = 256
     private static let maxCaptureTapFrames = 4096
     private static let captureTapWindowSeconds = 0.02
-    private static let captureRetryDelayMs = 150
+    /// Bounded route-not-ready capture retry ladder (ms) so slow Bluetooth HFP/A2DP and
+    /// Shared AirPods ~1.6 s negotiations can settle before rolling back a dead tap.
+    static let captureRouteNotReadyRetryDelaysMs: [Int] = [150, 400, 900, 1800]
     private static let inputFormatUnavailableErrorCode = 2
     private static let silencePCM16CacheCapacity = 8
     private static let manualCaptureBufferSeconds = 60
@@ -496,6 +513,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     private var configReconfigureWorkItem: DispatchWorkItem?
     private var configuredAecIntent: Bool?
     private var captureRetryWorkItem: DispatchWorkItem?
+    private var captureRouteNotReadyRetryAttempt = 0
     private var captureRebuildRetryWorkItem: DispatchWorkItem?
     private(set) var captureLivenessWatchdogWorkItem: DispatchWorkItem?
     private var captureLivenessWatchdogToken: UInt64 = 0
@@ -509,6 +527,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     /// Test-only overrides so capture liveness watchdog tests run quickly.
     internal var captureLivenessCheckIntervalMsForTesting: Double = 2_500
     internal var captureLivenessStallThresholdMsForTesting: Double = 4_500
+    /// Test-only override for the route-not-ready capture retry ladder.
+    internal var captureRouteNotReadyRetryDelaysMsForTesting: [Int]? = nil
 
     // Owned exclusively by dspQueue
     private var cachedSilencePCM16Data: [Int: Data] = [:]
@@ -656,8 +676,17 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         captureGeneration.withLock { $0 }
     }
 
+    /// Test seam: whether the route-not-ready retry ladder is at a given rung (read on `audioQueue`).
+    internal var captureRouteNotReadyRetryAttemptForTesting: Int {
+        captureRouteNotReadyRetryAttempt
+    }
+
     internal var isCapturingForTesting: Bool {
         stateStore.withLockUnchecked { $0.isCapturing }
+    }
+
+    internal var isExternalPlayingForTesting: Bool {
+        stateStore.withLockUnchecked { $0.isExternalPlaying }
     }
 
     internal var noiseFloorForTesting: Double {
@@ -825,11 +854,13 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             state.modelRespondingDeadlineWorkItem?.cancel()
             state.modelRespondingDeadlineWorkItem = nil
             state.modelRespondingDeadlineGeneration &+= 1
+            self.clearExternalPlaybackDeadlineLocked(&state)
         }
         configReconfigureWorkItem?.cancel()
         configReconfigureWorkItem = nil
         captureRetryWorkItem?.cancel()
         captureRetryWorkItem = nil
+        captureRouteNotReadyRetryAttempt = 0
         captureRebuildRetryWorkItem?.cancel()
         captureRebuildRetryWorkItem = nil
         cancelCaptureLivenessWatchdogOnQueue()
@@ -936,6 +967,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         playback.cancelPendingFlushWorkItemsOnQueue()
         captureRetryWorkItem?.cancel()
         captureRetryWorkItem = nil
+        captureRouteNotReadyRetryAttempt = 0
         captureRebuildRetryWorkItem?.cancel()
         captureRebuildRetryWorkItem = nil
         cancelCaptureLivenessWatchdogOnQueue()
@@ -946,6 +978,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         playback.resetSimultaneousDuckingOnQueue()
         capture.removeTap(from: engine)
         playback.stopAllPlayersOnQueue()
+        playback.cancelReplayCompletionWatchdogOnQueue()
         let displacedReplay = stateStore.withLockUnchecked { state -> (@Sendable () -> Void)? in
             state.isCapturing = false
             state.isMicModeProbeActive = false
@@ -959,6 +992,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             state.replayGeneration &+= 1
             state.isExternalPlaying = false
             state.isStandaloneHistoryReplay = false
+            self.clearExternalPlaybackDeadlineLocked(&state)
             state.playbackEndedAtMs = 0
             state.externalPlaybackEndedAtMs = 0
             state.postPlaybackGateUntilMs = 0
@@ -971,22 +1005,78 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         displacedReplay?()
     }
 
+    /// Clears the external-speech safety deadline and invalidates any in-flight deadline item.
+    func clearExternalPlaybackDeadlineLocked(_ state: inout EngineState) {
+        state.externalPlaybackDeadlineMs = 0
+        state.externalPlaybackDeadlineGeneration &+= 1
+        state.externalPlaybackDeadlineWorkItem?.cancel()
+        state.externalPlaybackDeadlineWorkItem = nil
+    }
+
     /// Marks external on-device speech (e.g. `AVSpeechSynthesizer`) as audible so the echo shield
     /// protects the microphone until the utterance ends and its decay tail elapses.
     public func setExternalSpeechActive(_ active: Bool) {
-        let nowMs = Self.monotonicNowMs()
+        let nowMs = currentMonotonicNowMs()
+        var safetyDeadline: (item: DispatchWorkItem, delayMs: Double)?
         stateStore.withLockUnchecked { state in
             if active {
                 state.isExternalPlaying = true
                 state.isStandaloneHistoryReplay = false
-            } else if state.isExternalPlaying {
-                state.isExternalPlaying = false
-                state.externalPlaybackEndedAtMs = nowMs + Double(state.config.hardwareTailMs)
+                self.clearExternalPlaybackDeadlineLocked(&state)
+                let generation = state.externalPlaybackDeadlineGeneration
+                state.externalPlaybackDeadlineMs = nowMs + Self.externalSpeechSafetyTimeoutMs
+                let item = DispatchWorkItem { [weak self] in
+                    self?.externalPlaybackDeadlineFired(generation: generation)
+                }
+                state.externalPlaybackDeadlineWorkItem = item
+                safetyDeadline = (item, Self.externalSpeechSafetyTimeoutMs)
+            } else {
+                if state.isExternalPlaying {
+                    state.isExternalPlaying = false
+                    state.externalPlaybackEndedAtMs = nowMs + Double(state.config.hardwareTailMs)
+                }
+                self.clearExternalPlaybackDeadlineLocked(&state)
             }
+        }
+        if let safetyDeadline {
+            let delayMs = max(1.0, safetyDeadline.delayMs.isFinite
+                ? safetyDeadline.delayMs
+                : Self.externalSpeechSafetyTimeoutMs)
+            modelRespondingDeadlineQueue.asyncAfter(
+                deadline: .now() + .milliseconds(Int(ceil(delayMs))),
+                execute: safetyDeadline.item
+            )
         }
         if active {
             echoShield.disarmPostPlaybackGate(playbackEndedAtMs: nil)
         }
+    }
+
+    private func externalPlaybackDeadlineFired(generation: UInt64) {
+        let nowMs = currentMonotonicNowMs()
+        let cleared = stateStore.withLockUnchecked { state -> Bool in
+            guard state.isExternalPlaying,
+                  state.externalPlaybackDeadlineGeneration == generation else {
+                return false
+            }
+            if state.externalPlaybackDeadlineMs > 0, nowMs < state.externalPlaybackDeadlineMs {
+                return false
+            }
+            state.isExternalPlaying = false
+            state.externalPlaybackEndedAtMs = nowMs + Double(state.config.hardwareTailMs)
+            self.clearExternalPlaybackDeadlineLocked(&state)
+            return true
+        }
+        if cleared {
+            Self.logger.notice("External playback safety deadline expired; clearing stuck external playback state")
+            emitEngineStateChanged()
+        }
+    }
+
+    /// Internal test seam: evaluates the external-speech safety deadline against the injected clock.
+    func evaluateExternalPlaybackDeadlineForTesting() {
+        let generation = stateStore.withLockUnchecked { $0.externalPlaybackDeadlineGeneration }
+        externalPlaybackDeadlineFired(generation: generation)
     }
 
     private static func monotonicNowMs() -> Double {
@@ -1110,6 +1200,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         var schedule: (generation: UInt64, delayMs: Double)?
         stateStore.withLockUnchecked { state in
             if responding {
+                if !state.modelResponding || state.modelRespondingFirstSetAtMs == nil {
+                    state.modelRespondingFirstSetAtMs = nowMs
+                }
                 state.modelResponding = true
                 state.modelRespondingAtMs = nowMs
                 state.modelRespondingDeadlineMs = nowMs + self.modelRespondingTimeoutMs
@@ -1154,7 +1247,13 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         }
         state.modelRespondingDeadlineGeneration &+= 1
         state.modelRespondingDeadlineScheduledAtMs = nowMs
-        return (state.modelRespondingDeadlineGeneration, self.modelRespondingTimeoutMs)
+        let delayMs: Double
+        if let effectiveDeadlineMs = Self.effectiveModelRespondingDeadlineMs(state) {
+            delayMs = max(1.0, effectiveDeadlineMs - nowMs)
+        } else {
+            delayMs = self.modelRespondingTimeoutMs
+        }
+        return (state.modelRespondingDeadlineGeneration, delayMs)
     }
 
     public func setForcedHold(ms: Double) {
@@ -1179,12 +1278,27 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         let wasResponding = state.modelResponding
         state.modelResponding = false
         state.modelRespondingAtMs = 0
+        state.modelRespondingFirstSetAtMs = nil
         state.modelRespondingDeadlineMs = 0
         state.modelRespondingDeadlineScheduledAtMs = 0
         state.modelRespondingDeadlineWorkItem?.cancel()
         state.modelRespondingDeadlineWorkItem = nil
         state.modelRespondingDeadlineGeneration &+= 1
         return wasResponding
+    }
+
+    /// Earlier of the sliding progress deadline and the absolute lifetime cap. Returns nil when
+    /// neither is armed (for example state seeded directly in tests).
+    private static func effectiveModelRespondingDeadlineMs(_ state: EngineState) -> Double? {
+        var deadline: Double?
+        if state.modelRespondingDeadlineMs > 0 {
+            deadline = state.modelRespondingDeadlineMs
+        }
+        if let firstSetAtMs = state.modelRespondingFirstSetAtMs {
+            let absoluteDeadlineMs = firstSetAtMs + Self.modelRespondingMaxLifetimeMs
+            deadline = deadline.map { min($0, absoluteDeadlineMs) } ?? absoluteDeadlineMs
+        }
+        return deadline
     }
 
     @discardableResult
@@ -1217,8 +1331,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         ignoring kind: PlaybackLaneKind? = nil
     ) -> Bool {
         guard state.modelResponding,
-              state.modelRespondingDeadlineMs > 0,
-              nowMs >= state.modelRespondingDeadlineMs,
+              let effectiveDeadlineMs = Self.effectiveModelRespondingDeadlineMs(state),
+              nowMs >= effectiveDeadlineMs,
               !hasPendingPlaybackBuffers(state, ignoring: kind) else {
             return false
         }
@@ -1255,8 +1369,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                   state.modelRespondingDeadlineGeneration == generation else {
                 return (false, nil)
             }
-            if state.modelRespondingDeadlineMs > 0, nowMs < state.modelRespondingDeadlineMs {
-                return (false, state.modelRespondingDeadlineMs - nowMs)
+            if let effectiveDeadlineMs = Self.effectiveModelRespondingDeadlineMs(state),
+               nowMs < effectiveDeadlineMs {
+                return (false, effectiveDeadlineMs - nowMs)
             }
             if self.hasPendingPlaybackBuffers(state) {
                 // Wait for buffered TTS to finish before clearing; lane completion also
@@ -1316,6 +1431,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 }
                 self.captureRetryWorkItem?.cancel()
                 self.captureRetryWorkItem = nil
+                self.captureRouteNotReadyRetryAttempt = 0
                 self.captureRebuildRetryWorkItem?.cancel()
                 self.captureRebuildRetryWorkItem = nil
                 self.cancelCaptureLivenessWatchdogOnQueue()
@@ -1573,6 +1689,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         captureRebuildRetryWorkItem = nil
         captureRetryWorkItem?.cancel()
         captureRetryWorkItem = nil
+        captureRouteNotReadyRetryAttempt = 0
         playback.cancelPendingBargeFlushOnQueue(restoreVolume: true)
         playback.cancelPendingFlushWorkItemsOnQueue()
         capture.clearTapBufferPool()
@@ -1600,6 +1717,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
 
     @discardableResult
     private func resetPlaybackStateOnQueue(clearEngineState: Bool) -> PlaybackResetOutcome {
+        playback.cancelReplayCompletionWatchdogOnQueue()
         let outcome = stateStore.withLockUnchecked { state -> PlaybackResetOutcome in
             let playing = state.speakerLane.isActive || state.earbudLane.isActive || state.bothLane.isActive
             if clearEngineState {
@@ -1613,6 +1731,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             state.replayGeneration &+= 1
             state.isExternalPlaying = false
             state.isStandaloneHistoryReplay = false
+            self.clearExternalPlaybackDeadlineLocked(&state)
+            _ = self.clearModelRespondingLocked(&state)
             state.postPlaybackGateUntilMs = 0
             let displaced = state.pendingReplayCompletion
             state.pendingReplayCompletion = nil
@@ -2173,8 +2293,11 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             guard let self else { return }
             self.configReconfigureWorkItem?.cancel()
             // Cancel pending flush work items immediately so none can fire during the 80 ms debounce
-            // after CoreAudio stops the engine on route change/interruption.
-            self.playback.cancelPendingFlushWorkItemsOnQueue()
+            // after CoreAudio stops the engine on route change/interruption. Keep lane completion
+            // watchdogs armed (and re-arm any missing ones) so flapping config changes cannot leave
+            // active lanes without a safety net.
+            self.playback.cancelPendingFlushWorkItemsOnQueue(cancelCompletionWatchdogs: false)
+            self.playback.rearmActiveLaneCompletionWatchdogsOnQueue()
             let item = DispatchWorkItem { [weak self] in
                 self?.recoverAfterConfigurationChangeOnQueue()
             }
@@ -2274,12 +2397,15 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         captureRebuildRetryWorkItem = nil
         captureRetryWorkItem?.cancel()
         captureRetryWorkItem = nil
+        captureRouteNotReadyRetryAttempt = 0
         capture.removeTap(from: eng)
         playback.cancelPendingFlushWorkItemsOnQueue()
         playback.stopAllPlayersOnQueue()
 
         let resetOutcome = resetPlaybackStateOnQueue(clearEngineState: false)
         let captureRestartGen = resetOutcome.wasCapturing ? internalCaptureRestartGenerationOnQueue() : nil
+        // Drain queued AVAudioSession work before restarting so CoreAudio observes settled config.
+        AudioSessionCoordinator.waitForPendingSessionWorkOffMainThread()
 
         do {
             if !eng.isRunning {
@@ -2335,6 +2461,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     ) {
         let generationLock = captureGeneration
         guard generationLock.withLock({ $0 }) == expectedGeneration else { return }
+        if retryAttempt == 0 {
+            captureRouteNotReadyRetryAttempt = 0
+        }
         // Ensure the audio session FIFO finished configuring before installing the capture tap.
         AudioSessionCoordinator.waitForPendingSessionWorkOffMainThread()
         guard generationLock.withLock({ $0 }) == expectedGeneration else { return }
@@ -2351,11 +2480,10 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 inputNode.outputFormat(forBus: 0)
             }
             guard Self.isValidInputFormat(hwFormat) else {
-                if retryAttempt == 0 {
-                    scheduleCaptureRetryOnQueue(
-                        clearManualBuffer: clearManualBuffer,
-                        expectedGeneration: expectedGeneration
-                    )
+                if scheduleCaptureRetryOnQueue(
+                    clearManualBuffer: clearManualBuffer,
+                    expectedGeneration: expectedGeneration
+                ) {
                     return
                 }
                 rollbackFailedCaptureStartOnQueue()
@@ -2461,16 +2589,18 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             if !isMutedNow {
                 armCaptureLivenessWatchdogOnQueue()
             }
+            // Clean start resets the route-not-ready retry ladder for the next capture epoch.
+            captureRouteNotReadyRetryAttempt = 0
             Self.logger.notice("Capture tap installed: \(hwFormat.sampleRate, privacy: .public) Hz / \(hwFormat.channelCount, privacy: .public) ch, tap=\(tapFrames, privacy: .public) frames, running=\(eng.isRunning, privacy: .public), vpio=\(vpioActiveNow, privacy: .public)")
             // Always publish the freshly observed VPIO state so ConversationViewModel can
             // resync ambientUpdate(aecActive:) with the server after async tap installation.
             emitEngineStateChanged()
         } catch {
-            if retryAttempt == 0, Self.isRouteNotReadyError(error) {
-                scheduleCaptureRetryOnQueue(
-                    clearManualBuffer: clearManualBuffer,
-                    expectedGeneration: expectedGeneration
-                )
+            if Self.isRouteNotReadyError(error),
+               scheduleCaptureRetryOnQueue(
+                   clearManualBuffer: clearManualBuffer,
+                   expectedGeneration: expectedGeneration
+               ) {
                 return
             }
             rollbackFailedCaptureStartOnQueue()
@@ -2483,6 +2613,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     private func rollbackFailedCaptureStartOnQueue() {
         captureRetryWorkItem?.cancel()
         captureRetryWorkItem = nil
+        captureRouteNotReadyRetryAttempt = 0
         captureRebuildRetryWorkItem?.cancel()
         captureRebuildRetryWorkItem = nil
         cancelCaptureLivenessWatchdogOnQueue()
@@ -2496,6 +2627,10 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             state.isMicModeProbeActive = false
             state.captureStallRecoveryAttempts = 0
             state.lastCaptureStallRecoveryConvertedFrameAtMs = 0
+            _ = self.clearModelRespondingLocked(&state)
+            state.isExternalPlaying = false
+            state.isStandaloneHistoryReplay = false
+            self.clearExternalPlaybackDeadlineLocked(&state)
             state.captureGeneration &+= 1
             state.pendingCaptureSamples.removeAll(keepingCapacity: false)
             return state.captureGeneration
@@ -2534,11 +2669,20 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         format.sampleRate > 0 && format.channelCount > 0
     }
 
-    /// Schedules one bounded 150 ms retry on `audioQueue` for transient route settling.
+    /// Schedules the next rung of the bounded route-not-ready capture retry ladder on `audioQueue`.
+    /// Returns false once the ladder is exhausted so callers roll back a dead capture start.
+    @discardableResult
     private func scheduleCaptureRetryOnQueue(
         clearManualBuffer: Bool,
         expectedGeneration: UInt64
-    ) {
+    ) -> Bool {
+        let retryDelaysMs = captureRouteNotReadyRetryDelaysMsForTesting
+            ?? Self.captureRouteNotReadyRetryDelaysMs
+        let attemptIndex = captureRouteNotReadyRetryAttempt
+        guard attemptIndex >= 0, attemptIndex < retryDelaysMs.count else { return false }
+        let delayMs = max(0, retryDelaysMs[attemptIndex])
+        captureRouteNotReadyRetryAttempt = attemptIndex + 1
+        let nextRetryAttempt = captureRouteNotReadyRetryAttempt
         let expectedGen = stateStore.withLockUnchecked { $0.captureGeneration }
         let generationLock = captureGeneration
         let item = DispatchWorkItem { [weak self] in
@@ -2553,15 +2697,16 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             self.startCaptureOnQueue(
                 clearManualBuffer: clearManualBuffer,
                 expectedGeneration: expectedGeneration,
-                retryAttempt: 1
+                retryAttempt: nextRetryAttempt
             )
         }
         captureRetryWorkItem?.cancel()
         captureRetryWorkItem = item
         audioQueue.asyncAfter(
-            deadline: .now() + .milliseconds(Self.captureRetryDelayMs),
+            deadline: .now() + .milliseconds(delayMs),
             execute: item
         )
+        return true
     }
 
     /// Internal route/config/VPIO rebuilds continue the currently active capture epoch.
@@ -2619,6 +2764,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         captureRebuildRetryWorkItem = nil
         captureRetryWorkItem?.cancel()
         captureRetryWorkItem = nil
+        captureRouteNotReadyRetryAttempt = 0
         capture.removeTap(from: engine)
         telemetry.resetAmbientAnalyzer()
         capture.clearTapBufferPool()
@@ -2647,6 +2793,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         capture.clearTapBufferPool()
         captureRetryWorkItem?.cancel()
         captureRetryWorkItem = nil
+        captureRouteNotReadyRetryAttempt = 0
         let nextGen = stateStore.withLockUnchecked { state -> UInt64 in
             state.isCapturing = false
             state.isMicModeProbeActive = false
