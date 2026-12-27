@@ -1858,4 +1858,373 @@ final class AudioPipelineHardeningTests: XCTestCase {
         XCTAssertFalse(coordinator.isSessionActive)
     }
 
+    // MARK: - Route retry ladder, modelResponding cap, Shared AirPods fallback, replay watchdog
+
+    func testCaptureRouteNotReadyRetryLadderExhaustsAfterBoundedRungs() {
+        XCTAssertEqual(LiveAudioEngine.captureRouteNotReadyRetryDelaysMs, [150, 400, 900, 1800])
+        let fixture = makeEngineFixture(queueLabel: "ee.personal.khuu.tests.capture.route.ladder")
+        let engine = fixture.engine
+        let audioQueue = fixture.audioQueue
+        engine.captureRouteNotReadyRetryDelaysMsForTesting = [5, 5, 5, 5]
+
+        let validatorCalls = AudioHardeningCounter()
+        engine.sessionFormatValidatorForTesting = {
+            validatorCalls.increment()
+            return false
+        }
+        let errors = OSAllocatedUnfairLock<[String]>(initialState: [])
+        engine.onEngineError = { message in
+            errors.withLock { $0.append(message) }
+        }
+
+        engine.startCapture(clearManualBuffer: true)
+        let deadline = ProcessInfo.processInfo.systemUptime + 3.0
+        while errors.withLock({ $0.isEmpty }),
+              ProcessInfo.processInfo.systemUptime < deadline {
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+
+        XCTAssertEqual(
+            validatorCalls.value,
+            5,
+            "Initial attempt plus all four ladder rungs must run before rollback"
+        )
+        XCTAssertTrue(
+            errors.withLock { $0 }.contains { $0.contains("Audio capture failed") }
+        )
+        XCTAssertFalse(engine.isCapturingForTesting)
+        XCTAssertEqual(
+            audioQueue.sync { engine.captureRouteNotReadyRetryAttemptForTesting },
+            0,
+            "Rolling back an exhausted capture retry ladder must reset the rung"
+        )
+        engine.stopCapture()
+        audioQueue.sync {}
+    }
+
+    func testCaptureRouteNotReadyRetryAttemptResetsOnStop() {
+        let fixture = makeEngineFixture(queueLabel: "ee.personal.khuu.tests.capture.route.stop")
+        let engine = fixture.engine
+        let audioQueue = fixture.audioQueue
+        engine.captureRouteNotReadyRetryDelaysMsForTesting = [1_000, 1_000, 1_000, 1_000]
+
+        let validatorCalls = AudioHardeningCounter()
+        engine.sessionFormatValidatorForTesting = {
+            validatorCalls.increment()
+            return false
+        }
+        let errors = OSAllocatedUnfairLock<[String]>(initialState: [])
+        engine.onEngineError = { message in
+            errors.withLock { $0.append(message) }
+        }
+
+        engine.startCapture(clearManualBuffer: true)
+        let deadline = ProcessInfo.processInfo.systemUptime + 1.0
+        var attempt = 0
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            attempt = audioQueue.sync { engine.captureRouteNotReadyRetryAttemptForTesting }
+            if attempt >= 1 { break }
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        XCTAssertEqual(attempt, 1)
+
+        engine.stopCapture()
+        audioQueue.sync {}
+        XCTAssertEqual(
+            audioQueue.sync { engine.captureRouteNotReadyRetryAttemptForTesting },
+            0,
+            "Clean stop must reset the next capture epoch to rung zero"
+        )
+        let callsAfterStop = validatorCalls.value
+        Thread.sleep(forTimeInterval: 0.05)
+        XCTAssertEqual(validatorCalls.value, callsAfterStop, "Stop must cancel the pending retry")
+        XCTAssertFalse(engine.isCapturingForTesting)
+    }
+
+    func testModelRespondingAbsoluteLifetimeCapClearsDespiteSlidingProgress() {
+        let now = AudioHardeningDoubleBox(0)
+        let audioQueue = DispatchQueue(label: "ee.personal.khuu.tests.model.cap.audio")
+        let dspQueue = DispatchQueue(label: "ee.personal.khuu.tests.model.cap.dsp")
+        let engine = LiveAudioEngine(
+            audioQueue: audioQueue,
+            dspQueue: dspQueue,
+            modelRespondingTimeoutMs: 2_500,
+            modelRespondingNowMs: { now.value }
+        )
+        XCTAssertEqual(LiveAudioEngine.modelRespondingMaxLifetimeMs, 15_000, accuracy: 0.0001)
+
+        engine.setModelResponding(true)
+        for _ in 0..<14 {
+            now.advance(by: 1_000)
+            engine.noteModelProgress()
+        }
+        // Sliding deadline is now 16_500 ms, but the absolute 15_000 ms cap must still win.
+        now.value = 14_999
+        engine.evaluateModelRespondingDeadlineForTesting()
+        XCTAssertTrue(engine.isModelResponding)
+
+        now.value = 15_000
+        engine.evaluateModelRespondingDeadlineForTesting()
+        XCTAssertFalse(
+            engine.isModelResponding,
+            "Absolute lifetime cap must clear modelResponding when no buffers remain pending"
+        )
+        XCTAssertEqual(engine.modelRespondingTimeoutCount, 1)
+    }
+
+    func testRollbackFailedCaptureClearsModelRespondingAndExternalPlayback() {
+        let fixture = makeEngineFixture(queueLabel: "ee.personal.khuu.tests.capture.rollback.flags")
+        let engine = fixture.engine
+        engine.setModelResponding(true)
+        engine.setExternalSpeechActive(true)
+        XCTAssertTrue(engine.isModelResponding)
+        XCTAssertTrue(engine.isExternalPlayingForTesting)
+
+        let result = engine.simulateCaptureStartFailureForTesting()
+        XCTAssertTrue(result.generationAdvanced)
+        XCTAssertFalse(engine.isCapturingForTesting)
+        XCTAssertFalse(engine.isModelResponding)
+        XCTAssertFalse(engine.isExternalPlayingForTesting)
+        XCTAssertFalse(engine.hasPendingLivePlayback)
+    }
+
+    func testResetPlaybackStateClearsModelRespondingAndExternalPlayback() {
+        let fixture = makeEngineFixture(queueLabel: "ee.personal.khuu.tests.capture.reset.flags")
+        let engine = fixture.engine
+        let audioQueue = fixture.audioQueue
+        engine.setModelResponding(true)
+        engine.setExternalSpeechActive(true)
+        XCTAssertTrue(engine.isModelResponding)
+        XCTAssertTrue(engine.isExternalPlayingForTesting)
+
+        engine.stopAll()
+        audioQueue.sync {}
+        XCTAssertFalse(engine.isModelResponding)
+        XCTAssertFalse(engine.isExternalPlayingForTesting)
+        XCTAssertFalse(engine.hasPendingLivePlayback)
+    }
+
+    @MainActor
+    func testInterruptionBeganCancelsSharedAirPodsRecheckTask() {
+        let coordinator = AudioSessionCoordinator()
+        let uptime = AudioHardeningDoubleBox(4_000.0)
+        coordinator.uptimeProviderForTesting = { uptime.value }
+        coordinator.sessionActivationOverrideForTesting = { _, _ in true }
+        coordinator.sharedAirPodsRouteStateOverrideForTesting = { .headphoneConnectedWaitingForStereo }
+        coordinator.sharedAirPodsRecheckDelaysMsForTesting = [10_000]
+
+        XCTAssertTrue(coordinator.ensureActive(profile: .sharedAirPods, intent: .tabletopFarField))
+        uptime.advance(by: 1.0)
+        coordinator.handleRouteChangeNotification(
+            reasonRaw: AVAudioSession.RouteChangeReason.routeConfigurationChange.rawValue
+        )
+        let recheckTask = coordinator.sharedAirPodsRecheckTaskForTesting
+        XCTAssertNotNil(recheckTask)
+
+        coordinator.handleInterruption(
+            typeRaw: AVAudioSession.InterruptionType.began.rawValue,
+            optionsRaw: 0
+        )
+        XCTAssertNil(coordinator.sharedAirPodsRecheckTaskForTesting)
+        XCTAssertTrue(recheckTask?.isCancelled ?? false)
+        coordinator.deactivate()
+    }
+
+    @MainActor
+    func testSharedAirPodsRecheckExhaustionFallsBackToHeadsetEarbuds() async {
+        let coordinator = AudioSessionCoordinator()
+        let uptime = AudioHardeningDoubleBox(5_000.0)
+        coordinator.uptimeProviderForTesting = { uptime.value }
+        coordinator.sessionActivationOverrideForTesting = { _, _ in true }
+        coordinator.sharedAirPodsRouteStateOverrideForTesting = { .headphoneConnectedWaitingForStereo }
+        coordinator.sharedAirPodsRecheckDelaysMsForTesting = [1]
+
+        XCTAssertTrue(coordinator.ensureActive(profile: .sharedAirPods, intent: .tabletopFarField))
+        XCTAssertEqual(coordinator.effectiveProfile, .sharedAirPods)
+        let routeChanges = AudioHardeningCounter()
+        coordinator.onRouteDidChange = { routeChanges.increment() }
+
+        uptime.advance(by: 1.0)
+        coordinator.handleRouteChangeNotification(
+            reasonRaw: AVAudioSession.RouteChangeReason.routeConfigurationChange.rawValue
+        )
+        var waited = 0
+        while coordinator.sharedAirPodsRecheckTaskForTesting != nil && waited < 200 {
+            try? await Task.sleep(for: .milliseconds(5))
+            waited += 1
+        }
+
+        XCTAssertNil(coordinator.sharedAirPodsRecheckTaskForTesting)
+        XCTAssertEqual(
+            coordinator.effectiveProfile,
+            .headsetEarbuds,
+            "Exhausted mono HFP negotiation must fall back off Shared AirPods stereo split/AEC-off"
+        )
+        XCTAssertEqual(coordinator.activeProfile, .sharedAirPods)
+        XCTAssertFalse(coordinator.isSharedAirPodsStereoReady)
+        XCTAssertNotNil(coordinator.fallbackNotice)
+        XCTAssertGreaterThanOrEqual(routeChanges.value, 1)
+        coordinator.deactivate()
+
+        XCTAssertEqual(
+            AudioSessionCoordinator.sharedAirPodsExhaustionFallbackProfile(
+                for: .headphoneConnectedWaitingForStereo
+            ),
+            .headsetEarbuds
+        )
+        XCTAssertEqual(
+            AudioSessionCoordinator.sharedAirPodsExhaustionFallbackProfile(
+                for: .noHeadphoneOutput
+            ),
+            .tabletopSpeakerphone
+        )
+    }
+
+    @MainActor
+    func testRouteSignatureTracksConfigAffectingFields() {
+        let coordinator = AudioSessionCoordinator()
+        let base = coordinator.currentRouteSignature()
+
+        let originalProfile = coordinator.effectiveProfile
+        coordinator.effectiveProfile = originalProfile == .headsetEarbuds
+            ? .tabletopSpeakerphone
+            : .headsetEarbuds
+        XCTAssertNotEqual(coordinator.currentRouteSignature(), base)
+        coordinator.effectiveProfile = originalProfile
+
+        let originalMode = coordinator.activeMicrophoneMode
+        coordinator.activeMicrophoneMode = originalMode == .standard ? .voiceIsolation : .standard
+        XCTAssertNotEqual(coordinator.currentRouteSignature(), base)
+        coordinator.activeMicrophoneMode = originalMode
+
+        coordinator.requiresEchoWidening = !coordinator.requiresEchoWidening
+        XCTAssertNotEqual(coordinator.currentRouteSignature(), base)
+        coordinator.requiresEchoWidening = !coordinator.requiresEchoWidening
+
+        coordinator.isSharedAirPodsStereoReady = !coordinator.isSharedAirPodsStereoReady
+        XCTAssertNotEqual(coordinator.currentRouteSignature(), base)
+        coordinator.isSharedAirPodsStereoReady = !coordinator.isSharedAirPodsStereoReady
+
+        XCTAssertEqual(coordinator.currentRouteSignature(), base)
+    }
+
+    func testLaneCompletionWatchdogUsesCumulativeRemainingScheduledDuration() {
+        let env = makePipeline()
+        env.store.withLockUnchecked { state in
+            state.speakerLane.generation = 3
+        }
+        var remainingMs = 0.0
+        for index in 0..<4 {
+            let updated = env.pipeline.recordScheduledLaneBufferForTesting(
+                kind: .speaker,
+                expectedGeneration: 3,
+                bufferDurationMs: 1_500,
+                nowMs: 1_000 + Double(index * 100)
+            )
+            remainingMs = updated ?? -1
+        }
+        XCTAssertEqual(remainingMs, 5_700, accuracy: 0.001)
+        let lane = env.store.withLockUnchecked { $0.speakerLane }
+        XCTAssertEqual(lane.activeBuffers, 4)
+        XCTAssertEqual(lane.remainingScheduledAudioMs, 5_700, accuracy: 0.001)
+        XCTAssertEqual(lane.scheduledAudioUpdatedAtMs, 1_300, accuracy: 0.001)
+
+        XCTAssertEqual(
+            AudioPlaybackPipeline.laneCompletionWatchdogTimeoutMs(
+                remainingScheduledAudioMs: remainingMs
+            ),
+            8_700,
+            accuracy: 0.001,
+            "Four queued short buffers must extend the watchdog beyond a single buffer"
+        )
+        XCTAssertEqual(
+            AudioPlaybackPipeline.laneCompletionWatchdogTimeoutMs(remainingScheduledAudioMs: 800),
+            4_000,
+            accuracy: 0.001
+        )
+
+        let beforeArmMs = ProcessInfo.processInfo.systemUptime * 1_000.0
+        let deadlineMs: Double? = env.audioQueue.sync {
+            env.pipeline.rearmActiveLaneCompletionWatchdogsOnQueue()
+            return env.pipeline.laneCompletionWatchdogDeadlineMsForTesting(kind: .speaker)
+        }
+        let afterArmMs = ProcessInfo.processInfo.systemUptime * 1_000.0
+        XCTAssertNotNil(deadlineMs)
+        if let deadlineMs {
+            XCTAssertGreaterThanOrEqual(deadlineMs - beforeArmMs, 8_700)
+            XCTAssertLessThanOrEqual(deadlineMs - afterArmMs, 8_700)
+        }
+        env.audioQueue.sync {
+            env.pipeline.cancelPendingFlushWorkItemsOnQueue()
+        }
+    }
+
+    func testReplayCompletionSafetyWatchdogClearsStuckExternalPlayback() {
+        let env = makePipeline()
+        XCTAssertEqual(
+            AudioPlaybackPipeline.replayCompletionWatchdogTimeoutMs(wavDurationMs: 1_500),
+            4_500,
+            accuracy: 0.001
+        )
+        let callback = AudioHardeningCounter()
+        env.store.withLockUnchecked { state in
+            state.replayGeneration = 7
+            state.isExternalPlaying = true
+            state.isStandaloneHistoryReplay = false
+            state.pendingReplayCompletion = { callback.increment() }
+        }
+
+        env.audioQueue.sync {
+            env.pipeline.armReplayCompletionWatchdogForTesting(
+                expectedGeneration: 7,
+                wavDurationMs: 1_500
+            )
+            XCTAssertTrue(env.pipeline.hasReplayCompletionWatchdogForTesting)
+            XCTAssertGreaterThan(env.pipeline.replayCompletionWatchdogDeadlineMsForTesting, 0)
+            env.pipeline.evaluateReplayCompletionWatchdogForTesting()
+            XCTAssertFalse(env.pipeline.hasReplayCompletionWatchdogForTesting)
+        }
+        XCTAssertEqual(callback.value, 1)
+        let cleared = env.store.withLockUnchecked { state in
+            !state.isExternalPlaying && state.pendingReplayCompletion == nil
+        }
+        XCTAssertTrue(cleared)
+
+        // `.dataPlayedBack` (via finishReplay) cancels the safety timer and completes once.
+        let delivered = AudioHardeningCounter()
+        env.store.withLockUnchecked { state in
+            state.replayGeneration = 8
+            state.isExternalPlaying = true
+            state.pendingReplayCompletion = { delivered.increment() }
+        }
+        env.audioQueue.sync {
+            env.pipeline.armReplayCompletionWatchdogForTesting(
+                expectedGeneration: 8,
+                wavDurationMs: 2_000
+            )
+            env.pipeline.finishReplayBufferOnQueue(expectedGeneration: 8)
+            XCTAssertFalse(env.pipeline.hasReplayCompletionWatchdogForTesting)
+            env.pipeline.evaluateReplayCompletionWatchdogForTesting()
+        }
+        XCTAssertEqual(delivered.value, 1)
+
+        // `stopReplayOnQueue` also cancels the safety timer and drains completion once.
+        let stopped = AudioHardeningCounter()
+        env.store.withLockUnchecked { state in
+            state.replayGeneration = 9
+            state.isExternalPlaying = true
+            state.pendingReplayCompletion = { stopped.increment() }
+        }
+        env.audioQueue.sync {
+            env.pipeline.armReplayCompletionWatchdogForTesting(
+                expectedGeneration: 9,
+                wavDurationMs: 2_000
+            )
+            env.pipeline.stopReplayOnQueue()
+            XCTAssertFalse(env.pipeline.hasReplayCompletionWatchdogForTesting)
+            env.pipeline.evaluateReplayCompletionWatchdogForTesting()
+        }
+        XCTAssertEqual(stopped.value, 1)
+    }
+
 }
