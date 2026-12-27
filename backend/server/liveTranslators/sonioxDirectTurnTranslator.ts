@@ -16,8 +16,6 @@ import {
   type SonioxLaneId,
 } from '../shared/utils/sonioxDuplexLogic.ts';
 import {
-  FAST_TRANSLATION_MAX_SETTLE_MS,
-  FAST_TRANSLATION_TRAILING_SETTLE_MS,
   FastLiveTranslationCoordinator,
   hasFastTranslationRepetitionLoop,
   hasTargetScriptForFastRelease,
@@ -500,8 +498,14 @@ export function createSonioxDirectTurnTranslator(
             ? 'คะ'
             : 'ค่ะ'
           : '';
-      if (suffix && !/(?:ครับ|ค่ะ|คะ)$/.test(fixed.trim())) {
-        fixed = `${fixed.trimEnd()}${suffix}`;
+      const trimmedFixed = fixed.trimEnd();
+      const trailingPunctMatch = trimmedFixed.match(/([.!?…]+)$/u);
+      const trailingPunct = trailingPunctMatch?.[1] ?? '';
+      const coreFixed = trailingPunct
+        ? trimmedFixed.slice(0, -trailingPunct.length).trimEnd()
+        : trimmedFixed;
+      if (suffix && coreFixed && !/(?:ครับ|ค่ะ|คะ)$/u.test(coreFixed)) {
+        fixed = `${coreFixed}${suffix}${trailingPunct}`;
       }
     }
     return fixed;
@@ -1436,7 +1440,20 @@ export function createSonioxDirectTurnTranslator(
       if (findings.length > 0) return false;
     }
     const thaiTokens = directText.normalize('NFC').match(/[\u0E00-\u0E7F]+/gu) ?? [];
-    if (speakerGender === 'male') {
+    if (thaiTokens.length === 0) return false;
+    const effectiveGenderCheck: 'male' | 'female' | 'none' =
+      speakerGender === 'male' || speakerGender === 'female'
+        ? speakerGender
+        : (() => {
+            const particle = resolveEffectiveThaiPoliteParticle({
+              speakerGender,
+              profile,
+            });
+            if (particle === 'khrap') return 'male';
+            if (particle === 'kha') return 'female';
+            return 'none';
+          })();
+    if (effectiveGenderCheck === 'male') {
       if (
         thaiTokens.some((token) =>
           ['ค่ะ', 'คะ', 'นะค่ะ', 'นะคะ'].some(
@@ -1446,7 +1463,7 @@ export function createSonioxDirectTurnTranslator(
       ) {
         return false;
       }
-    } else if (speakerGender === 'female') {
+    } else if (effectiveGenderCheck === 'female') {
       if (
         thaiTokens.some((token) =>
           ['ครับ', 'นะครับ', 'ครับผม'].some(
@@ -2013,15 +2030,17 @@ export function createSonioxDirectTurnTranslator(
   const resolveFastSettleTuning = () => {
     const devCfg = host.getDevConfig();
     const devOverrides = host.getDevOverrides();
+    const trailingSettleMs =
+      devOverrides.fastTrailingSettleMs !== undefined
+        ? devCfg.fastTrailingSettleMs
+        : options.trailingSettleMs ?? devCfg.fastTrailingSettleMs;
+    const rawMaxSettleMs =
+      devOverrides.fastMaxSettleMs !== undefined
+        ? devCfg.fastMaxSettleMs
+        : options.maxSettleMs ?? devCfg.fastMaxSettleMs;
     return {
-      trailingSettleMs:
-        devOverrides.fastTrailingSettleMs !== undefined
-          ? devCfg.fastTrailingSettleMs
-          : options.trailingSettleMs ?? FAST_TRANSLATION_TRAILING_SETTLE_MS,
-      maxSettleMs:
-        devOverrides.fastMaxSettleMs !== undefined
-          ? devCfg.fastMaxSettleMs
-          : options.maxSettleMs ?? FAST_TRANSLATION_MAX_SETTLE_MS,
+      trailingSettleMs,
+      maxSettleMs: Math.max(trailingSettleMs, rawMaxSettleMs),
     };
   };
 

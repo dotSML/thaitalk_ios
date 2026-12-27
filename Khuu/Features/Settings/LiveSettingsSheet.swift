@@ -27,8 +27,14 @@ public struct LiveSettingsSheet: View {
 
     private var ls: PaneCopy.LiveSettingsCopy { copy.liveSettings }
 
+    private var isAnyLiveActive: Bool { vm.sessionConnection.liveState != .idle }
+
+    private var isAutoLiveRunning: Bool {
+        vm.sessionConnection.liveMode == "auto" && isAnyLiveActive
+    }
+
     private var isLiveLocked: Bool {
-        vm.sessionConnection.liveMode == "manual" && vm.sessionConnection.liveState != .idle
+        vm.sessionConnection.liveMode == "manual" && isAnyLiveActive
     }
 
     /// Actual translator model for the next session, including Gathering-mode
@@ -101,9 +107,9 @@ public struct LiveSettingsSheet: View {
                 sttSection
                 ttsSection
 
-                // Saved Voices (persistent Soniox voice cloning)
+                // Saved Voices (persistent Soniox voice cloning) — recording stays locked whenever any Live session owns VPIO mic capture
                 if supportsTtsSelection && (vm.settings.voiceCloningEnabled || hasAnySavedVoice) {
-                    SavedVoicesSectionView(vm: vm, isLiveLocked: isLiveLocked)
+                    SavedVoicesSectionView(vm: vm, isLiveLocked: isAnyLiveActive)
                 }
 
                 contextSection
@@ -805,7 +811,9 @@ public struct LiveSettingsSheet: View {
     }
 
     private func isModelAvailable(_ model: LiveModelId) -> Bool {
-        if model == .appleOffline { return vm.settings.partnerLanguage != .et }
+        if model == .appleOffline {
+            return vm.settings.partnerLanguage != .et && !isAutoLiveRunning
+        }
         guard let caps = vm.sessionConnection.capabilities, !caps.models.isEmpty else { return true }
         return caps.models.first(where: { $0.id == model })?.available ?? false
     }

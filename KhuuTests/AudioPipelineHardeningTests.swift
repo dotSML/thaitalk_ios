@@ -404,9 +404,10 @@ final class AudioPipelineHardeningTests: XCTestCase {
     func testPlaybackUnderrunCountIncrementsOncePerActiveDrainEpisode() {
         let env = makePipeline()
         let generation: UInt64 = 7
+        let futureDeadlineMs = (ProcessInfo.processInfo.systemUptime * 1_000) + 60_000
         env.store.withLockUnchecked { state in
             state.modelResponding = true
-            state.modelRespondingDeadlineMs = 9_999_999
+            state.modelRespondingDeadlineMs = futureDeadlineMs
             state.speakerLane.generation = generation
             state.speakerLane.turnActive = true
             state.speakerLane.activeBuffers = 1

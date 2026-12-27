@@ -353,6 +353,7 @@ public struct PartnerBottomDockView: View {
         .accessibilityHint(copy.a11yInterruptHint)
     }
 
+    @ViewBuilder
     private var autoLiveIdleBar: some View {
         let idleBg = colorScheme == .dark ? Color(hex: 0x0F241F) : Tw.emerald50
         let idleBorder = showReadyFlash
@@ -360,33 +361,40 @@ public struct PartnerBottomDockView: View {
             : (colorScheme == .dark ? Tw.emerald800 : Tw.emerald300)
         let idleText = colorScheme == .dark ? Tw.emerald200 : Tw.emerald900
 
-        return Button(action: {
-            guard liveState == .speaking else { return }
-            onCommitLiveTurn()
-        }) {
-            HStack(spacing: 10) {
-                meterBars(color: colorScheme == .dark ? Tw.emerald300 : Tw.emerald600, active: true)
-                Text(liveState == .speaking ? copy.translateNow : copy.autoListening)
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(idleText)
-                    .thaiText(for: lang, lineSpacing: 3, relativeTo: .subheadline)
-                    .truncatingLabel(minimumScale: 0.75)
-                    .padding(.vertical, 2)
-            }
-            .frame(maxWidth: .infinity)
-            .frame(minHeight: barHeight)
-            .background(idleBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .stroke(idleBorder, lineWidth: showReadyFlash ? 2.5 : 1)
-            )
+        let barBody = HStack(spacing: 10) {
+            meterBars(color: colorScheme == .dark ? Tw.emerald300 : Tw.emerald600, active: true)
+            Text(liveState == .speaking ? copy.translateNow : copy.autoListening)
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(idleText)
+                .thaiText(for: lang, lineSpacing: 3, relativeTo: .subheadline)
+                .truncatingLabel(minimumScale: 0.75)
+                .padding(.vertical, 2)
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(liveState == .speaking ? copy.translateNow : copy.autoListening)
-        .accessibilityValue(liveState == .speaking ? copy.a11yValueActive : copy.a11yValueReady)
-        .accessibilityHint(copy.a11yCommitLiveHint)
-        .accessibilityAddTraits(liveState == .speaking ? .isSelected : [])
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: showReadyFlash)
+        .frame(maxWidth: .infinity)
+        .frame(minHeight: barHeight)
+        .background(idleBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(idleBorder, lineWidth: showReadyFlash ? 2.5 : 1)
+        )
+
+        if liveState == .speaking {
+            Button(action: onCommitLiveTurn) {
+                barBody
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(copy.translateNow)
+            .accessibilityValue(copy.a11yValueActive)
+            .accessibilityHint(copy.a11yCommitLiveHint)
+            .accessibilityAddTraits(.isSelected)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: showReadyFlash)
+        } else {
+            barBody
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(copy.autoListening)
+                .accessibilityValue(copy.a11yValueReady)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: showReadyFlash)
+        }
     }
 
     private var cancelBarIcon: some View {

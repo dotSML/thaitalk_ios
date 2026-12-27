@@ -564,7 +564,7 @@ public final class ConversationViewModel {
     }
 
     private func syncPersistedLiveSettings(previous: UserSettings, wasLiveActivityEnabled: Bool) {
-        guard isAutoLiveActive else { return }
+        guard isAutoLiveActive, settings.liveModel != .appleOffline else { return }
         let connectTimeChanged =
             previous.liveModel != settings.liveModel ||
             previous.liveTts != settings.liveTts ||
@@ -1902,6 +1902,8 @@ public final class ConversationViewModel {
                 self.audioEngine.clearCapturedTurnAudio()
                 self.sessionConnection.resetRuntimeEchoLeakState()
                 self.clearCompletedOrRejectedTurnIds()
+                self.guardrailRejectedReasonByTurnId.removeAll(keepingCapacity: true)
+                self.refreshInboundAudioGate(resetTurnState: true)
                 let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
                 if attempt == 1, nowMs - self.lastConnectionWarningHapticAtMs >= 20_000 {
                     self.lastConnectionWarningHapticAtMs = nowMs
@@ -2071,12 +2073,21 @@ public final class ConversationViewModel {
     }
 
     private func handleTranscriptCleared() {
+        var clearedTurnIds = Set(turnTargetLangById.keys)
+        clearedTurnIds.formUnion(playbackProgressTracker.pendingTurnIds)
+        if !clearedTurnIds.isEmpty {
+            InboundAudioFastPath.blockTurns(Array(clearedTurnIds), gate: inboundAudioGate)
+            for turnId in clearedTurnIds {
+                markTurnCompletedOrRejected(turnId, explicit: true)
+            }
+        }
         playbackProgressTask?.cancel()
         playbackProgressTask = nil
         playbackProgressTracker.reset()
         activePlaybackTargetLang = nil
         turnTargetLangById.removeAll(keepingCapacity: false)
-        if liveMode == "auto", isPlayingLiveAudio {
+        if liveMode == "auto",
+           isPlayingLiveAudio || audioEngine.hasPendingLivePlayback || !clearedTurnIds.isEmpty || liveState == .translating {
             audioEngine.flushLivePlayback()
             isPlayingLiveAudio = false
             ws.send(.cancelPlayback(turnId: nil))
@@ -3066,7 +3077,7 @@ public final class ConversationViewModel {
         } else {
             errorMessage = "You're offline. Waiting for network."
         }
-        refreshInboundAudioGate()
+        refreshInboundAudioGate(resetTurnState: true)
         startOfflineRetryLoop()
     }
 
@@ -3702,7 +3713,7 @@ public final class ConversationViewModel {
     private func refreshInboundAudioGate(resetTurnState: Bool = false) {
         let autoPlay = settings.autoPlayAudio
         let interrupted = isInterrupted
-        let active = liveMode != nil
+        let active = liveMode != nil && !isAutoLivePausedForOffline
         let gen = sessionGeneration
         let profile = audioRoute.effectiveProfile
         let supportsSplit = audioRoute.dualRouteTopology.supportsIndependentSplit

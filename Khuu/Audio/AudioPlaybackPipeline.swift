@@ -475,21 +475,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             return
         }
 
-        // Fresh TTS audio is ready for the active lane: disarm any stale post-playback echo
-        // deadline under the same lock that guards the playback ring/lane buffers. Also refresh
-        // the model-responding deadline so streaming audio keeps the lane alive.
-        let nowMs = currentMonotonicNowMs()
-        let modelRespondingTimeoutMs = host.modelRespondingTimeoutMs
-        let playbackEndedAtMs = stateStore.withLockUnchecked { state -> Double in
-            let ended = state.playbackEndedAtMs
-            state.postPlaybackGateUntilMs = 0
-            if state.modelResponding {
-                state.modelRespondingAtMs = nowMs
-                state.modelRespondingDeadlineMs = nowMs + modelRespondingTimeoutMs
-            }
-            return ended
-        }
-        echoShield.disarmPostPlaybackGate(playbackEndedAtMs: playbackEndedAtMs)
+        disarmPostPlaybackGateAndRefreshRespondingOnQueue(host: host)
 
         let (shouldFlushNow, remainingDelayMs) = appendLiveChunkOnQueue(
             rawPCM16,
@@ -677,6 +663,21 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         }
     }
 
+    private func disarmPostPlaybackGateAndRefreshRespondingOnQueue(host: AudioPlaybackPipelineHost) {
+        let nowMs = currentMonotonicNowMs()
+        let modelRespondingTimeoutMs = host.modelRespondingTimeoutMs
+        let playbackEndedAtMs = stateStore.withLockUnchecked { state -> Double in
+            let ended = state.playbackEndedAtMs
+            state.postPlaybackGateUntilMs = 0
+            if state.modelResponding {
+                state.modelRespondingAtMs = nowMs
+                state.modelRespondingDeadlineMs = nowMs + modelRespondingTimeoutMs
+            }
+            return ended
+        }
+        echoShield.disarmPostPlaybackGate(playbackEndedAtMs: playbackEndedAtMs)
+    }
+
     func schedulePendingLaneBuffersOnQueue(kind: PlaybackLaneKind) {
         guard let host = self.host else {
             schedulePendingFlushRetryOnQueue(kind: kind)
@@ -693,6 +694,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             schedulePendingFlushRetryOnQueue(kind: kind)
             return
         }
+        disarmPostPlaybackGateAndRefreshRespondingOnQueue(host: host)
         guard let player = playerNode(for: kind),
               let format = livePlaybackFormat else {
             schedulePendingFlushRetryOnQueue(kind: kind)
