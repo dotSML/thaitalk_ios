@@ -70,6 +70,7 @@ import {
   SpokenAudioTurnSequencer,
   SpokenOutputEchoTracker,
   detectEchoOscillation,
+  isStrayThirdLanguageNoiseToken,
   resolveOutputLane,
   type SonioxLaneId,
 } from './shared/utils/sonioxDuplexLogic.ts';
@@ -125,6 +126,7 @@ import { createSonioxDirectTurnTranslator } from './liveTranslators/sonioxDirect
 import {
   MAX_SONIOX_WS_BUFFERED_BYTES,
   SONIOX_STT_ASR_STALL_TIMEOUT_MS,
+  SonioxSttSession,
   resetSonioxSttRegionPreferenceForTests,
 } from './sonioxSttSession.ts';
 import type { LiveSttSession } from './liveBridgeTypes.ts';
@@ -427,6 +429,13 @@ export function attachBinaryAudioSupport<T extends SonioxLiveBridgeController>(
     if (locallyClosed || params.isClosed()) {
       return { accepted: false, reason: 'closed' };
     }
+    const parsed = parseLiveBinaryAudioFrame(data);
+    if (!parsed.ok) {
+      return { accepted: false, reason: parsed.reason };
+    }
+    if (parsed.sampleRate !== params.sampleRate) {
+      return { accepted: false, reason: 'sample_rate_mismatch' };
+    }
     const verdict = frameRateLimiter.check('session');
     if (!verdict.allowed) {
       return {
@@ -434,13 +443,6 @@ export function attachBinaryAudioSupport<T extends SonioxLiveBridgeController>(
         reason: 'rate_limited',
         retryAfterMs: verdict.retryAfterMs,
       };
-    }
-    const parsed = parseLiveBinaryAudioFrame(data);
-    if (!parsed.ok) {
-      return { accepted: false, reason: parsed.reason };
-    }
-    if (parsed.sampleRate !== params.sampleRate) {
-      return { accepted: false, reason: 'sample_rate_mismatch' };
     }
     // Prefer the zero-copy PCM16 path when the underlying controller supports it
     // (Soniox spine). Delegated Gemini bridges only implement sendAudioBase64.
@@ -781,6 +783,7 @@ export async function connectUnifiedLiveBridge(
   let simultaneousEchoResumeTimer: ReturnType<typeof setTimeout> | null = null;
   let currentPartnerProfile: PartnerProfile | undefined = params.partnerProfile;
   let guardrailRejectCount = 0;
+  let consecutiveStallRecycles = 0;
   const isSonioxDirectOrPolish =
     modelSpec.pipeline === 'soniox-direct' ||
     modelSpec.pipeline === 'soniox-gemini-polish';
@@ -990,9 +993,38 @@ export async function connectUnifiedLiveBridge(
     if (event.code === 'tts_fallback') {
       usageStats.ttsFallbacks += 1;
     }
+    let emittedEvent: LiveHealthEvent = event;
+    if (event.code === 'asr_stall') {
+      consecutiveStallRecycles += 1;
+      const stallCount = consecutiveStallRecycles;
+      if (stallCount >= 2) {
+        if (simultaneousEchoResumeTimer) {
+          clearTimeout(simultaneousEchoResumeTimer);
+          simultaneousEchoResumeTimer = null;
+        }
+        simultaneousEchoHoldUntilAt = 0;
+        echoTracker.reset();
+        for (const cancelledId of audioSequencer.cancelAll()) {
+          cancelledAudioTurnIds.add(cancelledId);
+        }
+        sonioxTtsClient?.cancelAll();
+        settleAllAgentTextTurns();
+      }
+      const stallDetail = `consecutiveStalls=${stallCount}`;
+      const existingDetail =
+        typeof event.detail === 'string' ? event.detail : '';
+      const hasConsecutiveStalls =
+        /(?:^|\s)consecutiveStalls=\d+(?=\s|$)/.test(existingDetail);
+      const detail = hasConsecutiveStalls
+        ? existingDetail
+        : existingDetail.length > 0
+          ? `${existingDetail} ${stallDetail}`
+          : stallDetail;
+      emittedEvent = { ...event, detail };
+    }
     options.onHealthEvent?.({
-      ...event,
-      atMs: event.atMs ?? Date.now(),
+      ...emittedEvent,
+      atMs: emittedEvent.atMs ?? Date.now(),
     });
   };
 
@@ -1477,6 +1509,7 @@ export async function connectUnifiedLiveBridge(
       }
     },
     emitComplete: (turnId, empty) => {
+      if (!empty) consecutiveStallRecycles = 0;
       const sourceLang = turnSourceLangById.get(turnId);
       const targetLang = turnTargetLangById.get(turnId);
       const storedMeta = turnMetaById.get(turnId);
@@ -1995,24 +2028,61 @@ export async function connectUnifiedLiveBridge(
       params.direction,
       params.partnerLang
     );
-    sttSession = await connectLiveSttSession({
-      backend: effectiveStt,
-      options,
-      isAborted,
-      buildSonioxStartConfig: buildCurrentStartConfig,
-      getAsrStallTimeoutMs: () =>
-        devOverrides.asrStallTimeoutMs !== undefined
-          ? devConfig.asrStallTimeoutMs
-          : options.sttAsrStallTimeoutMs ?? SONIOX_STT_ASR_STALL_TIMEOUT_MS,
-      buildGeminiSessionHints: () => {
-        const glossary = parseGlossaryTerms(currentSessionGlossary || '');
-        const vocab = currentSpeakerMemory.vocabulary ?? [];
-        return {
-          languageCodes: geminiLanguageCodes,
-          customVocabulary: buildGeminiCustomVocabulary([...glossary, ...vocab]),
-        };
-      },
-    });
+    const getAsrStallTimeoutMs = () =>
+      devOverrides.asrStallTimeoutMs !== undefined
+        ? devConfig.asrStallTimeoutMs
+        : options.sttAsrStallTimeoutMs ?? SONIOX_STT_ASR_STALL_TIMEOUT_MS;
+    sttSession =
+      effectiveStt === 'gemini-transcribe-live-1'
+        ? await connectLiveSttSession({
+            backend: effectiveStt,
+            options,
+            isAborted,
+            buildSonioxStartConfig: buildCurrentStartConfig,
+            getAsrStallTimeoutMs,
+            buildGeminiSessionHints: () => {
+              const glossary = parseGlossaryTerms(currentSessionGlossary || '');
+              const vocab = currentSpeakerMemory.vocabulary ?? [];
+              return {
+                languageCodes: geminiLanguageCodes,
+                customVocabulary: buildGeminiCustomVocabulary([
+                  ...glossary,
+                  ...vocab,
+                ]),
+              };
+            },
+          })
+        : await SonioxSttSession.connect({
+            apiKey: options.apiKey,
+            inputSampleRate:
+              options.params.inputSampleRate === 8000 ? 8000 : 16000,
+            ambientNoisy: Boolean(options.params.ambientNoisy),
+            isAborted,
+            buildStartConfig: buildCurrentStartConfig,
+            candidateUrls: options.sttCandidateUrls,
+            regionPreference: options.params.devConfig?.sonioxRegion,
+            webSocketFactory: options.webSocketFactory,
+            connectTimeoutMs: options.sttConnectTimeoutMs,
+            verifyTimeoutMs: options.sttVerifyTimeoutMs,
+            hedgeDelayMs: options.sttHedgeDelayMs,
+            pingIntervalMs: options.sttPingIntervalMs,
+            staleTimeoutMs: options.sttStaleTimeoutMs,
+            asrStallTimeoutMs: options.sttAsrStallTimeoutMs,
+            getAsrStallTimeoutMs,
+            refreshIdleDelayMs: options.sttRefreshIdleDelayMs,
+            ...(options.sttMaxSessionMs !== undefined
+              ? { maxSessionMs: options.sttMaxSessionMs }
+              : {}),
+            maxBufferedBytes: options.maxSonioxWsBufferedBytes,
+            logPrefix: '[UnifiedLiveBridge]',
+            isAcceptedSpeechToken: (token) =>
+              typeof token.text === 'string' &&
+              token.text.trim().length > 0 &&
+              token.text !== '<end>' &&
+              token.text !== '<fin>' &&
+              token.translation_status !== 'translation' &&
+              !isStrayThirdLanguageNoiseToken(token, params.partnerLang),
+          });
     sttSessionRef = sttSession;
     activeSttRegion = sttSession.region;
 
@@ -2968,6 +3038,7 @@ export async function connectUnifiedLiveBridge(
       isPlaybackActiveNow() || agentTextSentCharsByTurn.size > 0,
     onBeforeAsrStallSwap: () => {
       flushRouterBeforeSocketSwap();
+      settleAllAgentTextTurns();
     },
     onBeforeSocketCommit: (reason) => {
       if (
@@ -2985,6 +3056,7 @@ export async function connectUnifiedLiveBridge(
           reason === 'asr_stall' ||
           reason === 'periodic-session-refresh'
         ) {
+          settleAllAgentTextTurns();
           clearAllAgentTextState();
           translator.onSttStreamReset?.(reason);
         }

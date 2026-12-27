@@ -19,6 +19,8 @@ import type {
   DispatchedLiveTurnTask,
   LiveBargeInEvent,
   LiveInputTranscriptMeta,
+  LiveSttSession,
+  LiveSttSessionHandlers,
   LiveTranslatorHost,
   LiveTurnCompleteMeta,
   LiveTurnLanguagePair,
@@ -48,6 +50,7 @@ import {
   SONIOX_TTS_STREAM_MAX_TIMEOUT_MS,
   SonioxTtsWebSocketClient,
 } from './sonioxTtsClient.ts';
+import { SonioxSttSession } from './sonioxSttSession.ts';
 import type {
   SonioxEphemeralVoiceManager,
   SonioxVoiceEnrollCallbacks,
@@ -67,7 +70,10 @@ import {
 } from './liveTranslators/sonioxDirectTurnTranslator.ts';
 import { attachLiveTranslateWebSocket } from './liveBridge.ts';
 import { resolveServerDevConfig } from './shared/utils/devSettings.ts';
-import { SonioxSessionContextTracker } from './shared/utils/sonioxLiveLogic.ts';
+import {
+  SonioxSessionContextTracker,
+  type SonioxStreamMessage,
+} from './shared/utils/sonioxLiveLogic.ts';
 import {
   SpokenAudioTurnSequencer,
   SpokenOutputEchoTracker,
@@ -133,6 +139,36 @@ async function waitForCondition(
     await new Promise((r) => setTimeout(r, 15));
   }
   throw new Error(`Timed out waiting for ${label}`);
+}
+
+function createFakeLiveSttSession(options: {
+  agentTextFrames?: Array<{ text: string; endOfSegment: boolean }>;
+  onStart?: (handlers: LiveSttSessionHandlers) => void;
+} = {}): LiveSttSession {
+  return {
+    backend: 'soniox-stt-rt-v6',
+    region: 'eu',
+    assertPostHandshakeHealthy: () => {},
+    abortBeforeStart: () => {},
+    start: (handlers) => {
+      options.onStart?.(handlers);
+    },
+    updateAmbientNoisy: () => {},
+    noteFinalAudioProcMs: () => {},
+    getCurrentSttLagMs: () => 0,
+    getCurrentProcessingLagMs: () => 0,
+    sendAudioBase64: () => {},
+    sendAudioPcm16: () => {},
+    sendFinalize: () => true,
+    sendAgentText: (text, endOfSegment) => {
+      options.agentTextFrames?.push({ text, endOfSegment });
+      return true;
+    },
+    terminateActiveSocket: () => {},
+    scheduleMemoryRefresh: () => {},
+    notifyTurnIdle: () => {},
+    close: () => {},
+  };
 }
 
 function requireWs(ws: WebSocket | null, label = 'WebSocket'): WebSocket {
@@ -13958,16 +13994,33 @@ test('Unified Live negotiated KPA1 binary audio stays byte-equivalent to JSON ba
     assert.equal(upstreamAudio.length, countBeforeInvalid);
 
     let observedRateLimit = false;
+    let acceptedValidAfterInvalid = 0;
+    const rateLimitFrame = buildTestBinaryAudioFrame(pcmB, { sequence: 3 });
     for (let i = 0; i <= MAX_LIVE_BINARY_AUDIO_FRAMES_PER_SECOND; i += 1) {
-      const result = sendBinaryFrame(Buffer.alloc(0));
+      const result = sendBinaryFrame(rateLimitFrame);
       if (!result.accepted && result.reason === 'rate_limited') {
         observedRateLimit = true;
         break;
       }
+      if (result.accepted) acceptedValidAfterInvalid += 1;
     }
     assert.equal(observedRateLimit, true);
+    assert.equal(
+      acceptedValidAfterInvalid,
+      MAX_LIVE_BINARY_AUDIO_FRAMES_PER_SECOND - 2,
+      'malformed/mismatched frames must not consume rate-limit budget'
+    );
+    await waitForCondition(
+      () =>
+        upstreamAudio.length >= countBeforeInvalid + acceptedValidAfterInvalid,
+      2_000,
+      'valid KPA1 frames before rate limit reach upstream'
+    );
     await new Promise((r) => setTimeout(r, 30));
-    assert.equal(upstreamAudio.length, countBeforeInvalid);
+    assert.equal(
+      upstreamAudio.length,
+      countBeforeInvalid + acceptedValidAfterInvalid
+    );
 
     controller.close();
     controller = null;
@@ -20344,4 +20397,416 @@ test('Fast Direct dropped/empty turn cleans up turnStates so turnProgress stops 
     wss.close();
     await closeServer(server);
   }
+});
+
+test('Unified Live passes isAcceptedSpeechToken to SonioxSttSession rejecting stray third-language noise while accepting EN/TH/ET speech', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const originalConnect = Object.getOwnPropertyDescriptor(
+    SonioxSttSession,
+    'connect'
+  );
+  assert.ok(originalConnect, 'SonioxSttSession.connect must exist');
+  const captured: Array<Parameters<typeof SonioxSttSession.connect>[0]> = [];
+  const fakeSession = createFakeLiveSttSession() as unknown as SonioxSttSession;
+  SonioxSttSession.connect = async (options) => {
+    captured.push(options);
+    return fakeSession;
+  };
+  const connectWithPartnerLang = async (
+    partnerLang: 'en' | 'et'
+  ): Promise<Awaited<ReturnType<typeof connectUnifiedLiveBridge>>> =>
+    connectUnifiedLiveBridge({
+      apiKey: 'sk_test_accepted_speech_token',
+      params: makeBaseParams({
+        direction: partnerLang === 'et' ? 'et-to-th' : 'en-to-th',
+        partnerLang,
+        liveModel: 'gemini-4-helium',
+        liveTts: 'gemini-3.8-tts',
+        textOnly: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: () => {},
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+    });
+  let enController: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
+  let etController: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
+  try {
+    enController = await connectWithPartnerLang('en');
+    assert.equal(captured.length, 1);
+    const enPredicate = captured[0]!.isAcceptedSpeechToken;
+    assert.ok(enPredicate, 'Soniox session must receive isAcceptedSpeechToken');
+    assert.equal(enPredicate({ text: 'hello there', language: 'en' }), true);
+    assert.equal(enPredicate({ text: 'สวัสดีครับ', language: 'th' }), true);
+    assert.equal(enPredicate({ text: 'привет', language: 'ru' }), false);
+    assert.equal(enPredicate({ text: 'こんにちは', language: 'ja' }), false);
+    assert.equal(enPredicate({ text: '<end>', is_final: true }), false);
+    assert.equal(enPredicate({ text: '<fin>', is_final: true }), false);
+    assert.equal(enPredicate({ text: '   ' }), false);
+    assert.equal(
+      enPredicate({ text: 'hello', translation_status: 'translation' }),
+      false
+    );
+    assert.equal(enPredicate({ text: 'hello' }), true);
+
+    etController = await connectWithPartnerLang('et');
+    assert.equal(captured.length, 2);
+    const etPredicate = captured[1]!.isAcceptedSpeechToken;
+    assert.ok(etPredicate, 'Soniox session must receive isAcceptedSpeechToken');
+    assert.equal(
+      etPredicate({ text: 'Tere, kuidas läheb?', language: 'et' }),
+      true
+    );
+    assert.equal(etPredicate({ text: 'สวัสดีค่ะ', language: 'th' }), true);
+    assert.equal(etPredicate({ text: 'hello', language: 'en' }), true);
+    assert.equal(etPredicate({ text: 'привет', language: 'ru' }), false);
+    assert.equal(
+      etPredicate({ text: 'hello', translation_status: 'translation' }),
+      false
+    );
+  } finally {
+    enController?.close();
+    etController?.close();
+    Object.defineProperty(SonioxSttSession, 'connect', originalConnect);
+  }
+});
+
+test('Unified Live appends consecutiveStalls to asr_stall details, escalates local reset on the second stall, and resets after a non-empty turn', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const originalConnect = Object.getOwnPropertyDescriptor(
+    SonioxSttSession,
+    'connect'
+  );
+  assert.ok(originalConnect, 'SonioxSttSession.connect must exist');
+  const originalEchoResetDescriptor = Object.getOwnPropertyDescriptor(
+    SpokenOutputEchoTracker.prototype,
+    'reset'
+  );
+  const originalSequencerCancelAllDescriptor = Object.getOwnPropertyDescriptor(
+    SpokenAudioTurnSequencer.prototype,
+    'cancelAll'
+  );
+  assert.ok(originalEchoResetDescriptor, 'EchoTracker.reset must exist');
+  assert.ok(
+    originalSequencerCancelAllDescriptor,
+    'AudioSequencer.cancelAll must exist'
+  );
+  const originalEchoReset = originalEchoResetDescriptor.value as (
+    this: SpokenOutputEchoTracker
+  ) => void;
+  const originalSequencerCancelAll =
+    originalSequencerCancelAllDescriptor.value as (
+      this: SpokenAudioTurnSequencer
+    ) => number[];
+  let echoResetCalls = 0;
+  let sequencerCancelAllCalls = 0;
+  SpokenOutputEchoTracker.prototype.reset = function resetSpy(
+    this: SpokenOutputEchoTracker
+  ) {
+    echoResetCalls += 1;
+    originalEchoReset.call(this);
+  };
+  SpokenAudioTurnSequencer.prototype.cancelAll = function cancelAllSpy(
+    this: SpokenAudioTurnSequencer
+  ) {
+    sequencerCancelAllCalls += 1;
+    return originalSequencerCancelAll.call(this);
+  };
+  const captured: Array<Parameters<typeof SonioxSttSession.connect>[0]> = [];
+  const agentTextFrames: Array<{ text: string; endOfSegment: boolean }> = [];
+  let startedHandlers: LiveSttSessionHandlers | null = null;
+  const fakeSession = createFakeLiveSttSession({
+    agentTextFrames,
+    onStart: (handlers) => {
+      startedHandlers = handlers;
+    },
+  });
+  SonioxSttSession.connect = async (options) => {
+    captured.push(options);
+    return fakeSession as unknown as SonioxSttSession;
+  };
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
+  try {
+    const healthEvents: LiveHealthEvent[] = [];
+    const completes: Array<{ turnId: number; empty: boolean | undefined }> = [];
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_consecutive_stalls',
+      params: makeBaseParams({
+        direction: 'en-to-th',
+        partnerLang: 'en',
+        turnMode: 'auto',
+        textOnly: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: (empty, turnId) => completes.push({ turnId, empty }),
+      onHealthEvent: (event) => healthEvents.push(event),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      streamTextTranslation: async (params) => {
+        params.onTextDelta('สวัสดีครับ');
+        return {
+          producedOutput: true,
+          fullText: 'สวัสดีครับ',
+          model: 'gemini-4-helium',
+          usedFallback: false,
+          ttftMs: 5,
+          durationMs: 10,
+        };
+      },
+    });
+    assert.equal(captured.length, 1);
+    assert.ok(startedHandlers, 'sttSession.start must register handlers');
+    const handlers: LiveSttSessionHandlers = startedHandlers;
+
+    controller.onPlaybackProgress?.({
+      turnId: 1,
+      text: 'hello world',
+      playedMs: 360,
+      durationMs: 1000,
+      characterIndex: 4,
+    });
+    assert.deepEqual(agentTextFrames, [
+      { text: 'hello', endOfSegment: false },
+    ]);
+
+    handlers.onHealthEvent({
+      code: 'asr_stall',
+      severity: 'warn',
+      message: 'stall',
+      detail: 'silentProcGapMs=120',
+    });
+    assert.equal(
+      healthEvents.at(-1)?.detail,
+      'silentProcGapMs=120 consecutiveStalls=1'
+    );
+    assert.equal(echoResetCalls, 0);
+    assert.equal(sequencerCancelAllCalls, 0);
+    assert.equal(agentTextFrames.some((frame) => frame.endOfSegment), false);
+
+    handlers.onHealthEvent({
+      code: 'asr_stall',
+      severity: 'warn',
+      message: 'stall',
+      detail: '',
+    });
+    assert.equal(healthEvents.at(-1)?.detail, 'consecutiveStalls=2');
+    assert.equal(echoResetCalls, 1);
+    assert.equal(sequencerCancelAllCalls, 1);
+    assert.deepEqual(
+      agentTextFrames.filter((frame) => frame.endOfSegment),
+      [{ text: '', endOfSegment: true }]
+    );
+
+    const nonEmptyTurnMessage: SonioxStreamMessage = {
+      tokens: [
+        {
+          text: 'hello there',
+          is_final: true,
+          language: 'en',
+          confidence: 0.95,
+        },
+        { text: '<end>', is_final: true },
+      ],
+    };
+    handlers.onMessage(nonEmptyTurnMessage);
+    await waitForCondition(
+      () => completes.some((entry) => entry.empty === false),
+      3_000,
+      'non-empty turn complete after stall escalation'
+    );
+
+    handlers.onHealthEvent({
+      code: 'asr_stall',
+      severity: 'warn',
+      message: 'stall',
+      detail: 'silentProcGapMs=50',
+    });
+    assert.equal(
+      healthEvents.at(-1)?.detail,
+      'silentProcGapMs=50 consecutiveStalls=1'
+    );
+    assert.equal(echoResetCalls, 1);
+    assert.equal(sequencerCancelAllCalls, 1);
+
+    handlers.onHealthEvent({
+      code: 'asr_stall',
+      severity: 'warn',
+      message: 'stall',
+      detail: 'already consecutiveStalls=42',
+    });
+    assert.equal(
+      healthEvents.at(-1)?.detail,
+      'already consecutiveStalls=42'
+    );
+    assert.equal(echoResetCalls, 2);
+  } finally {
+    controller?.close();
+    Object.defineProperty(
+      SpokenOutputEchoTracker.prototype,
+      'reset',
+      originalEchoResetDescriptor
+    );
+    Object.defineProperty(
+      SpokenAudioTurnSequencer.prototype,
+      'cancelAll',
+      originalSequencerCancelAllDescriptor
+    );
+    Object.defineProperty(SonioxSttSession, 'connect', originalConnect);
+  }
+});
+
+test('Unified Live settles open agent_text turns before asr_stall and periodic-session-refresh socket commits', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const originalConnect = Object.getOwnPropertyDescriptor(
+    SonioxSttSession,
+    'connect'
+  );
+  assert.ok(originalConnect, 'SonioxSttSession.connect must exist');
+  const agentTextFrames: Array<{ text: string; endOfSegment: boolean }> = [];
+  let startedHandlers: LiveSttSessionHandlers | null = null;
+  const fakeSession = createFakeLiveSttSession({
+    agentTextFrames,
+    onStart: (handlers) => {
+      startedHandlers = handlers;
+    },
+  });
+  SonioxSttSession.connect = async () =>
+    fakeSession as unknown as SonioxSttSession;
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
+  try {
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_agent_text_swap_settlement',
+      params: makeBaseParams({
+        direction: 'en-to-th',
+        partnerLang: 'en',
+        turnMode: 'auto',
+        textOnly: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: () => {},
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+    });
+    assert.ok(startedHandlers, 'sttSession.start must register handlers');
+    const handlers: LiveSttSessionHandlers = startedHandlers;
+
+    controller.onPlaybackProgress?.({
+      turnId: 1,
+      text: 'hello world',
+      playedMs: 360,
+      durationMs: 1000,
+      characterIndex: 4,
+    });
+    handlers.onBeforeAsrStallSwap();
+    assert.deepEqual(agentTextFrames, [
+      { text: 'hello', endOfSegment: false },
+      { text: '', endOfSegment: true },
+    ]);
+
+    controller.onPlaybackProgress?.({
+      turnId: 2,
+      text: 'second turn',
+      playedMs: 360,
+      durationMs: 1000,
+      characterIndex: 4,
+    });
+    handlers.onBeforeSocketCommit('periodic-session-refresh');
+    assert.deepEqual(agentTextFrames, [
+      { text: 'hello', endOfSegment: false },
+      { text: '', endOfSegment: true },
+      { text: 'secon', endOfSegment: false },
+      { text: '', endOfSegment: true },
+    ]);
+  } finally {
+    controller?.close();
+    Object.defineProperty(SonioxSttSession, 'connect', originalConnect);
+  }
+});
+
+test('attachBinaryAudioSupport validates KPA1 headers before burning rate-limit budget while enforcing 250 valid frames per second', () => {
+  assert.equal(MAX_LIVE_BINARY_AUDIO_FRAMES_PER_SECOND, 250);
+  const pcm = Buffer.from([0x01, 0x02, 0x03, 0x04]);
+  const sent: Buffer[] = [];
+  const controller: SonioxLiveBridgeController = {
+    model: 'soniox-direct',
+    sendAudioBase64: () => {},
+    sendAudioPcm16: (data) => {
+      sent.push(data);
+    },
+    onActivityEnd: () => {},
+    onAudioStreamEnd: () => {},
+    onToneUpdate: () => {},
+    onGenderUpdate: () => {},
+    onVoiceOutputUpdate: () => {},
+    onContextSeed: () => {},
+    onCancelPlayback: () => {},
+    onPlaybackState: () => {},
+    close: () => {},
+  };
+  const attached = attachBinaryAudioSupport(controller, {
+    binaryAudio: true,
+    sampleRate: 16_000,
+    isClosed: () => false,
+  });
+  const malformedFrames: Array<{
+    frame: Buffer | Uint8Array;
+    reason: string;
+  }> = [
+    { frame: Buffer.alloc(0), reason: 'empty' },
+    { frame: new Uint8Array(3), reason: 'truncated_header' },
+    {
+      frame: buildTestBinaryAudioFrame(pcm, { magic: 'BAD!' }),
+      reason: 'invalid_magic',
+    },
+    {
+      frame: buildTestBinaryAudioFrame(Buffer.alloc(3, 0x11)),
+      reason: 'odd_pcm16_length',
+    },
+    {
+      frame: buildTestBinaryAudioFrame(
+        Buffer.alloc(MAX_LIVE_WS_BINARY_AUDIO_BYTES + 2, 0x11)
+      ),
+      reason: 'oversized_frame',
+    },
+    {
+      frame: buildTestBinaryAudioFrame(pcm, { sampleRate: 8_000 }),
+      reason: 'sample_rate_mismatch',
+    },
+  ];
+  for (let i = 0; i < 300; i += 1) {
+    const malformed = malformedFrames[i % malformedFrames.length]!;
+    assert.deepEqual(attached.sendBinaryAudioFrame(malformed.frame), {
+      accepted: false,
+      reason: malformed.reason,
+    });
+  }
+  assert.equal(sent.length, 0, 'malformed frames must never reach upstream');
+
+  const validFrame = buildTestBinaryAudioFrame(pcm, { sequence: 1 });
+  for (
+    let i = 0;
+    i < MAX_LIVE_BINARY_AUDIO_FRAMES_PER_SECOND;
+    i += 1
+  ) {
+    assert.deepEqual(attached.sendBinaryAudioFrame(validFrame), {
+      accepted: true,
+      payloadBytes: pcm.length,
+      sampleRate: 16_000,
+      sequence: 1,
+    });
+  }
+  assert.equal(sent.length, MAX_LIVE_BINARY_AUDIO_FRAMES_PER_SECOND);
+  const limited = attached.sendBinaryAudioFrame(validFrame);
+  if (limited.accepted) throw new Error('Expected rate_limited result');
+  assert.equal(limited.reason, 'rate_limited');
+  assert.equal(sent.length, MAX_LIVE_BINARY_AUDIO_FRAMES_PER_SECOND);
 });
