@@ -183,6 +183,92 @@ test('Gemini Live Translate auto mode opens two direction-locked sessions and su
   controller.close();
 });
 
+test('Gemini Live Translate auto mode starts both direction-locked slots in parallel', async () => {
+  const opens: OpenGeminiLiveTranslateSessionParams[] = [];
+  const resolvers: Array<() => void> = [];
+  const { options } = createBaseOptions(
+    makeParams({ direction: 'auto', partnerLang: 'en' }),
+    {
+      openLiveTranslateSession: (params) => {
+        opens.push(params);
+        return new Promise<GeminiLiveTranslateSessionLike>((resolve) => {
+          resolvers.push(() => resolve(fakeTranslateSession()));
+        });
+      },
+    }
+  );
+
+  const connecting = connectGeminiLiveTranslateBridge(options);
+  assert.equal(
+    opens.length,
+    2,
+    'both auto slots must open before either slot resolves'
+  );
+  assert.equal(resolvers.length, 2);
+  for (const resolve of resolvers) resolve();
+  const controller = await connecting;
+  assert.equal(opens.length, 2);
+  controller.close();
+});
+
+test('Gemini Live Translate initial startup times out parallel slots quickly and leaves no orphan reconnect timers', async () => {
+  let opens = 0;
+  const { options } = createBaseOptions(
+    makeParams({ direction: 'auto', partnerLang: 'en' }),
+    {
+      connectTimeoutMs: 30,
+      reconnectBackoffMs: () => 0,
+      openLiveTranslateSession: () => {
+        opens += 1;
+        return new Promise<GeminiLiveTranslateSessionLike>(() => {});
+      },
+    }
+  );
+
+  const startedAt = Date.now();
+  await assert.rejects(
+    () => connectGeminiLiveTranslateBridge(options),
+    /Gemini Live Translate session setup failed: .*timed out/
+  );
+  const elapsedMs = Date.now() - startedAt;
+  assert.ok(
+    elapsedMs >= 15 && elapsedMs < 500,
+    `startup should time out near the 30ms override, took ${elapsedMs}ms`
+  );
+  assert.equal(opens, 2, 'both slots opened in parallel before timing out');
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(
+    opens,
+    2,
+    'failed initial startup must not schedule orphan reconnect opens'
+  );
+});
+
+test('Gemini Live Translate preserves underlying upstream setup error details', async () => {
+  const upstreamMessage =
+    '404 Not Found: models/gemini-3.5-live-translate-preview is not available for this API key';
+  const { options } = createBaseOptions(
+    makeParams({ direction: 'auto', partnerLang: 'en' }),
+    {
+      openLiveTranslateSession: async () => {
+        throw new Error(upstreamMessage);
+      },
+    }
+  );
+
+  await assert.rejects(
+    () => connectGeminiLiveTranslateBridge(options),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.equal(
+        err.message,
+        `Gemini Live Translate session setup failed: ${upstreamMessage}`
+      );
+      return true;
+    }
+  );
+});
+
 test('Gemini Live Translate guardrail quarantines meta-commentary output and audio for that turn, then recovers cleanly', async () => {
   let callbacks: OpenGeminiLiveTranslateSessionParams['callbacks'] | null = null;
   const { options, events } = createBaseOptions(makeParams(), {

@@ -330,6 +330,7 @@ export class SonioxTtsWebSocketClient {
   private ws: WebSocket | null = null;
   private currentWsUrl: string | null = null;
   private connectingPromise: Promise<WebSocket | null> | null = null;
+  private connectAbortController: AbortController | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private missedPongs = 0;
   private preferredEndpointIdx = 0;
@@ -456,7 +457,14 @@ export class SonioxTtsWebSocketClient {
         reject(err);
       };
 
-      const onAbort = () => fail(new Error('Soniox TTS connection aborted.'));
+      const onAbort = () =>
+        fail(
+          new Error(
+            this.closed || this.isClosed()
+              ? 'Session closed while opening Soniox TTS.'
+              : 'Soniox TTS connection aborted.'
+          )
+        );
       const timer = setTimeout(
         () => fail(new Error(`Soniox TTS connection timed out (${wsUrl}).`)),
         this.connectTimeoutMs
@@ -522,26 +530,37 @@ export class SonioxTtsWebSocketClient {
   }
 
   private openHedgedSocket(): Promise<OpenedTtsSocket | null> {
+    if (this.closed || this.isClosed()) return Promise.resolve(null);
     const candidates = this.resolveCandidateUrls();
 
     if (candidates.length === 0) return Promise.resolve(null);
     if (candidates.length === 1) {
       const ac = new AbortController();
-      return this.openSingleSocket(candidates[0]!, ac.signal).catch((err) => {
-        console.warn(
-          `${this.logPrefix} TTS WebSocket unavailable:`,
-          err instanceof Error ? err.message : err
-        );
-        return null;
-      });
+      this.connectAbortController = ac;
+      return this.openSingleSocket(candidates[0]!, ac.signal)
+        .catch((err) => {
+          console.warn(
+            `${this.logPrefix} TTS WebSocket unavailable:`,
+            err instanceof Error ? err.message : err
+          );
+          return null;
+        })
+        .finally(() => {
+          if (this.connectAbortController === ac) {
+            this.connectAbortController = null;
+          }
+        });
     }
 
     return new Promise<OpenedTtsSocket | null>((resolve) => {
+      const connectAbort = new AbortController();
+      this.connectAbortController = connectAbort;
       const controllers = candidates.map(() => new AbortController());
       let winner: OpenedTtsSocket | null = null;
       let startedCount = 0;
       let finishedCount = 0;
       let hedgeTimer: ReturnType<typeof setTimeout> | null = null;
+      let settled = false;
 
       const clearHedge = () => {
         if (hedgeTimer) {
@@ -551,7 +570,13 @@ export class SonioxTtsWebSocketClient {
       };
 
       const finish = (opened: OpenedTtsSocket | null, winnerIdx = -1) => {
+        if (settled) return;
+        settled = true;
         clearHedge();
+        connectAbort.signal.removeEventListener('abort', onClientAbort);
+        if (this.connectAbortController === connectAbort) {
+          this.connectAbortController = null;
+        }
         for (let i = 0; i < controllers.length; i++) {
           if (i !== winnerIdx) {
             controllers[i]?.abort();
@@ -564,8 +589,16 @@ export class SonioxTtsWebSocketClient {
         resolve(opened);
       };
 
+      const onClientAbort = () => {
+        finish(null);
+      };
+
       const launch = (idx: number) => {
-        if (winner || idx >= candidates.length) return;
+        if (settled || winner || idx >= candidates.length) return;
+        if (this.closed || this.isClosed()) {
+          finish(null);
+          return;
+        }
         const wsUrl = candidates[idx];
         const ac = controllers[idx];
         if (!wsUrl || !ac) return;
@@ -573,18 +606,29 @@ export class SonioxTtsWebSocketClient {
 
         this.openSingleSocket(wsUrl, ac.signal).then(
           (opened) => {
-            if (winner || this.closed || this.isClosed()) {
+            if (settled || winner) {
               opened.detachTempListeners();
               terminateSocketQuietly(opened.ws);
+              return;
+            }
+            if (this.closed || this.isClosed()) {
+              opened.detachTempListeners();
+              terminateSocketQuietly(opened.ws);
+              finish(null);
               return;
             }
             winner = opened;
             finish(opened, idx);
           },
           (err) => {
+            if (settled) return;
             finishedCount += 1;
             const msg = err instanceof Error ? err.message : String(err);
             if (winner) return;
+            if (this.closed || this.isClosed()) {
+              finish(null);
+              return;
+            }
             // Always fail over immediately even on HTTP 401/403 (Soniox keys are region-scoped).
             if (startedCount < candidates.length) {
               console.warn(
@@ -602,9 +646,18 @@ export class SonioxTtsWebSocketClient {
         );
       };
 
+      connectAbort.signal.addEventListener('abort', onClientAbort, {
+        once: true,
+      });
       launch(0);
+      if (settled) return;
       hedgeTimer = setTimeout(() => {
         hedgeTimer = null;
+        if (settled) return;
+        if (this.closed || this.isClosed()) {
+          finish(null);
+          return;
+        }
         if (!winner && startedCount < candidates.length) {
           launch(startedCount);
         }
@@ -1425,6 +1478,8 @@ export class SonioxTtsWebSocketClient {
     const wsUrlToPark = this.currentWsUrl;
     const nextStreamSeq = this.streamSeq;
     this.closed = true;
+    this.connectAbortController?.abort();
+    this.connectAbortController = null;
     if (hadActiveStreams) {
       this.cancelAll();
     }

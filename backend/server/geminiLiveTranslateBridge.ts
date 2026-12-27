@@ -43,6 +43,8 @@ export interface OpenGeminiLiveTranslateSessionParams {
   apiKey: string;
   model: string;
   config: Record<string, unknown>;
+  /** Optional setup timeout override used by the default transport. */
+  setupTimeoutMs?: number;
   callbacks: {
     onopen?: () => void;
     onmessage: (message: unknown) => void;
@@ -66,6 +68,8 @@ export interface GeminiLiveTranslateBridgeOptions
   rotateSessionMs?: number;
   /** Optional idle-teardown interval override for deterministic tests. */
   idleTeardownMs?: number;
+  /** Optional per-slot initial startup connect timeout override for tests. */
+  connectTimeoutMs?: number;
 }
 
 interface TranslateSlot {
@@ -103,6 +107,7 @@ const GEMINI_LIVE_TRANSLATE_IDLE_AUDIO_PAUSE_MS = 15_000;
 const GEMINI_LIVE_TRANSLATE_PERIODIC_ROTATE_MAX_DEFER_MS = 45_000;
 const SILENCE_RMS_THRESHOLD = 0.005;
 const GEMINI_LIVE_TRANSLATE_SETUP_COMPLETE_FALLBACK_MS = 25;
+const GEMINI_LIVE_TRANSLATE_INITIAL_STARTUP_TIMEOUT_MS = 8_000;
 const MAX_TRANSLATE_INPUT_TEXT_CHARS = 8000;
 const TRANSLATE_CAPTION_DEDUPE_WINDOW_MS = 500;
 const MAX_TRANSLATE_RECONNECT_ATTEMPTS = 6;
@@ -159,6 +164,16 @@ async function defaultOpenLiveTranslateSession(
   const client = new GoogleGenAI({ apiKey: params.apiKey });
   let settled = false;
   let session: GeminiLiveTranslateSessionLike | null = null;
+  const setupTimeoutMs =
+    typeof params.setupTimeoutMs === 'number' &&
+    Number.isFinite(params.setupTimeoutMs) &&
+    params.setupTimeoutMs > 0
+      ? Math.round(params.setupTimeoutMs)
+      : GEMINI_LIVE_TRANSLATE_CONNECT_TIMEOUT_SEC * 1000;
+  const setupTimeoutLabel =
+    setupTimeoutMs === GEMINI_LIVE_TRANSLATE_CONNECT_TIMEOUT_SEC * 1000
+      ? `${GEMINI_LIVE_TRANSLATE_CONNECT_TIMEOUT_SEC}s`
+      : `${setupTimeoutMs}ms`;
   return await new Promise<GeminiLiveTranslateSessionLike>((resolve, reject) => {
     const timeout = setTimeout(() => {
       if (settled) return;
@@ -166,10 +181,10 @@ async function defaultOpenLiveTranslateSession(
       closeQuietly(session);
       reject(
         new Error(
-          `Gemini Live Translate (${params.model}) setup timed out after ${GEMINI_LIVE_TRANSLATE_CONNECT_TIMEOUT_SEC}s.`
+          `Gemini Live Translate (${params.model}) setup timed out after ${setupTimeoutLabel}.`
         )
       );
-    }, GEMINI_LIVE_TRANSLATE_CONNECT_TIMEOUT_SEC * 1000);
+    }, setupTimeoutMs);
 
     const fail = (err: unknown) => {
       if (settled) return;
@@ -269,6 +284,12 @@ export async function connectGeminiLiveTranslateBridge(
     options.idleTeardownMs > 0
       ? Math.round(options.idleTeardownMs)
       : GEMINI_LIVE_TRANSLATE_IDLE_TEARDOWN_MS;
+  const initialStartupTimeoutMs =
+    typeof options.connectTimeoutMs === 'number' &&
+    Number.isFinite(options.connectTimeoutMs) &&
+    options.connectTimeoutMs > 0
+      ? Math.round(options.connectTimeoutMs)
+      : GEMINI_LIVE_TRANSLATE_INITIAL_STARTUP_TIMEOUT_MS;
   const openSession =
     options.openLiveTranslateSession ?? defaultOpenLiveTranslateSession;
   const apiKey =
@@ -915,6 +936,46 @@ export async function connectGeminiLiveTranslateBridge(
     slot.rotateTimer.unref?.();
   };
 
+  const initialSetupState: { firstErrorMessage: string | null } = {
+    firstErrorMessage: null,
+  };
+
+  const openSessionWithTimeout = async (
+    openParams: OpenGeminiLiveTranslateSessionParams,
+    timeoutMs: number | null
+  ): Promise<GeminiLiveTranslateSessionLike> => {
+    const sessionPromise = openSession(openParams);
+    if (timeoutMs === null) return sessionPromise;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let timedOut = false;
+    try {
+      return await Promise.race([
+        sessionPromise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            reject(
+              new Error(
+                `Gemini Live Translate (${model}) setup timed out after ${timeoutMs}ms.`
+              )
+            );
+          }, timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } catch (err) {
+      if (timedOut) {
+        void sessionPromise.then(
+          (lateSession) => closeQuietly(lateSession),
+          () => {}
+        );
+      }
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
   const rebindSlot = async (
     slot: TranslateSlot,
     reason: 'initial' | 'go_away' | 'rotate' | 'reconnect' | 'idle'
@@ -930,6 +991,7 @@ export async function connectGeminiLiveTranslateBridge(
     }
     slot.openPending = true;
     const myGeneration = ++slot.generation;
+    const isInitialSetup = reason === 'initial';
     completeActiveTurnForRebind(slot);
     const previous = slot.session;
     try {
@@ -949,38 +1011,44 @@ export async function connectGeminiLiveTranslateBridge(
       }
       const instruction = buildSlotInstruction(slot);
       const config = buildSlotConfig(slot, instruction);
-      const session = await openSession({
-        apiKey,
-        model,
-        config,
-        callbacks: {
-          onopen: () => {},
-          onmessage: (msg) => {
-            if (closed || isAborted() || slot.generation !== myGeneration) return;
-            handleSessionMessage(slot, msg);
-          },
-          onerror: (err) => {
-            if (closed || isAborted() || slot.generation !== myGeneration) return;
-            options.onHealthEvent?.({
-              code: 'model_fallback',
-              severity: 'warn',
-              message: 'Live Translate session error — reconnecting.',
-              detail: err instanceof Error ? err.message : String(err),
-            });
-            const failed = slot.session;
-            slot.session = null;
-            closeQuietly(failed);
-            void rebindSlot(slot, 'reconnect');
-          },
-          onclose: () => {
-            if (closed || isAborted() || slot.generation !== myGeneration) return;
-            if (slot.session) {
+      const session = await openSessionWithTimeout(
+        {
+          apiKey,
+          model,
+          config,
+          ...(isInitialSetup
+            ? { setupTimeoutMs: initialStartupTimeoutMs }
+            : {}),
+          callbacks: {
+            onopen: () => {},
+            onmessage: (msg) => {
+              if (closed || isAborted() || slot.generation !== myGeneration) return;
+              handleSessionMessage(slot, msg);
+            },
+            onerror: (err) => {
+              if (closed || isAborted() || slot.generation !== myGeneration) return;
+              options.onHealthEvent?.({
+                code: 'model_fallback',
+                severity: 'warn',
+                message: 'Live Translate session error — reconnecting.',
+                detail: err instanceof Error ? err.message : String(err),
+              });
+              const failed = slot.session;
               slot.session = null;
+              closeQuietly(failed);
               void rebindSlot(slot, 'reconnect');
-            }
+            },
+            onclose: () => {
+              if (closed || isAborted() || slot.generation !== myGeneration) return;
+              if (slot.session) {
+                slot.session = null;
+                void rebindSlot(slot, 'reconnect');
+              }
+            },
           },
         },
-      });
+        isInitialSetup ? initialStartupTimeoutMs : null
+      );
       if (
         closed ||
         isAborted() ||
@@ -1007,12 +1075,22 @@ export async function connectGeminiLiveTranslateBridge(
       }
       if (previous) closeQuietly(previous);
       slot.session = null;
+      const detail = err instanceof Error ? err.message : String(err);
+      if (isInitialSetup && !initialSetupState.firstErrorMessage) {
+        initialSetupState.firstErrorMessage =
+          detail.trim().length > 0 ? detail : String(err);
+      }
       options.onHealthEvent?.({
         code: 'model_fallback',
         severity: 'warn',
-        message: 'Live Translate reconnect failed — retrying.',
-        detail: err instanceof Error ? err.message : String(err),
+        message: isInitialSetup
+          ? 'Live Translate initial setup failed.'
+          : 'Live Translate reconnect failed — retrying.',
+        detail,
       });
+      if (isInitialSetup) {
+        return;
+      }
       if (slot.reconnectAttempt < MAX_TRANSLATE_RECONNECT_ATTEMPTS) {
         void rebindSlot(slot, 'reconnect');
       } else {
@@ -1067,13 +1145,16 @@ export async function connectGeminiLiveTranslateBridge(
     }
   };
 
-  // Initial connect for all directional slots; fail startup if none connect.
-  for (const slot of slots) {
-    await rebindSlot(slot, 'initial');
-  }
+  // Initial connect for all directional slots in parallel; fail startup if none connect.
+  await Promise.all(slots.map((slot) => rebindSlot(slot, 'initial')));
   if (slots.every((slot) => slot.session === null)) {
     cleanupAll();
-    throw new Error('Gemini Live Translate session setup failed.');
+    const detail = initialSetupState.firstErrorMessage?.trim();
+    throw new Error(
+      detail
+        ? `Gemini Live Translate session setup failed: ${detail}`
+        : 'Gemini Live Translate session setup failed.'
+    );
   }
 
   return {
