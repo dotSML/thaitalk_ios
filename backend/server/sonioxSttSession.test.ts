@@ -5871,6 +5871,11 @@ test('SonioxSttSession ignores <end>/<fin>/whitespace/translation tokens so loud
       ),
       `expected loud-speech stall warning with both durations, got ${warnings.join(' | ')}`
     );
+    await waitForCondition(
+      () => sockets.length >= 2,
+      1_000,
+      'stalled socket recycled'
+    );
     assert.equal(sockets.length >= 2, true, 'stalled socket must be recycled');
   } finally {
     console.warn = origWarn;
