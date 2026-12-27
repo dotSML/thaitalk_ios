@@ -271,7 +271,10 @@ test('default dev config values match tuned runtime defaults and updated setting
   assert.equal(DEFAULT_CLIENT_DEV_CONFIG.speechGatePlaybackRmsMin, 0.003);
   assert.equal(DEFAULT_CLIENT_DEV_CONFIG.idleSilencePauseMs, 8_000);
   assert.equal(DEFAULT_CLIENT_DEV_CONFIG.ttsOnsetRampMs, 20);
+  assert.equal(DEFAULT_CLIENT_DEV_CONFIG.playbackFirstBurstCushionMs, 55);
   assert.equal(DEFAULT_SERVER_DEV_CONFIG.maxEndpointDelayMs, 1500);
+  assert.equal(DEFAULT_SERVER_DEV_CONFIG.fastTrailingSettleMs, 90);
+  assert.equal(DEFAULT_SERVER_DEV_CONFIG.fastMaxSettleMs, 320);
 
   const strictSpec = DEV_SETTING_SPECS.find(
     (spec) => spec.key === 'languageHintsStrict'
@@ -390,9 +393,9 @@ test('resolveClientDevConfig and resolveServerDevConfig enforce cross-field inva
   assert.equal(settleMinRaised.fastTrailingSettleMs, 1400);
   assert.equal(settleMinRaised.fastMaxSettleMs, 1400);
 
-  const settleMaxLowered = resolveServerDevConfig({ fastMaxSettleMs: 150 });
-  assert.equal(settleMaxLowered.fastTrailingSettleMs, 150);
-  assert.equal(settleMaxLowered.fastMaxSettleMs, 150);
+  const settleMaxLowered = resolveServerDevConfig({ fastMaxSettleMs: 50 });
+  assert.equal(settleMaxLowered.fastTrailingSettleMs, 50);
+  assert.equal(settleMaxLowered.fastMaxSettleMs, 50);
 });
 
 test('getEffectiveClientDevConfig, getEffectiveServerDevOverrides, and countModifiedDevSettings honor enabled and showHud semantics', () => {

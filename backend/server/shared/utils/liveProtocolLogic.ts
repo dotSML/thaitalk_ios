@@ -270,7 +270,9 @@ function sanitizeProtocolScenePreset(
 function sanitizeProtocolPausePacing(
   raw: unknown
 ): LivePausePacing | undefined {
-  return raw === 'normal' || raw === 'relaxed' ? raw : undefined;
+  return raw === 'fast' || raw === 'normal' || raw === 'relaxed'
+    ? raw
+    : undefined;
 }
 
 function replaceAsciiControlChars(

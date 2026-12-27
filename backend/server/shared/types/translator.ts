@@ -113,7 +113,7 @@ export type LiveScenePreset =
   | 'medical'
   | 'work';
 
-export type LivePausePacing = 'normal' | 'relaxed';
+export type LivePausePacing = 'fast' | 'normal' | 'relaxed';
 
 export interface UncertainSpan {
   start: number;

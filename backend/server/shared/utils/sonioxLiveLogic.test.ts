@@ -1,15 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  AUTO_TURN_COALESCE_BILINGUAL_GRACE_FAST_MS,
   AUTO_TURN_COALESCE_BILINGUAL_GRACE_MS,
   AUTO_TURN_COALESCE_BILINGUAL_GRACE_RELAXED_MS,
+  AUTO_TURN_COALESCE_CONNECTOR_FAST_MS,
   AUTO_TURN_COALESCE_CONNECTOR_MS,
   AUTO_TURN_COALESCE_CONTINUATION_TIMEOUT_MS,
   AUTO_TURN_COALESCE_MAX_TOTAL_HOLD_MS,
+  AUTO_TURN_COALESCE_NUMBER_FAST_MS,
   AUTO_TURN_COALESCE_NUMBER_MS,
   AUTO_TURN_COALESCE_NUMBER_RELAXED_MS,
   SONIOX_CONTEXT_MAX_TERMS,
   SONIOX_LIVE_MODEL,
+  SONIOX_MAX_ENDPOINT_DELAY_FAST_MS,
+  SONIOX_MAX_ENDPOINT_DELAY_GATHERING_FAST_MS,
   SONIOX_MAX_ENDPOINT_DELAY_GATHERING_MS,
   SONIOX_MAX_ENDPOINT_DELAY_GATHERING_RELAXED_MS,
   SONIOX_MAX_ENDPOINT_DELAY_MS,
@@ -4906,6 +4911,220 @@ test('buildSonioxLiveStartConfig tightens Gathering auto endpoint delay to 900ms
     gatheringMode: true,
   });
   assert.equal(gatheringManual.max_endpoint_delay_ms, undefined);
+});
+
+test('buildSonioxLiveStartConfig supports fast pausePacing at 900ms/700ms Gathering while preserving normal/relaxed defaults', () => {
+  assert.equal(SONIOX_MAX_ENDPOINT_DELAY_FAST_MS, 900);
+  assert.equal(SONIOX_MAX_ENDPOINT_DELAY_GATHERING_FAST_MS, 700);
+  assert.equal(SONIOX_MAX_ENDPOINT_DELAY_MS, 1500);
+  assert.equal(SONIOX_MAX_ENDPOINT_DELAY_RELAXED_MS, 2100);
+
+  const fastAuto = buildSonioxLiveStartConfig({
+    direction: 'auto',
+    partnerLang: 'en',
+    turnMode: 'auto',
+    tone: 'couple',
+    pausePacing: 'fast',
+  });
+  assert.equal(fastAuto.max_endpoint_delay_ms, SONIOX_MAX_ENDPOINT_DELAY_FAST_MS);
+  assert.equal(fastAuto.max_endpoint_delay_ms, 900);
+
+  const fastGathering = buildSonioxLiveStartConfig({
+    direction: 'auto',
+    partnerLang: 'en',
+    turnMode: 'auto',
+    tone: 'couple',
+    gatheringMode: true,
+    pausePacing: 'fast',
+  });
+  assert.equal(
+    fastGathering.max_endpoint_delay_ms,
+    SONIOX_MAX_ENDPOINT_DELAY_GATHERING_FAST_MS
+  );
+  assert.equal(fastGathering.max_endpoint_delay_ms, 700);
+
+  const fastExplicit = buildSonioxLiveStartConfig({
+    direction: 'auto',
+    partnerLang: 'en',
+    turnMode: 'auto',
+    tone: 'couple',
+    pausePacing: 'fast',
+    maxEndpointDelayMs: 1200,
+  });
+  assert.equal(fastExplicit.max_endpoint_delay_ms, 1200);
+
+  const fastGatheringExplicit = buildSonioxLiveStartConfig({
+    direction: 'auto',
+    partnerLang: 'en',
+    turnMode: 'auto',
+    tone: 'couple',
+    gatheringMode: true,
+    pausePacing: 'fast',
+    maxEndpointDelayMs: 1200,
+  });
+  assert.equal(fastGatheringExplicit.max_endpoint_delay_ms, 1200);
+
+  const fastManual = buildSonioxLiveStartConfig({
+    direction: 'auto',
+    partnerLang: 'en',
+    turnMode: 'manual',
+    tone: 'couple',
+    pausePacing: 'fast',
+  });
+  assert.equal(fastManual.max_endpoint_delay_ms, undefined);
+});
+
+test('resolveAutoTurnCoalesceDelayMs uses fast holds (500/500/280) only when pausePacing=fast and leaves normal/relaxed unchanged', () => {
+  assert.equal(AUTO_TURN_COALESCE_CONNECTOR_FAST_MS, 500);
+  assert.equal(AUTO_TURN_COALESCE_NUMBER_FAST_MS, 500);
+  assert.equal(AUTO_TURN_COALESCE_BILINGUAL_GRACE_FAST_MS, 280);
+  assert.equal(AUTO_TURN_COALESCE_CONNECTOR_MS, 800);
+  assert.equal(AUTO_TURN_COALESCE_NUMBER_MS, 750);
+  assert.equal(AUTO_TURN_COALESCE_NUMBER_RELAXED_MS, 850);
+  assert.equal(AUTO_TURN_COALESCE_BILINGUAL_GRACE_MS, 450);
+  assert.equal(AUTO_TURN_COALESCE_BILINGUAL_GRACE_RELAXED_MS, 650);
+
+  for (const unfinished of ['I want to go because', 'ไปกินข้าวแล้วก็', 'Ma mõtlesin aga']) {
+    assert.equal(
+      resolveAutoTurnCoalesceDelayMs({
+        text: unfinished,
+        turnMode: 'auto',
+        reason: 'endpoint',
+        pausePacing: 'fast',
+      }),
+      AUTO_TURN_COALESCE_CONNECTOR_FAST_MS,
+      `Expected fast connector hold for "${unfinished}"`
+    );
+    assert.equal(
+      resolveAutoTurnCoalesceDelayMs({
+        text: unfinished,
+        turnMode: 'auto',
+        reason: 'endpoint',
+        pausePacing: 'normal',
+      }),
+      AUTO_TURN_COALESCE_CONNECTOR_MS
+    );
+    assert.equal(
+      resolveAutoTurnCoalesceDelayMs({
+        text: unfinished,
+        turnMode: 'auto',
+        reason: 'endpoint',
+        pausePacing: 'relaxed',
+      }),
+      AUTO_TURN_COALESCE_CONNECTOR_MS
+    );
+  }
+
+  for (const numPhrase of ['It costs 500', 'ราคาห้าร้อย', 'On March']) {
+    assert.equal(
+      resolveAutoTurnCoalesceDelayMs({
+        text: numPhrase,
+        turnMode: 'auto',
+        reason: 'endpoint',
+        pausePacing: 'fast',
+      }),
+      AUTO_TURN_COALESCE_NUMBER_FAST_MS,
+      `Expected fast number hold for "${numPhrase}"`
+    );
+    assert.equal(
+      resolveAutoTurnCoalesceDelayMs({
+        text: numPhrase,
+        turnMode: 'auto',
+        reason: 'endpoint',
+      }),
+      AUTO_TURN_COALESCE_NUMBER_MS
+    );
+    assert.equal(
+      resolveAutoTurnCoalesceDelayMs({
+        text: numPhrase,
+        turnMode: 'auto',
+        reason: 'endpoint',
+        pausePacing: 'relaxed',
+      }),
+      AUTO_TURN_COALESCE_NUMBER_RELAXED_MS
+    );
+  }
+
+  for (const fragment of ['Yesterday I went', 'We should go to', 'เมื่อวานเค้าไป', 'Ma pean']) {
+    assert.equal(
+      resolveAutoTurnCoalesceDelayMs({
+        text: fragment,
+        turnMode: 'auto',
+        reason: 'endpoint',
+        pausePacing: 'fast',
+      }),
+      AUTO_TURN_COALESCE_BILINGUAL_GRACE_FAST_MS,
+      `Expected fast bilingual grace hold for "${fragment}"`
+    );
+    assert.equal(
+      resolveAutoTurnCoalesceDelayMs({
+        text: fragment,
+        turnMode: 'auto',
+        reason: 'endpoint',
+      }),
+      AUTO_TURN_COALESCE_BILINGUAL_GRACE_MS
+    );
+    assert.equal(
+      resolveAutoTurnCoalesceDelayMs({
+        text: fragment,
+        turnMode: 'auto',
+        reason: 'endpoint',
+        pausePacing: 'relaxed',
+      }),
+      AUTO_TURN_COALESCE_BILINGUAL_GRACE_RELAXED_MS
+    );
+  }
+
+  // Explicit tuning overrides still win under fast pacing.
+  assert.equal(
+    resolveAutoTurnCoalesceDelayMs({
+      text: 'I want to go because',
+      turnMode: 'auto',
+      reason: 'endpoint',
+      pausePacing: 'fast',
+      tuning: { connectorMs: 123, numberMs: 234, bilingualGraceMs: 345 },
+    }),
+    123
+  );
+  assert.equal(
+    resolveAutoTurnCoalesceDelayMs({
+      text: 'It costs 500',
+      turnMode: 'auto',
+      reason: 'endpoint',
+      pausePacing: 'fast',
+      tuning: { numberMs: 234 },
+    }),
+    234
+  );
+  assert.equal(
+    resolveAutoTurnCoalesceDelayMs({
+      text: 'We should go to',
+      turnMode: 'auto',
+      reason: 'endpoint',
+      pausePacing: 'fast',
+      tuning: { bilingualGraceMs: 345 },
+    }),
+    345
+  );
+  // Fast pacing does not inherit relaxed extra grace for complete short fragments.
+  assert.equal(
+    resolveAutoTurnCoalesceDelayMs({
+      text: 'coffee please',
+      turnMode: 'auto',
+      reason: 'endpoint',
+      pausePacing: 'fast',
+    }),
+    0
+  );
+  assert.equal(
+    resolveAutoTurnCoalesceDelayMs({
+      text: 'coffee please',
+      turnMode: 'auto',
+      reason: 'endpoint',
+      pausePacing: 'relaxed',
+    }),
+    AUTO_TURN_COALESCE_BILINGUAL_GRACE_RELAXED_MS
+  );
 });
 
 test('SonioxLiveTurnAssembler Thai-lane 2-token hysteresis ignores 1-token flicker and splits confirmed speaker changes cleanly', () => {

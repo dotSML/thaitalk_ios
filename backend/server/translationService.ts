@@ -9,7 +9,10 @@ import {
   resolveEffectiveThaiPoliteParticle,
   resolveVoiceNameForGender,
 } from './shared/utils/translationLogic.ts';
-import { evaluateLiveOutputGate } from './liveOutputGate.ts';
+import {
+  evaluateLiveOutputGate,
+  shouldReleaseLiveOutputBuffer,
+} from './liveOutputGate.ts';
 import {
   auditThaiRegister,
   type RegisterAuditFinding,
@@ -545,6 +548,7 @@ async function generateNonGeminiFallbackTranslation(params: {
   temperature?: number;
   timeoutMs: number;
   signal?: AbortSignal;
+  knownTerms?: string[];
 }): Promise<SchemaLockedTranslationParseResult & { modelUsed: string }> {
   const providers: Array<'anthropic' | 'openrouter'> = [];
   if (isAnthropicConfigured()) providers.push('anthropic');
@@ -590,6 +594,7 @@ async function generateNonGeminiFallbackTranslation(params: {
           sourceLang: params.sourceLang,
           partnerLang: params.partnerLang,
           isFinal: true,
+          ...(params.knownTerms ? { knownTerms: params.knownTerms } : {}),
         });
         if (!verdict.ok) {
           throw new TranslationGuardrailError(
@@ -636,6 +641,7 @@ export async function generateNativeTranslation(params: {
   disableRetry?: boolean;
   /** Live register polish only needs status + translation; omit phonetic/alternatives/langs. */
   polishOnly?: boolean;
+  knownTerms?: string[];
   signal?: AbortSignal;
   aiClient?: {
     models: {
@@ -761,6 +767,7 @@ export async function generateNativeTranslation(params: {
         sourceLang: detected,
         partnerLang: partnerLang,
         isFinal: true,
+        ...(params.knownTerms ? { knownTerms: params.knownTerms } : {}),
       });
       if (!verdict.ok) {
         throw new TranslationGuardrailError(
@@ -891,6 +898,7 @@ export async function generateNativeTranslation(params: {
         contextHistory: params.contextHistory,
         timeoutMs: primaryTimeoutMs,
         signal: params.signal,
+        ...(params.knownTerms ? { knownTerms: params.knownTerms } : {}),
       });
       parsed = fallbackParsed;
       modelUsed = fallbackParsed.modelUsed;
@@ -983,6 +991,7 @@ export async function generateNativeTranslation(params: {
             sourceLang: detected,
             partnerLang: partnerLang,
             isFinal: true,
+            ...(params.knownTerms ? { knownTerms: params.knownTerms } : {}),
           });
           if (verdict.ok) {
             parsed = repaired;
@@ -1041,6 +1050,7 @@ export async function polishRegisterTranslation(params: {
   maxLatencyMs?: number;
   /** Single-attempt mode: skip fallback/zero-history retries on timeout or transient errors. */
   singleAttempt?: boolean;
+  knownTerms?: string[];
   signal?: AbortSignal;
   aiClient?: Parameters<typeof generateNativeTranslation>[0]['aiClient'];
 }): Promise<{
@@ -1073,6 +1083,7 @@ export async function polishRegisterTranslation(params: {
         : {}),
       disableRetry: Boolean(params.singleAttempt),
       polishOnly: true,
+      ...(params.knownTerms ? { knownTerms: params.knownTerms } : {}),
       signal: params.signal,
       aiClient: params.aiClient,
     });
@@ -1539,6 +1550,7 @@ export async function streamLiveTextTranslation(
     let fullText = '';
     let firstDeltaAt: number | null = null;
     let receivedTextInAttempt = false;
+    let openingReleased = false;
     const pendingDeltas: string[] = [];
     const validateStreamedText = (isFinal: boolean) =>
       evaluateLiveOutputGate({
@@ -1594,10 +1606,42 @@ export async function streamLiveTextTranslation(
           }
           receivedTextInAttempt = true;
           fullText += delta;
-          pendingDeltas.push(delta);
+          if (!openingReleased) {
+            pendingDeltas.push(delta);
+            if (
+              shouldReleaseLiveOutputBuffer({
+                outputText: fullText,
+                sourceText: params.sourceText ?? '',
+                targetLang: params.targetLang ?? 'th',
+                isFinal: false,
+                ...(params.knownTerms
+                  ? { knownTerms: params.knownTerms }
+                  : {}),
+              })
+            ) {
+              const midVerdict = validateStreamedText(false);
+              if (!midVerdict.ok) {
+                rejectStreamedText(midVerdict);
+              }
+              openingReleased = true;
+              for (const bufferedDelta of pendingDeltas) {
+                params.onTextDelta(bufferedDelta);
+                deliveredAnyOutput = true;
+              }
+              pendingDeltas.length = 0;
+            }
+          } else {
+            const midVerdict = validateStreamedText(false);
+            if (!midVerdict.ok) {
+              rejectStreamedText(midVerdict);
+            }
+            params.onTextDelta(delta);
+            deliveredAnyOutput = true;
+          }
         }
       }
-      // Hold all streamed deltas until the complete accumulated output passes validation.
+      // Always run final validation once the stream completes; flush any deltas
+      // still buffered below the opening release threshold on valid short turns.
       if (fullText.trim()) {
         const finalVerdict = validateStreamedText(true);
         if (!finalVerdict.ok) {

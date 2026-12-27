@@ -366,8 +366,10 @@ function resolveDirectionalSourceTarget(
 }
 
 export const SONIOX_MAX_ENDPOINT_DELAY_MS = 1500;
+export const SONIOX_MAX_ENDPOINT_DELAY_FAST_MS = 900;
 export const SONIOX_MAX_ENDPOINT_DELAY_RELAXED_MS = 2100;
 export const SONIOX_MAX_ENDPOINT_DELAY_GATHERING_MS = 900;
+export const SONIOX_MAX_ENDPOINT_DELAY_GATHERING_FAST_MS = 700;
 export const SONIOX_MAX_ENDPOINT_DELAY_GATHERING_RELAXED_MS = 1300;
 export const SONIOX_CONTEXT_MAX_TERMS = 48;
 export const SONIOX_CONTEXT_MAX_CHARS = 7800;
@@ -599,9 +601,13 @@ export function buildSonioxLiveStartConfig(
     Number.isFinite(params.maxEndpointDelayMs)
       ? Math.max(500, Math.min(3000, Math.round(params.maxEndpointDelayMs)))
       : params.gatheringMode
-      ? params.pausePacing === 'relaxed'
+      ? params.pausePacing === 'fast'
+        ? SONIOX_MAX_ENDPOINT_DELAY_GATHERING_FAST_MS
+        : params.pausePacing === 'relaxed'
         ? SONIOX_MAX_ENDPOINT_DELAY_GATHERING_RELAXED_MS
         : SONIOX_MAX_ENDPOINT_DELAY_GATHERING_MS
+      : params.pausePacing === 'fast'
+      ? SONIOX_MAX_ENDPOINT_DELAY_FAST_MS
       : params.pausePacing === 'relaxed'
       ? SONIOX_MAX_ENDPOINT_DELAY_RELAXED_MS
       : SONIOX_MAX_ENDPOINT_DELAY_MS;
@@ -2512,9 +2518,12 @@ const ET_BILINGUAL_INCOMPLETE_FRAGMENT_RE =
   /\b(?:ma|sa|ta|me|te|nad|mul|sul|meil|teil|pean|pead|peab|saan|saad|saab|tahan|tahad|tahab|võin|võid|lähen|lähed|tulen|olen|oled|on|enne|pärast|koos|ilma|jaoks|peale|juurde)$/i;
 
 export const AUTO_TURN_COALESCE_CONNECTOR_MS = 800;
+export const AUTO_TURN_COALESCE_CONNECTOR_FAST_MS = 500;
 export const AUTO_TURN_COALESCE_NUMBER_MS = 750;
+export const AUTO_TURN_COALESCE_NUMBER_FAST_MS = 500;
 export const AUTO_TURN_COALESCE_NUMBER_RELAXED_MS = 850;
 export const AUTO_TURN_COALESCE_BILINGUAL_GRACE_MS = 450;
+export const AUTO_TURN_COALESCE_BILINGUAL_GRACE_FAST_MS = 280;
 export const AUTO_TURN_COALESCE_BILINGUAL_GRACE_RELAXED_MS = 650;
 export const AUTO_TURN_COALESCE_CONTINUATION_TIMEOUT_MS = 2200;
 export const AUTO_TURN_COALESCE_MAX_TOTAL_HOLD_MS = 8000;
@@ -2571,10 +2580,10 @@ function isBilingualIncompleteFragment(
  * - Returns `0` for complete sentences/questions, manual turns, finalize flushes,
  *   quick replies, Thai terminal particles, non-speech fragments, long segments,
  *   or once the merge cap is reached.
- * - Holds `800ms` on trailing incomplete punctuation or dangling EN/ET/TH connectors.
- * - Holds `750ms` (`850ms` relaxed) on trailing numbers/currencies/times/dates so units
+ * - Holds `800ms` (`500ms` fast) on trailing incomplete punctuation or dangling EN/ET/TH connectors.
+ * - Holds `750ms` (`500ms` fast / `850ms` relaxed) on trailing numbers/currencies/times/dates so units
  *   and digits never split across turns.
- * - Holds `450ms` (`650ms` relaxed) on short unpunctuated non-terminal bilingual
+ * - Holds `450ms` (`280ms` fast / `650ms` relaxed) on short unpunctuated non-terminal bilingual
  *   pause fragments (dangling prepositions/auxiliaries/lead-ins, or short relaxed fragments).
  */
 export function resolveAutoTurnCoalesceDelayMs(params: {
@@ -2594,10 +2603,13 @@ export function resolveAutoTurnCoalesceDelayMs(params: {
       : AUTO_TURN_COALESCE_MAX_MERGES;
   if ((params.alreadyMergedCount ?? 0) >= maxMerges) return 0;
 
+  const isFast = params.pausePacing === 'fast';
   const connectorMs =
     typeof params.tuning?.connectorMs === 'number' &&
     Number.isFinite(params.tuning.connectorMs)
       ? Math.max(0, Math.round(params.tuning.connectorMs))
+      : isFast
+      ? AUTO_TURN_COALESCE_CONNECTOR_FAST_MS
       : AUTO_TURN_COALESCE_CONNECTOR_MS;
 
   const cleaned = params.text.replace(/\s+/g, ' ').trim();
@@ -2634,6 +2646,8 @@ export function resolveAutoTurnCoalesceDelayMs(params: {
     typeof params.tuning?.numberMs === 'number' &&
     Number.isFinite(params.tuning.numberMs)
       ? Math.max(0, Math.round(params.tuning.numberMs))
+      : isFast
+      ? AUTO_TURN_COALESCE_NUMBER_FAST_MS
       : isRelaxed
       ? AUTO_TURN_COALESCE_NUMBER_RELAXED_MS
       : AUTO_TURN_COALESCE_NUMBER_MS;
@@ -2641,6 +2655,8 @@ export function resolveAutoTurnCoalesceDelayMs(params: {
     typeof params.tuning?.bilingualGraceMs === 'number' &&
     Number.isFinite(params.tuning.bilingualGraceMs)
       ? Math.max(0, Math.round(params.tuning.bilingualGraceMs))
+      : isFast
+      ? AUTO_TURN_COALESCE_BILINGUAL_GRACE_FAST_MS
       : isRelaxed
       ? AUTO_TURN_COALESCE_BILINGUAL_GRACE_RELAXED_MS
       : AUTO_TURN_COALESCE_BILINGUAL_GRACE_MS;

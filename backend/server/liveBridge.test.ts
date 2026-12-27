@@ -890,6 +890,9 @@ test('liveBridge parses inputSampleRate/scene/pausePacing, forwards sessionInit/
   assert.equal(MAX_CLIENT_WS_AUDIO_BUFFERED_BYTES, 288_000);
   assert.equal(parseScenePreset('medical'), 'medical');
   assert.equal(parseScenePreset('unknown'), 'everyday');
+  assert.equal(parsePausePacing('fast'), 'fast');
+  assert.equal(parsePausePacing(' FAST '), 'fast');
+  assert.equal(parsePausePacing('normal'), 'normal');
   assert.equal(parsePausePacing('relaxed'), 'relaxed');
   assert.equal(parsePausePacing('invalid'), 'normal');
 

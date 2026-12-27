@@ -549,6 +549,47 @@ test('sessionInit, memoryUpdate, and ambientUpdate frames sanitize scenePreset, 
   assert.equal(sanitizeAmbientUpdateFrame({ type: 'ambientUpdate' }), undefined);
 });
 
+test('sessionInit and memoryUpdate frames accept fast pausePacing and reject unknown values', () => {
+  assert.equal(
+    sanitizeSessionInitFrame({ type: 'sessionInit', pausePacing: 'fast' }).pausePacing,
+    'fast'
+  );
+  assert.equal(
+    sanitizeSessionInitFrame({ type: 'sessionInit', pausePacing: 'normal' }).pausePacing,
+    'normal'
+  );
+  assert.equal(
+    sanitizeSessionInitFrame({ type: 'sessionInit', pausePacing: 'relaxed' }).pausePacing,
+    'relaxed'
+  );
+  assert.equal(
+    sanitizeSessionInitFrame({ type: 'sessionInit', pausePacing: 'FAST' }).pausePacing,
+    undefined
+  );
+  assert.equal(
+    sanitizeSessionInitFrame({ type: 'sessionInit', pausePacing: 'turbo' }).pausePacing,
+    undefined
+  );
+  assert.deepEqual(
+    sanitizeMemoryUpdateFrame({ type: 'memoryUpdate', pausePacing: 'fast' }),
+    { pausePacing: 'fast' }
+  );
+  assert.equal(
+    sanitizeMemoryUpdateFrame({ type: 'memoryUpdate', pausePacing: 'turbo' }),
+    undefined
+  );
+
+  const guard = new LiveSessionProtocolGuard('auto');
+  guard.markSetupComplete();
+  assert.equal(
+    guard.handleClientFrame({
+      type: 'memoryUpdate',
+      pausePacing: 'fast',
+    }).memoryUpdate?.pausePacing,
+    'fast'
+  );
+});
+
 test('sessionInit, memoryUpdate, and ambientUpdate frames sanitize simultaneousSpeech and outputIsolated strictly as booleans', () => {
   const initFalse = sanitizeSessionInitFrame({
     type: 'sessionInit',
