@@ -1008,4 +1008,253 @@ final class WebSocketLifecycleTests: XCTestCase {
         XCTAssertNil(LiveWebSocketClient.readySessionId(from: Data(#"{"type":"pong","sid":"a1b2c3d4"}"#.utf8)))
         XCTAssertNil(LiveWebSocketClient.readySessionId(from: Data(#"{"type":"ready","sid":"not hex!"}"#.utf8)))
     }
+
+    // MARK: - Wave 2B Live WebSocket resilience hardening
+
+    func testRetryableDegradedSnapshotPropagationAndAutoOnlyPolicy() {
+        let retryable = LiveWebSocketClient.recoverySnapshot(
+            phase: .degraded,
+            attempt: 5,
+            message: "Connection lost. Unable to reconnect.",
+            isRetryableDegraded: true
+        )
+        XCTAssertEqual(retryable.phase, .degraded)
+        XCTAssertEqual(retryable.attempt, 5)
+        XCTAssertEqual(retryable.maxAttempts, 5)
+        XCTAssertTrue(retryable.isTerminal)
+        XCTAssertTrue(retryable.shouldClearTransientState)
+        XCTAssertEqual(retryable.message, "Connection lost. Unable to reconnect.")
+        XCTAssertTrue(retryable.isRetryableDegraded)
+        XCTAssertNotEqual(retryable, LiveWebSocketClient.recoverySnapshot(phase: .degraded, attempt: 5))
+
+        let nonRetryable = LiveWebSocketClient.recoverySnapshot(
+            phase: .degraded,
+            attempt: 5,
+            message: "Server access token rejected (401). Update your API token in Settings."
+        )
+        XCTAssertFalse(nonRetryable.isRetryableDegraded)
+
+        let autoExhaustedOnline = WebSocketReconnectPolicy.reconnectDecision(
+            attempt: 5,
+            maxAttempts: 5,
+            connectedAtUptime: 0,
+            failedAtUptime: 100,
+            hasConnectivity: true,
+            reason: "Server unreachable"
+        )
+        XCTAssertTrue(
+            LiveWebSocketClient.isRetryableDegraded(
+                turnMode: "auto",
+                budgetDecision: autoExhaustedOnline
+            )
+        )
+
+        let autoExhaustedOffline = WebSocketReconnectPolicy.reconnectDecision(
+            attempt: 5,
+            maxAttempts: 5,
+            connectedAtUptime: 0,
+            failedAtUptime: 100,
+            hasConnectivity: false
+        )
+        XCTAssertFalse(
+            LiveWebSocketClient.isRetryableDegraded(
+                turnMode: "auto",
+                budgetDecision: autoExhaustedOffline
+            )
+        )
+
+        XCTAssertFalse(
+            LiveWebSocketClient.isRetryableDegraded(
+                turnMode: "manual",
+                budgetDecision: autoExhaustedOnline
+            ),
+            "Manual Tap-to-Speak turns must stay terminally degraded instead of auto-retrying"
+        )
+
+        let autoRetrying = WebSocketReconnectPolicy.reconnectDecision(
+            attempt: 0,
+            maxAttempts: 5,
+            connectedAtUptime: 0,
+            failedAtUptime: 100,
+            hasConnectivity: true
+        )
+        XCTAssertFalse(
+            LiveWebSocketClient.isRetryableDegraded(
+                turnMode: "auto",
+                budgetDecision: autoRetrying
+            )
+        )
+
+        // Non-retryable invalid-URL failures propagate `isRetryableDegraded == false`
+        // through both emitted snapshots and `currentRecoverySnapshot()`.
+        let invalidKeychain = makeInvalidBaseURLKeychain(servicePrefix: "livews.retryable")
+        defer { invalidKeychain.cleanup() }
+        let live = LiveWebSocketClient(keychain: invalidKeychain.keychain)
+        let snapshots = OSAllocatedUnfairLock<[WebSocketRecoverySnapshot]>(initialState: [])
+        live.onRecoveryStateChange = { snapshot in
+            snapshots.withLock { $0.append(snapshot) }
+        }
+        live.connect(options: makeLiveOptions())
+        let emitted = snapshots.withLock { $0 }
+        XCTAssertEqual(emitted.map(\.phase), [.connecting, .degraded])
+        XCTAssertTrue(emitted.allSatisfy { !$0.isRetryableDegraded })
+        XCTAssertFalse(live.currentRecoverySnapshot().isRetryableDegraded)
+        live.disconnect()
+        XCTAssertFalse(live.currentRecoverySnapshot().isRetryableDegraded)
+    }
+
+    func testReconnectAudioPruningAndAutoTurnBoundaryStripping() {
+        XCTAssertEqual(LiveWebSocketClient.reconnectAudioKeepMs, 1_500, accuracy: 0.001)
+        XCTAssertEqual(LiveWebSocketClient.networkHandoffAudioKeepMs, 300, accuracy: 0.001)
+
+        var frames: [BufferedOutboundFrame] = [
+            BufferedOutboundFrame(
+                payload: #"{"type":"activityStart"}"#,
+                isAudio: false,
+                isTurnBoundary: true,
+                byteCount: 24,
+                durationMs: 0,
+                sequence: 1
+            ),
+            BufferedOutboundFrame(
+                payload: #"{"type":"ping"}"#,
+                isAudio: false,
+                isTurnBoundary: false,
+                byteCount: 14,
+                durationMs: 0,
+                sequence: 2
+            ),
+        ]
+        for index in 0..<20 {
+            frames.append(
+                BufferedOutboundFrame(
+                    payload: "",
+                    isAudio: true,
+                    byteCount: 3200,
+                    durationMs: 100,
+                    sequence: UInt64(index + 3),
+                    binaryPayload: Data([0x01, 0x02])
+                )
+            )
+        }
+        frames.append(
+            BufferedOutboundFrame(
+                payload: #"{"type":"activityEnd"}"#,
+                isAudio: false,
+                isTurnBoundary: true,
+                byteCount: 22,
+                durationMs: 0,
+                sequence: 23
+            )
+        )
+
+        let reconnectPruned = LiveWebSocketClient.pruneStaleAudioFrames(
+            frames,
+            keepMs: LiveWebSocketClient.reconnectAudioKeepMs
+        )
+        let keptAudio = reconnectPruned.filter(\.isAudio)
+        XCTAssertEqual(keptAudio.count, 15)
+        XCTAssertEqual(keptAudio.reduce(0) { $0 + $1.durationMs }, 1_500, accuracy: 0.001)
+        XCTAssertEqual(keptAudio.map(\.sequence), Array(UInt64(8)...UInt64(22)))
+        XCTAssertEqual(
+            reconnectPruned.filter { !$0.isAudio }.map(\.sequence),
+            [1, 2, 23]
+        )
+
+        // Auto reconnects open a fresh server bridge: strip stale old-session turn
+        // boundaries while preserving non-boundary control frames and all audio.
+        let autoStripped = LiveWebSocketClient.stripStaleTurnBoundaries(
+            reconnectPruned,
+            turnMode: "auto"
+        )
+        XCTAssertEqual(autoStripped.filter(\.isAudio).map(\.sequence), keptAudio.map(\.sequence))
+        XCTAssertEqual(
+            autoStripped.filter { !$0.isAudio }.map(\.sequence),
+            [2]
+        )
+        XCTAssertTrue(autoStripped.allSatisfy { !$0.isTurnBoundary })
+
+        // Manual Tap-to-Speak must preserve turn boundaries so an active manual turn
+        // is not corrupted across a reconnect.
+        let manualKept = LiveWebSocketClient.stripStaleTurnBoundaries(
+            reconnectPruned,
+            turnMode: "manual"
+        )
+        XCTAssertEqual(manualKept, reconnectPruned)
+        XCTAssertEqual(
+            manualKept.filter(\.isTurnBoundary).map(\.sequence),
+            [1, 23]
+        )
+
+        // Network handoff uses the tighter 300 ms keep window.
+        let handoffPruned = LiveWebSocketClient.pruneStaleAudioFrames(
+            frames,
+            keepMs: LiveWebSocketClient.networkHandoffAudioKeepMs
+        )
+        XCTAssertEqual(handoffPruned.filter(\.isAudio).count, 3)
+        XCTAssertEqual(handoffPruned.filter(\.isAudio).map(\.sequence), [20, 21, 22])
+    }
+
+    func testPreReadyHandshakeGateHoldsQueuedFramesUntilReadyAndRespectsInFlightCap() {
+        // Pre-ready `.ready` has not arrived yet: even with in-flight budget available,
+        // queued frames must stay buffered behind the handshake gate.
+        XCTAssertFalse(
+            LiveWebSocketClient.canDequeueOutboundFrame(handshakePending: true, inFlightSends: 0)
+        )
+        XCTAssertFalse(
+            LiveWebSocketClient.canDequeueOutboundFrame(handshakePending: true, inFlightSends: 1)
+        )
+        XCTAssertTrue(
+            LiveWebSocketClient.canDequeueOutboundFrame(handshakePending: false, inFlightSends: 0)
+        )
+        XCTAssertTrue(
+            LiveWebSocketClient.canDequeueOutboundFrame(handshakePending: false, inFlightSends: 7)
+        )
+        XCTAssertFalse(
+            LiveWebSocketClient.canDequeueOutboundFrame(handshakePending: false, inFlightSends: 8)
+        )
+
+        // Exercise the gate against a real bounded ring: nothing dequeues before ready,
+        // then ready clears the gate and dequeues at most maxInFlightSends FIFO frames.
+        var buffer = BoundedOutboundRingBuffer(
+            maxFrames: 16,
+            maxBytes: 10_000,
+            maxDurationMs: 2_000
+        )
+        for sequence in 1...10 {
+            buffer.append(
+                BufferedOutboundFrame(
+                    payload: "audio-\(sequence)",
+                    isAudio: true,
+                    byteCount: 8,
+                    durationMs: 20,
+                    sequence: UInt64(sequence)
+                )
+            )
+        }
+
+        var inFlightSends = 0
+        var poppedBeforeReady: [UInt64] = []
+        while LiveWebSocketClient.canDequeueOutboundFrame(
+            handshakePending: true,
+            inFlightSends: inFlightSends
+        ), let next = buffer.popFirst() {
+            poppedBeforeReady.append(next.sequence)
+            inFlightSends += 1
+        }
+        XCTAssertTrue(poppedBeforeReady.isEmpty)
+        XCTAssertEqual(buffer.count, 10)
+
+        var poppedAfterReady: [UInt64] = []
+        while LiveWebSocketClient.canDequeueOutboundFrame(
+            handshakePending: false,
+            inFlightSends: inFlightSends
+        ), let next = buffer.popFirst() {
+            poppedAfterReady.append(next.sequence)
+            inFlightSends += 1
+        }
+        XCTAssertEqual(poppedAfterReady, Array(UInt64(1)...UInt64(8)))
+        XCTAssertEqual(inFlightSends, 8)
+        XCTAssertEqual(buffer.count, 2)
+    }
 }
