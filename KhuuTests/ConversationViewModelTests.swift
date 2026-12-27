@@ -953,10 +953,10 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertTrue(vm.isStreamStalled)
         XCTAssertTrue(vm.diagnostics.isStreamStalled)
 
-        // A genuine server progress frame clears the stall flag immediately.
-        env.ws.onFrame?(.turnProgress(turnId: 1))
+        // A genuine translation-progress frame clears the stall flag immediately.
+        env.ws.onFrame?(outputTranscriptFrame(text: "สวัสดีครับ"))
         let clearedStall = await waitUntil { !vm.isStreamStalled && !vm.diagnostics.isStreamStalled }
-        XCTAssertTrue(clearedStall, "server progress frame must clear stream stall")
+        XCTAssertTrue(clearedStall, "genuine progress frame must clear stream stall")
         XCTAssertFalse(vm.isStreamStalled)
         XCTAssertFalse(vm.diagnostics.isStreamStalled)
     }
@@ -5302,6 +5302,210 @@ final class ConversationViewModelTests: XCTestCase {
             ConversationViewModel.manualFallbackErrorReason(for: NSError(domain: "test", code: 1)),
             "error"
         )
+    }
+
+    // MARK: - Wave 2: Supervised Auto Live recovery & self-healing
+
+    func testRetryableDegradedSnapshotKeepsSupervisedAutoLiveWhileNonRetryableTearsDown() async {
+        // Retryable degraded: Auto Live stays alive in supervised reconnecting state.
+        do {
+            let env = makeEnv()
+            defer { env.cleanup() }
+            let vm = env.vm
+
+            await vm.startAutoLive()
+            env.ws.onFrame?(readyFrame())
+            _ = await assertWaitUntil { vm.liveState == .listening }
+
+            let retryable = WebSocketRecoverySnapshot(
+                phase: .degraded,
+                attempt: 5,
+                maxAttempts: 5,
+                message: "Connection lost. Retrying.",
+                isRetryableDegraded: true
+            )
+            env.ws.emitRecoverySnapshot(retryable)
+            let supervised = await waitUntil {
+                vm.liveState == .reconnecting
+                    && vm.sessionConnection.lastRecoveryPhase == .degraded
+            }
+            XCTAssertTrue(supervised, "retryable degraded must keep Auto Live supervised in .reconnecting")
+            XCTAssertEqual(vm.liveMode, "auto")
+            XCTAssertTrue(vm.isAutoLiveActive)
+            XCTAssertEqual(vm.sessionConnection.lastRecoveryMessage, "Connection lost. Retrying.")
+            XCTAssertFalse(vm.isStreamStalled)
+
+            env.ws.onDisconnected?("Connection lost. Retrying.")
+            let paused = await waitUntil {
+                vm.liveState == .reconnecting && vm.errorMessage == "Connection lost. Retrying."
+            }
+            XCTAssertTrue(paused, "retryable degraded disconnect must enter offline pause")
+            XCTAssertEqual(vm.liveMode, "auto", "retryable degraded disconnect must not tear down Auto Live")
+            XCTAssertTrue(vm.isAutoLiveActive)
+            XCTAssertGreaterThanOrEqual(env.engine.flushPlaybackCount, 1, "offline pause must flush stale playback")
+        }
+
+        // Non-retryable degraded: existing terminal teardown semantics stay unchanged.
+        do {
+            let env = makeEnv()
+            defer { env.cleanup() }
+            let vm = env.vm
+
+            await vm.startAutoLive()
+            env.ws.emitRecoverySnapshot(
+                WebSocketRecoverySnapshot(
+                    phase: .degraded,
+                    attempt: 5,
+                    maxAttempts: 5,
+                    message: "Connection lost. Unable to reconnect."
+                )
+            )
+            let cleared = await waitUntil { vm.liveState == .idle }
+            XCTAssertTrue(cleared, "non-retryable degraded must clear liveState to .idle")
+            XCTAssertEqual(vm.sessionConnection.lastRecoveryPhase, .degraded)
+
+            env.ws.onDisconnected?("Connection lost. Unable to reconnect.")
+            let tornDown = await waitUntil {
+                vm.liveMode == nil && vm.liveState == .idle
+                    && vm.errorMessage == "Connection lost. Unable to reconnect."
+            }
+            XCTAssertTrue(tornDown, "non-retryable degraded disconnect must tear down the session")
+        }
+    }
+
+    func testSocketOnlyFramesDoNotResetTranslationStallTracking() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.startAutoLive()
+        env.ws.setRecoverySnapshot(WebSocketRecoverySnapshot(phase: .connected))
+        env.ws.onFrame?(readyFrame())
+        _ = await assertWaitUntil { vm.liveState == .listening }
+        env.ws.onFrame?(outputTranscriptFrame(text: "สวัสดี"))
+        _ = await assertWaitUntil { vm.liveState == .translating }
+
+        let base = ProcessInfo.processInfo.systemUptime * 1000.0
+        vm.evaluateStreamWatchdog(nowMs: base)
+        vm.evaluateStreamWatchdog(nowMs: base + ConversationViewModel.streamStallThresholdMs + 500)
+        XCTAssertTrue(vm.isStreamStalled)
+        XCTAssertTrue(vm.diagnostics.isStreamStalled)
+
+        env.ws.onFrame?(.health(LiveHealthEvent(
+            code: .asrStall,
+            severity: "warn",
+            message: "slow",
+            detail: "consecutiveStalls=1"
+        )))
+        env.ws.onFrame?(.devTelemetry(LiveTurnTelemetry(turnId: 1)))
+        env.ws.onFrame?(.turnProgress(turnId: 1))
+        try? await Task.sleep(for: .milliseconds(50))
+
+        XCTAssertTrue(vm.isStreamStalled, ".health/.devTelemetry/.turnProgress must not reset translation stall")
+        XCTAssertTrue(vm.diagnostics.isStreamStalled)
+
+        env.ws.onFrame?(outputTranscriptFrame(text: "สวัสดีครับ"))
+        let cleared = await waitUntil { !vm.isStreamStalled && !vm.diagnostics.isStreamStalled }
+        XCTAssertTrue(cleared, "genuine outputTranscript must clear translation stall")
+    }
+
+    func testPlaybackEndAfterTurnCompleteReconcilesTranslatingToListening() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(readyFrame(
+            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
+            liveModel: .sonioxStsV6,
+            liveTts: .sonioxTtsRtV2,
+            engine: "soniox_sts_v6",
+            engineSubMode: "simultaneous"
+        ))
+        _ = await assertWaitUntil { vm.liveState == .listening }
+
+        env.ws.onFrame?(outputTranscriptFrame(text: "สวัสดี", turnId: 1, turnSeq: 1, segmentId: "s1"))
+        env.engine.onPlaybackStateChanged?(PlaybackStateEvent(
+            isPlaying: true,
+            isSpeakerAudible: true,
+            remainingMs: 20,
+            hardwareTailMs: 120
+        ))
+        _ = await assertWaitUntil { vm.isPlayingLiveAudio }
+
+        env.ws.onFrame?(turnCompleteFrame(turnId: 1, turnSeq: 1, segmentId: "s1"))
+        _ = await assertWaitUntil { vm.turns.count == 1 }
+        XCTAssertEqual(vm.liveState, .translating)
+
+        env.engine.onPlaybackStateChanged?(PlaybackStateEvent(
+            isPlaying: false,
+            isSpeakerAudible: false,
+            remainingMs: 0,
+            hardwareTailMs: 120
+        ))
+        let listening = await waitUntil { vm.liveState == .listening }
+        XCTAssertTrue(listening, "playback end after turnComplete must reconcile stuck .translating")
+    }
+
+    func testAsrStallConsecutiveStallsTriggersWatchdogForceReconnect() async {
+        XCTAssertEqual(
+            SessionConnectionStore.parseConsecutiveStalls(
+                from: "loudSpeechRunMs=18200 sinceLastAcceptedTokenMs=18400 consecutiveStalls=2"
+            ),
+            2
+        )
+        XCTAssertEqual(
+            SessionConnectionStore.parseConsecutiveStalls(from: "foo=1;consecutiveStalls=3"),
+            3
+        )
+        XCTAssertEqual(SessionConnectionStore.parseConsecutiveStalls(from: "consecutiveStalls=1"), 1)
+        XCTAssertEqual(SessionConnectionStore.parseConsecutiveStalls(from: "foo=1"), 0)
+        XCTAssertEqual(SessionConnectionStore.parseConsecutiveStalls(from: "consecutiveStalls=0"), 0)
+        XCTAssertEqual(SessionConnectionStore.parseConsecutiveStalls(from: nil), 0)
+
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        await vm.startAutoLive()
+        let before = env.ws.forceReconnectCount
+
+        env.ws.onFrame?(.health(LiveHealthEvent(
+            code: .asrStall,
+            severity: "warn",
+            message: "Reconnecting to recover translation.",
+            detail: "loudSpeechRunMs=18200 sinceLastAcceptedTokenMs=18400 consecutiveStalls=2"
+        )))
+        let forced = await waitUntil { env.ws.forceReconnectReasons.contains(.watchdog) }
+        XCTAssertTrue(forced, "consecutiveStalls >= 2 must force a watchdog reconnect")
+        XCTAssertEqual(env.ws.forceReconnectCount, before + 1)
+
+        env.ws.onFrame?(.health(LiveHealthEvent(
+            code: .asrStall,
+            severity: "warn",
+            message: "catching up",
+            detail: "consecutiveStalls=1"
+        )))
+        try? await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(env.ws.forceReconnectCount, before + 1, "single asr_stall must not force reconnect")
+    }
+
+    func testEngineErrorSchedulesCaptureHealRetryWhenAutoLiveCaptureIsDead() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(readyFrame())
+        _ = await assertWaitUntil { vm.liveState == .listening }
+        env.engine.setCapturing(false)
+        let before = env.engine.startCaptureCount
+
+        env.engine.onEngineError?("capture pipeline failed")
+        let healed = await waitUntil(timeoutMs: 2_500) {
+            env.engine.startCaptureCount > before
+        }
+        XCTAssertTrue(healed, "onEngineError with dead capture must schedule delayed capture heal")
+        XCTAssertNotNil(vm.errorMessage)
     }
 
 }

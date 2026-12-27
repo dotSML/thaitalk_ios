@@ -65,7 +65,16 @@ public struct HealthBannerView: View {
         }
     }
 
-    private var displayMessage: String {
+    var displayMessage: String {
+        if event.code == .asrStall {
+            let consecutiveStalls = SessionConnectionStore.parseConsecutiveStalls(from: event.detail)
+            let mentionsReconnect = event.message?.localizedCaseInsensitiveContains("reconnect") ?? false
+            if consecutiveStalls >= 2 || mentionsReconnect,
+               let escalated = event.message?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !escalated.isEmpty {
+                return escalated
+            }
+        }
         if let localized = copy.healthBanners[event.code.rawValue], !localized.isEmpty {
             return localized
         }

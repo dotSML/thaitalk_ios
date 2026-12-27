@@ -1051,4 +1051,44 @@ final class UIPolishTests: XCTestCase {
         XCTAssertEqual(container.screenMode, .faceToFace)
         XCTAssertFalse(container.conversationVM.settings.gatheringMode)
     }
+    @MainActor
+    func testHealthBannerEscalatesRepeatedAsrStallMessageButKeepsLocalizedSingleWarning() {
+        let copy = PaneCopy.make(pane: .en, partner: .en)
+        let regular = HealthBannerView(
+            event: LiveHealthEvent(
+                code: .asrStall,
+                severity: "warn",
+                message: "Server stalled",
+                detail: "loudSpeechRunMs=7000 consecutiveStalls=1"
+            ),
+            copy: copy,
+            onDismiss: {}
+        )
+        XCTAssertEqual(regular.displayMessage, copy.healthBanners["asr_stall"])
+
+        let escalated = HealthBannerView(
+            event: LiveHealthEvent(
+                code: .asrStall,
+                severity: "warn",
+                message: "Reconnecting to recover translation.",
+                detail: "loudSpeechRunMs=18200 consecutiveStalls=2"
+            ),
+            copy: copy,
+            onDismiss: {}
+        )
+        XCTAssertEqual(escalated.displayMessage, "Reconnecting to recover translation.")
+
+        let mentionOnly = HealthBannerView(
+            event: LiveHealthEvent(
+                code: .asrStall,
+                severity: "warn",
+                message: "Reconnecting live audio",
+                detail: "consecutiveStalls=1"
+            ),
+            copy: copy,
+            onDismiss: {}
+        )
+        XCTAssertEqual(mentionOnly.displayMessage, "Reconnecting live audio")
+    }
+
 }

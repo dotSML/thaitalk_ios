@@ -282,6 +282,13 @@ public final class AppContainer {
         walkieRoom.isWalkieVisible = (screenMode == .walkie)
         walkieRoom.reconnectNowIfNeeded()
         idleTimer.setSceneActive(true)
+        if sessionConnection.isAutoLiveActive,
+           !sessionConnection.isAutoLivePausedForOffline,
+           !sessionConnection.isInterrupted,
+           !sessionConnection.capturePausedByInterruption,
+           !sessionConnection.isMicMuted {
+            sessionConnection.healAutoLiveCaptureIfNeeded()
+        }
         if isAppLaunched {
             if let pending = pendingIntentAction ?? AppIntentLaunchCoordinator.shared.consumeQueuedAction() {
                 pendingIntentAction = nil
@@ -349,7 +356,7 @@ public final class AppContainer {
         // Network recovery & interface transition wiring
         networkMonitor.onBecameOnline = { [weak self] in
             guard let self else { return }
-            self.sessionConnection.handleNetworkBecameOnline()
+            self.conversationVM.handleNetworkBecameOnline()
             self.walkieRoom.handleNetworkInterfaceChanged()
             Task { await self.sessionConnection.refreshCapabilities() }
         }
