@@ -92,6 +92,7 @@ const MANUAL_LIVE_MAX_SESSION_AGE_MS = 0;
 const SESSION_INIT_WAIT_MS = 1_500;
 const CLIENT_PING_INTERVAL_MS = 25_000;
 const BINARY_AUDIO_REJECT_LOG_THROTTLE_MS = 5_000;
+const BINARY_AUDIO_RATE_LIMIT_HEALTH_THROTTLE_MS = 5_000;
 const MAX_TRACKED_TURN_METRICS = 256;
 const LIVE_UPGRADE_RATE_LIMIT_PER_IP = 180;
 const LIVE_UPGRADE_RATE_WINDOW_MS = 60_000;
@@ -101,6 +102,7 @@ const LIVE_PARAM_WARNING_TRUNCATE_CHARS = 48;
 const WS_CLOSE_NORMAL = 1000;
 const WS_CLOSE_GOING_AWAY = 1001;
 const WS_CLOSE_POLICY_VIOLATION = 1008;
+const WS_CLOSE_INTERNAL_ERROR = 1011;
 const PRE_READY_CONTROL_TYPES = new Set<string>([
   'toneUpdate',
   'genderUpdate',
@@ -1173,6 +1175,7 @@ async function handleClientConnection(
   let droppedClientAudioChunks = 0;
   let lastClientAudioDropHealthAt = 0;
   let lastBinaryFrameRejectLogAt = 0;
+  let lastBinaryRateLimitHealthAt = Number.NEGATIVE_INFINITY;
   const logBinaryFrameRejected = (reason: string) => {
     const now = Date.now();
     if (now - lastBinaryFrameRejectLogAt < BINARY_AUDIO_REJECT_LOG_THROTTLE_MS) {
@@ -1441,6 +1444,7 @@ async function handleClientConnection(
       return;
     }
 
+    missedClientPongs += 1;
     if (missedClientPongs >= 2) {
       clientClosed = true;
       clearInterval(keepaliveInterval);
@@ -1453,7 +1457,6 @@ async function handleClientConnection(
       return;
     }
 
-    missedClientPongs += 1;
     try {
       clientWs.ping();
     } catch {
@@ -1510,6 +1513,23 @@ async function handleClientConnection(
         const result = activeBridge.sendBinaryAudioFrame(binaryFrame);
         if (!result.accepted) {
           logBinaryFrameRejected(result.reason);
+          if (result.reason === 'rate_limited') {
+            const now = Date.now();
+            if (
+              now - lastBinaryRateLimitHealthAt >=
+              BINARY_AUDIO_RATE_LIMIT_HEALTH_THROTTLE_MS
+            ) {
+              lastBinaryRateLimitHealthAt = now;
+              sendJson({
+                type: 'health',
+                code: 'queue_busy',
+                severity: 'warn',
+                message:
+                  'Audio burst exceeded live rate limit — resynchronizing stream.',
+                detail: 'binaryAudio=rate_limited',
+              });
+            }
+          }
           return;
         }
         protocolGuard.recordBinaryAudioBytes(result.payloadBytes);
@@ -1796,16 +1816,22 @@ async function handleClientConnection(
     closeBridge();
     if (!clientClosed && clientWs.readyState === WebSocket.OPEN) {
       clearInterval(keepaliveInterval);
+      let closeCode: number = WS_CLOSE_NORMAL;
       if (code && code !== 1000 && reason) {
         const mapped = mapSonioxBridgeError(new Error(reason));
+        closeCode = mapped.fatal
+          ? WS_CLOSE_POLICY_VIOLATION
+          : WS_CLOSE_INTERNAL_ERROR;
         sendJson({
           type: 'error',
           error: mapped.message,
           ...(mapped.fatal ? { fatal: true } : {}),
         });
+      } else if (code && code !== 1000) {
+        closeCode = WS_CLOSE_INTERNAL_ERROR;
       }
       try {
-        clientWs.close();
+        clientWs.close(closeCode);
       } catch {
         // Ignore close race
       }
@@ -2223,11 +2249,21 @@ async function handleClientConnection(
   } catch (err) {
     clearInterval(keepaliveInterval);
     closeBridge();
+    const errMessage = err instanceof Error ? err.message : err;
+    if (clientClosed || clientWs.readyState !== WebSocket.OPEN) {
+      console.info(
+        '[LiveBridge] Session setup aborted after client disconnect:',
+        activeLiveModel,
+        direction,
+        errMessage
+      );
+      return;
+    }
     console.error(
       '[LiveBridge] Session setup failed:',
       activeLiveModel,
       direction,
-      err instanceof Error ? err.message : err
+      errMessage
     );
     const mapped = mapSonioxBridgeError(err);
     sendJson({
@@ -2235,12 +2271,12 @@ async function handleClientConnection(
       error: mapped.message,
       ...(mapped.fatal ? { fatal: true } : {}),
     });
-    if (clientWs.readyState === WebSocket.OPEN) {
-      try {
-        clientWs.close();
-      } catch {
-        // Ignore close race
-      }
+    try {
+      clientWs.close(
+        mapped.fatal ? WS_CLOSE_POLICY_VIOLATION : WS_CLOSE_INTERNAL_ERROR
+      );
+    } catch {
+      // Ignore close race
     }
   }
 }
