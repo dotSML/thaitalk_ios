@@ -237,7 +237,9 @@ export function parseScenePreset(value: unknown): LiveScenePreset {
 export function parsePausePacing(value: unknown): LivePausePacing {
   if (typeof value !== 'string') return 'normal';
   const normalized = value.trim().toLowerCase();
-  return normalized === 'relaxed' || normalized === 'normal'
+  return normalized === 'fast' ||
+    normalized === 'relaxed' ||
+    normalized === 'normal'
     ? normalized
     : 'normal';
 }

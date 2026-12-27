@@ -690,7 +690,7 @@ test('streamLiveTextTranslation supports Haiku->Helium cross-provider fallback, 
     assert.equal(fbCalls, 0);
   }
 
-  // 4. Mid-stream 529 AFTER a yielded-but-undelivered delta heals via fallback
+  // 4. Mid-stream 529 AFTER a yielded-but-undelivered sub-threshold delta heals via fallback
   let postDeltaFbCalls = 0;
   const postDeltaDeltas: string[] = [];
   const healedRes = await streamLiveTextTranslation({
@@ -703,7 +703,8 @@ test('streamLiveTextTranslation supports Haiku->Helium cross-provider fallback, 
     onTextDelta: (d) => postDeltaDeltas.push(d),
     anthropicStreamOpener: async () =>
       (async function* () {
-        yield 'สวัสดี';
+        // Sub-threshold partial stays buffered, so no delta is delivered before the 529.
+        yield 'ส';
         throw new Error('Anthropic API (529 overloaded_error): Overloaded');
       })(),
     aiClient: makeMockAiClient(async () => {
@@ -2483,13 +2484,15 @@ test('streamLiveTextTranslation rejects guardrail-violating streamed output when
   assert.equal(guardrailEvents[0]?.targetLang, 'th');
 });
 
-test('streamLiveTextTranslation holds deltas until validation, rejects echo/parrot/meta without calling onTextDelta, and flushes valid deltas at end', async () => {
-  // Valid stream: deltas are held while streaming and flushed in order at completion.
+test('streamLiveTextTranslation emits validated deltas incrementally before stream end, rejects echo/parrot/meta without calling onTextDelta, and flushes valid buffered turns', async () => {
+  // Valid stream: once the opening release threshold is satisfied, validated deltas
+  // flow immediately and subsequent deltas emit incrementally before stream completion.
   const deltas: string[] = [];
   let releaseSecond!: () => void;
   const secondGate = new Promise<void>((resolve) => {
     releaseSecond = resolve;
   });
+  let streamPromise: Promise<unknown> = Promise.resolve();
   const streamStarted = new Promise<void>((resolve) => {
     const aiClient = makeMockAiClient(async () => {
       resolve();
@@ -2499,7 +2502,7 @@ test('streamLiveTextTranslation holds deltas until validation, rejects echo/parr
         yield { text: 'ครับ' };
       })();
     });
-    void streamLiveTextTranslation({
+    streamPromise = streamLiveTextTranslation({
       systemInstruction: 'BASE',
       turnPrompt: 'Hello',
       sourceText: 'Hello',
@@ -2510,9 +2513,13 @@ test('streamLiveTextTranslation holds deltas until validation, rejects echo/parr
   });
   await streamStarted;
   await new Promise((resolve) => setTimeout(resolve, 15));
-  assert.deepEqual(deltas, [], 'No delta may be emitted before the stream validates');
+  assert.deepEqual(
+    deltas,
+    ['สวัสดี'],
+    'Validated opening delta must stream before the stream finishes'
+  );
   releaseSecond();
-  await new Promise((resolve) => setTimeout(resolve, 15));
+  await streamPromise;
   assert.deepEqual(deltas, ['สวัสดี', 'ครับ']);
 
   // Echo trigger: same-language output is rejected before any delta callback.
@@ -2587,6 +2594,202 @@ test('streamLiveTextTranslation holds deltas until validation, rejects echo/parr
   );
   assert.deepEqual(metaDeltas, []);
   assert.ok(metaEvents.length === 1);
+});
+
+test('streamLiveTextTranslation buffers sub-threshold output until completion and flushes valid short turns after final validation', async () => {
+  const deltas: string[] = [];
+  let releaseDone!: () => void;
+  const doneGate = new Promise<void>((resolve) => {
+    releaseDone = resolve;
+  });
+  let pending: ReturnType<typeof streamLiveTextTranslation> = Promise.resolve(
+    {} as Awaited<ReturnType<typeof streamLiveTextTranslation>>
+  );
+  const started = new Promise<void>((resolve) => {
+    const aiClient = makeMockAiClient(async () => {
+      resolve();
+      return (async function* () {
+        yield { text: 'ดี' };
+        await doneGate;
+      })();
+    });
+    pending = streamLiveTextTranslation({
+      systemInstruction: 'BASE',
+      turnPrompt: 'Good night',
+      sourceText: 'Good night',
+      targetLang: 'th',
+      fallbackProvider: null,
+      onTextDelta: (delta) => deltas.push(delta),
+      aiClient,
+    });
+  });
+  await started;
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.deepEqual(deltas, [], 'Sub-threshold output must stay buffered');
+  releaseDone();
+  const result = await pending;
+  assert.equal(result.fullText, 'ดี');
+  assert.deepEqual(deltas, ['ดี']);
+});
+
+test('streamLiveTextTranslation fails closed on mid-stream and final guardrail rejection', async () => {
+  // Mid-stream rejection: first validated delta is emitted, then the next chunk
+  // introduces a third-language script that must be rejected before emission.
+  const midDeltas: string[] = [];
+  const midEvents: Array<{ reason?: string; action?: string }> = [];
+  await assert.rejects(
+    () =>
+      streamLiveTextTranslation({
+        systemInstruction: 'BASE',
+        turnPrompt: 'Hello',
+        sourceText: 'Hello',
+        targetLang: 'th',
+        fallbackProvider: null,
+        onGuardrailEvent: (event) => midEvents.push(event),
+        onTextDelta: (delta) => midDeltas.push(delta),
+        aiClient: makeMockAiClient(async () =>
+          createFakeStream(['สวัสดีครับ', ' 안녕하세요'])
+        ),
+      }),
+    (err: unknown) =>
+      err instanceof TranslationGuardrailError &&
+      err.reason === 'invalid_live_output'
+  );
+  assert.deepEqual(midDeltas, ['สวัสดีครับ']);
+  assert.equal(midEvents.length, 1);
+  assert.equal(midEvents[0]?.reason, 'invalid_live_output');
+  assert.equal(midEvents[0]?.action, 'rejected');
+
+  // Final rejection: mid-stream release passes, but the final isFinal=true gate
+  // still runs on completion and rejects non-speech hallucination output.
+  const finalDeltas: string[] = [];
+  const finalEvents: Array<{ reason?: string; action?: string }> = [];
+  await assert.rejects(
+    () =>
+      streamLiveTextTranslation({
+        systemInstruction: 'BASE',
+        turnPrompt: 'Translate Thai to English',
+        sourceText: 'สวัสดีครับวันนี้ไปไหนกันนะ',
+        sourceLang: 'th',
+        targetLang: 'en',
+        fallbackProvider: null,
+        onGuardrailEvent: (event) => finalEvents.push(event),
+        onTextDelta: (delta) => finalDeltas.push(delta),
+        aiClient: makeMockAiClient(async () => createFakeStream(['Untertitel'])),
+      }),
+    (err: unknown) =>
+      err instanceof TranslationGuardrailError &&
+      err.reason === 'invalid_live_output'
+  );
+  assert.deepEqual(finalDeltas, ['Untertitel']);
+  assert.equal(finalEvents.length, 1);
+  assert.equal(finalEvents[0]?.reason, 'invalid_live_output');
+  assert.equal(finalEvents[0]?.action, 'rejected');
+});
+
+test('streamLiveTextTranslation forwards knownTerms so valid brand copy-throughs pass the output gate', async () => {
+  const withKnownDeltas: string[] = [];
+  const withKnown = await streamLiveTextTranslation({
+    systemInstruction: 'BASE',
+    turnPrompt: 'Translate',
+    sourceText: 'ไป Grab',
+    sourceLang: 'th',
+    targetLang: 'th',
+    knownTerms: ['Grab'],
+    fallbackProvider: null,
+    onTextDelta: (delta) => withKnownDeltas.push(delta),
+    aiClient: makeMockAiClient(async () => createFakeStream(['Grab'])),
+  });
+  assert.equal(withKnown.fullText, 'Grab');
+  assert.deepEqual(withKnownDeltas, ['Grab']);
+
+  const withoutKnownDeltas: string[] = [];
+  const withoutKnownEvents: Array<{ reason?: string; action?: string }> = [];
+  await assert.rejects(
+    () =>
+      streamLiveTextTranslation({
+        systemInstruction: 'BASE',
+        turnPrompt: 'Translate',
+        sourceText: 'ไป Grab',
+        sourceLang: 'th',
+        targetLang: 'th',
+        fallbackProvider: null,
+        onGuardrailEvent: (event) => withoutKnownEvents.push(event),
+        onTextDelta: (delta) => withoutKnownDeltas.push(delta),
+        aiClient: makeMockAiClient(async () => createFakeStream(['Grab'])),
+      }),
+    (err: unknown) =>
+      err instanceof TranslationGuardrailError &&
+      err.reason === 'invalid_live_output'
+  );
+  assert.deepEqual(withoutKnownDeltas, []);
+  assert.equal(withoutKnownEvents.length, 1);
+  assert.equal(withoutKnownEvents[0]?.reason, 'invalid_live_output');
+});
+
+test('generateNativeTranslation and polishRegisterTranslation forward knownTerms to the output gate', async () => {
+  const source = 'ไป Grab';
+  const mockTranslationClient = () =>
+    makeTranslationMockClient(async () =>
+      translatedJsonResponse('Grab', { sourceLang: 'th', targetLang: 'th' })
+    );
+  await assert.rejects(
+    () =>
+      generateNativeTranslation({
+        text: source,
+        sourceLang: 'th',
+        targetLang: 'th',
+        tone: 'casual',
+        speakerGender: 'female',
+        disableRetry: true,
+        aiClient: mockTranslationClient(),
+      }),
+    (err: unknown) =>
+      err instanceof TranslationGuardrailError &&
+      err.reason === 'invalid_live_output'
+  );
+  const nativeWithKnownTerms = await generateNativeTranslation({
+    text: source,
+    sourceLang: 'th',
+    targetLang: 'th',
+    tone: 'casual',
+    speakerGender: 'female',
+    knownTerms: ['Grab'],
+    disableRetry: true,
+    aiClient: mockTranslationClient(),
+  });
+  assert.equal(nativeWithKnownTerms.translation, 'Grab');
+
+  const mockPolishClient = () =>
+    makeTranslationMockClient(async () => ({
+      text: JSON.stringify({ status: 'translated', translation: 'Grab' }),
+    }));
+  await assert.rejects(
+    () =>
+      polishRegisterTranslation({
+        sourceText: source,
+        sourceLang: 'th',
+        targetLang: 'th',
+        tone: 'casual',
+        speakerGender: 'female',
+        singleAttempt: true,
+        aiClient: mockPolishClient(),
+      }),
+    (err: unknown) =>
+      err instanceof TranslationGuardrailError &&
+      err.reason === 'invalid_live_output'
+  );
+  const polishedWithKnownTerms = await polishRegisterTranslation({
+    sourceText: source,
+    sourceLang: 'th',
+    targetLang: 'th',
+    tone: 'casual',
+    speakerGender: 'female',
+    knownTerms: ['Grab'],
+    singleAttempt: true,
+    aiClient: mockPolishClient(),
+  });
+  assert.equal(polishedWithKnownTerms.translation, 'Grab');
 });
 
 test('STRICT_TRANSLATION_RESPONSE_SCHEMA includes parsed phonetic/alternatives fields and supports Estonian enums', () => {
@@ -4796,7 +4999,8 @@ test('streamLiveTextTranslation enforces open, first-chunk, and post-text chunk-
   let postTextReturned = false;
   const postTextDeltas: string[] = [];
   const postTextClient = makeStreamTextAiClient(() =>
-    makeHangingStream('สวัสดีครับ', () => {
+    // Sub-threshold partial remains buffered (not released) before the post-text stall.
+    makeHangingStream('ส', () => {
       postTextReturned = true;
     })
   );
