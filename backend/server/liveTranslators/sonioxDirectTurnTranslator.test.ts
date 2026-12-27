@@ -164,6 +164,7 @@ interface HostHarness {
   ) => void;
   setHasActiveClonedVoices: (value: boolean) => void;
   setSttLagMs: (value: number) => void;
+  setKnownCopyThroughTerms: (terms: string[]) => void;
 }
 
 function createHostHarness(params: SonioxLiveSessionParams): HostHarness {
@@ -192,6 +193,7 @@ function createHostHarness(params: SonioxLiveSessionParams): HostHarness {
   let simultaneousActive = Boolean(params.simultaneousSpeech);
   let hasActiveClonedVoices = false;
   let sttLagMs = 0;
+  let knownCopyThroughTerms: string[] = [];
   const devConfig = resolveServerDevConfig(params.devConfig);
   const devOverrides: Partial<ServerDevConfig> = {};
   const gatheringProfiles = new Map<string, GatheringSpeakerProfile>();
@@ -271,7 +273,7 @@ function createHostHarness(params: SonioxLiveSessionParams): HostHarness {
     resolveFaceToFaceMatchedVoice: (sourceLang) =>
       faceToFaceMatchedVoices.get(sourceLang),
     getEffectiveSpeakerMemory: () => params.speakerMemory,
-    getKnownCopyThroughTerms: () => [],
+    getKnownCopyThroughTerms: () => knownCopyThroughTerms,
     isSimultaneousSpeechActive: () => simultaneousActive,
     getGatheringSpeakerProfile: (speakerId) =>
       gatheringProfiles.get(speakerId),
@@ -439,6 +441,9 @@ function createHostHarness(params: SonioxLiveSessionParams): HostHarness {
     },
     setSttLagMs: (value) => {
       sttLagMs = value;
+    },
+    setKnownCopyThroughTerms: (terms) => {
+      knownCopyThroughTerms = terms;
     },
   };
 }
@@ -3334,6 +3339,133 @@ test('sonioxDirectTurnTranslator unscoped onCancelPlayback aborts in-flight fall
     assert.equal(harness.outputs.length, 0);
     assert.equal(harness.completes.length, 0);
     assert.equal(harness.tts.starts.length, 0);
+  } finally {
+    translator.dispose();
+  }
+});
+
+test('sonioxDirectTurnTranslator polish mode forwards knownTerms to polishRegisterTranslation so valid copy-through terms pass the live output gate', async () => {
+  const params = makeParams({
+    liveModel: 'soniox_gemini_polish',
+    liveTts: 'soniox-tts-rt-v2',
+    textOnly: true,
+  });
+  const harness = createHostHarness(params);
+  harness.setKnownCopyThroughTerms(['Grab']);
+  const restoreKey = withEnvValue(
+    'GEMINI_API_KEY',
+    'test_polish_known_terms_key'
+  );
+  let polishFetchCalls = 0;
+  const restoreFetch = withMockFetch(async () => {
+    polishFetchCalls += 1;
+    return new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    status: 'translated',
+                    source_lang: 'th',
+                    target_lang: 'th',
+                    translation: 'Grab',
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  });
+  const translator = createSonioxDirectTurnTranslator(
+    harness.host,
+    makeOptions(harness, {
+      canUseGeminiFallback: () => true,
+      streamTextTranslation: async () => makeStreamResult('unused'),
+    })
+  );
+  try {
+    resetGeminiTextCooldownForTesting();
+    translator.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'th',
+      targetLang: 'th',
+    });
+    feedTokens(translator, [
+      translationToken('ไปรับ Grab', {
+        language: 'th',
+        source_language: 'th',
+      }),
+    ]);
+    translator.onTurnDispatched(
+      makeTask(1, 'ไป Grab', { sourceLang: 'th', targetLang: 'th' })
+    );
+    await waitForCondition(
+      () => harness.completes.length === 1,
+      2_500,
+      'knownTerms polish completion'
+    );
+    assert.equal(polishFetchCalls, 1);
+    assert.deepEqual(harness.polishOutcomes, [
+      { turnId: 1, outcome: 'polished' },
+    ]);
+    assert.equal(harness.finals.at(-1)?.text, 'Grab');
+    assert.ok(
+      harness.replaces.some(
+        (entry) => entry.turnId === 1 && entry.text === 'Grab'
+      ),
+      'polished copy-through term must replace the direct caption'
+    );
+    assert.equal(harness.guardrail.length, 0);
+    assert.equal(harness.completes[0]?.empty, false);
+    assert.equal(harness.telemetry[0]?.patch.mtUsedFallback, true);
+  } finally {
+    restoreFetch();
+    restoreKey();
+    resetGeminiTextCooldownForTesting();
+    translator.dispose();
+  }
+});
+
+test('sonioxDirectTurnTranslator direct fast mode forwards knownTerms to final live validation so 4-char glossary names survive EN->TH', async () => {
+  const params = makeParams({
+    liveModel: 'soniox_sts_v6',
+    liveTts: 'soniox-tts-rt-v2',
+    textOnly: true,
+  });
+  const harness = createHostHarness(params);
+  harness.setKnownCopyThroughTerms(['Sten']);
+  const translator = createSonioxDirectTurnTranslator(
+    harness.host,
+    makeOptions(harness, {
+      canUseGeminiFallback: () => false,
+    })
+  );
+  try {
+    translator.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    feedTokens(translator, [
+      translationToken('Sten', {
+        language: 'th',
+        source_language: 'en',
+      }),
+    ]);
+    translator.onTurnDispatched(
+      makeTask(1, 'Call Sten', { sourceLang: 'en', targetLang: 'th' })
+    );
+    await waitForCondition(
+      () => harness.completes.length === 1,
+      2_500,
+      'direct knownTerms completion'
+    );
+    assert.equal(harness.guardrail.length, 0);
+    assert.equal(harness.finals.at(-1)?.text, 'Sten');
+    assert.equal(harness.completes[0]?.empty, false);
   } finally {
     translator.dispose();
   }

@@ -755,6 +755,7 @@ export function isInvalidFastTranslationMidStream(params: {
   sourceText: string;
   targetLang: LanguageCode;
   partnerLang: PartnerLanguage;
+  knownTerms?: string[];
 }): boolean {
   const outClean = params.outputText.replace(/\s+/g, ' ').trim();
   if (!outClean) return false;
@@ -780,6 +781,7 @@ export function isInvalidFastTranslationMidStream(params: {
       sourceText: params.sourceText,
       targetLang: params.targetLang,
       isFinal: false,
+      knownTerms: params.knownTerms,
     })
   ) {
     return true;
@@ -807,6 +809,7 @@ export function isInvalidFastTranslationFinal(params: {
   sourceText: string;
   targetLang: LanguageCode;
   partnerLang: PartnerLanguage;
+  knownTerms?: string[];
 }): boolean {
   const outClean = params.outputText.replace(/\s+/g, ' ').trim();
   if (!outClean) return true;
@@ -870,6 +873,7 @@ export function isInvalidFastTranslationFinal(params: {
       sourceText: params.sourceText,
       targetLang: params.targetLang,
       isFinal: true,
+      knownTerms: params.knownTerms,
     })
   ) {
     return true;
