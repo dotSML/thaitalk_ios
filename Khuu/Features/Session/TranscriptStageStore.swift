@@ -61,6 +61,7 @@ public final class TranscriptStageStore {
     @ObservationIgnored private var maybeDeactivateAfterTrailingPlaybackHook: @MainActor () -> Void = {}
     @ObservationIgnored private var resolveDualRouteBusHook: @MainActor (LanguageCode?) -> AudioOutputBus = { _ in .defaultBus }
     @ObservationIgnored private var finishManualTurnHook: @MainActor () -> Void = {}
+    @ObservationIgnored var onDidClearTranscriptHook: (@MainActor () -> Void)?
 
     private struct PendingPhoneticEnrichment {
         let turnId: String
@@ -242,6 +243,7 @@ public final class TranscriptStageStore {
         lastTurnCommitMonotonicMs = nil
         clearTtsCache()
         persistence.saveTurns([])
+        onDidClearTranscriptHook?()
     }
 
     func updateGatheringSpeaker(speakerId: String, customName: String?, gender: SpeakerGender?) {

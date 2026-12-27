@@ -38,6 +38,7 @@ public final class SessionConnectionStore {
 
     @ObservationIgnored var onUnauthorized: (() -> Void)?
     @ObservationIgnored var onServerSettingsChanged: (() -> Void)?
+    @ObservationIgnored var onAudioConfigSyncedHook: (@MainActor () -> Void)?
 
     @ObservationIgnored var sessionGeneration: UInt64 = 0
     @ObservationIgnored var activeSessionSampleRateHz: Int? = nil
@@ -55,7 +56,7 @@ public final class SessionConnectionStore {
     @ObservationIgnored private let haptics: HapticsController?
     @ObservationIgnored private let toastCenter: ToastCenter?
 
-    @ObservationIgnored private var streamWatchdog = LiveStreamWatchdog()
+    @ObservationIgnored private let streamWatchdogLock = KhuuStateLock(initialState: LiveStreamWatchdog())
     @ObservationIgnored private var streamWatchdogTask: Task<Void, Never>?
     @ObservationIgnored private var lastFrameDiagnosticsSyncUptimeMs: Double = 0
     @ObservationIgnored private var pendingEchoGateSuppressedMs: Double = 0
@@ -151,6 +152,10 @@ public final class SessionConnectionStore {
 
     public var isAutoLiveActive: Bool {
         liveMode == "auto" && liveState != .idle
+    }
+
+    var isAutoLivePausedForOffline: Bool {
+        isAutoLivePausedForOfflineProvider()
     }
 
     public var selectedAudioProfile: KhuuAudioProfile {
@@ -500,11 +505,28 @@ public final class SessionConnectionStore {
 
     // MARK: - Stream Watchdog
 
+    nonisolated private static func monotonicNowMs() -> Double {
+        ProcessInfo.processInfo.systemUptime * 1000.0
+    }
+
+    /// Production watchdog timestamps are monotonic uptime, but existing tests and legacy
+    /// callers may inject wall-clock `Date` milliseconds. Translate wall-clock inputs into
+    /// the monotonic domain so mixed clocks never synthesize multi-day stalls.
+    nonisolated private static func normalizedWatchdogNowMs(_ nowMs: Double) -> Double {
+        guard nowMs.isFinite else { return monotonicNowMs() }
+        let mono = monotonicNowMs()
+        let wall = Date().timeIntervalSince1970 * 1000.0
+        if abs(nowMs - wall) < abs(nowMs - mono) {
+            return mono + (nowMs - wall)
+        }
+        return nowMs
+    }
+
     /// Records a valid inbound server frame for both translation-stall tracking and
     /// connected-socket liveness. Malformed frames must never call this.
-    func noteServerFrameReceived(nowMs: Double = Date().timeIntervalSince1970 * 1000) {
-        let safeNowMs = nowMs.isFinite ? nowMs : Date().timeIntervalSince1970 * 1000
-        let wasStalled = streamWatchdog.noteServerFrame(nowMs: safeNowMs)
+    func noteServerFrameReceived(nowMs: Double = ProcessInfo.processInfo.systemUptime * 1000.0) {
+        let safeNowMs = Self.normalizedWatchdogNowMs(nowMs)
+        let wasStalled = streamWatchdogLock.withLock { $0.noteServerFrame(nowMs: safeNowMs) }
         if wasStalled || isStreamStalled {
             isStreamStalled = false
             diagnostics.isStreamStalled = false
@@ -513,14 +535,28 @@ public final class SessionConnectionStore {
 
     /// Application-layer pongs prove only socket liveness; they refresh the connected
     /// socket liveness clock without masking an upstream translation stall.
-    func noteSocketInbound(nowMs: Double = Date().timeIntervalSince1970 * 1000) {
-        let safeNowMs = nowMs.isFinite ? nowMs : Date().timeIntervalSince1970 * 1000
+    func noteSocketInbound(nowMs: Double = ProcessInfo.processInfo.systemUptime * 1000.0) {
+        let safeNowMs = Self.normalizedWatchdogNowMs(nowMs)
         guard ws.currentRecoverySnapshot().phase == .connected else { return }
-        _ = streamWatchdog.evaluateSocketLiveness(
-            isConnected: true,
-            lastInboundAtMs: safeNowMs,
-            nowMs: safeNowMs
-        )
+        _ = streamWatchdogLock.withLock { watchdog in
+            watchdog.evaluateSocketLiveness(
+                isConnected: true,
+                lastInboundAtMs: safeNowMs,
+                nowMs: safeNowMs
+            )
+        }
+    }
+
+    /// Records local confirmed speech (e.g. gated/authenticated utterance audio) for the
+    /// Auto-mode deaf-ASR watchdog. Safe to call from the capture audio thread.
+    nonisolated func noteConfirmedSpeechFrame(
+        durationMs: Double = 20,
+        nowMs: Double = ProcessInfo.processInfo.systemUptime * 1000.0
+    ) {
+        let safeNowMs = Self.normalizedWatchdogNowMs(nowMs)
+        streamWatchdogLock.withLock { watchdog in
+            watchdog.noteConfirmedSpeechFrame(durationMs: durationMs, nowMs: safeNowMs)
+        }
     }
 
     /// Applies additive client recovery snapshots: clears transient stall/reconnect UI
@@ -532,29 +568,40 @@ public final class SessionConnectionStore {
         isStreamStalled = false
         diagnostics.isStreamStalled = false
         diagnostics.reconnectAttempts = 0
-        streamWatchdog.reset()
+        streamWatchdogLock.withLock { $0.reset() }
         if liveState == .connecting || liveState == .reconnecting {
             liveState = .idle
         }
     }
 
-    func evaluateStreamWatchdog(nowMs: Double = Date().timeIntervalSince1970 * 1000) {
-        let decision = streamWatchdog.evaluate(
-            liveMode: liveMode,
-            liveState: liveState,
-            activeTurnsCount: activeTurnsCountProvider(),
-            isVoiceDetected: audioMeter.isVoiceDetected,
-            nowMs: nowMs
-        )
+    func evaluateStreamWatchdog(nowMs: Double = ProcessInfo.processInfo.systemUptime * 1000.0) {
+        let safeNowMs = Self.normalizedWatchdogNowMs(nowMs)
+        let currentLiveMode = liveMode
+        let currentLiveState = liveState
+        let recoveryPhase = ws.currentRecoverySnapshot().phase
+        let isSocketConnected = currentLiveMode != nil && recoveryPhase == .connected
+        let activeTurns = activeTurnsCountProvider()
+        let voiceDetected = audioMeter.isVoiceDetected
+        let decisions = streamWatchdogLock.withLock { watchdog -> (StreamWatchdogDecision, SocketLivenessDecision) in
+            let decision = watchdog.evaluate(
+                liveMode: currentLiveMode,
+                liveState: currentLiveState,
+                activeTurnsCount: activeTurns,
+                isVoiceDetected: voiceDetected,
+                nowMs: safeNowMs
+            )
+            let socketDecision = watchdog.evaluateSocketLiveness(
+                isConnected: isSocketConnected,
+                nowMs: safeNowMs
+            )
+            return (decision, socketDecision)
+        }
+        let decision = decisions.0
+        let socketDecision = decisions.1
         if decision.stallStateChanged {
             isStreamStalled = decision.stalled
             diagnostics.isStreamStalled = decision.stalled
         }
-        let recoveryPhase = ws.currentRecoverySnapshot().phase
-        let socketDecision = streamWatchdog.evaluateSocketLiveness(
-            isConnected: liveMode != nil && recoveryPhase == .connected,
-            nowMs: nowMs
-        )
         if decision.shouldForceReconnect || socketDecision.shouldForceReconnect {
             ws.forceReconnect(reason: .watchdog)
         }
@@ -562,8 +609,11 @@ public final class SessionConnectionStore {
 
     func startStreamWatchdog() {
         streamWatchdogTask?.cancel()
-        streamWatchdog.lastServerFrameAtMs = Date().timeIntervalSince1970 * 1000
-        streamWatchdog.awaitingServerSinceMs = nil
+        let baselineMs = Self.monotonicNowMs()
+        streamWatchdogLock.withLock { watchdog in
+            watchdog.lastServerFrameAtMs = baselineMs
+            watchdog.awaitingServerSinceMs = nil
+        }
         streamWatchdogTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(500))
@@ -579,13 +629,16 @@ public final class SessionConnectionStore {
     }
 
     func resetStreamWatchdog() {
-        streamWatchdog.reset()
+        streamWatchdogLock.withLock { $0.reset() }
         isStreamStalled = false
     }
 
     func markStreamWatchdogBaselineNow() {
-        streamWatchdog.reset()
-        streamWatchdog.lastServerFrameAtMs = Date().timeIntervalSince1970 * 1000
+        let baselineMs = Self.monotonicNowMs()
+        streamWatchdogLock.withLock { watchdog in
+            watchdog.reset()
+            watchdog.lastServerFrameAtMs = baselineMs
+        }
         isStreamStalled = false
     }
 
@@ -669,12 +722,35 @@ public final class SessionConnectionStore {
         performEchoLeakRecoveryIfDue(expectedGen: sessionGeneration)
     }
 
+    /// Parses the additive backend `asr_stall` detail contract:
+    /// space/semicolon-delimited `key=value` tokens containing a positive
+    /// `consecutiveStalls=<n>` value (e.g.
+    /// `"loudSpeechRunMs=18200 sinceLastAcceptedTokenMs=18400 consecutiveStalls=2"`).
+    public nonisolated static func parseConsecutiveStalls(from detail: String?) -> Int {
+        guard let detail, !detail.isEmpty else { return 0 }
+        for rawToken in detail.split(whereSeparator: { $0.isWhitespace || $0 == ";" }) {
+            guard rawToken.hasPrefix("consecutiveStalls=") else { continue }
+            let value = rawToken.dropFirst("consecutiveStalls=".count)
+            guard !value.isEmpty,
+                  value.allSatisfy({ $0.isNumber }),
+                  let parsed = Int(value),
+                  parsed > 0 else { return 0 }
+            return parsed
+        }
+        return 0
+    }
+
     func handleHealthEvent(_ event: LiveHealthEvent) {
         diagnostics.lastHealthEvent = event
         if event.code == .echoLeak {
             guard handleEchoLeakBranch() else { return }
         } else if event.code == .rtfShedding {
             diagnostics.rtfShedding = true
+        }
+        if event.code == .asrStall,
+           isAutoLiveActive,
+           Self.parseConsecutiveStalls(from: event.detail) >= 2 {
+            ws.forceReconnect(reason: .watchdog)
         }
         if event.severity == "warn" || event.severity == "error" {
             activeHealthBanner = event
@@ -794,6 +870,7 @@ public final class SessionConnectionStore {
     }
 
     func syncAudioConfig() {
+        defer { onAudioConfigSyncedHook?() }
         guard audioEngineLeaseProvider() else { return }
         let currentSettings = settings
         var cfg = AudioCaptureConfig()
@@ -810,6 +887,7 @@ public final class SessionConnectionStore {
         cfg.dualRouteSplitActive = audioRoute.effectiveProfile == .dualRouteWhisper
             && audioRoute.dualRouteTopology.supportsIndependentSplit
         cfg.stereoEarbudSplitActive = audioRoute.effectiveProfile == .sharedAirPods
+            && audioRoute.isSharedAirPodsStereoReady
         cfg.headsetOutputIsolated = isIsolatedEarbudRoute
         let effectiveModel = resolveEffectiveModel()
         let activeEngineId = diagnostics.activeEngine ?? ""
@@ -955,7 +1033,7 @@ public final class SessionConnectionStore {
     /// Restarts Auto Live capture when hardware activation failed asynchronously or the engine
     /// rolled back capture after a route/VPIO failure, so the UI never shows "Listening" with
     /// dead capture. Never restarts while muted or interrupted.
-    private func healAutoLiveCaptureIfNeeded() {
+    func healAutoLiveCaptureIfNeeded() {
         guard isAutoLiveActive,
               !isAutoLivePausedForOfflineProvider(),
               !isMicMuted,
@@ -1072,6 +1150,26 @@ public final class SessionConnectionStore {
             return
         }
         isInterrupted = false
+        if isAutoLivePausedForOfflineProvider() {
+            // Offline pause owns capture resume: never activate capture or unmute here.
+            if shouldResume {
+                if wasAutoMutedByInterruption {
+                    wasAutoMutedByInterruption = false
+                    isMicMuted = false
+                }
+                capturePausedByInterruption = false
+            } else {
+                wasAutoMutedByInterruption = false
+                capturePausedByInterruption = true
+                isMicMuted = true
+                updateLiveState(.muted)
+                audioEngine.setMuted(true)
+                audioMeter.update(level: 0)
+                audioMeter.updateVoiceDetected(false)
+                syncCarPlaySurfacesHook(true)
+            }
+            return
+        }
         if shouldResume {
             if audioRoute.ensureActive(profile: desiredCaptureProfile, intent: .tabletopFarField) {
                 capturePausedByInterruption = false
@@ -1124,7 +1222,14 @@ public final class SessionConnectionStore {
             audioMeter.update(level: 0)
             audioMeter.updateVoiceDetected(false)
         } else {
-            if needsCaptureResume {
+            let shouldStartCapture = needsCaptureResume
+                || (isAutoLiveActive
+                    && !isInterrupted
+                    && !capturePausedByInterruption
+                    && !isAutoLivePausedForOfflineProvider()
+                    && !audioEngine.isCapturing)
+            if shouldStartCapture {
+                _ = audioRoute.ensureActive(profile: desiredCaptureProfile, intent: .tabletopFarField)
                 audioEngine.startCapture(clearManualBuffer: false)
             }
             updateLiveState(.listening)
@@ -1152,6 +1257,12 @@ public final class SessionConnectionStore {
     }
 
     private func recoverAutoLiveAfterMediaServicesReset() {
+        // Offline pause or an active phone-call interruption owns capture/mute state;
+        // defer recovery until that lifecycle resumes the session.
+        if isAutoLivePausedForOfflineProvider() || isInterrupted || capturePausedByInterruption {
+            syncCarPlaySurfacesHook(true)
+            return
+        }
         if audioRoute.ensureActive(profile: desiredCaptureProfile, intent: .tabletopFarField) {
             syncAudioConfig()
             audioEngine.setMuted(isMicMuted)
