@@ -1,0 +1,1844 @@
+[
+  {
+    "id": "Khuu__Protocol__LiveWebSocketClient.swift__L00001-L00562",
+    "path": "Khuu/Protocol/LiveWebSocketClient.swift",
+    "start_line": 1,
+    "end_line": 562
+  },
+  {
+    "id": "Khuu__Protocol__LiveWebSocketClient.swift__L00563-L01088",
+    "path": "Khuu/Protocol/LiveWebSocketClient.swift",
+    "start_line": 563,
+    "end_line": 1088
+  },
+  {
+    "id": "Khuu__Protocol__LiveWebSocketClient.swift__L01089-L01614",
+    "path": "Khuu/Protocol/LiveWebSocketClient.swift",
+    "start_line": 1089,
+    "end_line": 1614
+  },
+  {
+    "id": "Khuu__Protocol__LiveWebSocketClient.swift__L01615-L02167",
+    "path": "Khuu/Protocol/LiveWebSocketClient.swift",
+    "start_line": 1615,
+    "end_line": 2167
+  },
+  {
+    "id": "Khuu__Protocol__LiveWebSocketClient.swift__L02168-L02375",
+    "path": "Khuu/Protocol/LiveWebSocketClient.swift",
+    "start_line": 2168,
+    "end_line": 2375
+  },
+  {
+    "id": "Khuu__App__AppContainer.swift__L00001-L00512",
+    "path": "Khuu/App/AppContainer.swift",
+    "start_line": 1,
+    "end_line": 512
+  },
+  {
+    "id": "Khuu__App__AppOrientationPolicy.swift__L00001-L00047",
+    "path": "Khuu/App/AppOrientationPolicy.swift",
+    "start_line": 1,
+    "end_line": 47
+  },
+  {
+    "id": "Khuu__App__IdleTimerController.swift__L00001-L00053",
+    "path": "Khuu/App/IdleTimerController.swift",
+    "start_line": 1,
+    "end_line": 53
+  },
+  {
+    "id": "Khuu__App__KhuuApp.swift__L00001-L00305",
+    "path": "Khuu/App/KhuuApp.swift",
+    "start_line": 1,
+    "end_line": 305
+  },
+  {
+    "id": "Khuu__App__KhuuAppDelegate.swift__L00001-L00037",
+    "path": "Khuu/App/KhuuAppDelegate.swift",
+    "start_line": 1,
+    "end_line": 37
+  },
+  {
+    "id": "Khuu__App__KhuuAppIntents.swift__L00001-L00340",
+    "path": "Khuu/App/KhuuAppIntents.swift",
+    "start_line": 1,
+    "end_line": 340
+  },
+  {
+    "id": "Khuu__App__KhuuUsageTelemetry.swift__L00001-L00172",
+    "path": "Khuu/App/KhuuUsageTelemetry.swift",
+    "start_line": 1,
+    "end_line": 172
+  },
+  {
+    "id": "Khuu__App__NetworkMonitor.swift__L00001-L00213",
+    "path": "Khuu/App/NetworkMonitor.swift",
+    "start_line": 1,
+    "end_line": 213
+  },
+  {
+    "id": "Khuu__Audio__AmbientSoundAnalyzer.swift__L00001-L00438",
+    "path": "Khuu/Audio/AmbientSoundAnalyzer.swift",
+    "start_line": 1,
+    "end_line": 438
+  },
+  {
+    "id": "Khuu__Audio__AudioBufferTransferBox.swift__L00001-L00012",
+    "path": "Khuu/Audio/AudioBufferTransferBox.swift",
+    "start_line": 1,
+    "end_line": 12
+  },
+  {
+    "id": "Khuu__Audio__AudioCapturePipeline.swift__L00001-L00531",
+    "path": "Khuu/Audio/AudioCapturePipeline.swift",
+    "start_line": 1,
+    "end_line": 531
+  },
+  {
+    "id": "Khuu__Audio__AudioCapturePipeline.swift__L00532-L00678",
+    "path": "Khuu/Audio/AudioCapturePipeline.swift",
+    "start_line": 532,
+    "end_line": 678
+  },
+  {
+    "id": "Khuu__Audio__AudioPlaybackPipeline.swift__L00001-L00529",
+    "path": "Khuu/Audio/AudioPlaybackPipeline.swift",
+    "start_line": 1,
+    "end_line": 529
+  },
+  {
+    "id": "Khuu__Audio__AudioPlaybackPipeline.swift__L00530-L01053",
+    "path": "Khuu/Audio/AudioPlaybackPipeline.swift",
+    "start_line": 530,
+    "end_line": 1053
+  },
+  {
+    "id": "Khuu__Audio__AudioPlaybackPipeline.swift__L01054-L01573",
+    "path": "Khuu/Audio/AudioPlaybackPipeline.swift",
+    "start_line": 1054,
+    "end_line": 1573
+  },
+  {
+    "id": "Khuu__Audio__AudioPlaybackPipeline.swift__L01574-L01989",
+    "path": "Khuu/Audio/AudioPlaybackPipeline.swift",
+    "start_line": 1574,
+    "end_line": 1989
+  },
+  {
+    "id": "Khuu__Audio__AudioRouteController.swift__L00001-L00479",
+    "path": "Khuu/Audio/AudioRouteController.swift",
+    "start_line": 1,
+    "end_line": 479
+  },
+  {
+    "id": "Khuu__Audio__AudioSessionCoordinator.swift__L00001-L00527",
+    "path": "Khuu/Audio/AudioSessionCoordinator.swift",
+    "start_line": 1,
+    "end_line": 527
+  },
+  {
+    "id": "Khuu__Audio__AudioSessionCoordinator.swift__L00528-L01061",
+    "path": "Khuu/Audio/AudioSessionCoordinator.swift",
+    "start_line": 528,
+    "end_line": 1061
+  },
+  {
+    "id": "Khuu__Audio__AudioSessionCoordinator.swift__L01062-L01584",
+    "path": "Khuu/Audio/AudioSessionCoordinator.swift",
+    "start_line": 1062,
+    "end_line": 1584
+  },
+  {
+    "id": "Khuu__Audio__AudioTelemetryPublisher.swift__L00001-L00238",
+    "path": "Khuu/Audio/AudioTelemetryPublisher.swift",
+    "start_line": 1,
+    "end_line": 238
+  },
+  {
+    "id": "Khuu__Audio__CarPlaySurfaceSnapshot.swift__L00001-L00339",
+    "path": "Khuu/Audio/CarPlaySurfaceSnapshot.swift",
+    "start_line": 1,
+    "end_line": 339
+  },
+  {
+    "id": "Khuu__Audio__CarPlayWidgetSyncController.swift__L00001-L00531",
+    "path": "Khuu/Audio/CarPlayWidgetSyncController.swift",
+    "start_line": 1,
+    "end_line": 531
+  },
+  {
+    "id": "Khuu__Audio__CarPlayWidgetSyncController.swift__L00532-L00689",
+    "path": "Khuu/Audio/CarPlayWidgetSyncController.swift",
+    "start_line": 532,
+    "end_line": 689
+  },
+  {
+    "id": "Khuu__Audio__LiveActivityController.swift__L00001-L00527",
+    "path": "Khuu/Audio/LiveActivityController.swift",
+    "start_line": 1,
+    "end_line": 527
+  },
+  {
+    "id": "Khuu__Audio__LiveActivityController.swift__L00528-L00917",
+    "path": "Khuu/Audio/LiveActivityController.swift",
+    "start_line": 528,
+    "end_line": 917
+  },
+  {
+    "id": "Khuu__Audio__LiveAudioEngine.swift__L00001-L00535",
+    "path": "Khuu/Audio/LiveAudioEngine.swift",
+    "start_line": 1,
+    "end_line": 535
+  },
+  {
+    "id": "Khuu__Audio__LiveAudioEngine.swift__L00536-L01057",
+    "path": "Khuu/Audio/LiveAudioEngine.swift",
+    "start_line": 536,
+    "end_line": 1057
+  },
+  {
+    "id": "Khuu__Audio__LiveAudioEngine.swift__L01058-L01579",
+    "path": "Khuu/Audio/LiveAudioEngine.swift",
+    "start_line": 1058,
+    "end_line": 1579
+  },
+  {
+    "id": "Khuu__Audio__LiveAudioEngine.swift__L01580-L02104",
+    "path": "Khuu/Audio/LiveAudioEngine.swift",
+    "start_line": 1580,
+    "end_line": 2104
+  },
+  {
+    "id": "Khuu__Audio__LiveAudioEngine.swift__L02105-L02645",
+    "path": "Khuu/Audio/LiveAudioEngine.swift",
+    "start_line": 2105,
+    "end_line": 2645
+  },
+  {
+    "id": "Khuu__Audio__LiveAudioEngine.swift__L02646-L03178",
+    "path": "Khuu/Audio/LiveAudioEngine.swift",
+    "start_line": 2646,
+    "end_line": 3178
+  },
+  {
+    "id": "Khuu__Audio__LiveAudioEngine.swift__L03179-L03262",
+    "path": "Khuu/Audio/LiveAudioEngine.swift",
+    "start_line": 3179,
+    "end_line": 3262
+  },
+  {
+    "id": "Khuu__Audio__ObjCExceptionBridge.swift__L00001-L00027",
+    "path": "Khuu/Audio/ObjCExceptionBridge.swift",
+    "start_line": 1,
+    "end_line": 27
+  },
+  {
+    "id": "Khuu__Audio__VoiceCloneRecorder.swift__L00001-L00233",
+    "path": "Khuu/Audio/VoiceCloneRecorder.swift",
+    "start_line": 1,
+    "end_line": 233
+  },
+  {
+    "id": "Khuu__CarPlay__KhuuCarPlayAppBridge.swift__L00001-L00124",
+    "path": "Khuu/CarPlay/KhuuCarPlayAppBridge.swift",
+    "start_line": 1,
+    "end_line": 124
+  },
+  {
+    "id": "Khuu__CarPlay__KhuuCarPlayContentBuilder.swift__L00001-L00202",
+    "path": "Khuu/CarPlay/KhuuCarPlayContentBuilder.swift",
+    "start_line": 1,
+    "end_line": 202
+  },
+  {
+    "id": "Khuu__CarPlay__KhuuCarPlaySceneDelegate.swift__L00001-L00166",
+    "path": "Khuu/CarPlay/KhuuCarPlaySceneDelegate.swift",
+    "start_line": 1,
+    "end_line": 166
+  },
+  {
+    "id": "Khuu__CarPlay__KhuuCarPlayTemplateBuilder.swift__L00001-L00124",
+    "path": "Khuu/CarPlay/KhuuCarPlayTemplateBuilder.swift",
+    "start_line": 1,
+    "end_line": 124
+  },
+  {
+    "id": "Khuu__DesignSystem__AudioBarsView.swift__L00001-L00118",
+    "path": "Khuu/DesignSystem/AudioBarsView.swift",
+    "start_line": 1,
+    "end_line": 118
+  },
+  {
+    "id": "Khuu__DesignSystem__Copy__CopyLookup.swift__L00001-L00033",
+    "path": "Khuu/DesignSystem/Copy/CopyLookup.swift",
+    "start_line": 1,
+    "end_line": 33
+  },
+  {
+    "id": "Khuu__DesignSystem__Copy__PaneCopy.swift__L00001-L00534",
+    "path": "Khuu/DesignSystem/Copy/PaneCopy.swift",
+    "start_line": 1,
+    "end_line": 534
+  },
+  {
+    "id": "Khuu__DesignSystem__Copy__PaneCopy.swift__L00535-L00762",
+    "path": "Khuu/DesignSystem/Copy/PaneCopy.swift",
+    "start_line": 535,
+    "end_line": 762
+  },
+  {
+    "id": "Khuu__DesignSystem__Copy__SpineCopy.swift__L00001-L00097",
+    "path": "Khuu/DesignSystem/Copy/SpineCopy.swift",
+    "start_line": 1,
+    "end_line": 97
+  },
+  {
+    "id": "Khuu__DesignSystem__Copy__WalkieCopy.swift__L00001-L00203",
+    "path": "Khuu/DesignSystem/Copy/WalkieCopy.swift",
+    "start_line": 1,
+    "end_line": 203
+  },
+  {
+    "id": "Khuu__DesignSystem__HapticsController.swift__L00001-L00325",
+    "path": "Khuu/DesignSystem/HapticsController.swift",
+    "start_line": 1,
+    "end_line": 325
+  },
+  {
+    "id": "Khuu__DesignSystem__KhuuAccessibility.swift__L00001-L00071",
+    "path": "Khuu/DesignSystem/KhuuAccessibility.swift",
+    "start_line": 1,
+    "end_line": 71
+  },
+  {
+    "id": "Khuu__DesignSystem__KhuuComponents.swift__L00001-L00380",
+    "path": "Khuu/DesignSystem/KhuuComponents.swift",
+    "start_line": 1,
+    "end_line": 380
+  },
+  {
+    "id": "Khuu__DesignSystem__KhuuTheme.swift__L00001-L00313",
+    "path": "Khuu/DesignSystem/KhuuTheme.swift",
+    "start_line": 1,
+    "end_line": 313
+  },
+  {
+    "id": "Khuu__DesignSystem__KhuuToast.swift__L00001-L00306",
+    "path": "Khuu/DesignSystem/KhuuToast.swift",
+    "start_line": 1,
+    "end_line": 306
+  },
+  {
+    "id": "Khuu__DesignSystem__KhuuTypography.swift__L00001-L00196",
+    "path": "Khuu/DesignSystem/KhuuTypography.swift",
+    "start_line": 1,
+    "end_line": 196
+  },
+  {
+    "id": "Khuu__DesignSystem__UncertainTextView.swift__L00001-L00115",
+    "path": "Khuu/DesignSystem/UncertainTextView.swift",
+    "start_line": 1,
+    "end_line": 115
+  },
+  {
+    "id": "Khuu__Features__FaceToFace__AudioMeterLeaves.swift__L00001-L00056",
+    "path": "Khuu/Features/FaceToFace/AudioMeterLeaves.swift",
+    "start_line": 1,
+    "end_line": 56
+  },
+  {
+    "id": "Khuu__Features__FaceToFace__CenterControlSpineView.swift__L00001-L00533",
+    "path": "Khuu/Features/FaceToFace/CenterControlSpineView.swift",
+    "start_line": 1,
+    "end_line": 533
+  },
+  {
+    "id": "Khuu__Features__FaceToFace__CenterControlSpineView.swift__L00534-L00775",
+    "path": "Khuu/Features/FaceToFace/CenterControlSpineView.swift",
+    "start_line": 534,
+    "end_line": 775
+  },
+  {
+    "id": "Khuu__Features__FaceToFace__FaceToFacePaneState.swift__L00001-L00050",
+    "path": "Khuu/Features/FaceToFace/FaceToFacePaneState.swift",
+    "start_line": 1,
+    "end_line": 50
+  },
+  {
+    "id": "Khuu__Features__FaceToFace__FaceToFaceScreen.swift__L00001-L00452",
+    "path": "Khuu/Features/FaceToFace/FaceToFaceScreen.swift",
+    "start_line": 1,
+    "end_line": 452
+  },
+  {
+    "id": "Khuu__Features__FaceToFace__HealthBannerView.swift__L00001-L00084",
+    "path": "Khuu/Features/FaceToFace/HealthBannerView.swift",
+    "start_line": 1,
+    "end_line": 84
+  },
+  {
+    "id": "Khuu__Features__FaceToFace__PartnerBottomDockView.swift__L00001-L00567",
+    "path": "Khuu/Features/FaceToFace/PartnerBottomDockView.swift",
+    "start_line": 1,
+    "end_line": 567
+  },
+  {
+    "id": "Khuu__Features__FaceToFace__PartnerBottomDockView.swift__L00568-L00703",
+    "path": "Khuu/Features/FaceToFace/PartnerBottomDockView.swift",
+    "start_line": 568,
+    "end_line": 703
+  },
+  {
+    "id": "Khuu__Features__FaceToFace__PartnerPaneView.swift__L00001-L00532",
+    "path": "Khuu/Features/FaceToFace/PartnerPaneView.swift",
+    "start_line": 1,
+    "end_line": 532
+  },
+  {
+    "id": "Khuu__Features__FaceToFace__PartnerPaneView.swift__L00533-L00687",
+    "path": "Khuu/Features/FaceToFace/PartnerPaneView.swift",
+    "start_line": 533,
+    "end_line": 687
+  },
+  {
+    "id": "Khuu__Features__FaceToFace__PartnerProfileCardView.swift__L00001-L00572",
+    "path": "Khuu/Features/FaceToFace/PartnerProfileCardView.swift",
+    "start_line": 1,
+    "end_line": 572
+  },
+  {
+    "id": "Khuu__Features__FaceToFace__PartnerProfileCardView.swift__L00573-L00631",
+    "path": "Khuu/Features/FaceToFace/PartnerProfileCardView.swift",
+    "start_line": 573,
+    "end_line": 631
+  },
+  {
+    "id": "Khuu__Features__FaceToFace__PartnerStatusActionsView.swift__L00001-L00520",
+    "path": "Khuu/Features/FaceToFace/PartnerStatusActionsView.swift",
+    "start_line": 1,
+    "end_line": 520
+  },
+  {
+    "id": "Khuu__Features__FaceToFace__PartnerStatusActionsView.swift__L00521-L00798",
+    "path": "Khuu/Features/FaceToFace/PartnerStatusActionsView.swift",
+    "start_line": 521,
+    "end_line": 798
+  },
+  {
+    "id": "Khuu__Features__FaceToFace__PartnerTurnStageView.swift__L00001-L00533",
+    "path": "Khuu/Features/FaceToFace/PartnerTurnStageView.swift",
+    "start_line": 1,
+    "end_line": 533
+  },
+  {
+    "id": "Khuu__Features__FaceToFace__PartnerTurnStageView.swift__L00534-L00667",
+    "path": "Khuu/Features/FaceToFace/PartnerTurnStageView.swift",
+    "start_line": 534,
+    "end_line": 667
+  },
+  {
+    "id": "Khuu__Features__Gathering__GatheringFeedView.swift__L00001-L00529",
+    "path": "Khuu/Features/Gathering/GatheringFeedView.swift",
+    "start_line": 1,
+    "end_line": 529
+  },
+  {
+    "id": "Khuu__Features__Gathering__GatheringFeedView.swift__L00530-L00764",
+    "path": "Khuu/Features/Gathering/GatheringFeedView.swift",
+    "start_line": 530,
+    "end_line": 764
+  },
+  {
+    "id": "Khuu__Features__Gathering__GatheringFooterView.swift__L00001-L00427",
+    "path": "Khuu/Features/Gathering/GatheringFooterView.swift",
+    "start_line": 1,
+    "end_line": 427
+  },
+  {
+    "id": "Khuu__Features__Gathering__GatheringScreen.swift__L00001-L00359",
+    "path": "Khuu/Features/Gathering/GatheringScreen.swift",
+    "start_line": 1,
+    "end_line": 359
+  },
+  {
+    "id": "Khuu__Features__Gathering__GatheringSpeakerRail.swift__L00001-L00154",
+    "path": "Khuu/Features/Gathering/GatheringSpeakerRail.swift",
+    "start_line": 1,
+    "end_line": 154
+  },
+  {
+    "id": "Khuu__Features__Session__AudioMeterStore.swift__L00001-L00037",
+    "path": "Khuu/Features/Session/AudioMeterStore.swift",
+    "start_line": 1,
+    "end_line": 37
+  },
+  {
+    "id": "Khuu__Features__Session__ConversationViewModel.swift__L00001-L00532",
+    "path": "Khuu/Features/Session/ConversationViewModel.swift",
+    "start_line": 1,
+    "end_line": 532
+  },
+  {
+    "id": "Khuu__Features__Session__ConversationViewModel.swift__L00533-L01056",
+    "path": "Khuu/Features/Session/ConversationViewModel.swift",
+    "start_line": 533,
+    "end_line": 1056
+  },
+  {
+    "id": "Khuu__Features__Session__ConversationViewModel.swift__L01057-L01576",
+    "path": "Khuu/Features/Session/ConversationViewModel.swift",
+    "start_line": 1057,
+    "end_line": 1576
+  },
+  {
+    "id": "Khuu__Features__Session__ConversationViewModel.swift__L01577-L02116",
+    "path": "Khuu/Features/Session/ConversationViewModel.swift",
+    "start_line": 1577,
+    "end_line": 2116
+  },
+  {
+    "id": "Khuu__Features__Session__ConversationViewModel.swift__L02117-L02674",
+    "path": "Khuu/Features/Session/ConversationViewModel.swift",
+    "start_line": 2117,
+    "end_line": 2674
+  },
+  {
+    "id": "Khuu__Features__Session__ConversationViewModel.swift__L02675-L03254",
+    "path": "Khuu/Features/Session/ConversationViewModel.swift",
+    "start_line": 2675,
+    "end_line": 3254
+  },
+  {
+    "id": "Khuu__Features__Session__ConversationViewModel.swift__L03255-L03774",
+    "path": "Khuu/Features/Session/ConversationViewModel.swift",
+    "start_line": 3255,
+    "end_line": 3774
+  },
+  {
+    "id": "Khuu__Features__Session__ConversationViewModel.swift__L03775-L03944",
+    "path": "Khuu/Features/Session/ConversationViewModel.swift",
+    "start_line": 3775,
+    "end_line": 3944
+  },
+  {
+    "id": "Khuu__Features__Session__SessionConnectionStore.swift__L00001-L00524",
+    "path": "Khuu/Features/Session/SessionConnectionStore.swift",
+    "start_line": 1,
+    "end_line": 524
+  },
+  {
+    "id": "Khuu__Features__Session__SessionConnectionStore.swift__L00525-L01048",
+    "path": "Khuu/Features/Session/SessionConnectionStore.swift",
+    "start_line": 525,
+    "end_line": 1048
+  },
+  {
+    "id": "Khuu__Features__Session__SessionConnectionStore.swift__L01049-L01327",
+    "path": "Khuu/Features/Session/SessionConnectionStore.swift",
+    "start_line": 1049,
+    "end_line": 1327
+  },
+  {
+    "id": "Khuu__Features__Session__SurfaceSyncCoordinator.swift__L00001-L00235",
+    "path": "Khuu/Features/Session/SurfaceSyncCoordinator.swift",
+    "start_line": 1,
+    "end_line": 235
+  },
+  {
+    "id": "Khuu__Features__Session__TranscriptStageStore.swift__L00001-L00533",
+    "path": "Khuu/Features/Session/TranscriptStageStore.swift",
+    "start_line": 1,
+    "end_line": 533
+  },
+  {
+    "id": "Khuu__Features__Session__TranscriptStageStore.swift__L00534-L01114",
+    "path": "Khuu/Features/Session/TranscriptStageStore.swift",
+    "start_line": 534,
+    "end_line": 1114
+  },
+  {
+    "id": "Khuu__Features__Session__TurnTextFormatting.swift__L00001-L00015",
+    "path": "Khuu/Features/Session/TurnTextFormatting.swift",
+    "start_line": 1,
+    "end_line": 15
+  },
+  {
+    "id": "Khuu__Features__Settings__DevSettingsSheet.swift__L00001-L00553",
+    "path": "Khuu/Features/Settings/DevSettingsSheet.swift",
+    "start_line": 1,
+    "end_line": 553
+  },
+  {
+    "id": "Khuu__Features__Settings__DevSettingsSheet.swift__L00554-L00862",
+    "path": "Khuu/Features/Settings/DevSettingsSheet.swift",
+    "start_line": 554,
+    "end_line": 862
+  },
+  {
+    "id": "Khuu__Features__Settings__LiveDiagnosticsHudView.swift__L00001-L00331",
+    "path": "Khuu/Features/Settings/LiveDiagnosticsHudView.swift",
+    "start_line": 1,
+    "end_line": 331
+  },
+  {
+    "id": "Khuu__Features__Settings__LiveSettingsSheet.swift__L00001-L00522",
+    "path": "Khuu/Features/Settings/LiveSettingsSheet.swift",
+    "start_line": 1,
+    "end_line": 522
+  },
+  {
+    "id": "Khuu__Features__Settings__LiveSettingsSheet.swift__L00523-L00846",
+    "path": "Khuu/Features/Settings/LiveSettingsSheet.swift",
+    "start_line": 523,
+    "end_line": 846
+  },
+  {
+    "id": "Khuu__Features__Settings__NativeAudioControls.swift__L00001-L00107",
+    "path": "Khuu/Features/Settings/NativeAudioControls.swift",
+    "start_line": 1,
+    "end_line": 107
+  },
+  {
+    "id": "Khuu__Features__Settings__SavedVoicesSectionView.swift__L00001-L00523",
+    "path": "Khuu/Features/Settings/SavedVoicesSectionView.swift",
+    "start_line": 1,
+    "end_line": 523
+  },
+  {
+    "id": "Khuu__Features__Settings__SavedVoicesSectionView.swift__L00524-L00629",
+    "path": "Khuu/Features/Settings/SavedVoicesSectionView.swift",
+    "start_line": 524,
+    "end_line": 629
+  },
+  {
+    "id": "Khuu__Features__Settings__ServerConnectionSheet.swift__L00001-L00523",
+    "path": "Khuu/Features/Settings/ServerConnectionSheet.swift",
+    "start_line": 1,
+    "end_line": 523
+  },
+  {
+    "id": "Khuu__Features__Settings__ServerConnectionSheet.swift__L00524-L00653",
+    "path": "Khuu/Features/Settings/ServerConnectionSheet.swift",
+    "start_line": 524,
+    "end_line": 653
+  },
+  {
+    "id": "Khuu__Features__Walkie__NearbyWalkieDiscovery.swift__L00001-L00334",
+    "path": "Khuu/Features/Walkie/NearbyWalkieDiscovery.swift",
+    "start_line": 1,
+    "end_line": 334
+  },
+  {
+    "id": "Khuu__Features__Walkie__QRScannerSheet.swift__L00001-L00534",
+    "path": "Khuu/Features/Walkie/QRScannerSheet.swift",
+    "start_line": 1,
+    "end_line": 534
+  },
+  {
+    "id": "Khuu__Features__Walkie__WalkieComposerDockView.swift__L00001-L00332",
+    "path": "Khuu/Features/Walkie/WalkieComposerDockView.swift",
+    "start_line": 1,
+    "end_line": 332
+  },
+  {
+    "id": "Khuu__Features__Walkie__WalkieMessageFeedView.swift__L00001-L00410",
+    "path": "Khuu/Features/Walkie/WalkieMessageFeedView.swift",
+    "start_line": 1,
+    "end_line": 410
+  },
+  {
+    "id": "Khuu__Features__Walkie__WalkiePairingView.swift__L00001-L00469",
+    "path": "Khuu/Features/Walkie/WalkiePairingView.swift",
+    "start_line": 1,
+    "end_line": 469
+  },
+  {
+    "id": "Khuu__Features__Walkie__WalkieRoomStore.swift__L00001-L00525",
+    "path": "Khuu/Features/Walkie/WalkieRoomStore.swift",
+    "start_line": 1,
+    "end_line": 525
+  },
+  {
+    "id": "Khuu__Features__Walkie__WalkieRoomStore.swift__L00526-L00879",
+    "path": "Khuu/Features/Walkie/WalkieRoomStore.swift",
+    "start_line": 526,
+    "end_line": 879
+  },
+  {
+    "id": "Khuu__Features__Walkie__WalkieRoomView.swift__L00001-L00330",
+    "path": "Khuu/Features/Walkie/WalkieRoomView.swift",
+    "start_line": 1,
+    "end_line": 330
+  },
+  {
+    "id": "Khuu__Features__Walkie__WalkieShareSheet.swift__L00001-L00301",
+    "path": "Khuu/Features/Walkie/WalkieShareSheet.swift",
+    "start_line": 1,
+    "end_line": 301
+  },
+  {
+    "id": "Khuu__Features__Walkie__WalkieViewModel.swift__L00001-L00336",
+    "path": "Khuu/Features/Walkie/WalkieViewModel.swift",
+    "start_line": 1,
+    "end_line": 336
+  },
+  {
+    "id": "Khuu__Features__Walkie__WalkieVoiceStore.swift__L00001-L00537",
+    "path": "Khuu/Features/Walkie/WalkieVoiceStore.swift",
+    "start_line": 1,
+    "end_line": 537
+  },
+  {
+    "id": "Khuu__Features__Walkie__WalkieVoiceStore.swift__L00538-L00744",
+    "path": "Khuu/Features/Walkie/WalkieVoiceStore.swift",
+    "start_line": 538,
+    "end_line": 744
+  },
+  {
+    "id": "Khuu__Protocol__KhuuAPIClient.swift__L00001-L00544",
+    "path": "Khuu/Protocol/KhuuAPIClient.swift",
+    "start_line": 1,
+    "end_line": 544
+  },
+  {
+    "id": "Khuu__Protocol__KhuuAPIClient.swift__L00545-L00889",
+    "path": "Khuu/Protocol/KhuuAPIClient.swift",
+    "start_line": 545,
+    "end_line": 889
+  },
+  {
+    "id": "Khuu__Protocol__OfflineTranslationService.swift__L00001-L00528",
+    "path": "Khuu/Protocol/OfflineTranslationService.swift",
+    "start_line": 1,
+    "end_line": 528
+  },
+  {
+    "id": "Khuu__Protocol__OfflineTranslationService.swift__L00529-L01048",
+    "path": "Khuu/Protocol/OfflineTranslationService.swift",
+    "start_line": 529,
+    "end_line": 1048
+  },
+  {
+    "id": "Khuu__Protocol__OfflineTranslationService.swift__L01049-L01573",
+    "path": "Khuu/Protocol/OfflineTranslationService.swift",
+    "start_line": 1049,
+    "end_line": 1573
+  },
+  {
+    "id": "Khuu__Protocol__OfflineTranslationService.swift__L01574-L02047",
+    "path": "Khuu/Protocol/OfflineTranslationService.swift",
+    "start_line": 1574,
+    "end_line": 2047
+  },
+  {
+    "id": "Khuu__Protocol__WalkieWebSocketClient.swift__L00001-L00550",
+    "path": "Khuu/Protocol/WalkieWebSocketClient.swift",
+    "start_line": 1,
+    "end_line": 550
+  },
+  {
+    "id": "Khuu__Protocol__WalkieWebSocketClient.swift__L00551-L01021",
+    "path": "Khuu/Protocol/WalkieWebSocketClient.swift",
+    "start_line": 551,
+    "end_line": 1021
+  },
+  {
+    "id": "Khuu__Shared__KhuuLiveActivityAttributes.swift__L00001-L00340",
+    "path": "Khuu/Shared/KhuuLiveActivityAttributes.swift",
+    "start_line": 1,
+    "end_line": 340
+  },
+  {
+    "id": "Khuu__Shared__KhuuSharedWidgetState.swift__L00001-L00463",
+    "path": "Khuu/Shared/KhuuSharedWidgetState.swift",
+    "start_line": 1,
+    "end_line": 463
+  },
+  {
+    "id": "Khuu__Storage__KeychainStore.swift__L00001-L00256",
+    "path": "Khuu/Storage/KeychainStore.swift",
+    "start_line": 1,
+    "end_line": 256
+  },
+  {
+    "id": "Khuu__Storage__LocalPersistence.swift__L00001-L00536",
+    "path": "Khuu/Storage/LocalPersistence.swift",
+    "start_line": 1,
+    "end_line": 536
+  },
+  {
+    "id": "Khuu__Storage__LocalPersistence.swift__L00537-L00630",
+    "path": "Khuu/Storage/LocalPersistence.swift",
+    "start_line": 537,
+    "end_line": 630
+  },
+  {
+    "id": "KhuuWidgets__KhuuCarPlayLiveWidget.swift__L00001-L00542",
+    "path": "KhuuWidgets/KhuuCarPlayLiveWidget.swift",
+    "start_line": 1,
+    "end_line": 542
+  },
+  {
+    "id": "KhuuWidgets__KhuuCarPlayLiveWidget.swift__L00543-L00724",
+    "path": "KhuuWidgets/KhuuCarPlayLiveWidget.swift",
+    "start_line": 543,
+    "end_line": 724
+  },
+  {
+    "id": "KhuuWidgets__KhuuLiveActivityWidget.swift__L00001-L00522",
+    "path": "KhuuWidgets/KhuuLiveActivityWidget.swift",
+    "start_line": 1,
+    "end_line": 522
+  },
+  {
+    "id": "KhuuWidgets__KhuuLiveActivityWidget.swift__L00523-L00724",
+    "path": "KhuuWidgets/KhuuLiveActivityWidget.swift",
+    "start_line": 523,
+    "end_line": 724
+  },
+  {
+    "id": "KhuuWidgets__KhuuWidgetsBundle.swift__L00001-L00010",
+    "path": "KhuuWidgets/KhuuWidgetsBundle.swift",
+    "start_line": 1,
+    "end_line": 10
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Core__AdaptiveEchoShield.swift__L00001-L00463",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Core/AdaptiveEchoShield.swift",
+    "start_line": 1,
+    "end_line": 463
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Core__KhuuContrast.swift__L00001-L00127",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Core/KhuuContrast.swift",
+    "start_line": 1,
+    "end_line": 127
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Core__KhuuModels.swift__L00001-L00530",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Core/KhuuModels.swift",
+    "start_line": 1,
+    "end_line": 530
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Core__KhuuModels.swift__L00531-L01052",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Core/KhuuModels.swift",
+    "start_line": 531,
+    "end_line": 1052
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Core__KhuuModels.swift__L01053-L01573",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Core/KhuuModels.swift",
+    "start_line": 1053,
+    "end_line": 1573
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Core__KhuuModels.swift__L01574-L02168",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Core/KhuuModels.swift",
+    "start_line": 1574,
+    "end_line": 2168
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Core__KhuuStateLock.swift__L00001-L00031",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Core/KhuuStateLock.swift",
+    "start_line": 1,
+    "end_line": 31
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Core__KhuuTiming.swift__L00001-L00026",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Core/KhuuTiming.swift",
+    "start_line": 1,
+    "end_line": 26
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Core__KhuuURLBuilder.swift__L00001-L00161",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Core/KhuuURLBuilder.swift",
+    "start_line": 1,
+    "end_line": 161
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Core__LiveSpeechGate.swift__L00001-L00522",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Core/LiveSpeechGate.swift",
+    "start_line": 1,
+    "end_line": 522
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Core__LiveSpeechGate.swift__L00523-L00912",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Core/LiveSpeechGate.swift",
+    "start_line": 523,
+    "end_line": 912
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Core__LiveTurnBuffer.swift__L00001-L00529",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Core/LiveTurnBuffer.swift",
+    "start_line": 1,
+    "end_line": 529
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Core__LiveTurnBuffer.swift__L00530-L00786",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Core/LiveTurnBuffer.swift",
+    "start_line": 530,
+    "end_line": 786
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Core__LiveTurnLanguageResolver.swift__L00001-L00211",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Core/LiveTurnLanguageResolver.swift",
+    "start_line": 1,
+    "end_line": 211
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Core__LiveWireFrames.swift__L00001-L00599",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Core/LiveWireFrames.swift",
+    "start_line": 1,
+    "end_line": 599
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Core__LiveWireFrames.swift__L00600-L01142",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Core/LiveWireFrames.swift",
+    "start_line": 600,
+    "end_line": 1142
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Core__LiveWireFrames.swift__L01143-L01648",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Core/LiveWireFrames.swift",
+    "start_line": 1143,
+    "end_line": 1648
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Core__PCMCodec.swift__L00001-L00470",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Core/PCMCodec.swift",
+    "start_line": 1,
+    "end_line": 470
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Core__RegisterAudit.swift__L00001-L00234",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Core/RegisterAudit.swift",
+    "start_line": 1,
+    "end_line": 234
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Core__TranslationGuardrail.swift__L00001-L00523",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Core/TranslationGuardrail.swift",
+    "start_line": 1,
+    "end_line": 523
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Core__TranslationGuardrail.swift__L00524-L00990",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Core/TranslationGuardrail.swift",
+    "start_line": 524,
+    "end_line": 990
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Core__UncertainTextSegmenter.swift__L00001-L00212",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Core/UncertainTextSegmenter.swift",
+    "start_line": 1,
+    "end_line": 212
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Core__WebSocketReconnectPolicy.swift__L00001-L00254",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Core/WebSocketReconnectPolicy.swift",
+    "start_line": 1,
+    "end_line": 254
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Gathering__GatheringSpeakerRegistry.swift__L00001-L00537",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Gathering/GatheringSpeakerRegistry.swift",
+    "start_line": 1,
+    "end_line": 537
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Gathering__GatheringSpeakerRegistry.swift__L00538-L00826",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Gathering/GatheringSpeakerRegistry.swift",
+    "start_line": 538,
+    "end_line": 826
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Gathering__SpeakerMemoryLogic.swift__L00001-L00491",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Gathering/SpeakerMemoryLogic.swift",
+    "start_line": 1,
+    "end_line": 491
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Live__LiveSessionLifecycleReducer.swift__L00001-L00262",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Live/LiveSessionLifecycleReducer.swift",
+    "start_line": 1,
+    "end_line": 262
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Live__LiveTranscriptLogic.swift__L00001-L00254",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Live/LiveTranscriptLogic.swift",
+    "start_line": 1,
+    "end_line": 254
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Live__SonioxDuplexLogic.swift__L00001-L00521",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Live/SonioxDuplexLogic.swift",
+    "start_line": 1,
+    "end_line": 521
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Live__SonioxDuplexLogic.swift__L00522-L01066",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Live/SonioxDuplexLogic.swift",
+    "start_line": 522,
+    "end_line": 1066
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Live__SonioxLiveTurnAssembler.swift__L00001-L00530",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Live/SonioxLiveTurnAssembler.swift",
+    "start_line": 1,
+    "end_line": 530
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Live__SonioxLiveTurnAssembler.swift__L00531-L00640",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Live/SonioxLiveTurnAssembler.swift",
+    "start_line": 531,
+    "end_line": 640
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Reducers__LiveAudioMeter.swift__L00001-L00220",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Reducers/LiveAudioMeter.swift",
+    "start_line": 1,
+    "end_line": 220
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Reducers__LivePlaybackProgressTracker.swift__L00001-L00449",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Reducers/LivePlaybackProgressTracker.swift",
+    "start_line": 1,
+    "end_line": 449
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Reducers__LiveStreamWatchdog.swift__L00001-L00312",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Reducers/LiveStreamWatchdog.swift",
+    "start_line": 1,
+    "end_line": 312
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Reducers__ManualHandshakeBuffer.swift__L00001-L00527",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Reducers/ManualHandshakeBuffer.swift",
+    "start_line": 1,
+    "end_line": 527
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Reducers__ManualHandshakeBuffer.swift__L00528-L00764",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Reducers/ManualHandshakeBuffer.swift",
+    "start_line": 528,
+    "end_line": 764
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Reducers__TurnSignatureRegistry.swift__L00001-L00034",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Reducers/TurnSignatureRegistry.swift",
+    "start_line": 1,
+    "end_line": 34
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Walkie__ManualTurnResilience.swift__L00001-L00287",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Walkie/ManualTurnResilience.swift",
+    "start_line": 1,
+    "end_line": 287
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Walkie__WalkieLogic.swift__L00001-L00369",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Walkie/WalkieLogic.swift",
+    "start_line": 1,
+    "end_line": 369
+  },
+  {
+    "id": "Packages__KhuuCore__Sources__KhuuCore__Walkie__WalkieMessageStore.swift__L00001-L00044",
+    "path": "Packages/KhuuCore/Sources/KhuuCore/Walkie/WalkieMessageStore.swift",
+    "start_line": 1,
+    "end_line": 44
+  },
+  {
+    "id": "backend__server.ts__L00001-L00245",
+    "path": "backend/server.ts",
+    "start_line": 1,
+    "end_line": 245
+  },
+  {
+    "id": "backend__server__anthropicClient.ts__L00001-L00402",
+    "path": "backend/server/anthropicClient.ts",
+    "start_line": 1,
+    "end_line": 402
+  },
+  {
+    "id": "backend__server__apiRoutes.ts__L00001-L00528",
+    "path": "backend/server/apiRoutes.ts",
+    "start_line": 1,
+    "end_line": 528
+  },
+  {
+    "id": "backend__server__apiRoutes.ts__L00529-L01067",
+    "path": "backend/server/apiRoutes.ts",
+    "start_line": 529,
+    "end_line": 1067
+  },
+  {
+    "id": "backend__server__apiRoutes.ts__L01068-L01322",
+    "path": "backend/server/apiRoutes.ts",
+    "start_line": 1068,
+    "end_line": 1322
+  },
+  {
+    "id": "backend__server__geminiClient.ts__L00001-L00118",
+    "path": "backend/server/geminiClient.ts",
+    "start_line": 1,
+    "end_line": 118
+  },
+  {
+    "id": "backend__server__geminiLiveDuplexBridge.ts__L00001-L00539",
+    "path": "backend/server/geminiLiveDuplexBridge.ts",
+    "start_line": 1,
+    "end_line": 539
+  },
+  {
+    "id": "backend__server__geminiLiveDuplexBridge.ts__L00540-L01119",
+    "path": "backend/server/geminiLiveDuplexBridge.ts",
+    "start_line": 540,
+    "end_line": 1119
+  },
+  {
+    "id": "backend__server__geminiLiveDuplexBridge.ts__L01120-L01288",
+    "path": "backend/server/geminiLiveDuplexBridge.ts",
+    "start_line": 1120,
+    "end_line": 1288
+  },
+  {
+    "id": "backend__server__geminiLiveNativeBridge.ts__L00001-L00535",
+    "path": "backend/server/geminiLiveNativeBridge.ts",
+    "start_line": 1,
+    "end_line": 535
+  },
+  {
+    "id": "backend__server__geminiLiveNativeBridge.ts__L00536-L01011",
+    "path": "backend/server/geminiLiveNativeBridge.ts",
+    "start_line": 536,
+    "end_line": 1011
+  },
+  {
+    "id": "backend__server__geminiLiveTranslateBridge.ts__L00001-L00566",
+    "path": "backend/server/geminiLiveTranslateBridge.ts",
+    "start_line": 1,
+    "end_line": 566
+  },
+  {
+    "id": "backend__server__geminiLiveTranslateBridge.ts__L00567-L01102",
+    "path": "backend/server/geminiLiveTranslateBridge.ts",
+    "start_line": 567,
+    "end_line": 1102
+  },
+  {
+    "id": "backend__server__geminiLiveTranslateBridge.ts__L01103-L01331",
+    "path": "backend/server/geminiLiveTranslateBridge.ts",
+    "start_line": 1103,
+    "end_line": 1331
+  },
+  {
+    "id": "backend__server__geminiTranscribeSttSession.ts__L00001-L00530",
+    "path": "backend/server/geminiTranscribeSttSession.ts",
+    "start_line": 1,
+    "end_line": 530
+  },
+  {
+    "id": "backend__server__geminiTranscribeSttSession.ts__L00531-L00928",
+    "path": "backend/server/geminiTranscribeSttSession.ts",
+    "start_line": 531,
+    "end_line": 928
+  },
+  {
+    "id": "backend__server__httpSecurity.ts__L00001-L00521",
+    "path": "backend/server/httpSecurity.ts",
+    "start_line": 1,
+    "end_line": 521
+  },
+  {
+    "id": "backend__server__httpSecurity.ts__L00522-L01042",
+    "path": "backend/server/httpSecurity.ts",
+    "start_line": 522,
+    "end_line": 1042
+  },
+  {
+    "id": "backend__server__httpSecurity.ts__L01043-L01131",
+    "path": "backend/server/httpSecurity.ts",
+    "start_line": 1043,
+    "end_line": 1131
+  },
+  {
+    "id": "backend__server__liveBridge.ts__L00001-L00531",
+    "path": "backend/server/liveBridge.ts",
+    "start_line": 1,
+    "end_line": 531
+  },
+  {
+    "id": "backend__server__liveBridge.ts__L00532-L01069",
+    "path": "backend/server/liveBridge.ts",
+    "start_line": 532,
+    "end_line": 1069
+  },
+  {
+    "id": "backend__server__liveBridge.ts__L01070-L01589",
+    "path": "backend/server/liveBridge.ts",
+    "start_line": 1070,
+    "end_line": 1589
+  },
+  {
+    "id": "backend__server__liveBridge.ts__L01590-L02180",
+    "path": "backend/server/liveBridge.ts",
+    "start_line": 1590,
+    "end_line": 2180
+  },
+  {
+    "id": "backend__server__liveBridge.ts__L02181-L02284",
+    "path": "backend/server/liveBridge.ts",
+    "start_line": 2181,
+    "end_line": 2284
+  },
+  {
+    "id": "backend__server__liveBridgeTypes.ts__L00001-L00591",
+    "path": "backend/server/liveBridgeTypes.ts",
+    "start_line": 1,
+    "end_line": 591
+  },
+  {
+    "id": "backend__server__liveOutputGate.ts__L00001-L00166",
+    "path": "backend/server/liveOutputGate.ts",
+    "start_line": 1,
+    "end_line": 166
+  },
+  {
+    "id": "backend__server__liveSttSession.ts__L00001-L00094",
+    "path": "backend/server/liveSttSession.ts",
+    "start_line": 1,
+    "end_line": 94
+  },
+  {
+    "id": "backend__server__liveTranslators__geminiLiveSlotTranslator.ts__L00001-L00534",
+    "path": "backend/server/liveTranslators/geminiLiveSlotTranslator.ts",
+    "start_line": 1,
+    "end_line": 534
+  },
+  {
+    "id": "backend__server__liveTranslators__geminiLiveSlotTranslator.ts__L00535-L01042",
+    "path": "backend/server/liveTranslators/geminiLiveSlotTranslator.ts",
+    "start_line": 535,
+    "end_line": 1042
+  },
+  {
+    "id": "backend__server__liveTranslators__geminiLiveSlotTranslator.ts__L01043-L01573",
+    "path": "backend/server/liveTranslators/geminiLiveSlotTranslator.ts",
+    "start_line": 1043,
+    "end_line": 1573
+  },
+  {
+    "id": "backend__server__liveTranslators__geminiLiveSlotTranslator.ts__L01574-L01916",
+    "path": "backend/server/liveTranslators/geminiLiveSlotTranslator.ts",
+    "start_line": 1574,
+    "end_line": 1916
+  },
+  {
+    "id": "backend__server__liveTranslators__liveTurnPrompts.ts__L00001-L00253",
+    "path": "backend/server/liveTranslators/liveTurnPrompts.ts",
+    "start_line": 1,
+    "end_line": 253
+  },
+  {
+    "id": "backend__server__liveTranslators__llmTurnTranslator.ts__L00001-L00554",
+    "path": "backend/server/liveTranslators/llmTurnTranslator.ts",
+    "start_line": 1,
+    "end_line": 554
+  },
+  {
+    "id": "backend__server__liveTranslators__llmTurnTranslator.ts__L00555-L01100",
+    "path": "backend/server/liveTranslators/llmTurnTranslator.ts",
+    "start_line": 555,
+    "end_line": 1100
+  },
+  {
+    "id": "backend__server__liveTranslators__llmTurnTranslator.ts__L01101-L01338",
+    "path": "backend/server/liveTranslators/llmTurnTranslator.ts",
+    "start_line": 1101,
+    "end_line": 1338
+  },
+  {
+    "id": "backend__server__liveTranslators__sonioxDirectTurnTranslator.ts__L00001-L00525",
+    "path": "backend/server/liveTranslators/sonioxDirectTurnTranslator.ts",
+    "start_line": 1,
+    "end_line": 525
+  },
+  {
+    "id": "backend__server__liveTranslators__sonioxDirectTurnTranslator.ts__L00526-L01053",
+    "path": "backend/server/liveTranslators/sonioxDirectTurnTranslator.ts",
+    "start_line": 526,
+    "end_line": 1053
+  },
+  {
+    "id": "backend__server__liveTranslators__sonioxDirectTurnTranslator.ts__L01054-L01572",
+    "path": "backend/server/liveTranslators/sonioxDirectTurnTranslator.ts",
+    "start_line": 1054,
+    "end_line": 1572
+  },
+  {
+    "id": "backend__server__liveTranslators__sonioxDirectTurnTranslator.ts__L01573-L02104",
+    "path": "backend/server/liveTranslators/sonioxDirectTurnTranslator.ts",
+    "start_line": 1573,
+    "end_line": 2104
+  },
+  {
+    "id": "backend__server__liveTranslators__sonioxDirectTurnTranslator.ts__L02105-L02660",
+    "path": "backend/server/liveTranslators/sonioxDirectTurnTranslator.ts",
+    "start_line": 2105,
+    "end_line": 2660
+  },
+  {
+    "id": "backend__server__liveTranslators__sonioxDirectTurnTranslator.ts__L02661-L02900",
+    "path": "backend/server/liveTranslators/sonioxDirectTurnTranslator.ts",
+    "start_line": 2661,
+    "end_line": 2900
+  },
+  {
+    "id": "backend__server__metrics.ts__L00001-L00523",
+    "path": "backend/server/metrics.ts",
+    "start_line": 1,
+    "end_line": 523
+  },
+  {
+    "id": "backend__server__metrics.ts__L00524-L00838",
+    "path": "backend/server/metrics.ts",
+    "start_line": 524,
+    "end_line": 838
+  },
+  {
+    "id": "backend__server__openrouterClient.ts__L00001-L00446",
+    "path": "backend/server/openrouterClient.ts",
+    "start_line": 1,
+    "end_line": 446
+  },
+  {
+    "id": "backend__server__pushService.ts__L00001-L00479",
+    "path": "backend/server/pushService.ts",
+    "start_line": 1,
+    "end_line": 479
+  },
+  {
+    "id": "backend__server__savedVoicesStore.ts__L00001-L00186",
+    "path": "backend/server/savedVoicesStore.ts",
+    "start_line": 1,
+    "end_line": 186
+  },
+  {
+    "id": "backend__server__shared__types__translator.ts__L00001-L00304",
+    "path": "backend/server/shared/types/translator.ts",
+    "start_line": 1,
+    "end_line": 304
+  },
+  {
+    "id": "backend__server__shared__types__walkie.ts__L00001-L00072",
+    "path": "backend/server/shared/types/walkie.ts",
+    "start_line": 1,
+    "end_line": 72
+  },
+  {
+    "id": "backend__server__shared__utils__audioCodec.ts__L00001-L00520",
+    "path": "backend/server/shared/utils/audioCodec.ts",
+    "start_line": 1,
+    "end_line": 520
+  },
+  {
+    "id": "backend__server__shared__utils__audioCodec.ts__L00521-L01063",
+    "path": "backend/server/shared/utils/audioCodec.ts",
+    "start_line": 521,
+    "end_line": 1063
+  },
+  {
+    "id": "backend__server__shared__utils__audioPlaybackLogic.ts__L00001-L00170",
+    "path": "backend/server/shared/utils/audioPlaybackLogic.ts",
+    "start_line": 1,
+    "end_line": 170
+  },
+  {
+    "id": "backend__server__shared__utils__confidenceCalibration.ts__L00001-L00593",
+    "path": "backend/server/shared/utils/confidenceCalibration.ts",
+    "start_line": 1,
+    "end_line": 593
+  },
+  {
+    "id": "backend__server__shared__utils__devSettings.ts__L00001-L00600",
+    "path": "backend/server/shared/utils/devSettings.ts",
+    "start_line": 1,
+    "end_line": 600
+  },
+  {
+    "id": "backend__server__shared__utils__devSettings.ts__L00601-L01120",
+    "path": "backend/server/shared/utils/devSettings.ts",
+    "start_line": 601,
+    "end_line": 1120
+  },
+  {
+    "id": "backend__server__shared__utils__devSettings.ts__L01121-L01647",
+    "path": "backend/server/shared/utils/devSettings.ts",
+    "start_line": 1121,
+    "end_line": 1647
+  },
+  {
+    "id": "backend__server__shared__utils__devSettings.ts__L01648-L02008",
+    "path": "backend/server/shared/utils/devSettings.ts",
+    "start_line": 1648,
+    "end_line": 2008
+  },
+  {
+    "id": "backend__server__shared__utils__gatheringLogic.ts__L00001-L00524",
+    "path": "backend/server/shared/utils/gatheringLogic.ts",
+    "start_line": 1,
+    "end_line": 524
+  },
+  {
+    "id": "backend__server__shared__utils__gatheringLogic.ts__L00525-L01048",
+    "path": "backend/server/shared/utils/gatheringLogic.ts",
+    "start_line": 525,
+    "end_line": 1048
+  },
+  {
+    "id": "backend__server__shared__utils__gatheringLogic.ts__L01049-L01223",
+    "path": "backend/server/shared/utils/gatheringLogic.ts",
+    "start_line": 1049,
+    "end_line": 1223
+  },
+  {
+    "id": "backend__server__shared__utils__geminiLiveDuplexLogic.ts__L00001-L00299",
+    "path": "backend/server/shared/utils/geminiLiveDuplexLogic.ts",
+    "start_line": 1,
+    "end_line": 299
+  },
+  {
+    "id": "backend__server__shared__utils__geminiLiveNativeLogic.ts__L00001-L00221",
+    "path": "backend/server/shared/utils/geminiLiveNativeLogic.ts",
+    "start_line": 1,
+    "end_line": 221
+  },
+  {
+    "id": "backend__server__shared__utils__geminiLiveTranslateLogic.ts__L00001-L00283",
+    "path": "backend/server/shared/utils/geminiLiveTranslateLogic.ts",
+    "start_line": 1,
+    "end_line": 283
+  },
+  {
+    "id": "backend__server__shared__utils__liveModels.ts__L00001-L00524",
+    "path": "backend/server/shared/utils/liveModels.ts",
+    "start_line": 1,
+    "end_line": 524
+  },
+  {
+    "id": "backend__server__shared__utils__liveModels.ts__L00525-L00643",
+    "path": "backend/server/shared/utils/liveModels.ts",
+    "start_line": 525,
+    "end_line": 643
+  },
+  {
+    "id": "backend__server__shared__utils__liveProtocolLogic.ts__L00001-L00539",
+    "path": "backend/server/shared/utils/liveProtocolLogic.ts",
+    "start_line": 1,
+    "end_line": 539
+  },
+  {
+    "id": "backend__server__shared__utils__liveProtocolLogic.ts__L00540-L01091",
+    "path": "backend/server/shared/utils/liveProtocolLogic.ts",
+    "start_line": 540,
+    "end_line": 1091
+  },
+  {
+    "id": "backend__server__shared__utils__liveProtocolLogic.ts__L01092-L01185",
+    "path": "backend/server/shared/utils/liveProtocolLogic.ts",
+    "start_line": 1092,
+    "end_line": 1185
+  },
+  {
+    "id": "backend__server__shared__utils__liveSttModels.ts__L00001-L00093",
+    "path": "backend/server/shared/utils/liveSttModels.ts",
+    "start_line": 1,
+    "end_line": 93
+  },
+  {
+    "id": "backend__server__shared__utils__liveTranscriptLogic.ts__L00001-L00532",
+    "path": "backend/server/shared/utils/liveTranscriptLogic.ts",
+    "start_line": 1,
+    "end_line": 532
+  },
+  {
+    "id": "backend__server__shared__utils__liveTranscriptLogic.ts__L00533-L00953",
+    "path": "backend/server/shared/utils/liveTranscriptLogic.ts",
+    "start_line": 533,
+    "end_line": 953
+  },
+  {
+    "id": "backend__server__shared__utils__registerAudit.ts__L00001-L00264",
+    "path": "backend/server/shared/utils/registerAudit.ts",
+    "start_line": 1,
+    "end_line": 264
+  },
+  {
+    "id": "backend__server__shared__utils__requestResilience.ts__L00001-L00540",
+    "path": "backend/server/shared/utils/requestResilience.ts",
+    "start_line": 1,
+    "end_line": 540
+  },
+  {
+    "id": "backend__server__shared__utils__requestResilience.ts__L00541-L00709",
+    "path": "backend/server/shared/utils/requestResilience.ts",
+    "start_line": 541,
+    "end_line": 709
+  },
+  {
+    "id": "backend__server__shared__utils__sonioxDuplexLogic.ts__L00001-L00526",
+    "path": "backend/server/shared/utils/sonioxDuplexLogic.ts",
+    "start_line": 1,
+    "end_line": 526
+  },
+  {
+    "id": "backend__server__shared__utils__sonioxDuplexLogic.ts__L00527-L01046",
+    "path": "backend/server/shared/utils/sonioxDuplexLogic.ts",
+    "start_line": 527,
+    "end_line": 1046
+  },
+  {
+    "id": "backend__server__shared__utils__sonioxDuplexLogic.ts__L01047-L01599",
+    "path": "backend/server/shared/utils/sonioxDuplexLogic.ts",
+    "start_line": 1047,
+    "end_line": 1599
+  },
+  {
+    "id": "backend__server__shared__utils__sonioxDuplexLogic.ts__L01600-L02173",
+    "path": "backend/server/shared/utils/sonioxDuplexLogic.ts",
+    "start_line": 1600,
+    "end_line": 2173
+  },
+  {
+    "id": "backend__server__shared__utils__sonioxDuplexLogic.ts__L02174-L02723",
+    "path": "backend/server/shared/utils/sonioxDuplexLogic.ts",
+    "start_line": 2174,
+    "end_line": 2723
+  },
+  {
+    "id": "backend__server__shared__utils__sonioxFastLiveLogic.ts__L00001-L00532",
+    "path": "backend/server/shared/utils/sonioxFastLiveLogic.ts",
+    "start_line": 1,
+    "end_line": 532
+  },
+  {
+    "id": "backend__server__shared__utils__sonioxFastLiveLogic.ts__L00533-L01077",
+    "path": "backend/server/shared/utils/sonioxFastLiveLogic.ts",
+    "start_line": 533,
+    "end_line": 1077
+  },
+  {
+    "id": "backend__server__shared__utils__sonioxFastLiveLogic.ts__L01078-L01598",
+    "path": "backend/server/shared/utils/sonioxFastLiveLogic.ts",
+    "start_line": 1078,
+    "end_line": 1598
+  },
+  {
+    "id": "backend__server__shared__utils__sonioxFastLiveLogic.ts__L01599-L01818",
+    "path": "backend/server/shared/utils/sonioxFastLiveLogic.ts",
+    "start_line": 1599,
+    "end_line": 1818
+  },
+  {
+    "id": "backend__server__shared__utils__sonioxLiveLogic.ts__L00001-L00536",
+    "path": "backend/server/shared/utils/sonioxLiveLogic.ts",
+    "start_line": 1,
+    "end_line": 536
+  },
+  {
+    "id": "backend__server__shared__utils__sonioxLiveLogic.ts__L00537-L01071",
+    "path": "backend/server/shared/utils/sonioxLiveLogic.ts",
+    "start_line": 537,
+    "end_line": 1071
+  },
+  {
+    "id": "backend__server__shared__utils__sonioxLiveLogic.ts__L01072-L01597",
+    "path": "backend/server/shared/utils/sonioxLiveLogic.ts",
+    "start_line": 1072,
+    "end_line": 1597
+  },
+  {
+    "id": "backend__server__shared__utils__sonioxLiveLogic.ts__L01598-L02117",
+    "path": "backend/server/shared/utils/sonioxLiveLogic.ts",
+    "start_line": 1598,
+    "end_line": 2117
+  },
+  {
+    "id": "backend__server__shared__utils__sonioxLiveLogic.ts__L02118-L02638",
+    "path": "backend/server/shared/utils/sonioxLiveLogic.ts",
+    "start_line": 2118,
+    "end_line": 2638
+  },
+  {
+    "id": "backend__server__shared__utils__sonioxLiveLogic.ts__L02639-L03164",
+    "path": "backend/server/shared/utils/sonioxLiveLogic.ts",
+    "start_line": 2639,
+    "end_line": 3164
+  },
+  {
+    "id": "backend__server__shared__utils__sonioxLiveLogic.ts__L03165-L03689",
+    "path": "backend/server/shared/utils/sonioxLiveLogic.ts",
+    "start_line": 3165,
+    "end_line": 3689
+  },
+  {
+    "id": "backend__server__shared__utils__sonioxLiveLogic.ts__L03690-L04210",
+    "path": "backend/server/shared/utils/sonioxLiveLogic.ts",
+    "start_line": 3690,
+    "end_line": 4210
+  },
+  {
+    "id": "backend__server__shared__utils__sonioxLiveLogic.ts__L04211-L04513",
+    "path": "backend/server/shared/utils/sonioxLiveLogic.ts",
+    "start_line": 4211,
+    "end_line": 4513
+  },
+  {
+    "id": "backend__server__shared__utils__sonioxVoiceMatcher.ts__L00001-L00521",
+    "path": "backend/server/shared/utils/sonioxVoiceMatcher.ts",
+    "start_line": 1,
+    "end_line": 521
+  },
+  {
+    "id": "backend__server__shared__utils__sonioxVoiceMatcher.ts__L00522-L00928",
+    "path": "backend/server/shared/utils/sonioxVoiceMatcher.ts",
+    "start_line": 522,
+    "end_line": 928
+  },
+  {
+    "id": "backend__server__shared__utils__speakerMemoryLogic.ts__L00001-L00528",
+    "path": "backend/server/shared/utils/speakerMemoryLogic.ts",
+    "start_line": 1,
+    "end_line": 528
+  },
+  {
+    "id": "backend__server__shared__utils__speakerMemoryLogic.ts__L00529-L00668",
+    "path": "backend/server/shared/utils/speakerMemoryLogic.ts",
+    "start_line": 529,
+    "end_line": 668
+  },
+  {
+    "id": "backend__server__shared__utils__translationGuardrail.ts__L00001-L00551",
+    "path": "backend/server/shared/utils/translationGuardrail.ts",
+    "start_line": 1,
+    "end_line": 551
+  },
+  {
+    "id": "backend__server__shared__utils__translationGuardrail.ts__L00552-L00787",
+    "path": "backend/server/shared/utils/translationGuardrail.ts",
+    "start_line": 552,
+    "end_line": 787
+  },
+  {
+    "id": "backend__server__shared__utils__translationLogic.ts__L00001-L00050",
+    "path": "backend/server/shared/utils/translationLogic.ts",
+    "start_line": 1,
+    "end_line": 50
+  },
+  {
+    "id": "backend__server__shared__utils__translationPrompts.ts__L00001-L00526",
+    "path": "backend/server/shared/utils/translationPrompts.ts",
+    "start_line": 1,
+    "end_line": 526
+  },
+  {
+    "id": "backend__server__shared__utils__translationPrompts.ts__L00527-L00779",
+    "path": "backend/server/shared/utils/translationPrompts.ts",
+    "start_line": 527,
+    "end_line": 779
+  },
+  {
+    "id": "backend__server__shared__utils__usageTelemetry.ts__L00001-L00161",
+    "path": "backend/server/shared/utils/usageTelemetry.ts",
+    "start_line": 1,
+    "end_line": 161
+  },
+  {
+    "id": "backend__server__shared__utils__walkieLogic.ts__L00001-L00350",
+    "path": "backend/server/shared/utils/walkieLogic.ts",
+    "start_line": 1,
+    "end_line": 350
+  },
+  {
+    "id": "backend__server__sonioxSttSession.ts__L00001-L00527",
+    "path": "backend/server/sonioxSttSession.ts",
+    "start_line": 1,
+    "end_line": 527
+  },
+  {
+    "id": "backend__server__sonioxSttSession.ts__L00528-L01050",
+    "path": "backend/server/sonioxSttSession.ts",
+    "start_line": 528,
+    "end_line": 1050
+  },
+  {
+    "id": "backend__server__sonioxSttSession.ts__L01051-L01571",
+    "path": "backend/server/sonioxSttSession.ts",
+    "start_line": 1051,
+    "end_line": 1571
+  },
+  {
+    "id": "backend__server__sonioxSttSession.ts__L01572-L02092",
+    "path": "backend/server/sonioxSttSession.ts",
+    "start_line": 1572,
+    "end_line": 2092
+  },
+  {
+    "id": "backend__server__sonioxSttSession.ts__L02093-L02671",
+    "path": "backend/server/sonioxSttSession.ts",
+    "start_line": 2093,
+    "end_line": 2671
+  },
+  {
+    "id": "backend__server__sonioxTtsClient.ts__L00001-L00532",
+    "path": "backend/server/sonioxTtsClient.ts",
+    "start_line": 1,
+    "end_line": 532
+  },
+  {
+    "id": "backend__server__sonioxTtsClient.ts__L00533-L01058",
+    "path": "backend/server/sonioxTtsClient.ts",
+    "start_line": 533,
+    "end_line": 1058
+  },
+  {
+    "id": "backend__server__sonioxTtsClient.ts__L01059-L01599",
+    "path": "backend/server/sonioxTtsClient.ts",
+    "start_line": 1059,
+    "end_line": 1599
+  },
+  {
+    "id": "backend__server__sonioxTtsClient.ts__L01600-L01679",
+    "path": "backend/server/sonioxTtsClient.ts",
+    "start_line": 1600,
+    "end_line": 1679
+  },
+  {
+    "id": "backend__server__sonioxVoiceCloneClient.ts__L00001-L00526",
+    "path": "backend/server/sonioxVoiceCloneClient.ts",
+    "start_line": 1,
+    "end_line": 526
+  },
+  {
+    "id": "backend__server__sonioxVoiceCloneClient.ts__L00527-L01062",
+    "path": "backend/server/sonioxVoiceCloneClient.ts",
+    "start_line": 527,
+    "end_line": 1062
+  },
+  {
+    "id": "backend__server__sonioxVoiceCloneClient.ts__L01063-L01176",
+    "path": "backend/server/sonioxVoiceCloneClient.ts",
+    "start_line": 1063,
+    "end_line": 1176
+  },
+  {
+    "id": "backend__server__translationService.ts__L00001-L00539",
+    "path": "backend/server/translationService.ts",
+    "start_line": 1,
+    "end_line": 539
+  },
+  {
+    "id": "backend__server__translationService.ts__L00540-L01130",
+    "path": "backend/server/translationService.ts",
+    "start_line": 540,
+    "end_line": 1130
+  },
+  {
+    "id": "backend__server__translationService.ts__L01131-L01675",
+    "path": "backend/server/translationService.ts",
+    "start_line": 1131,
+    "end_line": 1675
+  },
+  {
+    "id": "backend__server__translationService.ts__L01676-L02199",
+    "path": "backend/server/translationService.ts",
+    "start_line": 1676,
+    "end_line": 2199
+  },
+  {
+    "id": "backend__server__translationService.ts__L02200-L02724",
+    "path": "backend/server/translationService.ts",
+    "start_line": 2200,
+    "end_line": 2724
+  },
+  {
+    "id": "backend__server__translationService.ts__L02725-L03071",
+    "path": "backend/server/translationService.ts",
+    "start_line": 2725,
+    "end_line": 3071
+  },
+  {
+    "id": "backend__server__unifiedLiveBridge.ts__L00001-L00520",
+    "path": "backend/server/unifiedLiveBridge.ts",
+    "start_line": 1,
+    "end_line": 520
+  },
+  {
+    "id": "backend__server__unifiedLiveBridge.ts__L00521-L01057",
+    "path": "backend/server/unifiedLiveBridge.ts",
+    "start_line": 521,
+    "end_line": 1057
+  },
+  {
+    "id": "backend__server__unifiedLiveBridge.ts__L01058-L01577",
+    "path": "backend/server/unifiedLiveBridge.ts",
+    "start_line": 1058,
+    "end_line": 1577
+  },
+  {
+    "id": "backend__server__unifiedLiveBridge.ts__L01578-L02103",
+    "path": "backend/server/unifiedLiveBridge.ts",
+    "start_line": 1578,
+    "end_line": 2103
+  },
+  {
+    "id": "backend__server__unifiedLiveBridge.ts__L02104-L02633",
+    "path": "backend/server/unifiedLiveBridge.ts",
+    "start_line": 2104,
+    "end_line": 2633
+  },
+  {
+    "id": "backend__server__unifiedLiveBridge.ts__L02634-L03140",
+    "path": "backend/server/unifiedLiveBridge.ts",
+    "start_line": 2634,
+    "end_line": 3140
+  },
+  {
+    "id": "backend__server__unifiedLiveBridge.ts__L03141-L03540",
+    "path": "backend/server/unifiedLiveBridge.ts",
+    "start_line": 3141,
+    "end_line": 3540
+  },
+  {
+    "id": "backend__server__walkieBridge.ts__L00001-L00545",
+    "path": "backend/server/walkieBridge.ts",
+    "start_line": 1,
+    "end_line": 545
+  },
+  {
+    "id": "backend__server__walkieBridge.ts__L00546-L01082",
+    "path": "backend/server/walkieBridge.ts",
+    "start_line": 546,
+    "end_line": 1082
+  },
+  {
+    "id": "backend__server__walkieStore.ts__L00001-L00550",
+    "path": "backend/server/walkieStore.ts",
+    "start_line": 1,
+    "end_line": 550
+  },
+  {
+    "id": "backend__server__walkieStore.ts__L00551-L01074",
+    "path": "backend/server/walkieStore.ts",
+    "start_line": 551,
+    "end_line": 1074
+  },
+  {
+    "id": "backend__server__walkieStore.ts__L01075-L01644",
+    "path": "backend/server/walkieStore.ts",
+    "start_line": 1075,
+    "end_line": 1644
+  }
+]
