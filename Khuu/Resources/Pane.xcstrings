@@ -2663,6 +2663,28 @@
         }
       }
     },
+    "pane.liveSettings.audioRoutingLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Audio Routing"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Heli suunamine"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เส้นทางเสียง"
+          }
+        }
+      }
+    },
     "pane.liveSettings.autoCarProfileLabel": {
       "localizations": {
         "en": {
@@ -4533,6 +4555,28 @@
         }
       }
     },
+    "pane.pausePacingFast": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fast · 0.9s"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kiire · 0,9s"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เร็ว · 0.9วิ"
+          }
+        }
+      }
+    },
     "pane.pausePacingLabel": {
       "localizations": {
         "en": {
@@ -4560,19 +4604,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Normal"
+            "value": "Normal · 1.5s"
           }
         },
         "et": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tavaline"
+            "value": "Tavaline · 1,5s"
           }
         },
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "ปกติ"
+            "value": "ปกติ · 1.5วิ"
           }
         }
       }
@@ -4582,19 +4626,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Relaxed · Bilingual"
+            "value": "Relaxed · 2.1s"
           }
         },
         "et": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rahulik · Kakskeelne"
+            "value": "Rahulik · 2,1s"
           }
         },
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "ผ่อนคลาย · สองภาษา"
+            "value": "ผ่อนคลาย · 2.1วิ"
           }
         }
       }

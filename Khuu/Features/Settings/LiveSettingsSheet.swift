@@ -27,7 +27,9 @@ public struct LiveSettingsSheet: View {
 
     private var ls: PaneCopy.LiveSettingsCopy { copy.liveSettings }
 
-    private var isLiveLocked: Bool { vm.sessionConnection.liveState != .idle }
+    private var isLiveLocked: Bool {
+        vm.sessionConnection.liveMode == "manual" && vm.sessionConnection.liveState != .idle
+    }
 
     /// Actual translator model for the next session, including Gathering-mode
     /// forced LLM translator and server-capability availability fallback.
@@ -521,6 +523,7 @@ public struct LiveSettingsSheet: View {
             .onChange(of: vm.settings.scenePreset) { _, _ in vm.persistSettings() }
 
             Picker(copy.pausePacingLabel, selection: $vm.settings.pausePacing) {
+                Text(copy.pausePacingFast).tag(LivePausePacing.fast)
                 Text(copy.pausePacingNormal).tag(LivePausePacing.normal)
                 Text(copy.pausePacingRelaxed).tag(LivePausePacing.relaxed)
             }
@@ -623,6 +626,14 @@ public struct LiveSettingsSheet: View {
             .onChange(of: vm.settings.keepScreenAwake) { _, _ in vm.persistSettings() }
             Toggle(ls.liveActivityLabel, isOn: $vm.settings.carPlayLiveActivityEnabled)
                 .onChange(of: vm.settings.carPlayLiveActivityEnabled) { _, _ in vm.persistSettings() }
+            Picker(ls.audioRoutingLabel, selection: Binding(
+                get: { vm.sessionConnection.selectedAudioProfile },
+                set: { vm.applyAudioProfile($0) }
+            )) {
+                ForEach(KhuuAudioProfile.allCases) { profile in
+                    Text(profile.displayName).tag(profile)
+                }
+            }
             Toggle(ls.autoCarProfileLabel, isOn: $vm.settings.autoCarAudioProfile)
                 .onChange(of: vm.settings.autoCarAudioProfile) { _, _ in
                     vm.persistSettings()

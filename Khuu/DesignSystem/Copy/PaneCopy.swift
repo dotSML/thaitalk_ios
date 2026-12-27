@@ -48,6 +48,7 @@ public struct PaneCopy: Sendable {
         public let keepScreenAwakeLabel: String
         public let keepScreenAwakeHint: String
         public let liveActivityLabel: String
+        public let audioRoutingLabel: String
         public let autoCarProfileLabel: String
         public let offlineFallbackLabel: String
         public let iosSectionFooter: String
@@ -180,6 +181,7 @@ public struct PaneCopy: Sendable {
     public let sessionGlossaryPlaceholder: String
     public let sessionGlossaryCount: @Sendable (Int) -> String
     public let pausePacingLabel: String
+    public let pausePacingFast: String
     public let pausePacingNormal: String
     public let pausePacingRelaxed: String
     public let switchToTapToSpeak: String
@@ -365,6 +367,7 @@ public struct PaneCopy: Sendable {
                 return String(format: template, arguments: [count])
             },
             pausePacingLabel: String(localized: "pane.pausePacingLabel", table: "Pane", bundle: bundle, locale: locale),
+            pausePacingFast: String(localized: "pane.pausePacingFast", table: "Pane", bundle: bundle, locale: locale),
             pausePacingNormal: String(localized: "pane.pausePacingNormal", table: "Pane", bundle: bundle, locale: locale),
             pausePacingRelaxed: String(localized: "pane.pausePacingRelaxed", table: "Pane", bundle: bundle, locale: locale),
             switchToTapToSpeak: String(localized: "pane.switchToTapToSpeak", table: "Pane", bundle: bundle, locale: locale),
@@ -622,6 +625,7 @@ public struct PaneCopy: Sendable {
             keepScreenAwakeLabel: String(localized: "pane.liveSettings.keepScreenAwakeLabel", table: "Pane", bundle: bundle, locale: locale),
             keepScreenAwakeHint: String(localized: "pane.liveSettings.keepScreenAwakeHint", table: "Pane", bundle: bundle, locale: locale),
             liveActivityLabel: String(localized: "pane.liveSettings.liveActivityLabel", table: "Pane", bundle: bundle, locale: locale),
+            audioRoutingLabel: String(localized: "pane.liveSettings.audioRoutingLabel", table: "Pane", bundle: bundle, locale: locale),
             autoCarProfileLabel: String(localized: "pane.liveSettings.autoCarProfileLabel", table: "Pane", bundle: bundle, locale: locale),
             offlineFallbackLabel: String(localized: "pane.liveSettings.offlineFallbackLabel", table: "Pane", bundle: bundle, locale: locale),
             iosSectionFooter: String(localized: "pane.liveSettings.iosSectionFooter", table: "Pane", bundle: bundle, locale: locale),
