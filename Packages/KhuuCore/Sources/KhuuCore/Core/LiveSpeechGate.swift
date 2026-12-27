@@ -285,6 +285,12 @@ public final class LiveSpeechGate: Sendable {
     /// Upper bound for the AEC-aware full-duplex playback barge-in threshold (uncapped
     /// `noiseFloor * 2.0` reaches 0.090 in a noisy room). Explicit higher minimums bypass the cap.
     private static let fullDuplexAecPlaybackRmsCeiling = 0.028
+    /// Upper bound for the whisper-safe AEC half-duplex playback barge-in threshold
+    /// (uncapped `noiseFloor * 1.65` reaches 0.074 at a 0.045 drifted floor).
+    private static let whisperAecPlaybackRmsCeiling = 0.028
+    /// Upper bound for the non-whisper half-duplex playback barge-in threshold
+    /// (uncapped `noiseFloor * 3.5` reaches 0.1575 at a 0.045 drifted floor).
+    private static let defaultPlaybackRmsCeiling = 0.055
     private static let rejectedNoisePenaltyMs = 20.0
     private static let maximumConsecutiveSoftMs = 500.0
 
@@ -374,7 +380,19 @@ public final class LiveSpeechGate: Sendable {
         let fullDuplexAecPlaybackActive = input.playbackActive && input.fullDuplexAec
         let effectiveActiveThreshold: Double
         if effectivePlaybackActive {
-            effectiveActiveThreshold = max(playbackRmsMin, safeFloor * playbackFloorMult)
+            let ceiling = (input.whisperSafe && input.aecConfirmedOn)
+                ? Self.whisperAecPlaybackRmsCeiling
+                : Self.defaultPlaybackRmsCeiling
+            let floorDerived = safeFloor * playbackFloorMult
+            if let overridePlaybackRmsMin,
+               overridePlaybackRmsMin > ceiling {
+                effectiveActiveThreshold = max(overridePlaybackRmsMin, floorDerived)
+            } else {
+                effectiveActiveThreshold = max(
+                    playbackRmsMin,
+                    min(floorDerived, ceiling)
+                )
+            }
         } else if fullDuplexAecPlaybackActive {
             let aecPlaybackRmsMin = overridePlaybackRmsMin ?? Self.fullDuplexAecPlaybackRmsMin
             let floorDerived = safeFloor * Self.fullDuplexAecPlaybackFloorMult
@@ -687,12 +705,20 @@ public final class LiveSpeechGate: Sendable {
             let isPlaybackOnsetActive = params.effectivePlaybackActive
                 || params.fullDuplexAecPlaybackActive
             if params.frameRms >= params.effectiveActiveThreshold {
-                // Strict sustained 40 ms idle onset: no single-frame loudness bypass, so a
-                // transient 20 ms click/pop can never open the gate. Weak idle frames below
-                // still decay gently instead of resetting soft Thai consonant progress.
+                // Strong VPIO-confirmed idle speech gets a 2x onset step, while ordinary loud
+                // frames (including non-speech 20 ms clicks/pops) still require two sustained
+                // frames (40 ms) before opening. Weak idle frames below threshold still decay
+                // gently instead of resetting soft Thai consonant progress.
+                let isProcessorConfirmedStrongIdle =
+                    !isPlaybackOnsetActive
+                    && input.isProcessorSpeech
+                    && params.frameRms >= params.effectiveActiveThreshold * 1.8
+                let onsetGain = isProcessorConfirmedStrongIdle
+                    ? params.frameStepMs * 2.0
+                    : params.frameStepMs
                 state.consecutiveSoftMs = min(
                     Self.maximumConsecutiveSoftMs,
-                    state.consecutiveSoftMs + params.frameStepMs
+                    state.consecutiveSoftMs + onsetGain
                 )
             } else if isPlaybackOnsetActive || state.phase.isOpen {
                 // During playback onset/hangover keep the hard reset so transient residual echo
@@ -715,11 +741,17 @@ public final class LiveSpeechGate: Sendable {
                     // Never slam an open gate shut during acoustically-cancelled playback.
                     activeSpeechDetected = true
                 } else {
-                    // Closed gate during full-duplex AEC playback: moderate 60ms consecutive
-                    // barge-in threshold, with NO processor-speech bypass (VPIO residual echo
-                    // often looks like processor speech).
+                    // Closed gate during full-duplex AEC playback: moderate 60 ms onset, but
+                    // strong VPIO-confirmed partner replies above 1.6x threshold use a 40 ms
+                    // (2-frame) onset so their leading syllable is not clipped. Weak or
+                    // residual frames still need the full 60-80 ms sustained onset.
                     let playbackOnsetMs = Self.playbackOnsetMs + rejectedNoiseOnsetPenaltyMs
-                    activeSpeechDetected = state.consecutiveSoftMs >= playbackOnsetMs
+                    let isStrongProcessorReply = input.isProcessorSpeech
+                        && params.frameRms >= params.effectiveActiveThreshold * 1.6
+                    let effectiveOnsetMs = isStrongProcessorReply
+                        ? Self.softOnsetMs
+                        : playbackOnsetMs
+                    activeSpeechDetected = state.consecutiveSoftMs >= effectiveOnsetMs
                 }
             } else if params.effectivePlaybackActive {
                 let playbackOnsetMs = Self.playbackOnsetMs + rejectedNoiseOnsetPenaltyMs

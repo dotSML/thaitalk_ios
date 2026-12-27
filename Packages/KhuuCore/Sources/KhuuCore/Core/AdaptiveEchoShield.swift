@@ -83,6 +83,8 @@ public struct EchoShieldDecision: Sendable, Equatable {
 /// Adaptive post-playback acoustic echo shield matching `src/utils/echoShieldLogic.ts`.
 public final class AdaptiveEchoShield: Sendable {
     public static let decayMinDefaultMs: Double = 360
+    /// Route-widened decay floor used for Bluetooth / external playback routes.
+    public static let routeWidenedDecayMinDefaultMs: Double = 540
     public static let decayMaxDefaultMs: Double = 920
     public static let decayQuietMs: Double = 60
     /// Post-drain residual echo gate window for half-duplex / external-replay playback.
@@ -90,9 +92,13 @@ public final class AdaptiveEchoShield: Sendable {
     /// Gentler default decay floor when VPIO hardware AEC is confirmed, so fast Thai
     /// partner replies are not masked for the full half-duplex decay window.
     private static let aecConfirmedDecayMinMs: Double = 220
+    /// Route-widened AEC decay floor for Bluetooth / external playback routes.
+    private static let aecWidenedConfirmedDecayMinMs: Double = 320
     private static let aecClearSpeechMinElapsedMs: Double = 160
+    private static let aecWidenedClearSpeechMinElapsedMs: Double = 200
     private static let aecClearSpeechMinRms: Double = 0.030
     private static let aecClearSpeechNoiseMultiplier: Double = 4.5
+    private static let defaultDecayMinToleranceMs: Double = 0.5
 
     private enum ShieldCause: Equatable, Sendable {
         case activePlayback
@@ -165,6 +171,7 @@ public final class AdaptiveEchoShield: Sendable {
         var decayMinMs: Double = AdaptiveEchoShield.decayMinDefaultMs
         var decayMaxMs: Double = AdaptiveEchoShield.decayMaxDefaultMs
         var hasCustomDecayMin: Bool = false
+        var isRouteWidenedDefault: Bool = false
     }
 
     private static let defaultNoiseFloor = 0.005
@@ -184,6 +191,7 @@ public final class AdaptiveEchoShield: Sendable {
         let decayMinMs: Double
         let decayMaxMs: Double
         let usesDefaultDecayMin: Bool
+        let usesRouteWidenedDefaultDecayMin: Bool
     }
 
     private let lock = KhuuStateLock(initialState: State())
@@ -213,7 +221,8 @@ public final class AdaptiveEchoShield: Sendable {
             safeFrameDurationMs: safeFrameDurationMs,
             decayMinMs: decayMinMs,
             decayMaxMs: decayMaxMs,
-            usesDefaultDecayMin: !state.hasCustomDecayMin
+            usesDefaultDecayMin: !state.hasCustomDecayMin,
+            usesRouteWidenedDefaultDecayMin: state.isRouteWidenedDefault
         )
     }
 
@@ -241,9 +250,10 @@ public final class AdaptiveEchoShield: Sendable {
     }
 
     public func updateConfig(_ config: AdaptiveEchoShieldConfig?) {
-        let hasMin = config?.decayMinMs.map { $0.isFinite && $0 >= 0 } ?? false
+        let explicitMin = config?.decayMinMs
+        let hasMin = explicitMin.map { $0.isFinite && $0 >= 0 } ?? false
         let hasMax = config?.decayMaxMs.map { $0.isFinite && $0 >= 0 } ?? false
-        var nextMin = hasMin ? (config?.decayMinMs ?? Self.decayMinDefaultMs) : Self.decayMinDefaultMs
+        var nextMin = hasMin ? (explicitMin ?? Self.decayMinDefaultMs) : Self.decayMinDefaultMs
         var nextMax = hasMax ? (config?.decayMaxMs ?? Self.decayMaxDefaultMs) : Self.decayMaxDefaultMs
 
         if nextMax < nextMin {
@@ -253,12 +263,30 @@ public final class AdaptiveEchoShield: Sendable {
                 nextMax = nextMin
             }
         }
+
+        // Production callers pass the standard (360 ms) or route-widened (540 ms) default
+        // through `decayMinMs`, so only genuinely different values count as custom overrides.
+        // Otherwise AEC-confirmed fast floors and clear-loud-speech bypasses stay active.
+        let matchesStandardDefault: Bool
+        let matchesRouteWidenedDefault: Bool
+        if let explicitMin, hasMin {
+            matchesStandardDefault =
+                abs(explicitMin - Self.decayMinDefaultMs) <= Self.defaultDecayMinToleranceMs
+            matchesRouteWidenedDefault =
+                abs(explicitMin - Self.routeWidenedDecayMinDefaultMs) <= Self.defaultDecayMinToleranceMs
+        } else {
+            matchesStandardDefault = true
+            matchesRouteWidenedDefault = false
+        }
+
         let finalMin = nextMin
         let finalMax = nextMax
+        let hasCustomMin = !matchesStandardDefault && !matchesRouteWidenedDefault
         lock.withLock { state in
             state.decayMinMs = finalMin
             state.decayMaxMs = finalMax
-            state.hasCustomDecayMin = hasMin
+            state.hasCustomDecayMin = hasCustomMin
+            state.isRouteWidenedDefault = matchesRouteWidenedDefault
         }
     }
 
@@ -302,8 +330,14 @@ public final class AdaptiveEchoShield: Sendable {
             let decayMinMs = normalized.decayMinMs
             let decayMaxMs = normalized.decayMaxMs
             let aecDefaultProtection = input.aecConfirmedOn && normalized.usesDefaultDecayMin
+            let aecConfirmedFloorMs = normalized.usesRouteWidenedDefaultDecayMin
+                ? Self.aecWidenedConfirmedDecayMinMs
+                : Self.aecConfirmedDecayMinMs
+            let aecClearSpeechMinElapsedMs = normalized.usesRouteWidenedDefaultDecayMin
+                ? Self.aecWidenedClearSpeechMinElapsedMs
+                : Self.aecClearSpeechMinElapsedMs
             let effectiveDecayMinMs = aecDefaultProtection
-                ? min(decayMinMs, Self.aecConfirmedDecayMinMs)
+                ? min(decayMinMs, aecConfirmedFloorMs)
                 : decayMinMs
 
             let currentPhase = state.phase
@@ -382,7 +416,7 @@ public final class AdaptiveEchoShield: Sendable {
             if playbackEndedAt > 0 && playbackEndedAt != clearedPlaybackEndedAtMs {
                 let elapsed = nowMs - playbackEndedAt
                 let aecClearLoudSpeech = aecDefaultProtection
-                    && elapsed >= Self.aecClearSpeechMinElapsedMs
+                    && elapsed >= aecClearSpeechMinElapsedMs
                     && frameRms >= max(
                         Self.aecClearSpeechMinRms,
                         noiseFloor * Self.aecClearSpeechNoiseMultiplier
