@@ -129,6 +129,7 @@ interface HostHarness {
   }>;
   polishOutcomes: Array<{ turnId: number; outcome: string }>;
   clauseSeals: number[];
+  laneBarrierReservations: LanguageCode[];
   emittedAudio: Array<{ turnId: number; chunk: string }>;
   cancelTurnCalls: number[];
   cancelAllCalls: number;
@@ -177,6 +178,8 @@ function createHostHarness(params: SonioxLiveSessionParams): HostHarness {
   const guardrail: HostHarness['guardrail'] = [];
   const polishOutcomes: Array<{ turnId: number; outcome: string }> = [];
   const clauseSeals: number[] = [];
+  const laneBarrierReservations: LanguageCode[] = [];
+  const laneFirstAudioBarriers = new Map<LanguageCode, Promise<void>>();
   const emittedAudio: HostHarness['emittedAudio'] = [];
   const cancelledTurnIds = new Set<number>();
   const markCancelledCalls: number[] = [];
@@ -287,7 +290,10 @@ function createHostHarness(params: SonioxLiveSessionParams): HostHarness {
     getCurrentSttLagMs: () => sttLagMs,
     setFinalOutputText: (turnId, text, hadAudibleAudio) =>
       finals.push({ turnId, text, hadAudibleAudio }),
-    emitTurnComplete: (empty, turnId) => completes.push({ turnId, empty }),
+    emitTurnComplete: (empty, turnId) => {
+      completes.push({ turnId, empty });
+      audioSequencer.complete(turnId, empty);
+    },
     emitTurnProgress: (turnId) => progress.push(turnId),
     emitHealthEvent: (event) =>
       health.push({
@@ -343,10 +349,24 @@ function createHostHarness(params: SonioxLiveSessionParams): HostHarness {
       }
       return defaultLangPair();
     },
-    reserveLaneFirstAudioBarrier: () => ({
-      prevBarrier: Promise.resolve(),
-      markReady: () => {},
-    }),
+    reserveLaneFirstAudioBarrier: (targetLang) => {
+      const prevBarrier =
+        laneFirstAudioBarriers.get(targetLang) ?? Promise.resolve();
+      let resolveThisTurn: (() => void) | null = null;
+      let resolved = false;
+      const markReady = () => {
+        if (resolved) return;
+        resolved = true;
+        resolveThisTurn?.();
+        resolveThisTurn = null;
+      };
+      const nextBarrier = new Promise<void>((resolve) => {
+        resolveThisTurn = resolve;
+      });
+      laneFirstAudioBarriers.set(targetLang, nextBarrier);
+      laneBarrierReservations.push(targetLang);
+      return { prevBarrier, markReady };
+    },
   };
 
   return {
@@ -363,6 +383,7 @@ function createHostHarness(params: SonioxLiveSessionParams): HostHarness {
     guardrail,
     polishOutcomes,
     clauseSeals,
+    laneBarrierReservations,
     emittedAudio,
     cancelTurnCalls,
     get cancelAllCalls() {
@@ -2953,6 +2974,319 @@ test('sonioxDirectTurnTranslator onSttStreamReset finishes mid-utterance Simulta
     translator.emitTurnProgressTick();
     assert.deepEqual(harness.progress, []);
   } finally {
+    translator.dispose();
+  }
+});
+
+test('sonioxDirectTurnTranslator Auto-Live EN->TH trivial backchannel skips polish with fast Thai register fix while glossary/corrections/manual still polish', async () => {
+  const restoreKey = withEnvValue('GEMINI_API_KEY', 'test_polish_skip_auto_key');
+  let polishFetchCalls = 0;
+  const restoreFetch = withMockFetch(async () => {
+    polishFetchCalls += 1;
+    return new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    status: 'translated',
+                    source_lang: 'en',
+                    target_lang: 'th',
+                    translation: 'โอเคครับ',
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  });
+  const baseProfile: PartnerProfile = {
+    register: 'formal',
+    politeParticle: 'kha',
+    customGlossary: {},
+    relationshipPreset: 'elder',
+  };
+  const runCase = async (params: {
+    label: string;
+    overrides?: Partial<SonioxLiveSessionParams>;
+    sourceText?: string;
+    directThai?: string;
+  }): Promise<{
+    polishCalls: number;
+    outcome: string | undefined;
+    finalText: string | undefined;
+    liveOutput: string;
+    empty: boolean | undefined;
+  }> => {
+    const callsBefore = polishFetchCalls;
+    const harness = createHostHarness(
+      makeParams({
+        liveModel: 'soniox_gemini_polish',
+        liveTts: 'soniox-tts-rt-v2',
+        direction: 'en-to-th',
+        partnerLang: 'en',
+        turnMode: 'auto',
+        textOnly: true,
+        enSpeakerGender: 'male',
+        partnerProfile: baseProfile,
+        ...params.overrides,
+      })
+    );
+    const translator = createSonioxDirectTurnTranslator(
+      harness.host,
+      makeOptions(harness, {
+        canUseGeminiFallback: () => true,
+      })
+    );
+    try {
+      resetGeminiTextCooldownForTesting();
+      translator.onInputTranscriptEmitted?.('all', 1, {
+        sourceLang: 'en',
+        targetLang: 'th',
+      });
+      feedTokens(translator, [
+        translationToken(params.directThai ?? 'โอเคค่ะ', { language: 'th' }),
+      ]);
+      const liveOutput = harness.outputs.map((entry) => entry.text).join('');
+      translator.onTurnDispatched(makeTask(1, params.sourceText ?? 'Okay'));
+      await waitForCondition(
+        () => harness.completes.length === 1,
+        2_500,
+        `${params.label} completion`
+      );
+      return {
+        polishCalls: polishFetchCalls - callsBefore,
+        outcome: harness.polishOutcomes.at(-1)?.outcome,
+        finalText: harness.finals.at(-1)?.text,
+        liveOutput,
+        empty: harness.completes[0]?.empty,
+      };
+    } finally {
+      translator.dispose();
+    }
+  };
+
+  try {
+    const autoSkip = await runCase({ label: 'auto trivial skip' });
+    assert.equal(autoSkip.polishCalls, 0);
+    assert.equal(autoSkip.outcome, 'skipped_trivial');
+    assert.equal(autoSkip.liveOutput, 'โอเคครับ');
+    assert.equal(autoSkip.finalText, 'โอเคครับ');
+    assert.equal(autoSkip.empty, false);
+
+    const glossary = await runCase({
+      label: 'custom glossary match',
+      overrides: {
+        partnerProfile: {
+          ...baseProfile,
+          customGlossary: { Okay: 'โอเค' },
+        },
+      },
+    });
+    assert.equal(glossary.polishCalls, 1);
+    assert.equal(glossary.outcome, 'polished');
+    assert.equal(glossary.finalText, 'โอเคครับ');
+
+    const sessionGlossary = await runCase({
+      label: 'session glossary match',
+      overrides: { sessionGlossary: 'Okay, Hello' },
+    });
+    assert.equal(sessionGlossary.polishCalls, 1);
+    assert.equal(sessionGlossary.outcome, 'polished');
+
+    const correction = await runCase({
+      label: 'speaker memory correction match',
+      overrides: {
+        speakerMemory: {
+          vocabulary: [],
+          corrections: [
+            { id: 'corr-1', heard: 'Okay', meant: 'OK', lang: 'en' },
+          ],
+        },
+      },
+    });
+    assert.equal(correction.polishCalls, 1);
+    assert.equal(correction.outcome, 'polished');
+
+    const manual = await runCase({
+      label: 'manual mode target Thai',
+      overrides: { turnMode: 'manual' },
+    });
+    assert.equal(manual.polishCalls, 1);
+    assert.equal(manual.outcome, 'polished');
+    assert.equal(manual.finalText, 'โอเคครับ');
+  } finally {
+    resetGeminiTextCooldownForTesting();
+    restoreFetch();
+    restoreKey();
+  }
+});
+
+test('sonioxDirectTurnTranslator slow Turn A polish blocks fast skipped Turn B audio behind the lane first-audio barrier', async () => {
+  const restoreKey = withEnvValue(
+    'GEMINI_API_KEY',
+    'test_polish_lane_barrier_key'
+  );
+  resetGeminiTextCooldownForTesting();
+  const deferredPolish: { resolve: ((response: Response) => void) | null } = {
+    resolve: null,
+  };
+  let polishFetchCalls = 0;
+  const restoreFetch = withMockFetch(async () => {
+    polishFetchCalls += 1;
+    return await new Promise<Response>((resolve) => {
+      deferredPolish.resolve = resolve;
+    });
+  });
+  const profile: PartnerProfile = {
+    register: 'formal',
+    politeParticle: 'kha',
+    customGlossary: {},
+    relationshipPreset: 'elder',
+  };
+  const harness = createHostHarness(
+    makeParams({
+      liveModel: 'soniox_gemini_polish',
+      liveTts: 'soniox-tts-rt-v2',
+      direction: 'en-to-th',
+      partnerLang: 'en',
+      turnMode: 'auto',
+      textOnly: false,
+      enSpeakerGender: 'male',
+      partnerProfile: profile,
+    })
+  );
+  const translator = createSonioxDirectTurnTranslator(
+    harness.host,
+    makeOptions(harness, {
+      canUseGeminiFallback: () => true,
+      trailingSettleMs: 15,
+      maxSettleMs: 80,
+      waitAfterEndMs: 15,
+    })
+  );
+  try {
+    // Turn A enters slow Gemini polish (non-trivial source).
+    translator.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    feedTokens(translator, [
+      translationToken('กรุณาบอกฉันว่าวันนี้คุณเป็นอย่างไรบ้างครับ', {
+        language: 'th',
+      }),
+    ]);
+    translator.onTurnDispatched(
+      makeTask(1, 'Please tell me how your day is going')
+    );
+    await waitForCondition(
+      () => polishFetchCalls === 1 && deferredPolish.resolve !== null,
+      2_000,
+      'Turn A polish fetch pending'
+    );
+    assert.equal(harness.tts.starts.length, 0);
+    assert.ok(
+      harness.laneBarrierReservations.includes('th'),
+      'Turn A must reserve the lane barrier before awaiting polish'
+    );
+
+    // Turn B is a fast skipped backchannel that starts Soniox TTS immediately.
+    translator.onInputTranscriptEmitted?.('all', 2, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    feedTokens(translator, [
+      translationToken('โอเคค่ะ', { language: 'th' }),
+    ]);
+    translator.onTurnDispatched(makeTask(2, 'Okay'));
+    await waitForCondition(
+      () =>
+        harness.tts.starts.some((start) => start.turnId === 2) &&
+        harness.completes.length === 0,
+      2_000,
+      'Turn B skipped TTS start while Turn A still polishing'
+    );
+    assert.equal(polishFetchCalls, 1, 'Turn B must skip polish');
+    const turnBStart = harness.tts.starts.find((start) => start.turnId === 2);
+    assert.ok(turnBStart);
+    assert.equal(turnBStart.initialText, 'โอเคครับ');
+
+    const turnBChunk = makePcmBase64(480, 0x22);
+    turnBStart.onAudio(turnBChunk);
+    turnBStart.onDone({ hadError: false, receivedAudio: true });
+    await flushMicrotasks();
+    assert.equal(
+      harness.emittedAudio.length,
+      0,
+      'Turn B audio must stay buffered until Turn A lane barrier resolves'
+    );
+    assert.equal(
+      harness.completes.length,
+      0,
+      'Turn B finalize must wait for buffered audio to flush'
+    );
+
+    // Complete Turn A polish and speak Turn A; then Turn B flushes in order.
+    const pendingPolish = deferredPolish.resolve;
+    assert.ok(pendingPolish);
+    pendingPolish(
+      new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      status: 'translated',
+                      source_lang: 'en',
+                      target_lang: 'th',
+                      translation: 'กรุณาบอกฉันว่าวันนี้คุณเป็นอย่างไรบ้างครับ',
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+    await waitForCondition(
+      () => harness.tts.starts.some((start) => start.turnId === 1),
+      2_000,
+      'Turn A TTS start after polish'
+    );
+    const turnAStart = harness.tts.starts.find((start) => start.turnId === 1);
+    assert.ok(turnAStart);
+    const turnAChunk = makePcmBase64(480, 0x11);
+    turnAStart.onAudio(turnAChunk);
+    turnAStart.onDone({ hadError: false, receivedAudio: true });
+    await waitForCondition(
+      () => harness.completes.some((entry) => entry.turnId === 2),
+      2_000,
+      'Turn B completion after Turn A barrier flush'
+    );
+    assert.deepEqual(
+      harness.emittedAudio.map((entry) => entry.turnId),
+      [1, 2],
+      'Turn A audio must be sequenced strictly before Turn B'
+    );
+    assert.equal(harness.emittedAudio[0]?.chunk, turnAChunk);
+    assert.equal(harness.emittedAudio[1]?.chunk, turnBChunk);
+    assert.deepEqual(
+      harness.completes.map((entry) => entry.turnId),
+      [1, 2]
+    );
+  } finally {
+    resetGeminiTextCooldownForTesting();
+    restoreFetch();
+    restoreKey();
     translator.dispose();
   }
 });

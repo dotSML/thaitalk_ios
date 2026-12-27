@@ -306,7 +306,7 @@ test('SonioxTtsWebSocketClient settles hadError after a second request_timeout o
   }
 });
 
-test('SonioxTtsWebSocketClient flushes a first PCM packet >= 1920 bytes immediately and keeps 4800-byte coalescing for subsequent packets', async () => {
+test('SonioxTtsWebSocketClient flushes a first PCM packet >= 2880 bytes immediately and keeps 4800-byte coalescing for subsequent packets', async () => {
   clearWarmSonioxTtsPoolForTests();
   const server = await createControllableTtsServer();
   const client = makeTestTtsClient({
@@ -334,16 +334,16 @@ test('SonioxTtsWebSocketClient flushes a first PCM packet >= 1920 bytes immediat
     );
 
     const firstStartedAt = Date.now();
-    server.sendAudio(1_920, 0x11);
+    server.sendAudio(2_880, 0x11);
     await waitForCondition(
       () => audioChunks.length === 1,
       600,
-      'first 1920-byte packet flush'
+      'first 2880-byte packet flush'
     );
-    assert.equal(audioChunks[0]?.byteLength, 1_920);
+    assert.equal(audioChunks[0]?.byteLength, 2_880);
     assert.ok(
       Date.now() - firstStartedAt < 600,
-      'first 1920-byte packet must flush without waiting for pcmCoalesceMaxWaitMs'
+      'first 2880-byte packet must flush without waiting for pcmCoalesceMaxWaitMs'
     );
 
     // Subsequent 2400-byte packet is below the 4800-byte threshold and must wait
@@ -368,7 +368,7 @@ test('SonioxTtsWebSocketClient flushes a first PCM packet >= 1920 bytes immediat
   }
 });
 
-test('SonioxTtsWebSocketClient flushes a tiny first PCM packet after at most min(pcmCoalesceMaxWaitMs, 20) ms', async () => {
+test('SonioxTtsWebSocketClient flushes a tiny first PCM packet after at most min(pcmCoalesceMaxWaitMs, 25) ms', async () => {
   clearWarmSonioxTtsPoolForTests();
   const server = await createControllableTtsServer();
   const client = makeTestTtsClient({
@@ -405,7 +405,7 @@ test('SonioxTtsWebSocketClient flushes a tiny first PCM packet after at most min
     assert.equal(audioChunks[0]?.byteLength, 1_000);
     assert.ok(
       Date.now() - startedAt < 400,
-      'tiny first packet must flush after at most 20ms rather than pcmCoalesceMaxWaitMs'
+      'tiny first packet must flush after at most 25ms rather than pcmCoalesceMaxWaitMs'
     );
   } finally {
     await teardownTtsTest(client, server.close);
