@@ -5,6 +5,7 @@ import {
   SONIOX_GLOBAL_WS_URL,
   type SonioxLiveStartPayload,
   type SonioxStreamMessage,
+  type SonioxStreamToken,
 } from './shared/utils/sonioxLiveLogic.ts';
 import { wsRawDataToUtf8 } from './httpSecurity.ts';
 import { decodedBase64ByteLength } from './liveOutputGate.ts';
@@ -36,7 +37,7 @@ export const SONIOX_STT_HARD_ROTATE_AFTER_MS = 10 * 60 * 1000;
 const SONIOX_STT_PERIODIC_ROTATE_QUIET_MS = 700;
 const SONIOX_STT_SOFT_ROTATE_QUIET_MS = 400;
 export const SONIOX_LOUD_SPEECH_RMS_THRESHOLD = 0.015;
-export const SONIOX_STT_ZERO_TOKEN_SPEECH_STALL_MS = 45_000;
+export const SONIOX_STT_ZERO_TOKEN_SPEECH_STALL_MS = 18_000;
 const SONIOX_STT_TEARDOWN_TIMEOUT_MS = 300;
 const SONIOX_STT_RECONNECT_TOKEN_MAX_CHARS = 4096;
 const SONIOX_STT_RECONNECT_URL_MAX_CHARS = 4096;
@@ -89,6 +90,16 @@ function hasSameWebSocketOrigin(allowedRaw: string, parsed: URL): boolean {
   } catch {
     return false;
   }
+}
+
+function defaultIsAcceptedSpeechToken(token: SonioxStreamToken): boolean {
+  return (
+    typeof token.text === 'string' &&
+    token.text.trim().length > 0 &&
+    token.text !== '<end>' &&
+    token.text !== '<fin>' &&
+    token.translation_status !== 'translation'
+  );
 }
 
 function createSonioxConfigRejectedError(
@@ -935,6 +946,7 @@ export interface SonioxSttSessionOptions {
   reconnectHandshakeTimeoutMs?: number;
   maxRecoveryBufferFrames?: number;
   maxRecoveryBufferBytes?: number;
+  isAcceptedSpeechToken?: (token: SonioxStreamToken) => boolean;
 }
 
 export interface SonioxSttSessionHandlers {
@@ -992,6 +1004,7 @@ export class SonioxSttSession implements LiveSttSession {
   private readonly reconnectHandshakeTimeoutMs: number;
   private readonly maxRecoveryBufferFrames: number;
   private readonly maxRecoveryBufferBytes: number;
+  private readonly isAcceptedSpeechToken: (token: SonioxStreamToken) => boolean;
 
   private initialConn: VerifiedSttConnection | null;
   private activeWs: WebSocket;
@@ -1122,6 +1135,8 @@ export class SonioxSttSession implements LiveSttSession {
         ? Math.floor(options.maxRecoveryBufferBytes)
         : SONIOX_STT_RECONNECT_BUFFER_MAX_BYTES;
     this.currentAmbientNoisy = Boolean(options.ambientNoisy);
+    this.isAcceptedSpeechToken =
+      options.isAcceptedSpeechToken ?? defaultIsAcceptedSpeechToken;
     this.lastStartConfigJson = initialStartConfigJson;
 
     this.initialConn = verified;
@@ -1308,7 +1323,12 @@ export class SonioxSttSession implements LiveSttSession {
   private takeFreshReplayFrames(): BufferedOutboundFrame[] {
     if (this.freshReplayFromSeq === null) return [];
     const minSeq = this.freshReplayFromSeq;
-    const frames = this.outboundBuffer.filter((frame) => frame.seq >= minSeq);
+    // Cold fresh-socket replay is audio-only: never replay JSON control frames
+    // (agent_text/finalize) that may have been queued while the old socket was
+    // retiring after upstream cleared its echo-suppression maps.
+    const frames = this.outboundBuffer.filter(
+      (frame) => frame.seq >= minSeq && Buffer.isBuffer(frame.payload)
+    );
     this.freshReplayFromSeq = null;
     return frames;
   }
@@ -1415,8 +1435,17 @@ export class SonioxSttSession implements LiveSttSession {
           this.activeAudioStreamStartedAt = now;
         }
         if (
+          !this.isPlaybackOrAgentTextActive() &&
           isNonSilentPcm16Buffer(payload, SONIOX_LOUD_SPEECH_RMS_THRESHOLD)
         ) {
+          if (
+            this.loudSpeechStreamStartedAt !== null &&
+            this.lastLoudSpeechAudioSentAt > 0 &&
+            now - this.lastLoudSpeechAudioSentAt >
+              Math.max(this.pingIntervalMs * 3, 10_000)
+          ) {
+            this.loudSpeechStreamStartedAt = now;
+          }
           this.lastLoudSpeechAudioSentAt = now;
           if (this.loudSpeechStreamStartedAt === null) {
             this.loudSpeechStreamStartedAt = now;
@@ -1761,6 +1790,9 @@ export class SonioxSttSession implements LiveSttSession {
     this.captureReconnectMetadata(msg);
 
     const hasTokens = Array.isArray(msg.tokens) && msg.tokens.length > 0;
+    const hasAcceptedSpeechTokens =
+      Array.isArray(msg.tokens) &&
+      msg.tokens.some((token) => this.isAcceptedSpeechToken(token));
     const procAdvanced =
       typeof msg.total_audio_proc_ms === 'number' &&
       Number.isFinite(msg.total_audio_proc_ms) &&
@@ -1773,7 +1805,7 @@ export class SonioxSttSession implements LiveSttSession {
       this.lastSpeechOrProcAt = now;
       this.activeAudioStreamStartedAt = null;
     }
-    if (hasTokens) {
+    if (hasAcceptedSpeechTokens) {
       this.lastTokenAt = now;
       this.loudSpeechStreamStartedAt = null;
     }
@@ -1971,22 +2003,23 @@ export class SonioxSttSession implements LiveSttSession {
     const zeroTokenStallTimeoutMs = this.zeroTokenSpeechStallTimeoutMs;
     if (
       zeroTokenStallTimeoutMs > 0 &&
+      !this.isPlaybackOrAgentTextActive() &&
       this.loudSpeechStreamStartedAt !== null &&
       now - this.lastLoudSpeechAudioSentAt <= loudSpeechFreshnessMs &&
       now - this.loudSpeechStreamStartedAt >= zeroTokenStallTimeoutMs &&
       now - this.lastTokenAt >= zeroTokenStallTimeoutMs
     ) {
+      const loudSpeechRunMs = now - this.loudSpeechStreamStartedAt;
+      const sinceLastAcceptedTokenMs = now - this.lastTokenAt;
       console.warn(
-        `${this.logPrefix} Sustained loud speech produced zero tokens for ${
-          now - this.lastTokenAt
-        }ms; recycling Soniox WebSocket.`
+        `${this.logPrefix} Sustained loud speech produced zero accepted tokens (loudSpeechRunMs=${loudSpeechRunMs} sinceLastAcceptedTokenMs=${sinceLastAcceptedTokenMs}); recycling Soniox WebSocket.`
       );
       this.handlers?.onHealthEvent({
         code: 'asr_stall',
         severity: 'warn',
         message:
           'Speech recognition stopped producing text — reconnecting microphone stream.',
-        detail: `zeroTokenSpeechGapMs=${now - this.lastTokenAt}`,
+        detail: `loudSpeechRunMs=${loudSpeechRunMs} sinceLastAcceptedTokenMs=${sinceLastAcceptedTokenMs}`,
       });
       void this.recycleSocket('asr_stall', { freshStream: true });
       return;
@@ -2097,6 +2130,8 @@ export class SonioxSttSession implements LiveSttSession {
 
   private finishRuntimeClose(code: number, reason: string): void {
     if (this.closed) return;
+    // A failed replacement must never leak a still-open previous socket.
+    this.retireOldSocket(this.activeWs, false);
     this.closed = true;
     this.clearTimers();
     this.resetRecoveryState();
@@ -2349,12 +2384,11 @@ export class SonioxSttSession implements LiveSttSession {
     }
     for (const frame of replayFrames) {
       if (this.closed || this.isAborted()) break;
+      if (!Buffer.isBuffer(frame.payload)) continue;
       try {
         nextConn.ws.send(frame.payload);
         this.appendOutboundRecoveryFrame(frame.payload);
-        if (Buffer.isBuffer(frame.payload)) {
-          this.audioSentBytes += frame.payload.length;
-        }
+        this.audioSentBytes += frame.payload.length;
       } catch {
         break;
       }
@@ -2487,10 +2521,10 @@ export class SonioxSttSession implements LiveSttSession {
     const lastNonSilentAtStart = this.lastNonSilentAudioSentAt;
 
     try {
-      if (reason === 'periodic-session-refresh' && hardAged) {
-        // Busy-room hard rotation keeps oldWs live while the replacement
-        // handshake runs; capture audio sent in the meantime so the committed
-        // fresh stream can replay it without a microphone gap.
+      if (reason === 'periodic-session-refresh') {
+        // Periodic rotation keeps oldWs live while the replacement handshake
+        // runs; capture audio sent in the meantime so a committed fresh stream
+        // can replay it without a microphone gap (soft and hardAged alike).
         this.beginFreshReplayCapture();
       }
 
@@ -2582,9 +2616,14 @@ export class SonioxSttSession implements LiveSttSession {
               lastNonSilentAtStart,
               requiredQuietMs
             );
-          if (speechStartedDuringHandshake) {
+          if (
+            !this.isRouterIdle() ||
+            this.isPlaybackOrAgentTextActive() ||
+            speechStartedDuringHandshake
+          ) {
             nextConn.detachEarlyListeners();
             terminateSocketQuietly(nextConn.ws);
+            this.freshReplayFromSeq = null;
             this.pendingPeriodicFreshRotation = true;
             return;
           }
