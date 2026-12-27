@@ -739,7 +739,7 @@ test('SonioxTtsWebSocketClient hedges to backup TTS region when primary stalls a
   }
 });
 
-test('SonioxTtsWebSocketClient leaves connectingPromise pending when closed before multi-candidate winner resolution', async () => {
+test('SonioxTtsWebSocketClient settles connectingPromise to null when closed before multi-candidate winner resolution', async () => {
   clearWarmSonioxTtsPoolForTests();
   const server = http.createServer();
   const held: Array<{
@@ -779,7 +779,7 @@ test('SonioxTtsWebSocketClient leaves connectingPromise pending when closed befo
       const ws = new WebSocket(url, options);
       firstWs = ws;
       // Flip isClosed right after the client's open handler resolves, before its
-      // success `.then` runs: the open handler then returns without finish().
+      // success `.then` runs: the hedged open must still settle the connection.
       ws.on('open', () => {
         queueMicrotask(() => {
           closed = true;
@@ -796,6 +796,8 @@ test('SonioxTtsWebSocketClient leaves connectingPromise pending when closed befo
 
   try {
     client.prewarm();
+    const connecting = client['connectingPromise'];
+    assert.notEqual(connecting, null, 'connectingPromise must be stored');
     await waitForCondition(() => held.length === 1, 1_000, 'primary upgrade held');
     await new Promise((resolve) => setTimeout(resolve, 30));
     // Now let candidate 0 finish opening while isClosed flips immediately after open.
@@ -808,14 +810,16 @@ test('SonioxTtsWebSocketClient leaves connectingPromise pending when closed befo
       1_000,
       'candidate 0 opened'
     );
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    const connecting = client['connectingPromise'];
-    assert.notEqual(connecting, null, 'connectingPromise must remain stored');
-    const state = await Promise.race([
-      connecting!.then(() => 'settled'),
-      new Promise<string>((resolve) => setTimeout(() => resolve('pending'), 30)),
+    const outcome = await Promise.race([
+      connecting!.then((value) => ({ state: 'settled' as const, value })),
+      new Promise<{ state: 'pending'; value: undefined }>((resolve) =>
+        setTimeout(() => resolve({ state: 'pending', value: undefined }), 100)
+      ),
     ]);
-    assert.equal(state, 'pending');
+    assert.equal(outcome.state, 'settled');
+    assert.equal(outcome.value, null);
+    assert.equal(client['connectingPromise'], null);
+    assert.equal(client['connectAbortController'], null);
   } finally {
     client.close();
     for (const ws of sockets) {
@@ -834,6 +838,79 @@ test('SonioxTtsWebSocketClient leaves connectingPromise pending when closed befo
     }
     clearWarmSonioxTtsPoolForTests();
     wss.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('SonioxTtsWebSocketClient close aborts in-flight hedged handshakes and cancels hedge timer', async () => {
+  clearWarmSonioxTtsPoolForTests();
+  const server = http.createServer();
+  const held: Array<{ socket: import('stream').Duplex }> = [];
+  server.on('upgrade', (_req, socket) => {
+    held.push({ socket });
+  });
+  const port = await new Promise<number>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      resolve((server.address() as AddressInfo).port);
+    });
+  });
+  let factoryCalls = 0;
+  const client = new SonioxTtsWebSocketClient({
+    apiKey: 'sk_test_tts_close_abort_hedge',
+    isClosed: () => false,
+    candidateUrls: [
+      `ws://127.0.0.1:${port}/tts`,
+      `ws://127.0.0.1:${port}/tts-backup`,
+    ],
+    webSocketFactory: (url, options) => {
+      factoryCalls += 1;
+      return new WebSocket(url, options);
+    },
+    connectTimeoutMs: 5_000,
+    hedgeDelayMs: 40,
+    pingIntervalMs: 100_000,
+    streamIdleTimeoutMs: 5_000,
+    logPrefix: '[TestTtsCloseAbortHedge]',
+  });
+
+  try {
+    client.prewarm();
+    const connecting = client['connectingPromise'];
+    assert.notEqual(connecting, null);
+    await waitForCondition(() => held.length === 1, 1_000, 'first upgrade held');
+    const startedAt = Date.now();
+    client.close();
+    const outcome = await Promise.race([
+      connecting!.then((value) => ({ state: 'settled' as const, value })),
+      new Promise<{ state: 'pending'; value: undefined }>((resolve) =>
+        setTimeout(() => resolve({ state: 'pending', value: undefined }), 200)
+      ),
+    ]);
+    assert.equal(outcome.state, 'settled');
+    assert.equal(outcome.value, null);
+    assert.ok(
+      Date.now() - startedAt < 200,
+      'in-flight handshake must abort promptly on close instead of waiting for connect timeout'
+    );
+    assert.equal(client['connectAbortController'], null);
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    assert.equal(
+      factoryCalls,
+      1,
+      'hedge timer must be cancelled on close before launching backup'
+    );
+  } finally {
+    client.close();
+    for (const item of held) {
+      try {
+        item.socket.destroy();
+      } catch {
+        // ignore
+      }
+    }
+    clearWarmSonioxTtsPoolForTests();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
