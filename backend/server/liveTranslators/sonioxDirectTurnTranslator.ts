@@ -717,6 +717,7 @@ export function createSonioxDirectTurnTranslator(
           sourceText: state.sourceText,
           targetLang: state.targetLang,
           partnerLang: host.params.partnerLang,
+          knownTerms: host.getKnownCopyThroughTerms(),
         })
     );
 
@@ -1600,6 +1601,7 @@ export function createSonioxDirectTurnTranslator(
             verifiedContext: host.contextTracker.getRecent(3),
             maxLatencyMs: polishLatencyBudgetMs,
             singleAttempt: true,
+            knownTerms: host.getKnownCopyThroughTerms(),
             signal: state.textAbortController.signal,
           });
           if (
@@ -1904,6 +1906,7 @@ export function createSonioxDirectTurnTranslator(
           sourceText: state.sourceText,
           targetLang,
           partnerLang: host.params.partnerLang,
+          knownTerms: host.getKnownCopyThroughTerms(),
         })
       ) {
         state.guardrailRejected = true;
@@ -2084,6 +2087,7 @@ export function createSonioxDirectTurnTranslator(
         sourceText: state.sourceText,
         targetLang,
         partnerLang: host.params.partnerLang,
+        knownTerms: host.getKnownCopyThroughTerms(),
       })
     ) {
       rejectMidStreamInvalid(state, cleanInitial, turnId);
@@ -2133,6 +2137,7 @@ export function createSonioxDirectTurnTranslator(
             sourceText: state.sourceText,
             targetLang: state.targetLang,
             partnerLang: host.params.partnerLang,
+            knownTerms: host.getKnownCopyThroughTerms(),
           })
         ) {
           rejectMidStreamInvalid(state, candidate, turnId);
@@ -2167,6 +2172,7 @@ export function createSonioxDirectTurnTranslator(
           sourceText: state.sourceText,
           targetLang: state.targetLang,
           partnerLang: host.params.partnerLang,
+          knownTerms: host.getKnownCopyThroughTerms(),
         })
       ) {
         rejectMidStreamInvalid(state, candidate, turnId);
@@ -2242,6 +2248,7 @@ export function createSonioxDirectTurnTranslator(
         sourceText: state.sourceText,
         targetLang: targetLang ?? 'th',
         partnerLang: host.params.partnerLang,
+        knownTerms: host.getKnownCopyThroughTerms(),
       });
 
     // Preserve Gemini register polish rescue for guardrail-length-invalid direct
