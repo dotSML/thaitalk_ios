@@ -60,7 +60,7 @@ public final class ManualHandshakeBuffer: @unchecked Sendable {
         var coalescedChunksSent: Int = 0
     }
 
-    private static let autoMaxBufferedFrames = 75
+    private static let autoMaxBufferedFrames = 200
     private static let manualMaxBufferedFrames = 250
     private static let autoMaxBufferedBytes = 180_000
     private static let manualMaxBufferedBytes = 640_000
@@ -700,9 +700,15 @@ public struct BoundedOutboundRingBuffer: Sendable, Equatable {
         bufferedDurationMs = max(0, bufferedDurationMs - removed.durationMs)
     }
 
+    private static func saturatingAdd(_ lhs: Int, _ rhs: Int) -> Int {
+        let (sum, overflow) = lhs.addingReportingOverflow(rhs)
+        guard overflow else { return sum }
+        return rhs >= 0 ? Int.max : Int.min
+    }
+
     private mutating func recordDrop(_ frame: BufferedOutboundFrame) {
-        droppedFrames += 1
-        droppedBytes += frame.byteCount
+        droppedFrames = Self.saturatingAdd(droppedFrames, 1)
+        droppedBytes = Self.saturatingAdd(droppedBytes, frame.byteCount)
         droppedDurationMs += frame.durationMs
         overflowed = true
     }

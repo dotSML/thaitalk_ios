@@ -242,19 +242,19 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
     }
 
     /// Removes a cancelled/rejected/pruned turn from the FIFO queue. If the turn had
-    /// already begun emitting playback progress, returns a terminal `audioEnded: true`
-    /// update so the backend closes its open `agent_text` segment and newer turns are
-    /// not wedged behind an unfinished head-of-line entry.
-    public mutating func cancelTurn(turnId: Int?) -> Update? {
+    /// already begun emitting playback progress (or `includeUnstarted` is true), returns
+    /// a terminal `audioEnded: true` update so the backend closes its open `agent_text`
+    /// segment and newer turns are not wedged behind an unfinished head-of-line entry.
+    public mutating func cancelTurn(turnId: Int?, includeUnstarted: Bool = false) -> Update? {
         if let turnId {
             guard let idx = entries.firstIndex(where: { $0.turnId == turnId && !$0.finished }) else {
                 return nil
             }
             let entry = entries.remove(at: idx)
             removeFinishedLeadingEntries()
-            guard entry.emittedStart || entry.playedMs > 0 else { return nil }
+            guard includeUnstarted || entry.emittedStart || entry.playedMs > 0 else { return nil }
             return entry.makeUpdate(
-                playedMs: min(entry.playedMs, entry.durationMs),
+                playedMs: min(max(0, entry.playedMs), entry.durationMs),
                 audioEnded: true
             )
         }
@@ -307,13 +307,14 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
                 remaining.append(entry)
                 updates.append(entry.makeUpdate(playedMs: entry.durationMs, audioEnded: true))
             } else {
-                // Keep an open simultaneous turn buffered for further clauses; mark it
-                // drained without terminating the backend `agent_text` segment.
-                entry.playedMs = entry.durationMs
+                // Keep an open simultaneous turn buffered for further clauses; preserve the
+                // actual played progress without terminating the backend `agent_text` segment
+                // or falsely reporting unplayed audio as drained.
+                entry.playedMs = min(max(0, entry.playedMs), entry.durationMs)
                 entry.emittedStart = true
                 remaining.append(entry)
                 if entry.durationMs > 0 {
-                    updates.append(entry.makeUpdate(playedMs: entry.durationMs, audioEnded: false))
+                    updates.append(entry.makeUpdate(playedMs: entry.playedMs, audioEnded: false))
                 }
             }
         }
@@ -346,7 +347,9 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
         }
         let delta: Int
         if let last = lastTickAtMs, nowMs.isFinite, last.isFinite {
-            delta = max(0, Int((nowMs - last).rounded()))
+            let rawDelta = (nowMs - last).rounded()
+            let clampedDelta = min(3_600_000.0, max(0.0, rawDelta))
+            delta = Int(clampedDelta)
         } else {
             delta = 0
         }

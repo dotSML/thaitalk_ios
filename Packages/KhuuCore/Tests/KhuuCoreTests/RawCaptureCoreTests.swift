@@ -276,23 +276,23 @@ struct RawCaptureCoreTests {
         let live = Data([1, 2, 3, 4])
         #expect(buffer.acceptCapturedPCM16Frames([live]) == [live])
 
-        // Newest-frame eviction cap mirrors legacy Base64 path (75 frames in auto mode).
+        // Newest-frame eviction cap mirrors legacy Base64 path (200 frames in auto mode).
         buffer.reset(mode: "auto")
-        let distinct: [Data] = (0..<80).map { idx in
+        let distinct: [Data] = (0..<205).map { idx in
             Data([UInt8(idx), 0])
         }
         #expect(buffer.acceptCapturedPCM16Frames(distinct).isEmpty)
         let capped = buffer.health()
-        #expect(capped.bufferedFrames == 75)
-        #expect(capped.bufferedBytes == 150)
+        #expect(capped.bufferedFrames == 200)
+        #expect(capped.bufferedBytes == 400)
         #expect(capped.droppedFrames == 5)
         #expect(capped.droppedBytes == 10)
         var drained: [Data] = []
         buffer.markReadyAndDrainPCM16(deliverControl: {}, sendAudio: { drained = $0 })
         let combined = drained.reduce(Data(), +)
-        #expect(combined.count == 150)
+        #expect(combined.count == 400)
         #expect(Array(combined.prefix(2)) == [5, 0])
-        #expect(Array(combined.suffix(2)) == [79, 0])
+        #expect(Array(combined.suffix(2)) == [204, 0])
 
         // Odd-byte raw frame trimming is counted in droppedBytes.
         buffer.reset(mode: "manual")

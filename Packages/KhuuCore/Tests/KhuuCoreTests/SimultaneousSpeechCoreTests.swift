@@ -334,31 +334,42 @@ struct SimultaneousSpeechCoreTests {
 
     // MARK: - LivePlaybackProgressTracker edge branches
 
-    @Test("Drained open simultaneous turns stay audioEnded false until stream completion")
+    @Test("Open simultaneous turns preserve actual played progress and stay audioEnded false until stream completion")
     func playbackTrackerMultipleDrainedOpenTurnsFinalizeOnResumeTick() {
         var tracker = LivePlaybackProgressTracker()
         tracker.recordChunk(turnId: 1, chunkMs: 200, nowMs: 0, text: "one")
         tracker.recordChunk(turnId: 2, chunkMs: 200, nowMs: 0, text: "two")
         #expect(tracker.setPlaybackActive(true, nowMs: 0).isEmpty)
-        let paused = tracker.setPlaybackActive(false, nowMs: 0)
+        #expect(
+            tracker.tick(nowMs: 200) == [
+                .init(turnId: 1, playedMs: 200, durationMs: 200, audioEnded: false, text: "one"),
+            ]
+        )
+        let paused = tracker.setPlaybackActive(false, nowMs: 200)
+        // Playback stop must not report unplayed turn 2 audio as drained.
         #expect(
             paused == [
                 .init(turnId: 1, playedMs: 200, durationMs: 200, audioEnded: false, text: "one"),
-                .init(turnId: 2, playedMs: 200, durationMs: 200, audioEnded: false, text: "two"),
+                .init(turnId: 2, playedMs: 0, durationMs: 200, audioEnded: false, text: "two"),
             ]
         )
         #expect(tracker.pendingTurnIds == [1, 2])
-        #expect(tracker.setPlaybackActive(true, nowMs: 0).isEmpty)
+        #expect(tracker.setPlaybackActive(true, nowMs: 200).isEmpty)
         // A newer queued turn must not finalize an open turn whose stream is still incomplete.
-        let resumedTick = tracker.tick(nowMs: 0)
+        let resumedTick = tracker.tick(nowMs: 200)
         #expect(resumedTick.isEmpty)
         #expect(tracker.pendingTurnIds == [1, 2])
         #expect(tracker.activeTurnId == 1)
 
         // Only explicit markStreamCompleted finalizes each open turn in turn.
-        let firstEnded = tracker.markStreamCompleted(turnId: 1, nowMs: 10)
+        let firstEnded = tracker.markStreamCompleted(turnId: 1, nowMs: 210)
         #expect(firstEnded == .init(turnId: 1, playedMs: 200, durationMs: 200, audioEnded: true, text: "one"))
-        #expect(tracker.markStreamCompleted(turnId: 2, nowMs: 20) == .init(
+        #expect(
+            tracker.tick(nowMs: 400) == [
+                .init(turnId: 2, playedMs: 200, durationMs: 200, audioEnded: false, text: "two"),
+            ]
+        )
+        #expect(tracker.markStreamCompleted(turnId: 2, nowMs: 410) == .init(
             turnId: 2,
             playedMs: 200,
             durationMs: 200,
@@ -373,14 +384,19 @@ struct SimultaneousSpeechCoreTests {
         var single = LivePlaybackProgressTracker()
         single.recordChunk(turnId: 1, chunkMs: 200, nowMs: 0, text: "only")
         _ = single.setPlaybackActive(true, nowMs: 0)
-        let singlePaused = single.setPlaybackActive(false, nowMs: 0)
+        #expect(
+            single.tick(nowMs: 200) == [
+                .init(turnId: 1, playedMs: 200, durationMs: 200, audioEnded: false, text: "only"),
+            ]
+        )
+        let singlePaused = single.setPlaybackActive(false, nowMs: 200)
         #expect(
             singlePaused == [
                 .init(turnId: 1, playedMs: 200, durationMs: 200, audioEnded: false, text: "only"),
             ]
         )
-        _ = single.setPlaybackActive(true, nowMs: 0)
-        #expect(single.tick(nowMs: 0).isEmpty)
+        _ = single.setPlaybackActive(true, nowMs: 200)
+        #expect(single.tick(nowMs: 200).isEmpty)
         #expect(single.pendingTurnIds == [1])
         #expect(single.activeTurnId == 1)
     }
