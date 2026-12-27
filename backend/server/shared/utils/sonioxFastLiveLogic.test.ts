@@ -2198,3 +2198,67 @@ test('FastLiveTranslationCoordinator noteInputEmitted cancels an open simultaneo
     `turn 1 TTS must cancel before turn 2 TTS opens: ${JSON.stringify(h.events)}`
   );
 });
+
+test('FastLiveTranslationCoordinator flushAll finishes an open mid-utterance Simultaneous TTS turn and cancels one with no emitted text', () => {
+  const finish = createCoordinatorHarness({ simultaneousEnabled: true });
+  finish.coordinator.noteInputEmitted('th', 7, {
+    sourceLang: 'th',
+    targetLang: 'en',
+  });
+  finish.coordinator.pushTranslationDelta(
+    'th',
+    'Let us go to the market today, then',
+    { sourceLang: 'th', targetLang: 'en' }
+  );
+  assert.ok(
+    finish.events.some((event) => event.startsWith('tts-start:7:')),
+    `expected simultaneous TTS start, got ${JSON.stringify(finish.events)}`
+  );
+  assert.equal(finish.coordinator.isIdle(), false);
+  finish.events.length = 0;
+
+  finish.coordinator.flushAll();
+  assert.deepEqual(finish.events, [
+    'tts-finish:7:Let us go to the market today, then',
+  ]);
+  assert.equal(finish.coordinator.isIdle(), true);
+  finish.coordinator.reset();
+  finish.events.length = 0;
+  finish.coordinator.pushTranslationDelta('th', ' trailing', {
+    sourceLang: 'th',
+    targetLang: 'en',
+  });
+  assert.deepEqual(finish.events, []);
+
+  const cancel = createCoordinatorHarness({ simultaneousEnabled: true });
+  cancel.coordinator.noteInputEmitted('th', 8, {
+    sourceLang: 'th',
+    targetLang: 'en',
+  });
+  cancel.coordinator.pushTranslationDelta(
+    'th',
+    'Let us go to the market today, then',
+    { sourceLang: 'th', targetLang: 'en' }
+  );
+  assert.ok(
+    cancel.events.some((event) => event.startsWith('tts-start:8:')),
+    `expected simultaneous TTS start, got ${JSON.stringify(cancel.events)}`
+  );
+  const lanes = (
+    cancel.coordinator as unknown as {
+      lanes: Map<
+        string,
+        { pendingTranslation: string; emittedPreviewForPending: string }
+      >;
+    }
+  ).lanes;
+  const lane = lanes.get('th');
+  assert.ok(lane);
+  lane.pendingTranslation = '';
+  lane.emittedPreviewForPending = '';
+  cancel.events.length = 0;
+
+  cancel.coordinator.flushAll();
+  assert.deepEqual(cancel.events, ['tts-cancel:8']);
+  assert.equal(cancel.coordinator.isIdle(), true);
+});
