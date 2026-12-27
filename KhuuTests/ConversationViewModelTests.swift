@@ -2831,24 +2831,24 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertFalse(vm.diagnostics.simultaneousActive)
         XCTAssertEqual(vm.activeHealthBanner?.code, .echoLeak)
         let timing1 = vm.sessionConnection.echoLeakTimingSnapshotForTesting()
-        XCTAssertGreaterThan(timing1.cooldownRemainingMs, 13_000)
-        XCTAssertLessThanOrEqual(timing1.cooldownRemainingMs, 15_000)
-        XCTAssertGreaterThan(timing1.simultaneousHoldRemainingMs, 18_000)
-        XCTAssertLessThanOrEqual(timing1.simultaneousHoldRemainingMs, 20_000)
+        XCTAssertGreaterThan(timing1.cooldownRemainingMs, 3_500)
+        XCTAssertLessThanOrEqual(timing1.cooldownRemainingMs, 5_000)
+        XCTAssertGreaterThan(timing1.simultaneousHoldRemainingMs, 6_500)
+        XCTAssertLessThanOrEqual(timing1.simultaneousHoldRemainingMs, 8_000)
 
         env.ws.onFrame?(.health(LiveHealthEvent(code: .echoLeak, severity: "warn", message: "echo leak 2")))
         try? await Task.sleep(for: .milliseconds(30))
         let timing2 = vm.sessionConnection.echoLeakTimingSnapshotForTesting()
-        XCTAssertGreaterThan(timing2.cooldownRemainingMs, 23_000)
-        XCTAssertLessThanOrEqual(timing2.cooldownRemainingMs, 25_000)
-        XCTAssertLessThanOrEqual(timing2.simultaneousHoldRemainingMs, 20_000)
+        XCTAssertGreaterThan(timing2.cooldownRemainingMs, 8_500)
+        XCTAssertLessThanOrEqual(timing2.cooldownRemainingMs, 10_000)
+        XCTAssertLessThanOrEqual(timing2.simultaneousHoldRemainingMs, 8_000)
 
         env.ws.onFrame?(.health(LiveHealthEvent(code: .echoLeak, severity: "warn", message: "echo leak 3")))
         try? await Task.sleep(for: .milliseconds(30))
         let timing3 = vm.sessionConnection.echoLeakTimingSnapshotForTesting()
-        XCTAssertGreaterThan(timing3.cooldownRemainingMs, 38_000)
-        XCTAssertLessThanOrEqual(timing3.cooldownRemainingMs, 40_000)
-        XCTAssertLessThanOrEqual(timing3.simultaneousHoldRemainingMs, 20_000)
+        XCTAssertGreaterThan(timing3.cooldownRemainingMs, 16_500)
+        XCTAssertLessThanOrEqual(timing3.cooldownRemainingMs, 18_000)
+        XCTAssertLessThanOrEqual(timing3.simultaneousHoldRemainingMs, 8_000)
 
         // Completing the bounded cooldown restores full-duplex and auto-clears the stale banner.
         vm.sessionConnection.completeEchoLeakRecoveryForTesting()
@@ -4041,6 +4041,10 @@ final class ConversationViewModelTests: XCTestCase {
         try? await Task.sleep(for: .milliseconds(30))
         XCTAssertGreaterThanOrEqual(env.engine.flushPlaybackCount, 1)
         XCTAssertEqual(env.engine.clearCapturedTurnAudioCount, 1)
+        let health = vm.handshakeBufferHealthForTesting
+        XCTAssertEqual(health.mode, "auto-reconnect")
+        XCTAssertEqual(health.maxBufferedFrames, 75)
+        XCTAssertEqual(health.maxBufferedBytes, 54_000)
     }
 
     func testStopSessionFlushesTerminalPlaybackProgressForPendingTurns() async {
@@ -4087,8 +4091,8 @@ final class ConversationViewModelTests: XCTestCase {
             return nil
         }
         XCTAssertTrue(
-            terminalUpdates.contains { $0.turnId == 1 && $0.ended && $0.text == "สวัสดี" },
-            "Expected terminal audioEnded update with completed output text, got \(terminalUpdates)"
+            terminalUpdates.contains { $0.turnId == 1 && $0.ended && $0.text == nil },
+            "Expected terminal audioEnded update with nil redundant text for turnId > 0, got \(terminalUpdates)"
         )
     }
 
@@ -4745,12 +4749,12 @@ final class ConversationViewModelTests: XCTestCase {
                 return turnId == 1
                     && (playedMs ?? -1) < (durationMs ?? 0)
                     && durationMs == 800
-                    && text == "สวัสดี"
+                    && text == nil
                     && !audioEnded
             }
             return false
         }
-        XCTAssertTrue(immediateProgress, "Playback start must emit an immediate progress tick carrying current text")
+        XCTAssertTrue(immediateProgress, "Playback start must emit an immediate progress tick with nil text for turnId > 0")
 
         env.ws.onFrame?(turnCompleteFrame(turnId: 1, turnSeq: 1, segmentId: "s1"))
         _ = await assertWaitUntil { vm.turns.count == 1 }
@@ -4773,7 +4777,7 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertNotNil(endedIndex, "Ended playbackState must include the single active turnId")
         let progressIndex = frames.lastIndex { frame in
             if case .playbackProgress(let turnId, _, _, let text, _, let audioEnded) = frame {
-                return turnId == 1 && text == "สวัสดี" && audioEnded
+                return turnId == 1 && text == nil && audioEnded
             }
             return false
         }
@@ -5487,6 +5491,168 @@ final class ConversationViewModelTests: XCTestCase {
         )))
         try? await Task.sleep(for: .milliseconds(40))
         XCTAssertEqual(env.ws.forceReconnectCount, before + 1, "single asr_stall must not force reconnect")
+    }
+
+    func testPlaybackProgressOmitsTextForPositiveTurnId() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.autoPlayAudio = true
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(readyFrame(
+            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
+            liveModel: .sonioxStsV6,
+            liveTts: .sonioxTtsRtV2,
+            engine: "soniox_sts_v6",
+            engineSubMode: "simultaneous"
+        ))
+        _ = await assertWaitUntil { vm.liveState == .listening }
+
+        env.ws.onFrame?(outputTranscriptFrame(text: "สวัสดี", turnId: 1, turnSeq: 1, segmentId: "s1"))
+        let pcm = Data(repeating: 0x77, count: 9_600).base64EncodedString()
+        env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 1, targetLang: .th))
+        _ = await assertWaitUntil {
+            vm.activePlaybackTargetLang == .th && env.engine.enqueuedPCM16.count == 1
+        }
+        env.engine.onPlaybackStateChanged?(PlaybackStateEvent(
+            isPlaying: true,
+            isSpeakerAudible: true,
+            remainingMs: 200,
+            hardwareTailMs: 120
+        ))
+        _ = await assertWaitUntil { vm.isPlayingLiveAudio }
+
+        let gotProgress = await waitUntil(timeoutMs: 1_500) {
+            env.ws.sentFrames.contains { frame in
+                if case .playbackProgress(let turnId, _, _, _, _, _) = frame {
+                    return turnId == 1
+                }
+                return false
+            }
+        }
+        XCTAssertTrue(gotProgress, "expected a playback_progress frame for turn 1")
+
+        env.ws.onFrame?(turnCompleteFrame(turnId: 1, turnSeq: 1, segmentId: "s1"))
+        _ = await assertWaitUntil { vm.turns.count == 1 }
+        env.engine.onPlaybackStateChanged?(PlaybackStateEvent(
+            isPlaying: false,
+            isSpeakerAudible: false,
+            remainingMs: 0,
+            hardwareTailMs: 120
+        ))
+        _ = await assertWaitUntil { !vm.isPlayingLiveAudio }
+        let terminalArrived = await waitUntil {
+            env.ws.sentFrames.contains { frame in
+                if case .playbackProgress(let turnId, _, _, let text, _, let audioEnded) = frame {
+                    return turnId == 1 && audioEnded && text == nil
+                }
+                return false
+            }
+        }
+        XCTAssertTrue(terminalArrived, "terminal playback_progress must omit text for turnId > 0")
+
+        let progressFrames = env.ws.sentFrames.compactMap { frame -> (turnId: Int?, text: String?, ended: Bool)? in
+            if case .playbackProgress(let turnId, _, _, let text, _, let audioEnded) = frame {
+                return (turnId, text, audioEnded)
+            }
+            return nil
+        }
+        XCTAssertFalse(progressFrames.isEmpty)
+        for frame in progressFrames where (frame.turnId ?? 0) > 0 {
+            XCTAssertNil(frame.text, "playback_progress for turnId > 0 must omit redundant full-transcript text")
+        }
+    }
+
+    func testPauseAutoLiveForOfflineClearsTransientTurnAndProgressState() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.autoPlayAudio = true
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(readyFrame(
+            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
+            liveModel: .sonioxStsV6,
+            liveTts: .sonioxTtsRtV2,
+            engine: "soniox_sts_v6",
+            engineSubMode: "simultaneous"
+        ))
+        _ = await assertWaitUntil { vm.liveState == .listening }
+
+        // Guardrail rejection populates completed/rejected + guardrail reason maps.
+        env.ws.onFrame?(.guardrailEvent(
+            turnId: 9,
+            reason: "meta_commentary",
+            detail: nil,
+            action: "rejected",
+            targetLang: .th,
+            atMs: 100
+        ))
+        _ = await assertWaitUntil { vm.diagnostics.guardrailRejectCount == 1 }
+
+        // Populate active turn, target-language map, pending playback progress, and hold state.
+        env.ws.onFrame?(inputTranscriptFrame(text: "Hello", turnId: 1, turnSeq: 1, segmentId: "s1"))
+        env.ws.onFrame?(outputTranscriptFrame(text: "สวัสดี", turnId: 1, turnSeq: 1, segmentId: "s1"))
+        let pcm = Data(repeating: 0x33, count: 19_200).base64EncodedString()
+        env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 1, targetLang: .th))
+        env.engine.onPlaybackStateChanged?(PlaybackStateEvent(
+            isPlaying: true,
+            isSpeakerAudible: true,
+            remainingMs: 400,
+            hardwareTailMs: 120
+        ))
+        env.engine.onCaptureFrame?(makeCaptureEvent(gateOpen: true, shouldUpdateUI: true))
+
+        let populated = await waitUntil {
+            let snapshot = vm.transientSessionStateSnapshotForTesting
+            return snapshot.activeTurnsCount == 1
+                && snapshot.turnTargetLangById[1] == .th
+                && snapshot.pendingPlaybackProgressTurnIds == [1]
+                && snapshot.isPlaybackProgressTaskRunning
+                && snapshot.completedOrRejectedTurnIds == [9]
+                && snapshot.guardrailRejectedReasonByTurnId == [9: "guardrail_meta_commentary"]
+                && snapshot.lastTurnCommitMonotonicMs != nil
+                && snapshot.wasGateOpenLastFrame
+                && vm.isPlayingLiveAudio
+        }
+        XCTAssertTrue(populated, "precondition: transient state must be populated before offline pause")
+        if !populated { return }
+
+        let flushBefore = env.engine.flushPlaybackCount
+        let clearCapturedBefore = env.engine.clearCapturedTurnAudioCount
+        let stopCaptureBefore = env.engine.stopCaptureCount
+
+        env.ws.emitRecoverySnapshot(WebSocketRecoverySnapshot(phase: .offline, message: "Offline"))
+        env.ws.onDisconnected?("Offline")
+        let paused = await waitUntil {
+            vm.liveState == .reconnecting
+                && vm.errorMessage == "Offline"
+                && vm.transientSessionStateSnapshotForTesting.activeTurnsCount == 0
+        }
+        XCTAssertTrue(paused, "supervised offline disconnect must pause Auto Live and clear active turns")
+
+        let snapshot = vm.transientSessionStateSnapshotForTesting
+        XCTAssertEqual(snapshot.activeTurnsCount, 0)
+        XCTAssertTrue(snapshot.pendingPlaybackProgressTurnIds.isEmpty)
+        XCTAssertFalse(snapshot.isPlaybackProgressTaskRunning)
+        XCTAssertTrue(snapshot.turnTargetLangById.isEmpty)
+        XCTAssertTrue(snapshot.completedOrRejectedTurnIds.isEmpty)
+        XCTAssertTrue(snapshot.guardrailRejectedReasonByTurnId.isEmpty)
+        XCTAssertEqual(snapshot.pendingConfirmedSpeechFrames, 0)
+        XCTAssertFalse(snapshot.pendingConfirmedSpeechFlushScheduled)
+        XCTAssertNil(snapshot.lastTurnCommitMonotonicMs)
+        XCTAssertFalse(snapshot.wasGateOpenLastFrame)
+        XCTAssertFalse(vm.isPlayingLiveAudio)
+        XCTAssertNil(vm.activePlaybackTargetLang)
+        XCTAssertGreaterThanOrEqual(env.engine.flushPlaybackCount, flushBefore + 1)
+        XCTAssertGreaterThanOrEqual(env.engine.clearCapturedTurnAudioCount, clearCapturedBefore + 1)
+        XCTAssertGreaterThanOrEqual(env.engine.stopCaptureCount, stopCaptureBefore + 1)
+
+        // A cancelled/reset progress loop must not emit stale playback_progress frames.
+        let sentCountAfterPause = env.ws.sentFrames.count
+        try? await Task.sleep(for: .milliseconds(250))
+        XCTAssertEqual(env.ws.sentFrames.count, sentCountAfterPause)
     }
 
     func testEngineErrorSchedulesCaptureHealRetryWhenAutoLiveCaptureIsDead() async {

@@ -945,6 +945,64 @@ struct Wave2AHandshakeBufferTests {
         #expect(drained.allSatisfy { $0.count <= 6_400 && $0.count % 2 == 0 })
     }
 
+    @Test("Auto-reconnect handshake buffer caps pre-ready audio at 1.5s (75 frames / 54,000 bytes)")
+    func autoReconnectBufferCapsAtOnePointFiveSeconds() {
+        let buffer = ManualHandshakeBuffer()
+        buffer.reset(mode: "auto-reconnect")
+        let initialHealth = buffer.health()
+        #expect(initialHealth.mode == "auto-reconnect")
+        #expect(initialHealth.maxBufferedFrames == 75)
+        #expect(initialHealth.maxBufferedBytes == 54_000)
+
+        // 100 * 20ms = 2.0s; only the newest 75 frames (1.5s) survive.
+        let frame = Data(repeating: 0x44, count: 640)
+        let immediate = buffer.acceptCapturedPCM16Frames(Array(repeating: frame, count: 100))
+        #expect(immediate.isEmpty)
+        let frameCapped = buffer.health()
+        #expect(frameCapped.bufferedFrames == 75)
+        #expect(frameCapped.bufferedBytes == 48_000)
+        #expect(frameCapped.droppedFrames == 25)
+        #expect(frameCapped.droppedBytes == 16_000)
+
+        // Byte cap is also 54,000: 2,000-byte frames evict oldest once over 54 KB.
+        buffer.reset(mode: "auto-reconnect")
+        let largeFrame = Data(repeating: 0x55, count: 2_000)
+        _ = buffer.acceptCapturedPCM16Frames(Array(repeating: largeFrame, count: 30))
+        let byteCapped = buffer.health()
+        #expect(byteCapped.bufferedFrames == 27)
+        #expect(byteCapped.bufferedBytes == 54_000)
+        #expect(byteCapped.droppedFrames == 3)
+        #expect(byteCapped.droppedBytes == 6_000)
+
+        // Base64 pre-ready path shares the same auto-reconnect mode and caps.
+        buffer.reset(mode: "auto-reconnect")
+        let base64 = Data(repeating: 0x66, count: 640).base64EncodedString()
+        let base64Immediate = buffer.acceptCapturedFrames(Array(repeating: base64, count: 80))
+        #expect(base64Immediate.isEmpty)
+        let base64Capped = buffer.health()
+        #expect(base64Capped.bufferedFrames == 75)
+        #expect(base64Capped.bufferedBytes == 48_000)
+        #expect(base64Capped.droppedFrames == 5)
+    }
+
+    @Test("Initial auto handshake buffer keeps 4s (200 frames / 180,000 bytes) capacity")
+    func initialAutoBufferKeepsFourSecondCapacity() {
+        let buffer = ManualHandshakeBuffer()
+        buffer.reset(mode: "auto")
+        let health = buffer.health()
+        #expect(health.maxBufferedFrames == 200)
+        #expect(health.maxBufferedBytes == 180_000)
+
+        let frame = Data(repeating: 0x77, count: 640)
+        let immediate = buffer.acceptCapturedPCM16Frames(Array(repeating: frame, count: 200))
+        #expect(immediate.isEmpty)
+        let buffered = buffer.health()
+        #expect(buffered.bufferedFrames == 200)
+        #expect(buffered.bufferedBytes == 128_000)
+        #expect(buffered.droppedFrames == 0)
+        #expect(buffered.droppedBytes == 0)
+    }
+
     @Test("BoundedOutboundRingBuffer saturates dropped byte/frame counters instead of trapping")
     func ringBufferSaturatingDropCounters() {
         var ring = BoundedOutboundRingBuffer(maxFrames: 10, maxBytes: 100, maxDurationMs: 1_000)

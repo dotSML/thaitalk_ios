@@ -61,8 +61,10 @@ public final class ManualHandshakeBuffer: @unchecked Sendable {
     }
 
     private static let autoMaxBufferedFrames = 200
+    private static let autoReconnectMaxBufferedFrames = 75
     private static let manualMaxBufferedFrames = 250
     private static let autoMaxBufferedBytes = 180_000
+    private static let autoReconnectMaxBufferedBytes = 54_000
     private static let manualMaxBufferedBytes = 640_000
     private static let coalesceMaxBytes = 6_400
 
@@ -71,11 +73,19 @@ public final class ManualHandshakeBuffer: @unchecked Sendable {
     public init() {}
 
     private static func maxBufferedFrames(for mode: String?) -> Int {
-        mode == "auto" ? autoMaxBufferedFrames : manualMaxBufferedFrames
+        switch mode {
+        case "auto": return autoMaxBufferedFrames
+        case "auto-reconnect": return autoReconnectMaxBufferedFrames
+        default: return manualMaxBufferedFrames
+        }
     }
 
     private static func maxBufferedBytes(for mode: String?) -> Int {
-        mode == "auto" ? autoMaxBufferedBytes : manualMaxBufferedBytes
+        switch mode {
+        case "auto": return autoMaxBufferedBytes
+        case "auto-reconnect": return autoReconnectMaxBufferedBytes
+        default: return manualMaxBufferedBytes
+        }
     }
 
     /// Estimates decoded PCM byte length without allocating a full Data buffer.
@@ -217,7 +227,7 @@ public final class ManualHandshakeBuffer: @unchecked Sendable {
     }
 
     private static func acceptsPreReadyAudioMode(_ mode: String?) -> Bool {
-        mode == "manual" || mode == "auto"
+        mode == "manual" || mode == "auto" || mode == "auto-reconnect"
     }
 
     private static func bufferPreReadyFrames<Element: Collection>(
