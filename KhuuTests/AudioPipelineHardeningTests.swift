@@ -314,53 +314,212 @@ final class AudioPipelineHardeningTests: XCTestCase {
     // MARK: - AudioPlaybackPipeline
 
     func testFirstBurstFlushDelaySubtractsAlreadyBufferedSamples() {
-        // 100ms first chunk (2,400 samples @ 24 kHz) with 110ms cushion: only 10ms remains.
+        // 55ms @ 24 kHz = 1,320 samples. A 60ms first TTS burst (1,440 samples / 2,880 bytes)
+        // already exceeds the cushion and clamps to the 10ms minimum flush delay.
         XCTAssertEqual(
-            AudioPlaybackPipeline.firstBurstFlushDelayMs(pendingSamples: 2_400, cushionMs: 110),
+            AudioPlaybackPipeline.firstBurstFlushDelayMs(pendingSamples: 1_440, cushionMs: 55),
             10
         )
-        // Tiny 20ms chunk (480 samples): full 110ms underrun cushion is preserved (90ms remaining).
+        // Tiny 20ms chunk (480 samples): full 55ms underrun cushion leaves 35ms remaining.
         XCTAssertEqual(
-            AudioPlaybackPipeline.firstBurstFlushDelayMs(pendingSamples: 480, cushionMs: 110),
-            90
+            AudioPlaybackPipeline.firstBurstFlushDelayMs(pendingSamples: 480, cushionMs: 55),
+            35
         )
         // Empty buffer waits the full cushion.
         XCTAssertEqual(
-            AudioPlaybackPipeline.firstBurstFlushDelayMs(pendingSamples: 0, cushionMs: 110),
-            110
+            AudioPlaybackPipeline.firstBurstFlushDelayMs(pendingSamples: 0, cushionMs: 55),
+            55
         )
-        // A chunk that already meets/exceeds the cushion clamps to the 10ms minimum if queried.
+        // A chunk that meets/exceeds the 55ms cushion clamps to the 10ms minimum if queried.
         XCTAssertEqual(
-            AudioPlaybackPipeline.firstBurstFlushDelayMs(pendingSamples: 2_640, cushionMs: 110),
+            AudioPlaybackPipeline.firstBurstFlushDelayMs(pendingSamples: 1_320, cushionMs: 55),
             10
         )
         XCTAssertEqual(
-            AudioPlaybackPipeline.firstBurstFlushDelayMs(pendingSamples: 4_800, cushionMs: 110),
+            AudioPlaybackPipeline.firstBurstFlushDelayMs(pendingSamples: 2_880, cushionMs: 55),
             10
         )
-        // Non-finite, zero, and negative cushions fall back to the safe 110ms default.
+        // Non-finite, zero, and negative cushions fall back to the safe 55ms default.
         for badCushion in [Double.nan, .infinity, -.infinity, 0, -40] {
             XCTAssertEqual(
                 AudioPlaybackPipeline.firstBurstFlushDelayMs(pendingSamples: 0, cushionMs: badCushion),
-                110,
-                "Invalid cushion \(badCushion) must fall back to 110ms"
+                55,
+                "Invalid cushion \(badCushion) must fall back to 55ms"
             )
             XCTAssertEqual(
-                AudioPlaybackPipeline.firstBurstFlushDelayMs(pendingSamples: 2_400, cushionMs: badCushion),
+                AudioPlaybackPipeline.firstBurstFlushDelayMs(pendingSamples: 1_200, cushionMs: badCushion),
                 10,
-                "Invalid cushion \(badCushion) still credits buffered 100ms chunk"
+                "Invalid cushion \(badCushion) still credits buffered 50ms chunk"
             )
         }
         // Negative pending samples are clamped to zero.
         XCTAssertEqual(
-            AudioPlaybackPipeline.firstBurstFlushDelayMs(pendingSamples: -100, cushionMs: 110),
-            110
+            AudioPlaybackPipeline.firstBurstFlushDelayMs(pendingSamples: -100, cushionMs: 55),
+            55
         )
         // Fractional remaining time rounds up so the cushion is never undercut.
         XCTAssertEqual(
-            AudioPlaybackPipeline.firstBurstFlushDelayMs(pendingSamples: 1_000, cushionMs: 110),
-            69
+            AudioPlaybackPipeline.firstBurstFlushDelayMs(pendingSamples: 1_000, cushionMs: 55),
+            14
         )
+    }
+
+    func testPlaybackFirstBurstCushionDefaultsTo55msAndFlushes1320SamplesImmediately() {
+        let config = AudioCaptureConfig()
+        XCTAssertEqual(config.playbackFirstBurstCushionMs, 55.0, accuracy: 0.0001)
+
+        let env = makePipeline()
+        // 1,319 samples @ 24 kHz is one sample below the 55ms cushion (1,320 samples / 2,640 bytes).
+        let belowThreshold = env.audioQueue.sync {
+            env.pipeline.appendLiveChunkForTesting(
+                Data(repeating: 0x11, count: 1_319 * 2),
+                kind: .speaker
+            )
+        }
+        XCTAssertFalse(belowThreshold.shouldFlushNow)
+        XCTAssertEqual(belowThreshold.remainingDelayMs, 10)
+
+        // The next 2-byte sample crosses 1,320 samples and must flush immediately.
+        let atThreshold = env.audioQueue.sync {
+            env.pipeline.appendLiveChunkForTesting(
+                Data(repeating: 0x22, count: 2),
+                kind: .speaker
+            )
+        }
+        XCTAssertTrue(atThreshold.shouldFlushNow)
+        XCTAssertEqual(atThreshold.remainingDelayMs, 0)
+
+        // A fresh 60ms server burst (2,880 bytes = 1,440 samples) also flushes immediately.
+        let burstEnv = makePipeline()
+        let burst = burstEnv.audioQueue.sync {
+            burstEnv.pipeline.appendLiveChunkForTesting(
+                Data(repeating: 0x33, count: 2_880),
+                kind: .speaker
+            )
+        }
+        XCTAssertTrue(burst.shouldFlushNow)
+        XCTAssertEqual(burst.remainingDelayMs, 0)
+    }
+
+    func testPlaybackUnderrunCountIncrementsOncePerActiveDrainEpisode() {
+        let env = makePipeline()
+        let generation: UInt64 = 7
+        env.store.withLockUnchecked { state in
+            state.modelResponding = true
+            state.modelRespondingDeadlineMs = 9_999_999
+            state.speakerLane.generation = generation
+            state.speakerLane.turnActive = true
+            state.speakerLane.activeBuffers = 1
+        }
+
+        env.audioQueue.sync {
+            env.pipeline.handleLaneBufferCompletionOnQueue(
+                kind: .speaker,
+                expectedGeneration: generation
+            )
+        }
+        var lane = env.store.withLockUnchecked { $0.speakerLane }
+        XCTAssertEqual(env.store.withLockUnchecked { $0.playbackUnderrunCount }, 1)
+        XCTAssertTrue(lane.awaitingStreamContinuation)
+        XCTAssertTrue(
+            lane.turnActive,
+            "Drain grace must keep turnActive so tightly spaced chunks skip the first-burst cushion"
+        )
+
+        // A repeated drain notification during the same wait must not inflate the counter.
+        env.audioQueue.sync {
+            env.pipeline.handleLaneBufferCompletionOnQueue(
+                kind: .speaker,
+                expectedGeneration: generation
+            )
+        }
+        lane = env.store.withLockUnchecked { $0.speakerLane }
+        XCTAssertEqual(env.store.withLockUnchecked { $0.playbackUnderrunCount }, 1)
+        XCTAssertTrue(lane.awaitingStreamContinuation)
+
+        // Scheduling a fresh PCM buffer closes the previous episode and resets the latch.
+        XCTAssertNotNil(
+            env.pipeline.recordScheduledLaneBufferForTesting(
+                kind: .speaker,
+                expectedGeneration: generation,
+                bufferDurationMs: 120,
+                nowMs: 1_000
+            )
+        )
+        lane = env.store.withLockUnchecked { $0.speakerLane }
+        XCTAssertFalse(lane.awaitingStreamContinuation)
+        XCTAssertEqual(lane.activeBuffers, 1)
+
+        env.audioQueue.sync {
+            env.pipeline.handleLaneBufferCompletionOnQueue(
+                kind: .speaker,
+                expectedGeneration: generation
+            )
+        }
+        XCTAssertEqual(
+            env.store.withLockUnchecked { $0.playbackUnderrunCount },
+            2,
+            "A newly scheduled buffer starts a new drain episode and can count once"
+        )
+
+        // Finalizing the drained lane clears both the continuation latch and turnActive.
+        env.store.withLockUnchecked { state in
+            state.modelResponding = false
+        }
+        env.audioQueue.sync {
+            env.pipeline.handleLaneBufferCompletionOnQueue(
+                kind: .speaker,
+                expectedGeneration: generation
+            )
+        }
+        lane = env.store.withLockUnchecked { $0.speakerLane }
+        XCTAssertFalse(lane.awaitingStreamContinuation)
+        XCTAssertFalse(lane.turnActive)
+
+        var resetLane = lane
+        resetLane.awaitingStreamContinuation = true
+        resetLane.resetForFlush()
+        XCTAssertFalse(resetLane.awaitingStreamContinuation)
+    }
+
+    func testEnqueueEnginePreparationFailurePreservesPostPlaybackEchoShield() {
+        let env = makePipeline()
+        let host = LiveAudioEngine()
+        host.sessionFormatValidatorForTesting = { false }
+        env.pipeline.attachHost(host)
+        env.store.withLockUnchecked { state in
+            state.postPlaybackGateUntilMs = 123_456
+            state.modelResponding = true
+            state.modelRespondingAtMs = 111
+            state.modelRespondingDeadlineMs = 222
+            state.playbackEndedAtMs = 5_000
+        }
+
+        env.audioQueue.sync {
+            env.pipeline.enqueueLivePCM24kOnQueue(
+                Data(repeating: 0x7F, count: 2_880),
+                turnId: -1,
+                bus: .defaultBus
+            )
+        }
+
+        let snapshot = env.store.withLockUnchecked { state in
+            (
+                postPlaybackGateUntilMs: state.postPlaybackGateUntilMs,
+                modelRespondingAtMs: state.modelRespondingAtMs,
+                modelRespondingDeadlineMs: state.modelRespondingDeadlineMs,
+                pendingChunks: state.speakerLane.pendingChunks.count,
+                pendingSamples: state.speakerLane.pendingSamples
+            )
+        }
+        XCTAssertEqual(snapshot.postPlaybackGateUntilMs, 123_456)
+        XCTAssertEqual(snapshot.modelRespondingAtMs, 111)
+        XCTAssertEqual(snapshot.modelRespondingDeadlineMs, 222)
+        XCTAssertEqual(snapshot.pendingChunks, 1, "Failed preparation must retain the chunk for retry")
+        XCTAssertEqual(snapshot.pendingSamples, 1_440)
+        env.audioQueue.sync {
+            env.pipeline.cancelPendingFlushWorkItemsOnQueue()
+        }
     }
 
     private func makePipeline() -> AudioHardeningPlaybackEnv {

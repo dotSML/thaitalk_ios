@@ -16,7 +16,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
     private static let maxCapturedTurnTotalBytes = 4_800_000
     private static let livePlaybackSampleRate: Double = 24_000.0
     private static let millisecondsPerSecond: Double = 1_000.0
-    private static let defaultFirstBurstCushionMs: Double = 110.0
+    private static let defaultFirstBurstCushionMs: Double = 55.0
     private static let minimumFlushDelayMs: Int = 10
     private static let defaultFlushRetryDelayMs: Int = 60
     private static let minimumFlushRetryDelayMs: Int = 20
@@ -450,21 +450,6 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         if pendingBargeFlushWorkItem != nil || pendingBargeFlushMixer != nil {
             finishPendingBargeFlushOnQueue()
         }
-        // Fresh TTS audio arrives: immediately disarm any stale post-playback echo deadline
-        // under the same lock that guards the playback ring/lane buffers. Also refresh the
-        // model-responding deadline so streaming audio keeps the lane alive.
-        let nowMs = currentMonotonicNowMs()
-        let modelRespondingTimeoutMs = self.host?.modelRespondingTimeoutMs ?? 2_500.0
-        let playbackEndedAtMs = stateStore.withLockUnchecked { state -> Double in
-            let ended = state.playbackEndedAtMs
-            state.postPlaybackGateUntilMs = 0
-            if state.modelResponding {
-                state.modelRespondingAtMs = nowMs
-                state.modelRespondingDeadlineMs = nowMs + modelRespondingTimeoutMs
-            }
-            return ended
-        }
-        echoShield.disarmPostPlaybackGate(playbackEndedAtMs: playbackEndedAtMs)
         guard let host = self.host else { return }
         let targetKind: PlaybackLaneKind = stateStore.withLockUnchecked { state in
             let ready = state.config.stereoEarbudSplitActive
@@ -482,12 +467,29 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             _ = try host.ensureEnginePreparedOnQueue()
         } catch {
             // Preserve the TTS chunk in the pending lane and schedule a bounded retry rather than
-            // silently dropping audio on a transient engine-preparation error.
+            // silently dropping audio on a transient engine-preparation error. Keep the existing
+            // post-playback echo shield armed until fresh audio can actually be scheduled.
             host.emitEngineError("Playback engine error: \(error.localizedDescription)")
             _ = appendLiveChunkOnQueue(rawPCM16, turnId: turnId, kind: targetKind)
             schedulePendingFlushRetryOnQueue(kind: targetKind)
             return
         }
+
+        // Fresh TTS audio is ready for the active lane: disarm any stale post-playback echo
+        // deadline under the same lock that guards the playback ring/lane buffers. Also refresh
+        // the model-responding deadline so streaming audio keeps the lane alive.
+        let nowMs = currentMonotonicNowMs()
+        let modelRespondingTimeoutMs = host.modelRespondingTimeoutMs
+        let playbackEndedAtMs = stateStore.withLockUnchecked { state -> Double in
+            let ended = state.playbackEndedAtMs
+            state.postPlaybackGateUntilMs = 0
+            if state.modelResponding {
+                state.modelRespondingAtMs = nowMs
+                state.modelRespondingDeadlineMs = nowMs + modelRespondingTimeoutMs
+            }
+            return ended
+        }
+        echoShield.disarmPostPlaybackGate(playbackEndedAtMs: playbackEndedAtMs)
 
         let (shouldFlushNow, remainingDelayMs) = appendLiveChunkOnQueue(
             rawPCM16,
@@ -538,6 +540,15 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
                 Self.firstBurstFlushDelayMs(pendingSamples: lane.pendingSamples, cushionMs: cushion)
             )
         }
+    }
+
+    /// Test seam: appends a live chunk to a lane and reports whether it flushes immediately.
+    func appendLiveChunkForTesting(
+        _ rawPCM16: Data,
+        kind: PlaybackLaneKind,
+        turnId: Int = -1
+    ) -> (shouldFlushNow: Bool, remainingDelayMs: Int) {
+        appendLiveChunkOnQueue(rawPCM16, turnId: turnId, kind: kind)
     }
 
     private func schedulePendingFlushOnQueue(kind: PlaybackLaneKind, delayMs: Int) {
@@ -789,6 +800,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             lane.scheduledAudioUpdatedAtMs = nowAnchorMs
             lane.rampSamplesApplied = rampApplied
             lane.activeBuffers += 1
+            lane.awaitingStreamContinuation = false
             lane.flushRetryAttempts = 0
             self.setLaneState(lane, in: &state, for: kind)
             // Shared AirPods routes both pan-split lanes to earbuds (no built-in speaker output);
@@ -960,7 +972,14 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
                     // Keep the lane "active" for a short grace period after playback drains
                     // while the model is still streaming. Jittery network delivery otherwise
                     // flips playback state / echo shield / speech gate on every chunk gap.
-                    state.playbackUnderrunCount += 1
+                    // Count at most one underrun per active drain episode so repeated waits
+                    // during inter-clause streaming do not inflate the counter.
+                    if !lane.awaitingStreamContinuation {
+                        if lane.turnActive {
+                            state.playbackUnderrunCount += 1
+                        }
+                        lane.awaitingStreamContinuation = true
+                    }
                     lane.drainToken &+= 1
                     drainToken = lane.drainToken
                     deferredDrain = true
@@ -1017,6 +1036,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         nowMs: Double
     ) {
         lane.turnActive = false
+        lane.awaitingStreamContinuation = false
         lane.rampSamplesApplied = 0
         lane.oddByteRemainder = nil
         lane.remainingScheduledAudioMs = 0
@@ -1265,7 +1285,10 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             )
             if state.modelResponding {
                 // The turn is still streaming; keep the lane active instead of flapping
-                // playback ended/started and prematurely clearing client progress.
+                // playback ended/started and prematurely clearing client progress. Repeated
+                // grace-timer reschedules stay in the same continuation episode and must not
+                // inflate the underrun count.
+                lane.awaitingStreamContinuation = true
                 lane.drainToken &+= 1
                 let nextToken = lane.drainToken
                 self.setLaneState(lane, in: &state, for: kind)
