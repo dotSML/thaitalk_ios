@@ -1711,7 +1711,8 @@ final class AudioPipelineHardeningTests: XCTestCase {
         XCTAssertTrue(engine.isCapturingForTesting, "Retries must keep capture state until exhausted")
 
         let deadline = ProcessInfo.processInfo.systemUptime + 3.0
-        while engine.isCapturingForTesting, ProcessInfo.processInfo.systemUptime < deadline {
+        while (engine.isCapturingForTesting || errors.withLock { $0.isEmpty }),
+              ProcessInfo.processInfo.systemUptime < deadline {
             Thread.sleep(forTimeInterval: 0.01)
         }
         XCTAssertFalse(

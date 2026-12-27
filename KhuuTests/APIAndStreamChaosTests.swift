@@ -836,17 +836,17 @@ final class APIAndStreamChaosTests: XCTestCase {
     func testManualHandshakeBufferHealthTracksEvictionAndMalformedFrames() {
         let buffer = ManualHandshakeBuffer()
         buffer.reset(mode: "auto")
-        let frames: [String] = (0..<80).map { idx in
+        let frames: [String] = (0..<205).map { idx in
             Data([UInt8(idx), 0]).base64EncodedString()
         }
         XCTAssertTrue(buffer.acceptCapturedFrames(frames).isEmpty)
         let buffered = buffer.health()
         XCTAssertEqual(buffered.mode, "auto")
-        XCTAssertEqual(buffered.bufferedFrames, 75)
-        XCTAssertEqual(buffered.bufferedBytes, 150)
+        XCTAssertEqual(buffered.bufferedFrames, 200)
+        XCTAssertEqual(buffered.bufferedBytes, 400)
         XCTAssertEqual(buffered.droppedFrames, 5)
         XCTAssertEqual(buffered.droppedBytes, 10)
-        XCTAssertEqual(buffered.maxBufferedFrames, 75)
+        XCTAssertEqual(buffered.maxBufferedFrames, 200)
         XCTAssertEqual(buffered.maxBufferedBytes, 180_000)
         XCTAssertFalse(buffered.isReady)
 
