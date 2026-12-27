@@ -37,6 +37,15 @@ public struct LiveStreamWatchdog: Sendable, Equatable {
     public var stallThresholdMs: Double = 6_000
     public var forceReconnectAfterMs: Double = 15_000
 
+    /// Auto-mode confirmed-speech (deaf-ASR) watchdog. When local confirmation reports
+    /// sustained speech (`>= unansweredSpeechMinDurationMs`) but the server never responds,
+    /// the stream is marked stalled after `unansweredSpeechThresholdMs` and force-reconnected
+    /// once per episode.
+    public var unansweredSpeechThresholdMs: Double = 18_000
+    public var unansweredSpeechMinDurationMs: Double = 1_200
+    public private(set) var unansweredSpeechStartedAtMs: Double? = nil
+    public private(set) var unansweredSpeechAccumulatedMs: Double = 0
+
     /// Connection-level liveness tracking (independent of translation stall expectations).
     public var lastInboundAtMs: Double = 0
     public var isSocketStale: Bool = false
@@ -55,9 +64,22 @@ public struct LiveStreamWatchdog: Sendable, Equatable {
         stallFirstObservedAtMs = nil
         didForceReconnectForStall = false
         isStreamStalled = false
+        unansweredSpeechStartedAtMs = nil
+        unansweredSpeechAccumulatedMs = 0
         lastInboundAtMs = 0
         isSocketStale = false
         didForceReconnectForSocketStale = false
+    }
+
+    /// Records local confirmed speech (e.g. gated/authenticated utterance audio) for the
+    /// Auto-mode deaf-ASR watchdog. Non-finite/non-positive durations are ignored.
+    public mutating func noteConfirmedSpeechFrame(durationMs: Double = 20, nowMs: Double) {
+        guard durationMs.isFinite, durationMs > 0 else { return }
+        let safeNow = Self.resolvedNowMs(nowMs)
+        if unansweredSpeechStartedAtMs == nil {
+            unansweredSpeechStartedAtMs = safeNow
+        }
+        unansweredSpeechAccumulatedMs += durationMs
     }
 
     /// Returns true when the stalled state transitioned back to healthy.
@@ -68,6 +90,8 @@ public struct LiveStreamWatchdog: Sendable, Equatable {
         lastInboundAtMs = safeNow
         stallFirstObservedAtMs = nil
         didForceReconnectForStall = false
+        unansweredSpeechStartedAtMs = nil
+        unansweredSpeechAccumulatedMs = 0
         isSocketStale = false
         didForceReconnectForSocketStale = false
         if awaitingServerSinceMs != nil {
@@ -193,6 +217,8 @@ public struct LiveStreamWatchdog: Sendable, Equatable {
               liveState != .idle,
               liveState != .connecting,
               liveState != .reconnecting else {
+            unansweredSpeechStartedAtMs = nil
+            unansweredSpeechAccumulatedMs = 0
             return clearStall()
         }
 
@@ -207,44 +233,78 @@ public struct LiveStreamWatchdog: Sendable, Equatable {
         let expectingServerResponse =
             liveState == .translating ||
             activeTurnsCount > 0
-        guard expectingServerResponse else {
-            return clearStall()
+        if expectingServerResponse {
+            if awaitingServerSinceMs == nil {
+                awaitingServerSinceMs = safeNow
+            }
+            let baselineMs = max(lastServerFrameAtMs, awaitingServerSinceMs ?? safeNow)
+            let stalled = (safeNow - baselineMs) > stallThresholdMs
+            let stateChanged = stalled != isStreamStalled
+            if stateChanged {
+                isStreamStalled = stalled
+            }
+            var shouldForceReconnect = false
+            if stalled {
+                if stallFirstObservedAtMs == nil {
+                    stallFirstObservedAtMs = safeNow
+                }
+                if liveMode == "auto",
+                   let since = stallFirstObservedAtMs,
+                   (safeNow - since) >= forceReconnectAfterMs,
+                   !didForceReconnectForStall {
+                    didForceReconnectForStall = true
+                    shouldForceReconnect = true
+                }
+            } else {
+                stallFirstObservedAtMs = nil
+                didForceReconnectForStall = false
+            }
+            return StreamWatchdogDecision(
+                stalled: stalled,
+                stallStateChanged: stateChanged,
+                shouldForceReconnect: shouldForceReconnect
+            )
         }
 
-        if awaitingServerSinceMs == nil {
-            awaitingServerSinceMs = safeNow
-        }
-        let baselineMs = max(lastServerFrameAtMs, awaitingServerSinceMs ?? safeNow)
-        let stalled = (safeNow - baselineMs) > stallThresholdMs
-        let stateChanged = stalled != isStreamStalled
-        if stateChanged {
-            isStreamStalled = stalled
-        }
-        var shouldForceReconnect = false
-        if stalled {
-            if stallFirstObservedAtMs == nil {
-                stallFirstObservedAtMs = safeNow
+        // Auto-mode deaf-ASR watchdog: sustained confirmed local speech with no server
+        // response should still recover even when the state never entered `.translating`.
+        let expectingFromConfirmedSpeech =
+            (liveMode == "auto") &&
+            (unansweredSpeechAccumulatedMs >= unansweredSpeechMinDurationMs) &&
+            (unansweredSpeechStartedAtMs != nil)
+        if expectingFromConfirmedSpeech {
+            let speechBaseline = max(lastServerFrameAtMs, unansweredSpeechStartedAtMs ?? safeNow)
+            let stalled = (safeNow - speechBaseline) >= unansweredSpeechThresholdMs
+            let stateChanged = stalled != isStreamStalled
+            if stateChanged {
+                isStreamStalled = stalled
             }
-            if liveMode == "auto",
-               let since = stallFirstObservedAtMs,
-               (safeNow - since) >= forceReconnectAfterMs,
-               !didForceReconnectForStall {
+            guard stalled else {
+                return StreamWatchdogDecision(
+                    stalled: false,
+                    stallStateChanged: stateChanged,
+                    shouldForceReconnect: false
+                )
+            }
+            var shouldForceReconnect = false
+            if !didForceReconnectForStall {
                 didForceReconnectForStall = true
                 shouldForceReconnect = true
             }
-        } else {
-            stallFirstObservedAtMs = nil
+            return StreamWatchdogDecision(
+                stalled: true,
+                stallStateChanged: stateChanged,
+                shouldForceReconnect: shouldForceReconnect
+            )
         }
-        return StreamWatchdogDecision(
-            stalled: stalled,
-            stallStateChanged: stateChanged,
-            shouldForceReconnect: shouldForceReconnect
-        )
+
+        return clearStall()
     }
 
     private mutating func clearStall() -> StreamWatchdogDecision {
         awaitingServerSinceMs = nil
         stallFirstObservedAtMs = nil
+        didForceReconnectForStall = false
         let changed = isStreamStalled
         isStreamStalled = false
         return StreamWatchdogDecision(stalled: false, stallStateChanged: changed, shouldForceReconnect: false)

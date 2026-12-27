@@ -203,6 +203,7 @@ public struct WebSocketRecoverySnapshot: Sendable, Equatable {
     public let isTerminal: Bool
     public let shouldClearTransientState: Bool
     public let message: String?
+    public let isRetryableDegraded: Bool
 
     public init(
         phase: WebSocketRecoveryPhase,
@@ -211,7 +212,8 @@ public struct WebSocketRecoverySnapshot: Sendable, Equatable {
         retryDelaySeconds: Double? = nil,
         isTerminal: Bool? = nil,
         shouldClearTransientState: Bool? = nil,
-        message: String? = nil
+        message: String? = nil,
+        isRetryableDegraded: Bool = false
     ) {
         self.phase = phase
         self.attempt = max(0, attempt)
@@ -221,6 +223,7 @@ public struct WebSocketRecoverySnapshot: Sendable, Equatable {
         self.shouldClearTransientState = shouldClearTransientState
             ?? (phase.isTerminal || phase == .idle)
         self.message = message
+        self.isRetryableDegraded = isRetryableDegraded
     }
 }
 

@@ -180,8 +180,8 @@ struct CoreReducerTests {
     func manualHandshakeBufferKeepsNewest() {
         let buffer = ManualHandshakeBuffer()
         buffer.reset(mode: "auto")
-        // Cap is 75 auto frames; feed 80 distinct one-byte-pair frames (0..79).
-        let frames: [String] = (0..<80).map { idx in
+        // Cap is 200 auto frames (4s at 20ms frames); feed 205 distinct one-byte-pair frames.
+        let frames: [String] = (0..<205).map { idx in
             Data([UInt8(idx), 0]).base64EncodedString()
         }
         _ = buffer.acceptCapturedFrames(frames)
@@ -191,11 +191,11 @@ struct CoreReducerTests {
         for part in sent {
             decoded.append(Data(base64Encoded: part) ?? Data())
         }
-        #expect(decoded.count == 75 * 2)
-        // First retained frame should be index 5, last should be index 79.
+        #expect(decoded.count == 200 * 2)
+        // First retained frame should be index 5, last frame should be index 204.
         #expect(decoded.first == 5)
         #expect(decoded.last == 0)
-        #expect(Array(decoded.suffix(2)) == [79, 0])
+        #expect(Array(decoded.suffix(2)) == [204, 0])
         #expect(buffer.isReady())
     }
 
@@ -863,8 +863,8 @@ struct CoreReducerTests {
         }
     }
 
-    @Test("evaluate clears stalls for nil mode and non-active states while retaining force flag")
-    func streamWatchdogEvaluateClearPathsAndFlagRetention() {
+    @Test("evaluate clears stalls for nil mode and non-active states while rearming force flag")
+    func streamWatchdogEvaluateClearPathsAndFlagRearm() {
         func stalledWatchdog() -> LiveStreamWatchdog {
             var watchdog = LiveStreamWatchdog()
             _ = watchdog.evaluate(
@@ -940,8 +940,8 @@ struct CoreReducerTests {
             #expect(!watchdog.isStreamStalled)
         }
 
-        // clearStall deliberately retains didForceReconnectForStall, so a second episode
-        // cannot force another reconnect until noteServerFrame/reset clears the flag.
+        // clearStall rearms didForceReconnectForStall so a later stall episode can force
+        // another reconnect, while a single stall episode still only forces once.
         var forced = LiveStreamWatchdog()
         _ = forced.evaluate(
             liveMode: "auto",
@@ -967,6 +967,18 @@ struct CoreReducerTests {
         #expect(force.shouldForceReconnect)
         #expect(forced.didForceReconnectForStall)
 
+        // Duplicate evaluation in the same stall episode does not force twice.
+        let sameEpisode = forced.evaluate(
+            liveMode: "auto",
+            liveState: .translating,
+            activeTurnsCount: 0,
+            isVoiceDetected: false,
+            nowMs: 21_002
+        )
+        #expect(sameEpisode.stalled)
+        #expect(!sameEpisode.shouldForceReconnect)
+
+        // Clearing the stall (reconnecting/idle/connecting) re-arms the force latch.
         let reconnect = forced.evaluate(
             liveMode: "auto",
             liveState: .reconnecting,
@@ -976,7 +988,7 @@ struct CoreReducerTests {
         )
         #expect(!reconnect.stalled)
         #expect(reconnect.stallStateChanged)
-        #expect(forced.didForceReconnectForStall)
+        #expect(!forced.didForceReconnectForStall)
 
         let newWaiter = forced.evaluate(
             liveMode: "auto",
@@ -996,20 +1008,42 @@ struct CoreReducerTests {
         )
         #expect(restalled.stalled)
         #expect(restalled.stallStateChanged)
-        let noSecondForce = forced.evaluate(
+        let secondForce = forced.evaluate(
             liveMode: "auto",
             liveState: .translating,
             activeTurnsCount: 0,
             isVoiceDetected: false,
             nowMs: 43_001
         )
-        #expect(noSecondForce.stalled)
-        #expect(!noSecondForce.shouldForceReconnect)
+        #expect(secondForce.stalled)
+        #expect(secondForce.shouldForceReconnect)
         #expect(forced.didForceReconnectForStall)
+        let noThirdForce = forced.evaluate(
+            liveMode: "auto",
+            liveState: .translating,
+            activeTurnsCount: 0,
+            isVoiceDetected: false,
+            nowMs: 43_002
+        )
+        #expect(noThirdForce.stalled)
+        #expect(!noThirdForce.shouldForceReconnect)
 
         let recovered = forced.noteServerFrame(nowMs: 43_100)
         #expect(recovered)
         #expect(!forced.didForceReconnectForStall)
+
+        // The non-stalled branch of the server-response stall check also re-arms the latch.
+        var elseRearm = LiveStreamWatchdog()
+        elseRearm.didForceReconnectForStall = true
+        let notYetStalled = elseRearm.evaluate(
+            liveMode: "auto",
+            liveState: .translating,
+            activeTurnsCount: 0,
+            isVoiceDetected: false,
+            nowMs: 0
+        )
+        #expect(!notYetStalled.stalled)
+        #expect(!elseRearm.didForceReconnectForStall)
     }
 
     @Test("WalkieLogic store helpers sort, upsert, and resolve target language")

@@ -277,10 +277,13 @@ public final class LiveSpeechGate: Sendable {
     private static let defaultIdleFloorMult = 1.65
     /// Upper bound for the whisper-safe floor-derived idle threshold. A noisy-room meter can
     /// ratchet `noiseFloor` up to 0.045; without this cap the resulting 0.060+ threshold locks
-    /// out normal tabletop / across-the-table speech. Explicit dev overrides bypass the cap.
+    /// out normal tabletop / across-the-table speech. Explicit higher minimums bypass the cap.
     private static let whisperSafeIdleRmsCeiling = 0.018
+    /// Upper bound for the non-whisper floor-derived idle threshold. Uncapped
+    /// `0.045 * 1.65 = 0.07425` locks out normal speech when ambient noise drifts the floor.
+    private static let nonWhisperIdleRmsCeiling = 0.026
     /// Upper bound for the AEC-aware full-duplex playback barge-in threshold (uncapped
-    /// `noiseFloor * 2.0` reaches 0.090 in a noisy room). Explicit overrides bypass the cap.
+    /// `noiseFloor * 2.0` reaches 0.090 in a noisy room). Explicit higher minimums bypass the cap.
     private static let fullDuplexAecPlaybackRmsCeiling = 0.028
     private static let rejectedNoisePenaltyMs = 20.0
     private static let maximumConsecutiveSoftMs = 500.0
@@ -374,27 +377,28 @@ public final class LiveSpeechGate: Sendable {
             effectiveActiveThreshold = max(playbackRmsMin, safeFloor * playbackFloorMult)
         } else if fullDuplexAecPlaybackActive {
             let aecPlaybackRmsMin = overridePlaybackRmsMin ?? Self.fullDuplexAecPlaybackRmsMin
-            let floorDerivedThreshold = max(
-                aecPlaybackRmsMin,
-                safeFloor * Self.fullDuplexAecPlaybackFloorMult
-            )
-            if overridePlaybackRmsMin == nil {
-                effectiveActiveThreshold = min(
-                    Self.fullDuplexAecPlaybackRmsCeiling,
-                    floorDerivedThreshold
-                )
+            let floorDerived = safeFloor * Self.fullDuplexAecPlaybackFloorMult
+            if let overridePlaybackRmsMin,
+               overridePlaybackRmsMin > Self.fullDuplexAecPlaybackRmsCeiling {
+                effectiveActiveThreshold = max(overridePlaybackRmsMin, floorDerived)
             } else {
-                effectiveActiveThreshold = floorDerivedThreshold
+                effectiveActiveThreshold = max(
+                    aecPlaybackRmsMin,
+                    min(floorDerived, Self.fullDuplexAecPlaybackRmsCeiling)
+                )
             }
         } else {
-            let floorDerivedThreshold = max(idleRmsMin, safeFloor * idleFloorMult)
-            if input.whisperSafe, overrideIdleRmsMin == nil, overrideIdleFloorMult == nil {
-                effectiveActiveThreshold = min(
-                    Self.whisperSafeIdleRmsCeiling,
-                    floorDerivedThreshold
-                )
+            let ceiling = input.whisperSafe
+                ? Self.whisperSafeIdleRmsCeiling
+                : Self.nonWhisperIdleRmsCeiling
+            let floorDerived = safeFloor * idleFloorMult
+            if let overrideIdleRmsMin, overrideIdleRmsMin > ceiling {
+                effectiveActiveThreshold = max(overrideIdleRmsMin, floorDerived)
             } else {
-                effectiveActiveThreshold = floorDerivedThreshold
+                effectiveActiveThreshold = max(
+                    idleRmsMin,
+                    min(floorDerived, ceiling)
+                )
             }
         }
 

@@ -595,19 +595,22 @@ struct Shard03ReducerAndDuplexTests {
             text: "one"
         ))
 
-        // Drain both open turns via playback stop (both become started/drained), then
-        // cancelAllTurns must emit terminal audioEnded for every pending turn.
+        // Stopping playback preserves each open turn's actual played progress instead of
+        // jumping unplayed audio to duration, and cancelAllTurns must still emit terminal
+        // audioEnded updates for every pending turn.
         var multi = makeTracker()
         _ = multi.setPlaybackActive(true, nowMs: 0)
         _ = multi.tick(nowMs: 100)
         let paused = multi.setPlaybackActive(false, nowMs: 100)
         #expect(paused.map(\.turnId) == [1, 2])
         #expect(paused.allSatisfy { !$0.audioEnded })
+        #expect(paused[0].playedMs == 100)
+        #expect(paused[1].playedMs == 0)
         let cancelled = multi.cancelAllTurns()
         #expect(cancelled.map(\.turnId) == [1, 2])
         #expect(cancelled.allSatisfy { $0.audioEnded })
-        #expect(cancelled[0].playedMs == 200)
-        #expect(cancelled[1].playedMs == 300)
+        #expect(cancelled[0].playedMs == 100)
+        #expect(cancelled[1].playedMs == 0)
         #expect(!multi.hasPendingTurns)
         #expect(multi.pendingTurnIds.isEmpty)
 
