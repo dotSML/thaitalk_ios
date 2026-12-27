@@ -273,6 +273,7 @@ struct Wave2ASpeechGateCeilingTests {
         rms: Double,
         noiseFloor: Double,
         whisperSafe: Bool,
+        processorSpeech: Bool = false,
         playbackActive: Bool = false,
         fullDuplexAec: Bool = false,
         nowMs: Double,
@@ -284,7 +285,7 @@ struct Wave2ASpeechGateCeilingTests {
             samplesLength: 320,
             frameRms: rms,
             noiseFloor: noiseFloor,
-            isProcessorSpeech: false,
+            isProcessorSpeech: processorSpeech,
             playbackActive: playbackActive,
             nowMs: nowMs,
             frameDurationMs: 20,
@@ -304,6 +305,7 @@ struct Wave2ASpeechGateCeilingTests {
         rms: Double,
         noiseFloor: Double,
         whisperSafe: Bool,
+        processorSpeech: Bool = false,
         playbackActive: Bool = false,
         fullDuplexAec: Bool = false,
         config: LiveSpeechGateConfig? = nil
@@ -315,6 +317,7 @@ struct Wave2ASpeechGateCeilingTests {
                     rms: rms,
                     noiseFloor: noiseFloor,
                     whisperSafe: whisperSafe,
+                    processorSpeech: processorSpeech,
                     playbackActive: playbackActive,
                     fullDuplexAec: fullDuplexAec,
                     nowMs: Double(index * 20),
@@ -500,6 +503,316 @@ struct Wave2ASpeechGateCeilingTests {
             fullDuplexAec: true
         )
         #expect(highOverrideBlocked == 0, "explicit playbackRmsMin > ceiling must stay uncapped")
+    }
+
+    @Test("Half-duplex playback barge-in threshold stays capped under drifted noiseFloor")
+    func halfDuplexPlaybackThresholdCeiling() {
+        let config = LiveSpeechGateConfig(hangoverMs: 0, preRollMs: 0, minOnsetMs: 40)
+
+        // Whisper-safe AEC: uncapped floor-derived threshold would be 0.045 * 1.65 = 0.07425.
+        let whisperBlocked = openCount(
+            gate: LiveSpeechGate(initialConfig: config),
+            frames: 10,
+            rms: 0.024,
+            noiseFloor: 0.045,
+            whisperSafe: true,
+            playbackActive: true
+        )
+        #expect(whisperBlocked == 0, "0.024 must stay below the 0.028 whisper AEC playback ceiling")
+        let whisperOpened = openCount(
+            gate: LiveSpeechGate(initialConfig: config),
+            frames: 3,
+            rms: 0.030,
+            noiseFloor: 0.045,
+            whisperSafe: true,
+            playbackActive: true
+        )
+        #expect(whisperOpened == 1)
+
+        // Non-whisper: uncapped floor-derived threshold would be 0.045 * 3.5 = 0.1575.
+        let defaultBlocked = openCount(
+            gate: LiveSpeechGate(initialConfig: config),
+            frames: 10,
+            rms: 0.050,
+            noiseFloor: 0.045,
+            whisperSafe: false,
+            playbackActive: true
+        )
+        #expect(defaultBlocked == 0, "0.050 must stay below the 0.055 default playback ceiling")
+        let defaultOpened = openCount(
+            gate: LiveSpeechGate(initialConfig: config),
+            frames: 3,
+            rms: 0.060,
+            noiseFloor: 0.045,
+            whisperSafe: false,
+            playbackActive: true
+        )
+        #expect(defaultOpened == 1)
+
+        // Explicit playbackRmsMin above the ceiling stays uncapped like full-duplex AEC.
+        let highOverride = LiveSpeechGate(
+            initialConfig: LiveSpeechGateConfig(
+                playbackRmsMin: 0.03,
+                hangoverMs: 0,
+                preRollMs: 0,
+                minOnsetMs: 40
+            )
+        )
+        let highOverrideBlocked = openCount(
+            gate: highOverride,
+            frames: 10,
+            rms: 0.032,
+            noiseFloor: 0.045,
+            whisperSafe: true,
+            playbackActive: true
+        )
+        #expect(highOverrideBlocked == 0, "explicit playbackRmsMin > 0.028 ceiling must stay uncapped")
+    }
+
+    @Test("Non-speech single 20ms click stays closed while VPIO-confirmed strong speech opens")
+    func clickImmunityAndProcessorStrongOnset() {
+        let config = LiveSpeechGateConfig(hangoverMs: 0, preRollMs: 0, minOnsetMs: 40)
+
+        // A single loud non-processor 20ms click must not open the 40ms idle gate.
+        let clickGate = LiveSpeechGate(initialConfig: config)
+        let firstClick = clickGate.evaluateRawFrame(
+            input(rms: 0.08, noiseFloor: 0.002, whisperSafe: false, nowMs: 0, config: config)
+        )
+        #expect(!firstClick.gateOpen, "Single 20ms non-speech click must remain blocked")
+        let secondFrame = clickGate.evaluateRawFrame(
+            input(rms: 0.08, noiseFloor: 0.002, whisperSafe: false, nowMs: 20, config: config)
+        )
+        #expect(secondFrame.gateOpen, "Two sustained 20ms frames reach the 40ms onset")
+
+        // Strong VPIO-confirmed idle speech (>= 1.8x threshold) opens cleanly.
+        let strongGate = LiveSpeechGate(initialConfig: config)
+        let strong = strongGate.evaluateRawFrame(
+            input(
+                rms: 0.02,
+                noiseFloor: 0.002,
+                whisperSafe: false,
+                processorSpeech: true,
+                nowMs: 0,
+                config: config
+            )
+        )
+        #expect(strong.gateOpen, "Processor-confirmed strong speech must open on onset")
+    }
+
+    @Test("Full-duplex AEC strong VPIO processor reply uses 40ms onset while non-speech needs 60ms")
+    func fullDuplexAecProcessorStrongOnset() {
+        let config = LiveSpeechGateConfig(hangoverMs: 0, preRollMs: 0, minOnsetMs: 20)
+
+        // Full-duplex AEC threshold is 0.0065; 0.02 clears the 1.6x strong-reply bar (0.0104).
+        let strongGate = LiveSpeechGate(initialConfig: config)
+        let firstReply = strongGate.evaluateRawFrame(
+            input(
+                rms: 0.02,
+                noiseFloor: 0.0006,
+                whisperSafe: true,
+                processorSpeech: true,
+                playbackActive: true,
+                fullDuplexAec: true,
+                nowMs: 0,
+                config: config
+            )
+        )
+        #expect(!firstReply.gateOpen, "Strong VPIO reply still requires two frames (40ms)")
+        let secondReply = strongGate.evaluateRawFrame(
+            input(
+                rms: 0.02,
+                noiseFloor: 0.0006,
+                whisperSafe: true,
+                processorSpeech: true,
+                playbackActive: true,
+                fullDuplexAec: true,
+                nowMs: 20,
+                config: config
+            )
+        )
+        #expect(secondReply.gateOpen, "Strong VPIO reply opens after 40ms (2 frames)")
+
+        // Non-processor genuine speech above threshold keeps the 60ms (3-frame) onset.
+        let plainGate = LiveSpeechGate(initialConfig: config)
+        let plainCount = openCount(
+            gate: plainGate,
+            frames: 3,
+            rms: 0.02,
+            noiseFloor: 0.0006,
+            whisperSafe: true,
+            playbackActive: true,
+            fullDuplexAec: true,
+            config: config
+        )
+        #expect(plainCount == 1)
+    }
+}
+
+@Suite("Shard 03 fast pause pacing and cushion defaults")
+struct Shard03FastPacingDefaultsTests {
+    @Test("LivePausePacing exposes fast/normal/relaxed in order with labels and Codable round-trip")
+    func livePausePacingFastCase() throws {
+        #expect(LivePausePacing.allCases == [.fast, .normal, .relaxed])
+        #expect(LivePausePacing.fast.rawValue == "fast")
+        #expect(LivePausePacing.fast.label == "Fast")
+        #expect(LivePausePacing.fast.id == "fast")
+        #expect(LivePausePacing.normal.label == "Normal")
+        #expect(LivePausePacing.relaxed.label == "Relaxed")
+
+        let encoded = try JSONEncoder().encode(LivePausePacing.fast)
+        #expect(String(data: encoded, encoding: .utf8) == "\"fast\"")
+        let decoded = try JSONDecoder().decode(LivePausePacing.self, from: encoded)
+        #expect(decoded == .fast)
+
+        // UserSettings keeps .normal as its default while supporting .fast round-trip.
+        #expect(UserSettings().pausePacing == .normal)
+        var settings = UserSettings()
+        settings.pausePacing = .fast
+        let settingsData = try JSONEncoder().encode(settings)
+        let decodedSettings = try JSONDecoder().decode(UserSettings.self, from: settingsData)
+        #expect(decodedSettings.pausePacing == .fast)
+    }
+
+    @Test("ClientDevConfig playbackFirstBurstCushionMs defaults to 55ms")
+    func playbackFirstBurstCushionDefault() throws {
+        let config = ClientDevConfig()
+        #expect(config.playbackFirstBurstCushionMs == 55.0)
+        let encoded = try JSONEncoder().encode(config)
+        let object = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        #expect((object["playbackFirstBurstCushionMs"] as? Double) == 55.0)
+
+        let missing = try JSONDecoder().decode(ClientDevConfig.self, from: Data(#"{}"#.utf8))
+        #expect(missing.playbackFirstBurstCushionMs == 55.0)
+        let explicit = try JSONDecoder().decode(
+            ClientDevConfig.self,
+            from: Data(#"{"playbackFirstBurstCushionMs":130}"#.utf8)
+        )
+        #expect(explicit.playbackFirstBurstCushionMs == 130)
+    }
+}
+
+@Suite("Shard 03 EchoShield AEC default decay floor protection")
+struct Shard03EchoShieldAecDefaultProtectionTests {
+    private func echoInput(
+        nowMs: Double,
+        frameRms: Double = 0.001,
+        noiseFloor: Double = 0.005,
+        aecConfirmedOn: Bool = true
+    ) -> EchoShieldInput {
+        EchoShieldInput(
+            nowMs: nowMs,
+            turnMode: "auto",
+            voiceOutputMuted: false,
+            modelResponding: false,
+            modelRespondingAtMs: 0,
+            activeLiveSourcesCount: 0,
+            isExternalPlaybackActive: false,
+            playbackEndedAtMs: 1_000,
+            forcedHoldUntilMs: 0,
+            frameRms: frameRms,
+            noiseFloor: noiseFloor,
+            frameDurationMs: 20,
+            fullDuplex: false,
+            externalPlaybackEndedAtMs: 0,
+            outputIsolated: false,
+            aecConfirmedOn: aecConfirmedOn
+        )
+    }
+
+    @Test("Standard 360ms default keeps 220ms AEC floor and 160ms loud-speech clear")
+    func standardDefaultAecProtection() {
+        // Quiet tail sits behind the 220ms floor then clears after 60ms quiet.
+        let quiet = AdaptiveEchoShield(
+            initialConfig: AdaptiveEchoShieldConfig(decayMinMs: 360)
+        )
+        #expect(quiet.evaluate(echoInput(nowMs: 1_220)).shielded) // elapsed 220, quiet 20
+        #expect(quiet.evaluate(echoInput(nowMs: 1_240)).shielded) // quiet 40
+        let opened = quiet.evaluate(echoInput(nowMs: 1_260)) // quiet 60 reaches decayQuietMs
+        #expect(!opened.shielded)
+        #expect(opened.justReopened)
+
+        // Loud clear speech opens once elapsed >= 160ms.
+        let early = AdaptiveEchoShield(
+            initialConfig: AdaptiveEchoShieldConfig(decayMinMs: 360)
+        )
+        #expect(
+            early.evaluate(echoInput(nowMs: 1_159, frameRms: 0.05)).shielded
+        )
+        let loud = AdaptiveEchoShield(
+            initialConfig: AdaptiveEchoShieldConfig(decayMinMs: 360)
+        )
+        #expect(loud.evaluate(echoInput(nowMs: 1_100, frameRms: 0.05)).shielded)
+        let cleared = loud.evaluate(echoInput(nowMs: 1_160, frameRms: 0.05))
+        #expect(!cleared.shielded)
+        #expect(cleared.justReopened)
+    }
+
+    @Test("Route-widened 540ms default keeps 320ms AEC floor and 200ms loud-speech clear")
+    func routeWidenedDefaultAecProtection() {
+        #expect(AdaptiveEchoShield.routeWidenedDecayMinDefaultMs == 540)
+
+        let quiet = AdaptiveEchoShield(
+            initialConfig: AdaptiveEchoShieldConfig(decayMinMs: 540)
+        )
+        #expect(quiet.evaluate(echoInput(nowMs: 1_300)).shielded) // elapsed 300 < 320 floor
+        #expect(quiet.evaluate(echoInput(nowMs: 1_320)).shielded) // quiet 20
+        #expect(quiet.evaluate(echoInput(nowMs: 1_340)).shielded) // quiet 40
+        let opened = quiet.evaluate(echoInput(nowMs: 1_360)) // quiet 60 reaches decayQuietMs
+        #expect(!opened.shielded)
+        #expect(opened.justReopened)
+
+        let early = AdaptiveEchoShield(
+            initialConfig: AdaptiveEchoShieldConfig(decayMinMs: 540)
+        )
+        #expect(
+            early.evaluate(echoInput(nowMs: 1_199, frameRms: 0.05)).shielded
+        )
+        let loud = AdaptiveEchoShield(
+            initialConfig: AdaptiveEchoShieldConfig(decayMinMs: 540)
+        )
+        #expect(loud.evaluate(echoInput(nowMs: 1_100, frameRms: 0.05)).shielded)
+        let cleared = loud.evaluate(echoInput(nowMs: 1_200, frameRms: 0.05))
+        #expect(!cleared.shielded)
+        #expect(cleared.justReopened)
+    }
+
+    @Test("Genuinely custom decayMinMs values disable AEC default protection and keep their floor")
+    func customDecayMinPreserved() {
+        // 450ms is custom: loud clear at 160ms must NOT reopen early.
+        let custom450Loud = AdaptiveEchoShield(
+            initialConfig: AdaptiveEchoShieldConfig(decayMinMs: 450)
+        )
+        #expect(
+            custom450Loud.evaluate(echoInput(nowMs: 1_160, frameRms: 0.05)).shielded
+        )
+
+        // Its floor stays 450ms instead of dropping to 220/320ms.
+        let custom450Floor = AdaptiveEchoShield(
+            initialConfig: AdaptiveEchoShieldConfig(decayMinMs: 450)
+        )
+        #expect(custom450Floor.evaluate(echoInput(nowMs: 1_440)).shielded)
+        #expect(custom450Floor.evaluate(echoInput(nowMs: 1_450)).shielded)
+        #expect(custom450Floor.evaluate(echoInput(nowMs: 1_470)).shielded)
+        let opened450 = custom450Floor.evaluate(echoInput(nowMs: 1_490))
+        #expect(!opened450.shielded)
+        #expect(opened450.justReopened)
+
+        // 700ms custom floor also respects custom semantics and loud clear bypass stays off.
+        let custom700Loud = AdaptiveEchoShield(
+            initialConfig: AdaptiveEchoShieldConfig(decayMinMs: 700)
+        )
+        #expect(
+            custom700Loud.evaluate(echoInput(nowMs: 1_200, frameRms: 0.05)).shielded
+        )
+        let custom700Floor = AdaptiveEchoShield(
+            initialConfig: AdaptiveEchoShieldConfig(decayMinMs: 700)
+        )
+        #expect(custom700Floor.evaluate(echoInput(nowMs: 1_690)).shielded)
+        #expect(custom700Floor.evaluate(echoInput(nowMs: 1_700)).shielded)
+        #expect(custom700Floor.evaluate(echoInput(nowMs: 1_720)).shielded)
+        let opened700 = custom700Floor.evaluate(echoInput(nowMs: 1_740))
+        #expect(!opened700.shielded)
+        #expect(opened700.justReopened)
     }
 }
 

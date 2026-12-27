@@ -442,6 +442,7 @@ public enum LiveScenePreset: String, CaseIterable, Codable, Sendable, Identifiab
 }
 
 public enum LivePausePacing: String, CaseIterable, Codable, Sendable, Identifiable {
+    case fast
     case normal
     case relaxed
 
@@ -449,6 +450,7 @@ public enum LivePausePacing: String, CaseIterable, Codable, Sendable, Identifiab
 
     public var label: String {
         switch self {
+        case .fast: return "Fast"
         case .normal: return "Normal"
         case .relaxed: return "Relaxed"
         }
@@ -1306,7 +1308,7 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
     private static let defaultOutputBusGain = 1.1
     private static let defaultTtsOnsetRampMs = 20.0
     private static let defaultBargeInFadeOutMs = 25.0
-    private static let defaultPlaybackFirstBurstCushionMs = 110.0
+    private static let defaultPlaybackFirstBurstCushionMs = 55.0
     private static let defaultSimultaneousSpeakerDuckGain = 0.62
     private static let minimumSimultaneousSpeakerDuckGain = 0.35
     private static let maximumSimultaneousSpeakerDuckGain = 1.0
@@ -1334,7 +1336,7 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
     public var outputBusGain: Double = 1.1
     public var ttsOnsetRampMs: Double = 20
     public var bargeInFadeOutMs: Double = 25
-    public var playbackFirstBurstCushionMs: Double = 110
+    public var playbackFirstBurstCushionMs: Double = 55
     public var simultaneousSpeakerDuckGain: Double = 0.62
     public var binaryAudioEnabled: Bool = true
 
