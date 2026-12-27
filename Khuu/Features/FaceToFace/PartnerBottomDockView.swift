@@ -270,7 +270,7 @@ public struct PartnerBottomDockView: View {
             autoLiveConnectingBar
         } else if isMicMuted {
             autoLiveMutedBar
-        } else if isActivePlaybackInThisPane {
+        } else if isPlayingLiveAudio {
             autoLivePlaybackBar
         } else {
             autoLiveIdleBar
@@ -360,7 +360,10 @@ public struct PartnerBottomDockView: View {
             : (colorScheme == .dark ? Tw.emerald800 : Tw.emerald300)
         let idleText = colorScheme == .dark ? Tw.emerald200 : Tw.emerald900
 
-        return Button(action: onCommitLiveTurn) {
+        return Button(action: {
+            guard liveState == .speaking else { return }
+            onCommitLiveTurn()
+        }) {
             HStack(spacing: 10) {
                 meterBars(color: colorScheme == .dark ? Tw.emerald300 : Tw.emerald600, active: true)
                 Text(liveState == .speaking ? copy.translateNow : copy.autoListening)

@@ -1091,4 +1091,35 @@ final class UIPolishTests: XCTestCase {
         XCTAssertEqual(mentionOnly.displayMessage, "Reconnecting live audio")
     }
 
+    func testPausePacingCopyCoversFastNormalAndRelaxedAcrossLanguages() {
+        let en = PaneCopy.make(pane: .en, partner: .en)
+        let et = PaneCopy.make(pane: .et, partner: .en)
+        let th = PaneCopy.make(pane: .th, partner: .en)
+
+        XCTAssertEqual(en.pausePacingFast, "Fast · 0.9s")
+        XCTAssertEqual(et.pausePacingFast, "Kiire · 0,9s")
+        XCTAssertEqual(th.pausePacingFast, "เร็ว · 0.9วิ")
+
+        XCTAssertEqual(en.pausePacingNormal, "Normal · 1.5s")
+        XCTAssertEqual(et.pausePacingNormal, "Tavaline · 1,5s")
+        XCTAssertEqual(th.pausePacingNormal, "ปกติ · 1.5วิ")
+
+        XCTAssertEqual(en.pausePacingRelaxed, "Relaxed · 2.1s")
+        XCTAssertEqual(et.pausePacingRelaxed, "Rahulik · 2,1s")
+        XCTAssertEqual(th.pausePacingRelaxed, "ผ่อนคลาย · 2.1วิ")
+
+        XCTAssertEqual(en.liveSettings.audioRoutingLabel, "Audio Routing")
+        XCTAssertEqual(et.liveSettings.audioRoutingLabel, "Heli suunamine")
+        XCTAssertEqual(th.liveSettings.audioRoutingLabel, "เส้นทางเสียง")
+
+        for lang in LanguageCode.allCases {
+            for partner in PartnerLanguage.allCases {
+                let copy = PaneCopy.make(pane: lang, partner: partner)
+                XCTAssertFalse(copy.pausePacingFast.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                XCTAssertFalse(copy.pausePacingNormal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                XCTAssertFalse(copy.pausePacingRelaxed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+    }
+
 }

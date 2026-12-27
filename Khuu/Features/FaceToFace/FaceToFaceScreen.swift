@@ -432,8 +432,17 @@ public struct FaceToFaceScreen: View {
         for lang: LanguageCode,
         resolvedActiveTurns: [LiveTurnSnapshot]
     ) -> LiveTurnSnapshot? {
-        if vm.transcriptStage.isHoldingFinalizedTurn, vm.activePlaybackTargetLang != lang { return nil }
         let resolved = resolvedActiveTurns
+        if vm.transcriptStage.isHoldingFinalizedTurn, vm.activePlaybackTargetLang != lang {
+            let hasNewSpeech = resolved.contains { turn in
+                guard turn.sourceLang == lang || turn.targetLang == lang else { return false }
+                let input = turn.input.trimmingCharacters(in: .whitespacesAndNewlines)
+                let provisional = (turn.provisionalInput ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let output = turn.output.trimmingCharacters(in: .whitespacesAndNewlines)
+                return !input.isEmpty || !provisional.isEmpty || !output.isEmpty
+            }
+            if !hasNewSpeech { return nil }
+        }
         if let activeTarget = vm.activePlaybackTargetLang, activeTarget == lang,
            let playing = resolved.last(where: { $0.targetLang == lang && !$0.output.isEmpty }) {
             return playing

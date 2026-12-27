@@ -241,11 +241,13 @@ public struct PartnerTurnStageView: View {
         let committed = stage.committed
         let provisional = stage.provisional
         let secondaryText = stage.secondaryText
+        let hasPrimary = !committed.isEmpty || !provisional.isEmpty
+        let emphasizesSourceWhileTranslating = isIncoming && !hasPrimary && !secondaryText.isEmpty
         let fullLen = max(maxLiveLen, committed.count + provisional.count)
         let size = displaySize(forLength: fullLen)
         let dotColor = isIncoming ? Tw.emerald500 : (lang == .th ? Tw.teal500 : Tw.blue500)
 
-        if !committed.isEmpty || !provisional.isEmpty {
+        if hasPrimary {
             HStack(alignment: .lastTextBaseline, spacing: 6) {
                 UncertainTextView(
                     text: committed,
@@ -279,16 +281,21 @@ public struct PartnerTurnStageView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .thaiText(for: lang, lineSpacing: 4, relativeTo: .title3)
             }
-            .padding(.vertical, 20)
+            .padding(.top, 20)
+            .padding(.bottom, secondaryText.isEmpty ? 20 : 8)
         }
 
         if !secondaryText.isEmpty {
             Text(secondaryText)
-                .font(.subheadline)
+                .font(emphasizesSourceWhileTranslating ? Font.title3.weight(.medium) : Font.subheadline)
                 .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
-                .thaiTextIfNeeded(secondaryText, lineSpacing: 3, relativeTo: .subheadline)
+                .thaiTextIfNeeded(
+                    secondaryText,
+                    lineSpacing: emphasizesSourceWhileTranslating ? 4 : 3,
+                    relativeTo: emphasizesSourceWhileTranslating ? Font.TextStyle.title3 : Font.TextStyle.subheadline
+                )
                 .padding(.horizontal, 8)
         }
     }
