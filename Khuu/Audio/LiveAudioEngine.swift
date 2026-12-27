@@ -114,7 +114,7 @@ public struct AudioCaptureConfig: Sendable {
     public var highPassCutoffHz: Double = 65.0
     public var outputBusGain: Double = 1.1
     public var ttsOnsetRampMs: Double = 20.0
-    public var playbackFirstBurstCushionMs: Double = 110.0
+    public var playbackFirstBurstCushionMs: Double = 55.0
     public var speechGateConfig: LiveSpeechGateConfig = LiveSpeechGateConfig()
     public var echoShieldConfig: AdaptiveEchoShieldConfig = AdaptiveEchoShieldConfig()
     public var echoPostPlaybackGateMs: Double = AdaptiveEchoShield.postPlaybackGateDefaultMs
@@ -317,6 +317,8 @@ struct PlaybackLaneState {
     var pendingSamples: Int = 0
     var oddByteRemainder: UInt8? = nil
     var turnActive: Bool = false
+    /// True while a drained lane is waiting for more streamed PCM during the same turn.
+    var awaitingStreamContinuation: Bool = false
     var rampSamplesApplied: Int = 0
     var activeBuffers: Int = 0
     var drainToken: UInt64 = 0
@@ -332,6 +334,7 @@ struct PlaybackLaneState {
         pendingSamples = 0
         oddByteRemainder = nil
         turnActive = false
+        awaitingStreamContinuation = false
         rampSamplesApplied = 0
         activeBuffers = 0
         drainToken &+= 1
