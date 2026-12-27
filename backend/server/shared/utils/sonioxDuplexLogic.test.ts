@@ -2674,3 +2674,99 @@ test('dispose and abortOnClose clear all idle timers with zero stray callbacks',
   assert.equal(hB.emptyCompleted.length, emptyBeforeB);
   assert.equal(hB.transcripts.length, transcriptsBeforeB);
 });
+
+test('SpokenAudioTurnSequencer evicts a stale current speaker on newer audio and preserves queued turn order', () => {
+  let now = 1000;
+  const events: string[] = [];
+  const seq = new SpokenAudioTurnSequencer(
+    {
+      emitAudio: (turnId, chunk) => events.push(`a${turnId}:${chunk}`),
+      emitComplete: (turnId, empty) =>
+        events.push(
+          `c${turnId}${empty === undefined ? '' : empty ? ':empty' : ':full'}`
+        ),
+    },
+    { now: () => now, maxCurrentSilentMs: 1000 }
+  );
+
+  seq.pushAudio(1, 'one');
+  now = 1500;
+  seq.pushAudio(2, 'two-a');
+  now = 1999;
+  seq.pushAudio(3, 'three');
+  assert.deepEqual(events, ['a1:one']);
+  assert.equal(seq.speakingTurnId, 1);
+
+  // Exactly at the silence threshold, a new chunk for turn 3 evicts stale turn 1,
+  // advances queued turn 2 in order, and then buffers/emits turn 3 audio normally.
+  now = 2000;
+  seq.pushAudio(3, 'three-b');
+  assert.deepEqual(events, ['a1:one', 'c1:full', 'a2:two-a']);
+  assert.equal(seq.speakingTurnId, 2);
+
+  seq.complete(2, false);
+  assert.deepEqual(events, [
+    'a1:one',
+    'c1:full',
+    'a2:two-a',
+    'c2:full',
+    'a3:three',
+    'a3:three-b',
+  ]);
+  assert.equal(seq.speakingTurnId, 3);
+  seq.complete(3, false);
+  assert.equal(events.at(-1), 'c3:full');
+
+  // Late audio for the evicted stale turn is suppressed; its late completion settles cleanly.
+  seq.pushAudio(1, 'late');
+  assert.equal(events.some((event) => event === 'a1:late'), false);
+  seq.complete(1, false);
+  assert.equal(events.at(-1), 'c1:full');
+});
+
+test('SpokenAudioTurnSequencer counts current audio activity toward the default stale threshold and can disable eviction', () => {
+  let now = 0;
+  const events: string[] = [];
+  const seq = new SpokenAudioTurnSequencer(
+    {
+      emitAudio: (turnId, chunk) => events.push(`a${turnId}:${chunk}`),
+      emitComplete: (turnId, empty) =>
+        events.push(
+          `c${turnId}${empty === undefined ? '' : empty ? ':empty' : ':full'}`
+        ),
+    },
+    { now: () => now }
+  );
+  seq.pushAudio(1, 'a');
+  now = 10_000;
+  seq.pushAudio(1, 'b');
+  now = 24_999;
+  seq.pushAudio(2, 'c');
+  // Turn 1 emitted audio at t=10s, so default 15s threshold has not elapsed yet.
+  assert.deepEqual(events, ['a1:a', 'a1:b']);
+  assert.equal(seq.speakingTurnId, 1);
+
+  now = 25_000;
+  seq.pushAudio(2, 'd');
+  assert.deepEqual(events, ['a1:a', 'a1:b', 'c1:full', 'a2:c', 'a2:d']);
+
+  let disabledNow = 0;
+  const disabledEvents: string[] = [];
+  const disabled = new SpokenAudioTurnSequencer(
+    {
+      emitAudio: (turnId, chunk) => disabledEvents.push(`a${turnId}:${chunk}`),
+      emitComplete: (turnId, empty) =>
+        disabledEvents.push(
+          `c${turnId}${empty === undefined ? '' : empty ? ':empty' : ':full'}`
+        ),
+    },
+    { now: () => disabledNow, maxCurrentSilentMs: 0 }
+  );
+  disabled.pushAudio(1, 'x');
+  disabledNow = 60_000;
+  disabled.pushAudio(2, 'y');
+  assert.deepEqual(disabledEvents, ['a1:x']);
+  assert.equal(disabled.speakingTurnId, 1);
+  disabled.complete(1, false);
+  assert.deepEqual(disabledEvents, ['a1:x', 'c1:full', 'a2:y']);
+});

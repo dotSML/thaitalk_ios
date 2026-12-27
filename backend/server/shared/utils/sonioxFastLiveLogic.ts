@@ -1749,11 +1749,33 @@ export class FastLiveTranslationCoordinator {
   }
 
   /**
-   * Flushes all waiting dispatched turns (e.g. on manual finalize or stream end).
+   * Flushes all waiting dispatched turns (e.g. on manual finalize or stream end),
+   * and settles any mid-utterance Simultaneous TTS stream that is still open so
+   * STT rotation cannot orphan a hanging TTS turn.
    */
   flushAll(): void {
     for (const laneId of Array.from(this.lanes.keys())) {
       this.finalizeDispatchedTurn(laneId);
+      const lane = this.lanes.get(laneId);
+      if (!lane || lane.activeTtsOpenedTurnId === null) continue;
+      const openTurnId = lane.activeTtsOpenedTurnId;
+      const rawEmittedText =
+        lane.pendingTranslation.trim().length > 0
+          ? lane.pendingTranslation
+          : lane.emittedPreviewForPending;
+      const cleanEmittedText = rawEmittedText.replace(/\s+/g, ' ').trim();
+      lane.activeTtsOpenedTurnId = null;
+      lane.activeUnheldTurnId = null;
+      lane.emittedTtsPrefixLen = 0;
+      lane.emittedPreviewForPending = '';
+      lane.pendingTranslation = '';
+      lane.pendingTranslationUpdatedAt = 0;
+      lane.hasActiveSpeech = false;
+      if (cleanEmittedText) {
+        this.callbacks.onFinishTts(openTurnId, cleanEmittedText);
+      } else {
+        this.callbacks.onCancelTurnTts?.(openTurnId);
+      }
     }
   }
 

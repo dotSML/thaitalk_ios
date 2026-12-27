@@ -2286,6 +2286,7 @@ test('sonioxDirectTurnTranslator never unmarks or speaks rescued fallback TTS af
   const harness = createHostHarness(params);
   let resolveFallbackText: ((result: StreamLiveTextTranslationResult) => void) | null =
     null;
+  let fallbackTextSignal: AbortSignal | undefined;
   const translator = createSonioxDirectTurnTranslator(
     harness.host,
     makeOptions(harness, {
@@ -2293,8 +2294,9 @@ test('sonioxDirectTurnTranslator never unmarks or speaks rescued fallback TTS af
       trailingSettleMs: 20,
       maxSettleMs: 80,
       waitAfterEndMs: 20,
-      streamTextTranslation: async () =>
+      streamTextTranslation: async (streamParams) =>
         new Promise<StreamLiveTextTranslationResult>((resolve) => {
+          fallbackTextSignal = streamParams.signal;
           resolveFallbackText = resolve;
         }),
     })
@@ -2324,18 +2326,23 @@ test('sonioxDirectTurnTranslator never unmarks or speaks rescued fallback TTS af
       'fallback text request pending'
     );
     const unmarkBeforeCancel = harness.unmarkCancelledCalls.length;
-    // Global user cancel: state stays active (not finalized) but userCancelled=true.
+    const outputsBeforeCancel = harness.outputs.length;
+    const replacesBeforeCancel = harness.replaces.length;
+    const completionsBeforeCancel = harness.completes.length;
+    // Global user cancel: state stays active (not finalized) but userCancelled=true,
+    // and the in-flight fallback text translation is aborted so its late result
+    // can never emit transcripts or complete the cancelled turn.
     translator.onCancelPlayback?.();
+    assert.equal(fallbackTextSignal?.aborted, true);
     resolveFallbackText!(makeStreamResult('สวัสดีครับ'));
-    await waitForCondition(
-      () => harness.completes.length === 1,
-      2_000,
-      'cancelled fallback turn complete'
-    );
+    await flushMicrotasks();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(harness.outputs.length, outputsBeforeCancel);
+    assert.equal(harness.replaces.length, replacesBeforeCancel);
+    assert.equal(harness.completes.length, completionsBeforeCancel);
     assert.equal(harness.tts.starts.length, 1);
     assert.equal(harness.unmarkCancelledCalls.length, unmarkBeforeCancel);
     assert.equal(harness.cancelledTurnIds.has(1), true);
-    assert.equal(harness.completes[0]?.empty, false);
   } finally {
     translator.dispose();
   }
@@ -2888,6 +2895,112 @@ test('sonioxDirectTurnTranslator Gathering simultaneous polish rescue unmarks ca
     restoreFetch();
     restoreKey();
     resetGeminiTextCooldownForTesting();
+    translator.dispose();
+  }
+});
+
+test('sonioxDirectTurnTranslator onSttStreamReset finishes mid-utterance Simultaneous TTS once and clears zombie turn state', async () => {
+  const params = makeParams({
+    liveModel: 'soniox-direct',
+    liveTts: 'soniox-tts-rt-v2',
+    simultaneousSpeech: true,
+  });
+  const harness = createHostHarness(params);
+  const translator = createSonioxDirectTurnTranslator(
+    harness.host,
+    makeOptions(harness, {
+      trailingSettleMs: 15,
+      maxSettleMs: 80,
+      simultaneousFirstAudioSealMs: 10_000,
+    })
+  );
+  try {
+    translator.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    feedTokens(translator, [
+      translationToken('สวัสดีครับ, ไปกินข้าวด้วยกันนะครับ', {
+        language: 'th',
+      }),
+    ]);
+    await waitForCondition(
+      () => harness.tts.starts.length === 1,
+      2_000,
+      'mid-turn simultaneous TTS start'
+    );
+    const start = harness.tts.starts[0]!;
+    assert.equal(start.turnId, 1);
+    assert.equal(start.textEnd, false);
+    start.onAudio(makePcmBase64());
+    assert.equal(harness.host.audioSequencer.speakingTurnId, 1);
+
+    translator.onSttStreamReset?.('asr_stall');
+    assert.deepEqual(harness.tts.finishes, [1]);
+    assert.equal(harness.tts.cancelTurns.includes(1), false);
+    assert.ok(harness.outputs.some((entry) => entry.turnId === 1));
+
+    start.onDone({ hadError: false, receivedAudio: true });
+    await waitForCondition(
+      () => harness.completes.length === 1,
+      2_000,
+      'mid-turn simultaneous turn complete after reset'
+    );
+    assert.equal(harness.completes[0]?.turnId, 1);
+    assert.equal(harness.completes[0]?.empty, false);
+    assert.equal(harness.finals.at(-1)?.turnId, 1);
+    harness.progress.length = 0;
+    translator.emitTurnProgressTick();
+    assert.deepEqual(harness.progress, []);
+  } finally {
+    translator.dispose();
+  }
+});
+
+test('sonioxDirectTurnTranslator unscoped onCancelPlayback aborts in-flight fallback text translation', async () => {
+  const params = makeParams({
+    liveModel: 'soniox-direct',
+    liveTts: 'soniox-tts-rt-v2',
+  });
+  const harness = createHostHarness(params);
+  const pending: Array<{
+    signal: AbortSignal | undefined;
+    resolve: (result: StreamLiveTextTranslationResult) => void;
+  }> = [];
+  const translator = createSonioxDirectTurnTranslator(
+    harness.host,
+    makeOptions(harness, {
+      canUseGeminiFallback: () => true,
+      waitAfterEndMs: 5,
+      streamTextTranslation: async (streamParams) =>
+        new Promise<StreamLiveTextTranslationResult>((resolve) => {
+          pending.push({ signal: streamParams.signal, resolve });
+        }),
+    })
+  );
+  try {
+    translator.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    translator.onTurnDispatched(makeTask(1, 'Hello there'));
+    await waitForCondition(
+      () => pending.length === 1,
+      2_000,
+      'fallback text translation pending'
+    );
+    const fallback = pending[0]!;
+    assert.equal(fallback.signal?.aborted, false);
+
+    translator.onCancelPlayback?.();
+    assert.equal(fallback.signal?.aborted, true);
+    fallback.resolve(makeStreamResult('สวัสดีครับ'));
+    await flushMicrotasks();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(harness.outputs.length, 0);
+    assert.equal(harness.completes.length, 0);
+    assert.equal(harness.tts.starts.length, 0);
+  } finally {
     translator.dispose();
   }
 });
