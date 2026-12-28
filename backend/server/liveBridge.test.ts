@@ -7,10 +7,12 @@ import { WebSocket } from 'ws';
 import {
   MAX_CLIENT_WS_AUDIO_BUFFERED_BYTES,
   attachLiveTranslateWebSocket,
+  parseClientInstanceId,
   parsePausePacing,
   parseScenePreset,
 } from './liveBridge.ts';
 import type {
+  ConnectUnifiedLiveBridgeOptions,
   LiveDevConfigUpdateResult,
   LiveGuardrailEvent,
   SonioxLiveBridgeController,
@@ -4055,4 +4057,298 @@ test('liveBridge terminates clients after two unanswered keepalive pings (50s) w
     );
     raw.socket.destroy();
   });
+});
+
+test('liveBridge validates clientInstanceId and supersedes a prior socket with superseded closeOrigin', async () => {
+  assert.equal(parseClientInstanceId('  abcdefgh  '), 'abcdefgh');
+  assert.equal(parseClientInstanceId('abc.def-g_1'), 'abc.def-g_1');
+  assert.equal(parseClientInstanceId('short'), undefined);
+  assert.equal(parseClientInstanceId('abc defgh'), undefined);
+  assert.equal(parseClientInstanceId('a'.repeat(65)), undefined);
+  assert.equal(parseClientInstanceId(null), undefined);
+
+  const telemetryLines: string[] = [];
+  const origInfo = console.info;
+  const prevTelemetry = process.env.KHUU_TELEMETRY_LOGS;
+  process.env.KHUU_TELEMETRY_LOGS = '1';
+  console.info = (...args: unknown[]) => {
+    const line = args.map(String).join(' ');
+    if (line.startsWith('[KhuuTelemetry] ')) telemetryLines.push(line);
+  };
+  const server = http.createServer();
+  const cleanup = attachLiveTranslateWebSocket(server, {
+    getSonioxApiKey: () => 'sk_test_valid',
+    getGeminiApiKey: () => 'gm_test_valid',
+    connectUnified: async () =>
+      createMockController('gemini-4-helium').controller,
+  });
+  const port = await listenEphemeral(server);
+  try {
+    const instanceId = 'instance-12345678';
+    const oldWs = new WebSocket(
+      liveWsUrl(port, `liveModel=gemini-4-helium&clientInstanceId=${instanceId}`)
+    );
+    const oldFrames: Array<Record<string, unknown>> = [];
+    oldWs.on('message', (raw) => oldFrames.push(parseWsJson(raw)));
+    await waitForWsReady(oldWs);
+    const oldReadySid = oldFrames.find((frame) => frame.type === 'ready')?.sid;
+    const oldSid = typeof oldReadySid === 'string' ? oldReadySid : '';
+    assert.match(oldSid, /^[0-9a-f]{8}$/);
+    const oldClosed = waitForWsClose(oldWs);
+
+    const newWs = new WebSocket(
+      liveWsUrl(port, `liveModel=gemini-4-helium&clientInstanceId=${instanceId}`)
+    );
+    await waitForWsReady(newWs);
+    const closeResult = await oldClosed;
+    assert.equal(closeResult.code, 1000);
+    assert.equal(closeResult.reason, 'superseded_by_reconnect');
+    assert.equal(newWs.readyState, WebSocket.OPEN);
+
+    await waitForCondition(
+      () =>
+        telemetryLines.some((line) => {
+          try {
+            const event = JSON.parse(
+              line.slice('[KhuuTelemetry] '.length)
+            ) as Record<string, unknown>;
+            return (
+              event.event === 'session_end' &&
+              event.sid === oldSid &&
+              event.closeOrigin === 'superseded'
+            );
+          } catch {
+            return false;
+          }
+        }),
+      1_500,
+      'superseded session_end telemetry'
+    );
+
+    // Invalid clientInstanceId is ignored cleanly (connections coexist).
+    const invalidA = new WebSocket(
+      liveWsUrl(port, 'liveModel=gemini-4-helium&clientInstanceId=bad%20id')
+    );
+    const invalidB = new WebSocket(
+      liveWsUrl(port, 'liveModel=gemini-4-helium&clientInstanceId=bad%20id')
+    );
+    await Promise.all([waitForWsReady(invalidA), waitForWsReady(invalidB)]);
+    assert.equal(invalidA.readyState, WebSocket.OPEN);
+    assert.equal(invalidB.readyState, WebSocket.OPEN);
+    invalidA.close(1000);
+    invalidB.close(1000);
+    await new Promise<void>((resolve) => {
+      newWs.once('close', () => resolve());
+      newWs.close(1000);
+    });
+  } finally {
+    console.info = origInfo;
+    if (prevTelemetry === undefined) delete process.env.KHUU_TELEMETRY_LOGS;
+    else process.env.KHUU_TELEMETRY_LOGS = prevTelemetry;
+    cleanup();
+    await closeServer(server);
+  }
+});
+
+test('liveBridge session_end telemetry reports inbound audio counters and closeOrigin for JSON and binary frames', async () => {
+  const telemetryLines: string[] = [];
+  const origInfo = console.info;
+  const prevTelemetry = process.env.KHUU_TELEMETRY_LOGS;
+  process.env.KHUU_TELEMETRY_LOGS = '1';
+  console.info = (...args: unknown[]) => {
+    const line = args.map(String).join(' ');
+    if (line.startsWith('[KhuuTelemetry] ')) telemetryLines.push(line);
+  };
+  const server = http.createServer();
+  const receivedAudioBase64: string[] = [];
+  const cleanup = attachLiveTranslateWebSocket(server, {
+    getSonioxApiKey: () => 'sk_test_valid',
+    getGeminiApiKey: () => 'gm_test_valid',
+    connectUnified: async (opts) => {
+      const base = createMockController('gemini-4-helium').controller;
+      return {
+        ...base,
+        binaryAudio: opts.binaryAudio === true,
+        sendAudioBase64: (b64: string) => {
+          receivedAudioBase64.push(b64);
+        },
+        sendAudioPcm16: () => {},
+        sendBinaryAudioFrame: (frame) => {
+          const buf = Buffer.isBuffer(frame)
+            ? frame
+            : Array.isArray(frame)
+              ? Buffer.concat(frame)
+              : Buffer.from(frame as ArrayBuffer);
+          return {
+            accepted: true,
+            payloadBytes: Math.max(0, buf.length - LIVE_BINARY_AUDIO_HEADER_BYTES),
+            sampleRate: 16_000,
+            sequence: 1,
+          };
+        },
+      };
+    },
+  });
+  const port = await listenEphemeral(server);
+  try {
+    const ws = new WebSocket(
+      liveWsUrl(
+        port,
+        'liveModel=gemini-4-helium&binaryAudio=1&binaryTts=0'
+      )
+    );
+    const frames: Array<Record<string, unknown>> = [];
+    ws.on('message', (raw) => frames.push(parseWsJson(raw)));
+    await waitForWsReady(ws);
+    const readySidValue = frames.find((f) => f.type === 'ready')?.sid;
+    const sid = typeof readySidValue === 'string' ? readySidValue : '';
+    assert.match(sid, /^[0-9a-f]{8}$/);
+
+    const silentPcm = Buffer.alloc(320, 0);
+    const loudPcm = Buffer.alloc(320, 0);
+    for (let i = 0; i + 1 < loudPcm.length; i += 2) {
+      loudPcm.writeInt16LE(12_000, i);
+    }
+    ws.send(
+      JSON.stringify({
+        type: 'audio',
+        audio: silentPcm.toString('base64'),
+      })
+    );
+    ws.send(
+      JSON.stringify({
+        type: 'audio',
+        audio: loudPcm.toString('base64'),
+      })
+    );
+    const header = Buffer.alloc(LIVE_BINARY_AUDIO_HEADER_BYTES);
+    header.write(LIVE_BINARY_AUDIO_MAGIC, 0, 'ascii');
+    header[4] = LIVE_BINARY_AUDIO_VERSION;
+    header[5] = LIVE_BINARY_AUDIO_TYPE_PCM16LE;
+    header.writeUInt16LE(0, 6);
+    header.writeUInt32LE(16_000, 8);
+    header.writeUInt32LE(1, 12);
+    header.writeUInt32LE(loudPcm.length, 16);
+    ws.send(Buffer.concat([header, loudPcm]));
+
+    await waitForCondition(
+      () => receivedAudioBase64.length === 2,
+      1_500,
+      'JSON audio forwarded'
+    );
+    await new Promise<void>((resolve) => {
+      ws.once('close', () => resolve());
+      ws.close(1000);
+    });
+    await waitForCondition(
+      () =>
+        telemetryLines.some((line) => {
+          try {
+            const event = JSON.parse(
+              line.slice('[KhuuTelemetry] '.length)
+            ) as Record<string, unknown>;
+            return event.event === 'session_end' && event.sid === sid;
+          } catch {
+            return false;
+          }
+        }),
+      1_500,
+      'session_end audio counters telemetry'
+    );
+    const sessionEnd = telemetryLines
+      .map((line) =>
+        JSON.parse(line.slice('[KhuuTelemetry] '.length)) as Record<
+          string,
+          unknown
+        >
+      )
+      .find((event) => event.event === 'session_end' && event.sid === sid)!;
+    assert.equal(sessionEnd.rxAudioFrames, 3);
+    assert.equal(sessionEnd.rxNonSilentFrames, 2);
+    assert.equal(sessionEnd.rxAudioBytes, 960);
+    assert.equal(sessionEnd.closeOrigin, 'client');
+  } finally {
+    console.info = origInfo;
+    if (prevTelemetry === undefined) delete process.env.KHUU_TELEMETRY_LOGS;
+    else process.env.KHUU_TELEMETRY_LOGS = prevTelemetry;
+    cleanup();
+    await closeServer(server);
+  }
+});
+
+test('liveBridge emits concise zero-PII rate-limited stdout logs for guardrail_event and asr_stall', async () => {
+  const infoLogs: string[] = [];
+  const origInfo = console.info;
+  console.info = (...args: unknown[]) => {
+    infoLogs.push(args.map(String).join(' '));
+  };
+  let capturedOpts: ConnectUnifiedLiveBridgeOptions | null = null;
+  try {
+    await withBridgeServer(
+      {
+        getSonioxApiKey: () => 'sk_test_valid',
+        getGeminiApiKey: () => 'gm_test_valid',
+        connectUnified: async (opts) => {
+          capturedOpts = opts;
+          return createMockController('gemini-4-helium').controller;
+        },
+      },
+      async (port) => {
+        const ws = new WebSocket(liveWsUrl(port, 'liveModel=gemini-4-helium'));
+        await waitForWsReady(ws);
+        capturedOpts?.onGuardrailEvent?.({
+          turnId: 4,
+          reason: 'meta_commentary',
+          detail: 'DO_NOT_LOG_THIS_TRANSCRIPT',
+          action: 'rejected',
+        });
+        capturedOpts?.onGuardrailEvent?.({
+          turnId: 4,
+          reason: 'meta_commentary',
+          detail: 'DO_NOT_LOG_THIS_TRANSCRIPT',
+          action: 'rejected',
+        });
+        capturedOpts?.onHealthEvent?.({
+          code: 'asr_stall',
+          severity: 'warn',
+          message: 'stall',
+          detail: 'cause=deaf_asr_stray_noise_only voiceWithoutAcceptedMs=6000',
+        });
+        capturedOpts?.onHealthEvent?.({
+          code: 'asr_stall',
+          severity: 'warn',
+          message: 'stall',
+          detail: 'cause=deaf_asr_stray_noise_only voiceWithoutAcceptedMs=7000',
+        });
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        const guardrailLogs = infoLogs.filter((line) =>
+          line.includes('guardrail_event')
+        );
+        assert.equal(guardrailLogs.length, 1);
+        assert.match(
+          guardrailLogs[0]!,
+          /sid=[0-9a-f]{8} turnId=4 reason=meta_commentary action=rejected/
+        );
+        assert.equal(
+          infoLogs.some((line) => line.includes('DO_NOT_LOG_THIS_TRANSCRIPT')),
+          false,
+          'stdout logs must never contain transcript/detail text'
+        );
+        const stallLogs = infoLogs.filter((line) =>
+          line.includes('asr_stall')
+        );
+        assert.equal(stallLogs.length, 1);
+        assert.match(
+          stallLogs[0]!,
+          /sid=[0-9a-f]{8} cause=deaf_asr_stray_noise_only/
+        );
+        await new Promise<void>((resolve) => {
+          ws.once('close', () => resolve());
+          ws.close(1000);
+        });
+      }
+    );
+  } finally {
+    console.info = origInfo;
+  }
 });

@@ -154,6 +154,8 @@ const SONIOX_MANUAL_FINALIZE_FALLBACK_MS = 3_000;
 const SIMULTANEOUS_ECHO_COOLDOWN_MS = 20_000;
 const TURN_ID_RETENTION_LIMIT = 256;
 const CANCELLED_AUDIO_TURN_ID_LIMIT = 32;
+export const MAX_CLIENT_PROGRESS_SEEN_TURNS = 64;
+const STDOUT_ACTIONABLE_LOG_RATE_LIMIT_MS = 2_000;
 const RECENT_SPOKEN_OUTPUT_LIMIT = 4;
 const POST_PLAYBACK_ECHO_WINDOW_MS = 800;
 const BARGE_IN_ECHO_WINDOW_MS = 6_000;
@@ -799,6 +801,9 @@ export async function connectUnifiedLiveBridge(
   const clientPlaybackEndedTurnIds = new Set<number>();
   const clientProgressSeenTurns = new Set<number>();
   const serverCompletedTurnIds = new Set<number>();
+  const knownServerTurnIds = new Set<number>();
+  const activeServerTurnIds = new Set<number>();
+  const actionableLogLastAt = new Map<string, number>();
   const agentTextCleanupTimers = new Map<
     number,
     ReturnType<typeof setTimeout>
@@ -834,6 +839,62 @@ export async function connectUnifiedLiveBridge(
     tailMs: devConfig.echoTailMs,
     dropMinScore: devConfig.echoDropMinScore,
   });
+
+  const emitActionableStdoutLog = (
+    key: string,
+    message: string,
+    minIntervalMs = STDOUT_ACTIONABLE_LOG_RATE_LIMIT_MS
+  ): void => {
+    const now = Date.now();
+    const last = actionableLogLastAt.get(key);
+    if (last !== undefined && now - last < minIntervalMs) return;
+    actionableLogLastAt.delete(key);
+    actionableLogLastAt.set(key, now);
+    while (actionableLogLastAt.size > 64) {
+      const oldest = actionableLogLastAt.keys().next().value;
+      if (oldest === undefined) break;
+      actionableLogLastAt.delete(oldest);
+    }
+    console.info(message);
+  };
+
+  const markServerKnownTurn = (turnId: number): void => {
+    if (!Number.isFinite(turnId) || turnId <= 0) return;
+    knownServerTurnIds.delete(turnId);
+    knownServerTurnIds.add(turnId);
+    while (knownServerTurnIds.size > TURN_ID_RETENTION_LIMIT) {
+      const oldest = knownServerTurnIds.values().next().value;
+      if (oldest === undefined) break;
+      knownServerTurnIds.delete(oldest);
+    }
+  };
+
+  const markServerActiveTurn = (turnId: number): void => {
+    if (!Number.isFinite(turnId) || turnId <= 0) return;
+    activeServerTurnIds.delete(turnId);
+    activeServerTurnIds.add(turnId);
+    markServerKnownTurn(turnId);
+    while (activeServerTurnIds.size > TURN_ID_RETENTION_LIMIT) {
+      const oldest = activeServerTurnIds.values().next().value;
+      if (oldest === undefined) break;
+      activeServerTurnIds.delete(oldest);
+    }
+  };
+
+  const markServerTurnInactive = (turnId: number): void => {
+    activeServerTurnIds.delete(turnId);
+    markServerKnownTurn(turnId);
+  };
+
+  const trackClientProgressSeenTurn = (turnId: number): void => {
+    clientProgressSeenTurns.delete(turnId);
+    clientProgressSeenTurns.add(turnId);
+    while (clientProgressSeenTurns.size > MAX_CLIENT_PROGRESS_SEEN_TURNS) {
+      const oldest = clientProgressSeenTurns.values().next().value;
+      if (oldest === undefined) break;
+      clientProgressSeenTurns.delete(oldest);
+    }
+  };
 
   const resolveUsageSubMode = (
     stored?: Partial<LiveTurnTelemetry>
@@ -873,6 +934,23 @@ export async function connectUnifiedLiveBridge(
     ttsReconnects: 0,
     agentTextSafetyFires: 0,
     strayNoiseTokens: 0,
+  };
+
+  const noteSttProcLag = (): number => {
+    const rawProcessingLag =
+      sttSessionRef?.getCurrentProcessingLagMs?.() ??
+      sttSessionRef?.getCurrentSttLagMs?.() ??
+      0;
+    const processingLag = Number.isFinite(rawProcessingLag)
+      ? Math.max(0, Math.round(rawProcessingLag))
+      : 0;
+    if (processingLag > 0) {
+      usageStats.sttProcLagMsMax = Math.max(
+        usageStats.sttProcLagMsMax ?? 0,
+        processingLag
+      );
+    }
+    return processingLag;
   };
 
   const laneTtsFirstAudioBarrier = new Map<LanguageCode, Promise<void>>();
@@ -995,6 +1073,17 @@ export async function connectUnifiedLiveBridge(
     }
     let emittedEvent: LiveHealthEvent = event;
     if (event.code === 'asr_stall') {
+      const rawDetail = typeof event.detail === 'string' ? event.detail : '';
+      const causeMatch = rawDetail.match(/cause=([a-z0-9_-]+)/i);
+      const cause =
+        causeMatch?.[1] ??
+        (/sttLagMs=/.test(rawDetail)
+          ? 'proc_lag_stall'
+          : 'deaf_asr_no_accepted_tokens');
+      emitActionableStdoutLog(
+        `asr_stall:${cause}`,
+        `[UnifiedLiveBridge] asr_stall sid=${telemetrySid ?? 'unknown'} cause=${cause}`
+      );
       consecutiveStallRecycles += 1;
       const stallCount = consecutiveStallRecycles;
       if (stallCount >= 2) {
@@ -1040,6 +1129,17 @@ export async function connectUnifiedLiveBridge(
       reason: emitted.reason,
       action: emitted.action,
     });
+    const safeReason = emitted.reason
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '_')
+      .replace(/^_+|_+$/g, '') || 'unknown';
+    const safeAction = emitted.action.replace(/[^a-z0-9_-]+/gi, '_') || 'unknown';
+    emitActionableStdoutLog(
+      `guardrail:${safeReason}:${safeAction}`,
+      `[UnifiedLiveBridge] guardrail_event sid=${telemetrySid ?? 'unknown'} turnId=${
+        typeof emitted.turnId === 'number' ? emitted.turnId : 'none'
+      } reason=${safeReason} action=${safeAction}`
+    );
     if (typeof emitted.turnId === 'number') {
       guardrailReasonByTurn.set(emitted.turnId, emitted.reason);
       attachTurnTelemetry(emitted.turnId, {
@@ -1160,35 +1260,82 @@ export async function connectUnifiedLiveBridge(
   const clientPlaybackSeenForKnownTurn = (turnId: number): boolean =>
     clientProgressSeenTurns.has(turnId) ||
     clientPlaybackEndedTurnIds.has(turnId) ||
-    audioSequencer.speakingTurnId === turnId;
+    audioSequencer.speakingTurnId === turnId ||
+    audioSequencer.isTurnKnown(turnId);
+
+  const isKnownServerTurnId = (turnId: number): boolean =>
+    knownServerTurnIds.has(turnId) ||
+    serverCompletedTurnIds.has(turnId) ||
+    turnSourceLangById.has(turnId) ||
+    turnTargetLangById.has(turnId) ||
+    turnMetaById.has(turnId) ||
+    turnTelemetryById.has(turnId) ||
+    turnOutputTextById.has(turnId) ||
+    committedInputTextByTurnId.has(turnId) ||
+    agentTextSentCharsByTurn.has(turnId) ||
+    clientPlaybackSeenForKnownTurn(turnId);
+
+  const hasServerTurnKnowledge = (): boolean =>
+    knownServerTurnIds.size > 0 ||
+    serverCompletedTurnIds.size > 0 ||
+    turnSourceLangById.size > 0 ||
+    turnTargetLangById.size > 0 ||
+    turnMetaById.size > 0 ||
+    turnTelemetryById.size > 0 ||
+    turnOutputTextById.size > 0 ||
+    committedInputTextByTurnId.size > 0;
+
+  const countOpenStreamingAgentTextTurns = (): number => {
+    let count = 0;
+    for (const id of agentTextSentCharsByTurn.keys()) {
+      if (!agentTextEndedTurns.has(id) && !serverCompletedTurnIds.has(id)) {
+        count += 1;
+      }
+    }
+    return count;
+  };
+
+  const hasActiveStreamingOrQueuedTurns = (): boolean =>
+    activeServerTurnIds.size > 0 ||
+    audioSequencer.speakingTurnId !== null ||
+    audioSequencer.hasQueuedAudio() ||
+    countOpenStreamingAgentTextTurns() > 1;
 
   const handlePlaybackProgress = (event: LivePlaybackProgressEvent): void => {
     if (closed || isAborted()) return;
-    const turnId =
+    const explicitTurnId =
       typeof event.turnId === 'number' && event.turnId > 0
         ? event.turnId
-        : audioSequencer.speakingTurnId ?? undefined;
+        : undefined;
+    const turnId = explicitTurnId ?? audioSequencer.speakingTurnId ?? undefined;
     if (turnId === undefined) {
       if (event.audioEnded) {
         lastPlaybackEndAt = Date.now();
-        settleAllAgentTextTurns();
+        // A turn-less ended frame must not close unrelated newer simultaneous
+        // turns that are still streaming or queued for playback.
+        if (!hasActiveStreamingOrQueuedTurns()) {
+          settleAllAgentTextTurns();
+        }
       }
       return;
     }
     if (agentTextEndedTurns.has(turnId)) return;
-    const knownAgentTextTurn =
-      agentTextSentCharsByTurn.has(turnId) ||
-      clientPlaybackSeenForKnownTurn(turnId) ||
-      serverCompletedTurnIds.has(turnId) ||
-      turnOutputTextById.has(turnId) ||
-      (typeof event.text === 'string' && event.text.length > 0);
-    if (event.audioEnded && !knownAgentTextTurn) {
-      lastPlaybackEndAt = Date.now();
-      settleAllAgentTextTurns();
-      return;
+    if (!isKnownServerTurnId(turnId)) {
+      // Validate client-reported turn IDs against server-known active/recent
+      // turns. Legacy/direct clients that report output text before any server
+      // turn state exists remain supported; unknown IDs are otherwise ignored.
+      const legacyClientOnlyProgress =
+        explicitTurnId !== undefined &&
+        explicitTurnId <= 16 &&
+        !hasServerTurnKnowledge() &&
+        typeof event.text === 'string' &&
+        event.text.length > 0;
+      if (!legacyClientOnlyProgress) {
+        return;
+      }
     }
     if (!event.audioEnded) {
-      clientProgressSeenTurns.add(turnId);
+      trackClientProgressSeenTurn(turnId);
       clientPlaybackEndedTurnIds.delete(turnId);
     }
     const authoritativeServerText = turnOutputTextById.get(turnId);
@@ -1298,6 +1445,10 @@ export async function connectUnifiedLiveBridge(
         logPrefix: '[UnifiedLiveBridge]',
         onReconnect: () => {
           usageStats.ttsReconnects = (usageStats.ttsReconnects ?? 0) + 1;
+          emitActionableStdoutLog(
+            'tts_reconnect:socket_reconnect',
+            `[UnifiedLiveBridge] tts_reconnect sid=${telemetrySid ?? 'unknown'} cause=socket_reconnect`
+          );
         },
       });
     }
@@ -1458,6 +1609,7 @@ export async function connectUnifiedLiveBridge(
   const audioSequencer = new SpokenAudioTurnSequencer({
     emitAudio: (turnId, chunk) => {
       if (closed || isAborted() || cancelledAudioTurnIds.has(turnId)) return;
+      markServerKnownTurn(turnId);
       const now = Date.now();
       const targetLang = turnTargetLangById.get(turnId);
       const chunkDurationMs = estimatePcm16ChunksDurationMs(
@@ -1510,6 +1662,8 @@ export async function connectUnifiedLiveBridge(
     },
     emitComplete: (turnId, empty) => {
       if (!empty) consecutiveStallRecycles = 0;
+      markServerTurnInactive(turnId);
+      const currentProcLagMs = noteSttProcLag();
       const sourceLang = turnSourceLangById.get(turnId);
       const targetLang = turnTargetLangById.get(turnId);
       const storedMeta = turnMetaById.get(turnId);
@@ -1554,7 +1708,8 @@ export async function connectUnifiedLiveBridge(
       }
       usageStats.sttProcLagMsMax = Math.max(
         usageStats.sttProcLagMsMax ?? 0,
-        turnSttLagMs
+        turnSttLagMs,
+        currentProcLagMs
       );
       usageStats.turns += 1;
       if (empty) {
@@ -1709,6 +1864,7 @@ export async function connectUnifiedLiveBridge(
 
   const emitOutputTranscript = (text: string, turnId: number) => {
     if (!text || closed || isAborted()) return;
+    markServerKnownTurn(turnId);
     const sourceLang = turnSourceLangById.get(turnId);
     const targetLang = turnTargetLangById.get(turnId);
     const nextAccumulated = (turnOutputTextById.get(turnId) ?? '') + text;
@@ -1725,6 +1881,7 @@ export async function connectUnifiedLiveBridge(
 
   const replaceOutputTranscript = (text: string, turnId: number): void => {
     if (!text || closed || isAborted()) return;
+    markServerKnownTurn(turnId);
     const prevText = turnOutputTextById.get(turnId) ?? '';
     const prevSentChars = agentTextSentCharsByTurn.get(turnId) ?? 0;
     turnOutputTextById.set(turnId, text);
@@ -1759,6 +1916,9 @@ export async function connectUnifiedLiveBridge(
   };
 
   const emitTurnComplete = (empty: boolean | undefined, turnId: number): void => {
+    markServerKnownTurn(turnId);
+    markServerTurnInactive(turnId);
+    serverCompletedTurnIds.delete(turnId);
     serverCompletedTurnIds.add(turnId);
     while (serverCompletedTurnIds.size > TURN_ID_RETENTION_LIMIT) {
       const oldest = serverCompletedTurnIds.values().next().value;
@@ -1867,6 +2027,7 @@ export async function connectUnifiedLiveBridge(
     getOrCreateSonioxTtsClient,
     getExistingSonioxTtsClient: () => sonioxTtsClient,
     setTurnLanguages: (turnId, langs) => {
+      markServerKnownTurn(turnId);
       turnSourceLangById.set(turnId, langs.sourceLang);
       turnTargetLangById.set(turnId, langs.targetLang);
     },
@@ -1876,6 +2037,7 @@ export async function connectUnifiedLiveBridge(
       return sourceLang && targetLang ? { sourceLang, targetLang } : undefined;
     },
     mergeTurnMeta: (turnId, patch) => {
+      markServerKnownTurn(turnId);
       const existing = turnMetaById.get(turnId);
       turnMetaById.set(turnId, {
         ...(existing ?? {}),
@@ -1885,6 +2047,7 @@ export async function connectUnifiedLiveBridge(
     emitOutputTranscript,
     replaceOutputTranscript,
     setFinalOutputText: (turnId, text, hadAudibleAudio) => {
+      markServerKnownTurn(turnId);
       turnOutputTextById.set(turnId, text);
       if (hadAudibleAudio) {
         const targetLang = turnTargetLangById.get(turnId);
@@ -2279,6 +2442,7 @@ export async function connectUnifiedLiveBridge(
     lane?: SonioxLaneId
   ) => {
     clearProvisionalStateForTurn(turnId);
+    markServerActiveTurn(turnId);
     const now = Date.now();
     const rawCleaned = cleanLiveTranscript(turn.text);
     const deloopedInput = deloopTranscript(rawCleaned);
@@ -2799,14 +2963,28 @@ export async function connectUnifiedLiveBridge(
         awaitingFinalizeEmitEmpty = false;
         dispatchValidatedTurn(turn, turnId, lane);
       },
-      onEmptyTurnComplete: (turnId, lane) => {
+      onEmptyTurnComplete: (turnId, lane, meta) => {
         if (isAborted()) return;
         clearProvisionalStateForTurn(turnId);
+        const laneLanguages = resolveLangPairForLane(lane);
+        const sourceLang = meta?.sourceLang ?? laneLanguages?.sourceLang;
+        const targetLang = meta?.targetLang ?? laneLanguages?.targetLang;
+        if (sourceLang && !turnSourceLangById.has(turnId)) {
+          turnSourceLangById.set(turnId, sourceLang);
+        }
+        if (targetLang && !turnTargetLangById.has(turnId)) {
+          turnTargetLangById.set(turnId, targetLang);
+        }
+        if (meta?.dropReason) {
+          attachTurnTelemetry(turnId, { dropReason: meta.dropReason });
+        }
+        markServerKnownTurn(turnId);
         translator.onTurnDropped?.(lane, turnId);
         emitTurnComplete(true, turnId);
       },
       onTurnDiscarded: (turnId, lane) => {
         clearProvisionalStateForTurn(turnId);
+        markServerTurnInactive(turnId);
         translator.onTurnDropped?.(lane, turnId);
       },
       onLaneIdle: (lane) => {
@@ -2883,6 +3061,7 @@ export async function connectUnifiedLiveBridge(
     if (typeof routed.finalAudioProcMs === 'number') {
       sttSession.noteFinalAudioProcMs(routed.finalAudioProcMs);
     }
+    noteSttProcLag();
 
     if (routed.error) {
       console.error('[UnifiedLiveBridge] Upstream error:', routed.error);
@@ -2935,6 +3114,7 @@ export async function connectUnifiedLiveBridge(
 
   const handleSonioxMessage = (msg: SonioxStreamMessage): void => {
     if (closed || isAborted()) return;
+    noteSttProcLag();
     if (translator.handleRawSttMessage) {
       translator.handleRawSttMessage(msg, pushOriginalSonioxMessage);
       return;
@@ -3004,20 +3184,23 @@ export async function connectUnifiedLiveBridge(
     laneTtsFirstAudioBarrier.clear();
     recentSpokenOutputs.length = 0;
     clientPlaybackActiveUntilAt = 0;
+    knownServerTurnIds.clear();
+    activeServerTurnIds.clear();
+    actionableLogLastAt.clear();
   };
 
   const translatorWithIdle = translator as LiveTurnTranslator & {
     isFastCoordinatorIdle?: () => boolean;
   };
-  sttSession.start({
+  const sttSessionHandlers = {
     onMessage: handleSonioxMessage,
     onHealthEvent: emitHealthEvent,
-    onRuntimeError: (message) => {
+    onRuntimeError: (message: string) => {
       if (!closed && !isAborted()) {
         options.onRuntimeError(message);
       }
     },
-    onRuntimeClose: (code, reason) => {
+    onRuntimeClose: (code: number, reason: string) => {
       if (closed) return;
       closed = true;
       laneRouter.abortOnClose();
@@ -3026,6 +3209,7 @@ export async function connectUnifiedLiveBridge(
     },
     onKeepaliveTick: () => {
       if (!closed && !isAborted()) {
+        noteSttProcLag();
         translator.emitTurnProgressTick();
       }
     },
@@ -3036,11 +3220,18 @@ export async function connectUnifiedLiveBridge(
       translatorWithIdle.isFastCoordinatorIdle?.() !== false,
     isPlaybackOrAgentTextActive: () =>
       isPlaybackActiveNow() || agentTextSentCharsByTurn.size > 0,
+    isPlaybackAudioActive: () => isPlaybackActiveNow(),
     onBeforeAsrStallSwap: () => {
       flushRouterBeforeSocketSwap();
       settleAllAgentTextTurns();
     },
-    onBeforeSocketCommit: (reason) => {
+    onBeforeSocketCommit: (
+      reason:
+        | 'asr_stall'
+        | 'memory_refresh'
+        | 'session_rotation'
+        | 'periodic-session-refresh'
+    ) => {
       if (
         reason === 'asr_stall' ||
         reason === 'periodic-session-refresh' ||
@@ -3069,8 +3260,19 @@ export async function connectUnifiedLiveBridge(
     },
     onSttReconnect: () => {
       usageStats.sttReconnects += 1;
+      const cause =
+        (
+          sttSession as unknown as {
+            getLastSttReconnectCause?: () => string | null;
+          }
+        ).getLastSttReconnectCause?.() ?? 'socket_close';
+      emitActionableStdoutLog(
+        `stt_reconnect:${cause}`,
+        `[UnifiedLiveBridge] stt_reconnect sid=${telemetrySid ?? 'unknown'} cause=${cause}`
+      );
     },
-  });
+  };
+  sttSession.start(sttSessionHandlers);
 
   if (
     !isTextOnly &&
@@ -3300,10 +3502,8 @@ export async function connectUnifiedLiveBridge(
         });
       } else if (event.state === 'ended') {
         lastPlaybackEndAt = now;
-        if (
-          audioSequencer.speakingTurnId === null &&
-          !audioSequencer.hasQueuedAudio()
-        ) {
+        const hasNewerActiveOrQueuedTurns = hasActiveStreamingOrQueuedTurns();
+        if (!hasNewerActiveOrQueuedTurns) {
           clientPlaybackActiveUntilAt = 0;
         }
         if (event.turnId !== undefined) {
@@ -3311,9 +3511,11 @@ export async function connectUnifiedLiveBridge(
             turnId: event.turnId,
             audioEnded: true,
           });
-        } else {
+        } else if (!hasNewerActiveOrQueuedTurns) {
           handlePlaybackProgress({ audioEnded: true });
         }
+        // A turn-less ended frame must not close unrelated newer simultaneous
+        // turns that are still streaming or queued for playback.
         echoTracker.noteClientPlaybackEnded({
           turnId: event.turnId,
           hardwareTailMs: event.hardwareTailMs,
