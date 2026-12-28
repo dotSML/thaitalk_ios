@@ -6538,3 +6538,140 @@ test('SonioxSttSession clears active voice/stall anchors across quiet gaps and o
     await server.close();
   }
 });
+
+test('SonioxSttSession requestFreshRotation rotates a fresh stream immediately when idle and reports loop_recovery', async () => {
+  const startPayloads: Array<Record<string, unknown>> = [];
+  const server = await startTestWebSocketServer((ws) => {
+    ws.on('message', (raw) => {
+      const text = wsRawDataToUtf8(raw);
+      if (!text.startsWith('{')) return;
+      const msg = JSON.parse(text) as Record<string, unknown>;
+      if (msg.model) {
+        startPayloads.push(msg);
+        return;
+      }
+      if (msg.type === 'ping') {
+        ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+      }
+    });
+  });
+  let session: SonioxSttSession | null = null;
+  try {
+    session = await connectTestSttSession(server.port, {
+      apiKey: 'sk_test_loop_recovery',
+      pingIntervalMs: 60_000,
+      staleTimeoutMs: 10_000,
+      asrStallTimeoutMs: 10_000,
+      refreshIdleDelayMs: 1,
+      maxSessionMs: 60_000,
+      maxBufferedBytes: 512_000,
+    });
+    const commits: string[] = [];
+    let reconnectCalls = 0;
+    let rotatedCalls = 0;
+    session.start(
+      makeBasicSttHandlers({
+        isRouterIdle: () => true,
+        isPlaybackOrAgentTextActive: () => false,
+        onBeforeSocketCommit: (reason) => commits.push(reason),
+        onSessionRotated: () => {
+          rotatedCalls += 1;
+        },
+        onSttReconnect: () => {
+          reconnectCalls += 1;
+        },
+      })
+    );
+    await waitForCondition(
+      () => startPayloads.length >= 1,
+      1_000,
+      'initial loop_recovery stream connected'
+    );
+    assert.equal(server.sockets.length, 1);
+
+    session.requestFreshRotation('loop_recovery');
+    await waitForCondition(
+      () => server.sockets.length >= 2 && startPayloads.length >= 2,
+      2_000,
+      'loop_recovery fresh stream rotation'
+    );
+    const rotated = startPayloads[1]!;
+    assert.equal(rotated.reconnect_token, undefined);
+    assert.equal(rotated.last_request, undefined);
+    assert.deepEqual(commits, ['periodic-session-refresh']);
+    assert.equal(rotatedCalls, 1);
+    assert.equal(reconnectCalls, 1);
+    assert.equal(session.getLastSttReconnectCause(), 'loop_recovery');
+  } finally {
+    await teardownTestSttServer(session, server);
+  }
+});
+
+test('SonioxSttSession requestFreshRotation defers while router busy or playback active and fires on keepalive once safe', async () => {
+  const startPayloads: Array<Record<string, unknown>> = [];
+  const server = await startTestWebSocketServer((ws) => {
+    ws.on('message', (raw) => {
+      const text = wsRawDataToUtf8(raw);
+      if (!text.startsWith('{')) return;
+      const msg = JSON.parse(text) as Record<string, unknown>;
+      if (msg.model) {
+        startPayloads.push(msg);
+        return;
+      }
+      if (msg.type === 'ping') {
+        ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+      }
+    });
+  });
+  let session: SonioxSttSession | null = null;
+  let routerIdle = false;
+  let playbackActive = false;
+  try {
+    session = await connectTestSttSession(server.port, {
+      apiKey: 'sk_test_loop_recovery_defer',
+      pingIntervalMs: 25,
+      staleTimeoutMs: 10_000,
+      asrStallTimeoutMs: 10_000,
+      refreshIdleDelayMs: 1,
+      maxSessionMs: 60_000,
+      maxBufferedBytes: 512_000,
+    });
+    const commits: string[] = [];
+    session.start(
+      makeBasicSttHandlers({
+        isRouterIdle: () => routerIdle,
+        isPlaybackOrAgentTextActive: () => playbackActive,
+        onBeforeSocketCommit: (reason) => commits.push(reason),
+      })
+    );
+    await waitForCondition(
+      () => startPayloads.length >= 1,
+      1_000,
+      'initial deferred stream connected'
+    );
+
+    session.requestFreshRotation('loop_recovery');
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    assert.equal(server.sockets.length, 1, 'busy router must defer rotation');
+
+    routerIdle = true;
+    playbackActive = true;
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    assert.equal(
+      server.sockets.length,
+      1,
+      'active playback/agent_text must defer rotation even when router is idle'
+    );
+
+    playbackActive = false;
+    await waitForCondition(
+      () => server.sockets.length >= 2 && startPayloads.length >= 2,
+      2_000,
+      'deferred loop_recovery rotation triggered by keepalive'
+    );
+    assert.deepEqual(commits, ['periodic-session-refresh']);
+    assert.equal(session.getLastSttReconnectCause(), 'loop_recovery');
+  } finally {
+    await teardownTestSttServer(session, server);
+  }
+});

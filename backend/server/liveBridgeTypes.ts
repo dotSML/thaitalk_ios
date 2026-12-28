@@ -314,6 +314,8 @@ export interface LiveSttSession {
   scheduleMemoryRefresh(): void;
   /** Optional event-driven quiet-gap hook to rotate a due fresh STT stream immediately. */
   notifyTurnIdle?(): void;
+  /** Optional loop-recovery hook to rotate a fresh STT stream as soon as the router is idle. */
+  requestFreshRotation?(cause?: 'loop_recovery'): void;
   close(): void;
 }
 
@@ -398,6 +400,10 @@ export interface ConnectUnifiedLiveBridgeOptions {
   manualFinalizeWaitEmptyMs?: number;
   /** First-audio watchdog for simultaneous Soniox TTS clauses (default 1100ms). */
   simultaneousFirstAudioSealMs?: number;
+  /** Idle-seal watchdog for open simultaneous Soniox TTS clauses (default 1800ms). */
+  simultaneousContinuationIdleSealMs?: number;
+  /** Bounded wait for a dispatched turn to rescue a mid-stream guardrail rejection. */
+  midStreamRescueWaitMs?: number;
   /** Optional translator & TTS overrides for deterministic unit tests. */
   streamTextTranslation?: UnifiedStreamTextTranslationFn;
   streamNativeSpeech?: typeof streamNativeSpeech;
@@ -513,6 +519,17 @@ export interface LiveTranslatorHost {
   ) => void;
   /** Internal server-only early simultaneous TTS clause seal counter. */
   readonly noteTurnClauseSeal?: (turnId: number) => void;
+  /** Internal server-only STT repetition-loop notification for stream rotation. */
+  readonly noteSttRepetitionLoop?: (
+    lane: SonioxLaneId,
+    turnId: number,
+    options?: { inputLoop?: boolean }
+  ) => void;
+  /** Internal server-only request to finalize the current STT turn after an input loop. */
+  readonly requestSttFinalizeForLoop?: (
+    lane: SonioxLaneId,
+    turnId: number
+  ) => void;
   readonly emitRuntimeError: (message: string) => void;
   readonly reportProviderAuthOrConfigError: (
     err: unknown,
@@ -560,6 +577,12 @@ export interface LiveTurnTranslator {
     lane: SonioxLaneId,
     turnId: number,
     langs?: LiveTurnLanguagePair
+  ) => void;
+  /** Called when the committed input transcript for a turn is detected as a repetition loop. */
+  onInputRepetitionLoop?: (
+    lane: SonioxLaneId,
+    turnId: number,
+    text: string
   ) => void;
   /** Called when `SonioxLanguageLaneRouter` drops an utterance as speaker echo. */
   onEchoDropped?: (lane: SonioxLaneId, turnId: number) => void;

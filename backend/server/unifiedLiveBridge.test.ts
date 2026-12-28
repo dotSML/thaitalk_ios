@@ -3581,7 +3581,7 @@ test('Pro Live handles provisional throttling, calibrated confidence/spans/WPM, 
       },
     });
 
-    const ws = requireWs(sttWs, 'STT');
+    let ws = requireWs(sttWs, 'STT');
 
     // 1. Provisional throttling: 3 rapid non-final bursts within 10ms -> throttled to leading + trailing (<= 2 frames)
     ws.send(
@@ -3696,6 +3696,15 @@ test('Pro Live handles provisional throttling, calibrated confidence/spans/WPM, 
     await waitForCondition(() => completes.length === 4, 2_000, 'Whole-turn loop dropped');
     assert.equal(completes[3]?.empty, true);
     assert.equal(turnPrompts.length, 2);
+    await waitForCondition(
+      () =>
+        sttWs !== null &&
+        sttWs !== ws &&
+        sttWs.readyState === WebSocket.OPEN,
+      2_000,
+      'loop_recovery STT rotation after whole-turn input loop'
+    );
+    ws = requireWs(sttWs, 'STT');
 
     // 3d) Impossible <2s short-turn rate burst with low calibrated confidence drops before MT!
     ws.send(
@@ -16764,7 +16773,7 @@ test('Simultaneous soniox-direct stalls with zero TTS audio auto-seals Clause 1,
 
     const turnTelemetry = telemetryEvents(telemetryLines, 'turn');
     assert.equal(turnTelemetry.length, 1);
-    assert.equal(turnTelemetry[0]?.clauseSeals, 1);
+    assert.equal(turnTelemetry[0]?.clauseSeals, 2);
     assert.equal(turnTelemetry[0]?.empty, false);
     assert.equal(
       telemetryLines.some(
@@ -21162,5 +21171,135 @@ test('Unified Live emits concise zero-PII rate-limited stdout logs for asr_stall
     console.info = originalInfo;
     controller?.close();
     Object.defineProperty(SonioxSttSession, 'connect', originalConnect);
+  }
+});
+
+test('Unified Live cuts off mid-stream input repetition loops, withholds looped input deltas, and requests loop_recovery fresh STT rotation', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  const sttSockets: WebSocket[] = [];
+  const startPayloads: Array<Record<string, unknown>> = [];
+  const finalizeFrames: Array<Record<string, unknown>> = [];
+  server.on('upgrade', (_req, socket, head) => {
+    wss.handleUpgrade(_req, socket, head, (ws) => {
+      sttSockets.push(ws);
+      ws.on('message', (raw) => {
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (typeof msg.model === 'string') {
+          startPayloads.push(msg);
+          return;
+        }
+        if (msg.type === 'finalize') {
+          finalizeFrames.push(msg);
+          ws.send(
+            JSON.stringify({
+              tokens: [{ text: '<fin>', is_final: true }],
+            })
+          );
+          return;
+        }
+        handleSonioxSttPing(ws, msg);
+      });
+    });
+  });
+  const port = await listenEphemeral(server);
+  let controller: SonioxLiveBridgeController | null = null;
+  try {
+    const inputFrames: Array<{
+      text: string;
+      turnId: number;
+      provisional?: boolean;
+    }> = [];
+    const completes: Array<{ turnId: number; empty: boolean | undefined }> = [];
+    const guardrails: Array<{ reason: string; action: string }> = [];
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_input_loop_cutoff',
+      params: makeBaseParams({
+        direction: 'en-to-th',
+        turnMode: 'auto',
+        textOnly: true,
+        liveModel: 'soniox_sts_v6',
+        liveTts: 'soniox-tts-rt-v2',
+      }),
+      isAborted: () => false,
+      canUseGeminiFallback: () => false,
+      onInputTranscript: (text, turnId, meta) =>
+        inputFrames.push({
+          text,
+          turnId,
+          ...(meta?.provisional ? { provisional: true } : {}),
+        }),
+      onOutputTranscript: () => {},
+      onAudioChunk: () => true,
+      onTurnComplete: (empty, turnId) => completes.push({ turnId, empty }),
+      onGuardrailEvent: (event) =>
+        guardrails.push({ reason: event.reason, action: event.action }),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      sttPingIntervalMs: 30,
+      sttConnectTimeoutMs: 500,
+      sttVerifyTimeoutMs: 20,
+      sttStaleTimeoutMs: 10_000,
+      sttAsrStallTimeoutMs: 10_000,
+      sttMaxSessionMs: 60_000,
+      manualFinalizeFallbackMs: 120,
+      trailingSettleMs: 30,
+      maxSettleMs: 80,
+      waitAfterEndMs: 20,
+    });
+    requireWs(sttSockets[0] ?? null, 'STT').send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'like like like',
+            is_final: true,
+            language: 'en',
+            translation_status: 'original',
+          },
+        ],
+      })
+    );
+    await waitForCondition(
+      () => guardrails.length === 1,
+      2_000,
+      'input repetition loop guardrail event'
+    );
+    assert.equal(guardrails[0]?.reason, 'repetition_loop');
+    assert.equal(guardrails[0]?.action, 'rejected');
+    assert.equal(
+      inputFrames.some((frame) => frame.text.includes('like like like')),
+      false,
+      'looped input delta must never be forwarded to iOS'
+    );
+    await waitForCondition(
+      () => finalizeFrames.length >= 1,
+      1_000,
+      'input loop STT finalize request'
+    );
+    await waitForCondition(
+      () => completes.length >= 1,
+      2_000,
+      'input loop turn completion'
+    );
+    assert.equal(completes[0]?.empty, true);
+    await waitForCondition(
+      () => sttSockets.length >= 2 && startPayloads.length >= 2,
+      2_500,
+      'loop_recovery fresh STT rotation'
+    );
+    // Late router dispatch after <fin> must NOT emit a duplicate turnComplete.
+    assert.equal(completes.length, 1);
+    const rotated = startPayloads[1]!;
+    assert.equal(rotated.reconnect_token, undefined);
+    assert.equal(rotated.last_request, undefined);
+    assert.equal(rotated.model, 'stt-rt-v6');
+  } finally {
+    controller?.close();
+    wss.close();
+    await closeServer(server);
   }
 });

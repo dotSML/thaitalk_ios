@@ -36,6 +36,7 @@ import {
 } from '../shared/utils/sonioxLiveLogic.ts';
 import { auditThaiRegister } from '../shared/utils/registerAudit.ts';
 import { parseGlossaryTerms } from '../shared/utils/liveProtocolLogic.ts';
+import { deloopTranscript } from '../shared/utils/liveTranscriptLogic.ts';
 import { cleanLiveTranscript } from '../shared/utils/translationLogic.ts';
 import {
   resolveEffectiveRegister,
@@ -65,8 +66,104 @@ const FALLBACK_HTTP_TTS_TIMEOUT_MS = 10_500;
 const GEMINI_FALLBACK_MODEL = 'gemini-4-helium';
 const POLISH_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
 const SIMULTANEOUS_FIRST_AUDIO_SEAL_MS = 1_100;
+const SIMULTANEOUS_CONTINUATION_IDLE_SEAL_MS = 1_800;
+const SIMULTANEOUS_MAX_OPEN_CLAUSE_MS = 5_000;
+const MID_STREAM_RESCUE_WAIT_MS = 2_000;
 const PENDING_TTS_FLUSH_MS = 550;
 const CONTINUATION_CLAUSE_PUNCT_RE = /[,.!?…;:—–]\s*$/u;
+const TTS_HOLD_TOKEN_SPLIT_RE =
+  /[\s,.;:!?…—–\-"'“”‘’()[\]{}]+/u;
+const TTS_HOLD_THAI_RUN_RE = /[\u0E00-\u0E7F]+/gu;
+const THAI_MAI_YAMOK = '\u0E46';
+
+interface ConsecutiveDuplicateTtsHoldAnalysis {
+  hasDuplicate: boolean;
+  endsWithDuplicate: boolean;
+}
+
+function scalarLengthForTtsHold(value: string): number {
+  return Array.from(value).length;
+}
+
+function normalizeTtsHoldToken(token: string): string {
+  return token
+    .normalize('NFC')
+    .toLowerCase()
+    .replace(/^[^\p{L}\p{M}\p{N}]+|[^\p{L}\p{M}\p{N}]+$/gu, '');
+}
+
+function analyzeConsecutiveDuplicateForTtsHold(
+  text: string
+): ConsecutiveDuplicateTtsHoldAnalysis {
+  const trimmed = text.trim();
+  if (!trimmed || scalarLengthForTtsHold(trimmed) >= 48) {
+    return { hasDuplicate: false, endsWithDuplicate: false };
+  }
+  const lowered = trimmed.normalize('NFC').toLowerCase();
+  const tokens = lowered
+    .split(TTS_HOLD_TOKEN_SPLIT_RE)
+    .map(normalizeTtsHoldToken)
+    .filter(Boolean);
+  let hasDuplicate = false;
+  let endsWithDuplicate = false;
+  for (let i = 1; i < tokens.length; i++) {
+    const previous = tokens[i - 1]!;
+    const current = tokens[i]!;
+    if (previous !== current) continue;
+    if (scalarLengthForTtsHold(previous) < 2) continue;
+    if (previous.includes(THAI_MAI_YAMOK)) continue;
+    hasDuplicate = true;
+    if (i === tokens.length - 1) {
+      endsWithDuplicate = true;
+    }
+  }
+  // Trailing non-Thai punctuation does not invalidate a trailing Thai repeat,
+  // but any trailing Thai/Latin/digit token after the match does.
+  const trimmedTailRe = /[\p{L}\p{N}]/u;
+  for (const match of lowered.matchAll(TTS_HOLD_THAI_RUN_RE)) {
+    const scalars = Array.from(match[0]);
+    const matchStart = match.index ?? 0;
+    const remainderAfterRun = lowered.slice(matchStart + match[0].length);
+    const runAtTextEnd = !trimmedTailRe.test(remainderAfterRun);
+    for (
+      let chunkLength = 3;
+      chunkLength <= 12 && chunkLength * 2 <= scalars.length;
+      chunkLength += 1
+    ) {
+      for (
+        let start = 0;
+        start + chunkLength * 2 <= scalars.length;
+        start += 1
+      ) {
+        let same = true;
+        for (let k = 0; k < chunkLength; k += 1) {
+          if (scalars[start + k] !== scalars[start + chunkLength + k]) {
+            same = false;
+            break;
+          }
+        }
+        if (!same) continue;
+        const chunk = scalars
+          .slice(start, start + chunkLength)
+          .join('');
+        if (chunk.includes(THAI_MAI_YAMOK)) continue;
+        const before = scalars[start - 1];
+        const after = scalars[start + chunkLength * 2];
+        if (before === THAI_MAI_YAMOK || after === THAI_MAI_YAMOK) continue;
+        hasDuplicate = true;
+        if (runAtTextEnd && start + chunkLength * 2 === scalars.length) {
+          endsWithDuplicate = true;
+        }
+      }
+    }
+  }
+  return { hasDuplicate, endsWithDuplicate };
+}
+
+function shouldHoldSimultaneousTtsForTrailingDuplicate(text: string): boolean {
+  const analysis = analyzeConsecutiveDuplicateForTtsHold(text);
+  return analysis.hasDuplicate && analysis.endsWithDuplicate;
+}
 
 interface DirectTurnLaneBarrier {
   prevBarrier: Promise<void>;
@@ -95,8 +192,12 @@ interface DirectTurnRuntimeState {
   ttsHadError: boolean;
   ttsReceivedAudio: boolean;
   hadAudibleAudio: boolean;
+  currentStreamReceivedAudio: boolean;
+  currentStreamOpenedAt: number;
   pendingTtsFlushTimer: ReturnType<typeof setTimeout> | null;
   firstAudioSealTimer: ReturnType<typeof setTimeout> | null;
+  continuationIdleSealTimer: ReturnType<typeof setTimeout> | null;
+  midStreamRescueTimer: ReturnType<typeof setTimeout> | null;
   clauseSealed: boolean;
   nextClausePendingText: string;
   clauseSealCount: number;
@@ -290,6 +391,24 @@ export function createSonioxDirectTurnTranslator(
     options.simultaneousFirstAudioSealMs > 0
       ? Math.max(1, Math.round(options.simultaneousFirstAudioSealMs))
       : SIMULTANEOUS_FIRST_AUDIO_SEAL_MS;
+  const simultaneousContinuationIdleSealMs =
+    typeof options.simultaneousContinuationIdleSealMs === 'number' &&
+    Number.isFinite(options.simultaneousContinuationIdleSealMs) &&
+    options.simultaneousContinuationIdleSealMs > 0
+      ? Math.max(1, Math.round(options.simultaneousContinuationIdleSealMs))
+      : simultaneousFirstAudioSealMs > 10_000
+        ? simultaneousFirstAudioSealMs
+        : SIMULTANEOUS_CONTINUATION_IDLE_SEAL_MS;
+  const simultaneousMaxOpenClauseMs = Math.max(
+    SIMULTANEOUS_MAX_OPEN_CLAUSE_MS,
+    simultaneousContinuationIdleSealMs
+  );
+  const midStreamRescueWaitMs =
+    typeof options.midStreamRescueWaitMs === 'number' &&
+    Number.isFinite(options.midStreamRescueWaitMs) &&
+    options.midStreamRescueWaitMs > 0
+      ? Math.max(1, Math.round(options.midStreamRescueWaitMs))
+      : MID_STREAM_RESCUE_WAIT_MS;
 
   const laneMode = shouldUseLanguageLanes({
     direction: host.params.direction,
@@ -335,9 +454,26 @@ export function createSonioxDirectTurnTranslator(
     }
   };
 
+  const clearContinuationIdleSealTimer = (
+    state: DirectTurnRuntimeState
+  ): void => {
+    if (state.continuationIdleSealTimer) {
+      clearTimeout(state.continuationIdleSealTimer);
+      state.continuationIdleSealTimer = null;
+    }
+  };
+
+  const clearMidStreamRescueTimer = (state: DirectTurnRuntimeState): void => {
+    if (state.midStreamRescueTimer) {
+      clearTimeout(state.midStreamRescueTimer);
+      state.midStreamRescueTimer = null;
+    }
+  };
+
   const clearTurnTtsTimers = (state: DirectTurnRuntimeState): void => {
     clearPendingTtsFlushTimer(state);
     clearFirstAudioSealTimer(state);
+    clearContinuationIdleSealTimer(state);
   };
 
   const resetTurnTtsCancelState = (
@@ -381,8 +517,12 @@ export function createSonioxDirectTurnTranslator(
         ttsHadError: false,
         ttsReceivedAudio: false,
         hadAudibleAudio: false,
+        currentStreamReceivedAudio: false,
+        currentStreamOpenedAt: 0,
         pendingTtsFlushTimer: null,
         firstAudioSealTimer: null,
+        continuationIdleSealTimer: null,
+        midStreamRescueTimer: null,
         clauseSealed: false,
         nextClausePendingText: '',
         clauseSealCount: 0,
@@ -564,13 +704,50 @@ export function createSonioxDirectTurnTranslator(
     return state.sourceLang === 'th' ? 'th' : 'partner';
   };
 
+  const armMidStreamRescueTimer = (state: DirectTurnRuntimeState): void => {
+    clearMidStreamRescueTimer(state);
+    const timer = setTimeout(() => {
+      state.midStreamRescueTimer = null;
+      if (
+        state.completed ||
+        !state.awaitingFallbackRescue ||
+        state.fallbackInFlight ||
+        host.isClosedOrAborted()
+      ) {
+        return;
+      }
+      const delooped = deloopTranscript(
+        state.sourceText || state.lastProvisionalSourceText
+      );
+      if (!delooped.droppedEntirely && delooped.text.trim()) {
+        state.sourceText = delooped.text.trim();
+        turnSourceTextById.set(state.turnId, state.sourceText);
+        if (
+          !handoffPendingGuardrailRescue(state, {
+            markCoordinatorRejected: true,
+          })
+        ) {
+          finalizeTurnNow(state, true);
+        }
+        return;
+      }
+      // Empty or pure-loop input can never be rescued; settle cleanly.
+      finalizeTurnNow(state, true);
+    }, midStreamRescueWaitMs);
+    timer.unref?.();
+    state.midStreamRescueTimer = timer;
+  };
+
   const rejectMidStreamInvalid = (
     state: DirectTurnRuntimeState,
     outputText: string,
-    turnId: number
+    turnId: number,
+    forcedReason?: string
   ): void => {
     if (state.guardrailRejected) return;
     state.guardrailRejected = true;
+    const lane = resolveLaneForState(state);
+    fastCoordinator.noteTurnRejected(lane, turnId);
     const effectiveSource = state.sourceText || state.lastProvisionalSourceText;
     const guard = state.targetLang
       ? evaluateTranslationGuardrail({
@@ -580,15 +757,16 @@ export function createSonioxDirectTurnTranslator(
           sourceLang: state.sourceLang,
         })
       : null;
-    const repetitionLoop = hasFastTranslationRepetitionLoop(
-      outputText,
-      effectiveSource
-    );
-    const reason = repetitionLoop
-      ? 'repetition_loop'
-      : guard && !guard.ok
-      ? guard.reason ?? 'meta_commentary'
-      : 'meta_commentary';
+    const repetitionLoop =
+      forcedReason === 'repetition_loop' ||
+      hasFastTranslationRepetitionLoop(outputText, effectiveSource);
+    const reason =
+      forcedReason ??
+      (repetitionLoop
+        ? 'repetition_loop'
+        : guard && !guard.ok
+        ? guard.reason ?? 'meta_commentary'
+        : 'meta_commentary');
     const detail = repetitionLoop
       ? 'repetition loop detected mid-stream'
       : guard && !guard.ok
@@ -596,13 +774,18 @@ export function createSonioxDirectTurnTranslator(
       : 'invalid mid-stream direct output';
     state.guardrailReason = reason;
     state.finalTranslatedText = '';
+    if (reason === 'repetition_loop') {
+      host.noteSttRepetitionLoop?.(lane, turnId);
+      host.requestSttFinalizeForLoop?.(lane, turnId);
+    }
     if (state.ttsStarted && !state.ttsSettled) {
       cancelInFlightSonioxTtsForTurn(state, turnId);
     }
     // Mid-stream simultaneous turns have no finalized sourceText yet; fallback
     // rescuability is a configuration property, not a function of provisional
     // source availability. Keep the turn alive so onTurnDispatched can run the
-    // clean text fallback once sourceText arrives.
+    // clean text fallback once sourceText arrives, or a bounded timer can rescue
+    // from delooped provisional source if <end> never arrives.
     const willRescue = canRescueInvalidTranslation();
     if (willRescue) {
       state.awaitingFallbackRescue = true;
@@ -615,6 +798,11 @@ export function createSonioxDirectTurnTranslator(
       detail,
       action: willRescue ? 'fallback' : 'rejected',
     });
+    if (willRescue) {
+      armMidStreamRescueTimer(state);
+    } else {
+      finalizeTurnNow(state, true);
+    }
   };
 
   const cleanupDroppedTurnState = (turnId?: number): void => {
@@ -623,6 +811,7 @@ export function createSonioxDirectTurnTranslator(
     const state = turnStates.get(turnId);
     if (state) {
       clearTurnTtsTimers(state);
+      clearMidStreamRescueTimer(state);
       if (state.laneBarrier) {
         state.laneBarrier.bufferedChunks.length = 0;
       }
@@ -779,6 +968,7 @@ export function createSonioxDirectTurnTranslator(
     fastCoordinator.noteTurnRejected(resolveLaneForState(state), state.turnId);
     clearActiveTurnLaneForTurn(state.turnId);
     clearTurnTtsTimers(state);
+    clearMidStreamRescueTimer(state);
     state.completed = true;
     state.awaitingFallbackRescue = false;
     state.rescueInvalidOutcome = false;
@@ -1137,6 +1327,7 @@ export function createSonioxDirectTurnTranslator(
     ) {
       return;
     }
+    armContinuationIdleSealTimer(state);
     const timer = setTimeout(() => {
       state.pendingTtsFlushTimer = null;
       if (
@@ -1157,6 +1348,7 @@ export function createSonioxDirectTurnTranslator(
       state.pendingTtsAppend = remainder;
       host.getOrCreateSonioxTtsClient().appendText(state.turnId, emit);
       state.ttsSubmittedText += emit;
+      armContinuationIdleSealTimer(state);
     }, PENDING_TTS_FLUSH_MS);
     timer.unref?.();
     state.pendingTtsFlushTimer = timer;
@@ -1219,30 +1411,98 @@ export function createSonioxDirectTurnTranslator(
     finalizeTurnNow(state, !state.emittedAnyOutput);
   };
 
+  const sealActiveSimultaneousClause = (
+    state: DirectTurnRuntimeState
+  ): void => {
+    if (
+      host.isClosedOrAborted() ||
+      state.completed ||
+      state.guardrailRejected ||
+      state.ttsSettled ||
+      state.clauseSealed
+    ) {
+      return;
+    }
+    flushPendingSonioxTtsChunks(state, true);
+    clearPendingTtsFlushTimer(state);
+    clearFirstAudioSealTimer(state);
+    clearContinuationIdleSealTimer(state);
+    state.clauseSealed = true;
+    state.clauseSealCount += 1;
+    host.noteTurnClauseSeal?.(state.turnId);
+    state.ttsFinishRequested = true;
+    host.getOrCreateSonioxTtsClient().finishText(state.turnId);
+  };
+
   const armSimultaneousSealTimer = (state: DirectTurnRuntimeState): void => {
     const timer = setTimeout(() => {
       state.firstAudioSealTimer = null;
       if (
         host.isClosedOrAborted() ||
         state.completed ||
+        state.guardrailRejected ||
         state.ttsSettled ||
         state.clauseSealed ||
         state.textFinished ||
-        state.hadAudibleAudio ||
-        state.ttsReceivedAudio
+        state.currentStreamReceivedAudio
       ) {
         return;
       }
-      clearPendingTtsFlushTimer(state);
-      flushPendingSonioxTtsChunks(state, true);
-      state.clauseSealed = true;
-      state.clauseSealCount += 1;
-      host.noteTurnClauseSeal?.(state.turnId);
-      state.ttsFinishRequested = true;
-      host.getOrCreateSonioxTtsClient().finishText(state.turnId);
+      sealActiveSimultaneousClause(state);
     }, simultaneousFirstAudioSealMs);
     timer.unref?.();
     state.firstAudioSealTimer = timer;
+  };
+
+  const armContinuationIdleSealTimer = (
+    state: DirectTurnRuntimeState
+  ): void => {
+    if (
+      host.isClosedOrAborted() ||
+      state.completed ||
+      state.guardrailRejected ||
+      state.ttsSettled ||
+      state.clauseSealed ||
+      state.ttsFinishRequested ||
+      !state.ttsStarted ||
+      state.streamedSimultaneous !== true ||
+      !canStreamVoiceForState(state)
+    ) {
+      clearContinuationIdleSealTimer(state);
+      return;
+    }
+    const elapsedSinceOpen = Math.max(
+      0,
+      Date.now() - state.currentStreamOpenedAt
+    );
+    const remainingMaxOpenMs =
+      simultaneousMaxOpenClauseMs - elapsedSinceOpen;
+    clearContinuationIdleSealTimer(state);
+    const delayMs = Math.max(
+      1,
+      Math.min(
+        simultaneousContinuationIdleSealMs,
+        remainingMaxOpenMs > 0 ? remainingMaxOpenMs : 1
+      )
+    );
+    const timer = setTimeout(() => {
+      state.continuationIdleSealTimer = null;
+      if (
+        host.isClosedOrAborted() ||
+        state.completed ||
+        state.guardrailRejected ||
+        state.ttsSettled ||
+        state.clauseSealed ||
+        state.ttsFinishRequested ||
+        !state.ttsStarted ||
+        state.streamedSimultaneous !== true
+      ) {
+        return;
+      }
+      sealActiveSimultaneousClause(state);
+    }, delayMs);
+    timer.unref?.();
+    state.continuationIdleSealTimer = timer;
   };
 
   const startSonioxTtsStream = (
@@ -1268,6 +1528,8 @@ export function createSonioxDirectTurnTranslator(
     state.ttsStarted = true;
     state.ttsSettled = false;
     state.ttsFinishRequested = textEnd;
+    state.currentStreamReceivedAudio = false;
+    state.currentStreamOpenedAt = Date.now();
     state.ttsSubmittedText += submittedInitial;
     if (isSimultaneousActive()) {
       state.streamedSimultaneous = true;
@@ -1286,6 +1548,7 @@ export function createSonioxDirectTurnTranslator(
       onAudio: (audioBase64) => {
         if (!canStreamVoiceForState(state)) return;
         clearFirstAudioSealTimer(state);
+        state.currentStreamReceivedAudio = true;
         state.ttsReceivedAudio = true;
         if (state.firstAudioAt === undefined) {
           state.firstAudioAt = Date.now();
@@ -1344,6 +1607,7 @@ export function createSonioxDirectTurnTranslator(
           return;
         }
         armSimultaneousSealTimer(state);
+        armContinuationIdleSealTimer(state);
       });
     }
   };
@@ -1361,6 +1625,7 @@ export function createSonioxDirectTurnTranslator(
     ) {
       return;
     }
+    armContinuationIdleSealTimer(state);
     const ttsClient = host.getOrCreateSonioxTtsClient();
     if (forceAll) {
       if (state.pendingTtsAppend) {
@@ -2119,6 +2384,7 @@ export function createSonioxDirectTurnTranslator(
     }
     state.textFinished = true;
     state.rescueInvalidOutcome = true;
+    clearMidStreamRescueTimer(state);
     if (state.ttsStarted && !state.ttsSettled) {
       cancelInFlightSonioxTtsForTurn(state, state.turnId);
     }
@@ -2237,6 +2503,17 @@ export function createSonioxDirectTurnTranslator(
       emitValidatedOutput(state, flush);
     }
 
+    if (
+      !state.ttsStarted &&
+      isSimultaneousActive() &&
+      !state.textFinished &&
+      shouldUseSonioxForTurn(state) &&
+      shouldHoldSimultaneousTtsForTrailingDuplicate(cleanInitial)
+    ) {
+      state.pendingTtsAppend += fixedInitial;
+      return;
+    }
+
     startSonioxTtsStream(state, fixedInitial, false);
   };
   const onAppendTts: FastTranslationCoordinatorCallbacks['onAppendTts'] = (turnId, delta) => {
@@ -2311,6 +2588,15 @@ export function createSonioxDirectTurnTranslator(
         state.heldOutputPrefix = '';
         state.outputReleased = true;
         emitValidatedOutput(state, flush);
+      }
+      if (
+        isSimultaneousActive() &&
+        !state.textFinished &&
+        shouldUseSonioxForTurn(state) &&
+        shouldHoldSimultaneousTtsForTrailingDuplicate(candidate)
+      ) {
+        state.pendingTtsAppend = combinedRaw;
+        return;
       }
       const devCfg = host.getDevConfig();
       const { emit, remainder } = extractStreamingTtsChunk(
@@ -2531,6 +2817,7 @@ export function createSonioxDirectTurnTranslator(
           state.ttsSettled = true;
         }
       } else {
+        state.pendingTtsAppend = '';
         clearTurnTtsTimers(state);
         startSonioxTtsStream(state, cleanFull, true);
       }
@@ -2618,6 +2905,7 @@ export function createSonioxDirectTurnTranslator(
     const state = turnStates.get(turnId);
     if (state) {
       clearTurnTtsTimers(state);
+      clearMidStreamRescueTimer(state);
       state.clauseSealed = false;
       state.nextClausePendingText = '';
       state.ttsSettled = true;
@@ -2917,6 +3205,20 @@ export function createSonioxDirectTurnTranslator(
         laneSpeaker
       );
     },
+    onInputRepetitionLoop: (lane, turnId, text) => {
+      if (host.isClosedOrAborted() || finalizedTurnIds.has(turnId)) return;
+      const state = getOrCreateTurnState(turnId);
+      if (state.completed || state.guardrailRejected) return;
+      state.lastProvisionalSourceText = text;
+      const langs =
+        host.getTurnLanguages(turnId) ?? host.resolveLangPairForLane(lane);
+      if (langs) {
+        state.sourceLang = langs.sourceLang;
+        state.targetLang = langs.targetLang;
+        host.setTurnLanguages(turnId, langs);
+      }
+      rejectMidStreamInvalid(state, text, turnId, 'repetition_loop');
+    },
     onEchoDropped: (lane, turnId) => {
       fastCoordinator.noteEchoDropped(lane, turnId);
       fastCoordinator.noteTurnRejected(lane, turnId);
@@ -2940,6 +3242,7 @@ export function createSonioxDirectTurnTranslator(
       turnSourceTextById.set(task.turnId, task.cleanedOriginal);
 
       const state = getOrCreateTurnState(task.turnId);
+      clearMidStreamRescueTimer(state);
       state.sourceLang = sourceLang;
       state.targetLang = targetLang;
       state.sourceText = task.cleanedOriginal;
@@ -3097,6 +3400,7 @@ export function createSonioxDirectTurnTranslator(
     dispose: () => {
       for (const state of turnStates.values()) {
         clearTurnTtsTimers(state);
+        clearMidStreamRescueTimer(state);
         if (state.laneBarrier) {
           state.laneBarrier.bufferedChunks.length = 0;
         }
