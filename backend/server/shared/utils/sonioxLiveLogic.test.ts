@@ -5451,3 +5451,90 @@ test('mergeCompletedSonioxTurns picks speaker by weighted merged token chars wit
   );
   assert.equal(fallbackSecond.speaker, '2');
 });
+
+test('SonioxLiveTurnAssembler non-gathering open-turn safety cap splits runaway turns while leaving normal turns untouched', () => {
+  // Soft sentence-boundary split at >= 420 chars.
+  const sentenceAsm = new SonioxLiveTurnAssembler('auto', 'en');
+  const sentenceText = `${'a'.repeat(419)}.`;
+  const sentenceRes = sentenceAsm.pushMessage({
+    tokens: [
+      { text: sentenceText, is_final: true, language: 'en', start_ms: 0, end_ms: 1000 },
+    ],
+  });
+  assert.equal(sentenceRes.completedTurn?.text, sentenceText);
+  assert.equal(sentenceRes.completedTurn?.reason, 'endpoint');
+
+  // Below the soft threshold does not split.
+  const belowSoftAsm = new SonioxLiveTurnAssembler('auto', 'en');
+  const belowSoftRes = belowSoftAsm.pushMessage({
+    tokens: [
+      { text: `${'a'.repeat(350)}.`, is_final: true, language: 'en', start_ms: 0, end_ms: 1000 },
+    ],
+  });
+  assert.equal(belowSoftRes.completedTurn, null);
+
+  // Soft Thai polite-ending split at >= 25s turn span (Thai-dominant only).
+  const thaiAsm = new SonioxLiveTurnAssembler('auto', 'et');
+  const t1 = thaiAsm.pushMessage({
+    tokens: [
+      { text: 'สวัสดี', is_final: true, language: 'th', start_ms: 0, end_ms: 1000 },
+    ],
+  });
+  assert.equal(t1.completedTurn, null);
+  const t2 = thaiAsm.pushMessage({
+    tokens: [
+      { text: 'ครับ', is_final: true, language: 'th', start_ms: 25_000, end_ms: 25_500 },
+    ],
+  });
+  assert.equal(t2.completedTurn?.text, 'สวัสดีครับ');
+  assert.equal(t2.completedTurn?.reason, 'endpoint');
+
+  // Trailing whitespace alone at 25s must NOT mid-clause split Thai speech.
+  const thaiMidAsm = new SonioxLiveTurnAssembler('auto', 'en');
+  thaiMidAsm.pushMessage({
+    tokens: [
+      { text: 'ผม', is_final: true, language: 'th', start_ms: 0, end_ms: 1000 },
+    ],
+  });
+  const thaiMidRes = thaiMidAsm.pushMessage({
+    tokens: [
+      { text: 'คิดว่า ', is_final: true, language: 'th', start_ms: 25_000, end_ms: 25_500 },
+    ],
+  });
+  assert.equal(thaiMidRes.completedTurn, null);
+
+  // Hard runaway split at >= 650 chars.
+  const hardAsm = new SonioxLiveTurnAssembler('auto', 'en');
+  const hardText = 'a'.repeat(650);
+  const hardRes = hardAsm.pushMessage({
+    tokens: [
+      { text: hardText, is_final: true, language: 'en', start_ms: 0, end_ms: 1000 },
+    ],
+  });
+  assert.equal(hardRes.completedTurn?.text, hardText);
+  assert.equal(hardRes.completedTurn?.reason, 'endpoint');
+
+  // Hard runaway split at >= 35s span with word boundary token.
+  const spanAsm = new SonioxLiveTurnAssembler('auto', 'en');
+  spanAsm.pushMessage({
+    tokens: [
+      { text: 'Hello', is_final: true, language: 'en', start_ms: 0, end_ms: 1000 },
+    ],
+  });
+  const spanRes = spanAsm.pushMessage({
+    tokens: [
+      { text: ' world', is_final: true, language: 'en', start_ms: 35_000, end_ms: 36_000 },
+    ],
+  });
+  assert.equal(spanRes.completedTurn?.text, 'Hello world');
+  assert.equal(spanRes.completedTurn?.reason, 'endpoint');
+
+  // Below the hard threshold does not split normal non-gathering turns.
+  const belowHardAsm = new SonioxLiveTurnAssembler('auto', 'en');
+  const belowHardRes = belowHardAsm.pushMessage({
+    tokens: [
+      { text: 'b'.repeat(649), is_final: true, language: 'en', start_ms: 0, end_ms: 1000 },
+    ],
+  });
+  assert.equal(belowHardRes.completedTurn, null);
+});

@@ -960,6 +960,10 @@ export async function connectUnifiedLiveBridge(
   const turnTelemetryById = new Map<number, Partial<LiveTurnTelemetry>>();
   const turnOutputTextById = new Map<number, string>();
   const committedInputTextByTurnId = new Map<number, string>();
+  const inputLoopTriggeredTurnIds = new Set<number>();
+  const earlyCompletedInputLoopTurnIds = new Set<number>();
+  const notedRepetitionLoopTurnIds = new Set<number>();
+  const recentRepetitionLoopTimestamps: number[] = [];
   const bargeInEmittedForTurnIds = new Set<number>();
   const provisionalStateByKey = new Map<string, ProvisionalThrottleState>();
   let provisionalFrameSeq = 0;
@@ -1396,6 +1400,50 @@ export async function connectUnifiedLiveBridge(
     usageStats.clauseSeals += 1;
   };
 
+  const hasOtherActiveNonLoopingTurn = (turnId: number): boolean => {
+    for (const [otherTurnId, text] of committedInputTextByTurnId) {
+      if (otherTurnId === turnId) continue;
+      if (inputLoopTriggeredTurnIds.has(otherTurnId)) continue;
+      if (text.trim().length > 0) return true;
+    }
+    return false;
+  };
+
+  const requestSttFinalizeForLoop = (
+    _lane: SonioxLaneId,
+    turnId: number
+  ): void => {
+    if (closed || isAborted() || awaitingFinalizeAck) return;
+    // Never slice a healthy sibling lane mid-sentence just because another
+    // lane's turn looped.
+    if (hasOtherActiveNonLoopingTurn(turnId)) return;
+    triggerFinalize(false);
+  };
+
+  const noteSttRepetitionLoop = (
+    _lane: SonioxLaneId,
+    turnId: number,
+    loopOpts?: { inputLoop?: boolean }
+  ): void => {
+    const now = Date.now();
+    while (
+      recentRepetitionLoopTimestamps.length > 0 &&
+      now - recentRepetitionLoopTimestamps[0]! > 60_000
+    ) {
+      recentRepetitionLoopTimestamps.shift();
+    }
+    if (!notedRepetitionLoopTurnIds.has(turnId)) {
+      notedRepetitionLoopTurnIds.add(turnId);
+      recentRepetitionLoopTimestamps.push(now);
+    }
+    if (
+      loopOpts?.inputLoop === true ||
+      recentRepetitionLoopTimestamps.length >= 2
+    ) {
+      sttSessionRef?.requestFreshRotation?.('loop_recovery');
+    }
+  };
+
   const emitTurnTelemetry = (telemetry: LiveTurnTelemetry) => {
     if (typeof telemetry.turnId === 'number') {
       attachTurnTelemetry(telemetry.turnId, telemetry);
@@ -1508,6 +1556,7 @@ export async function connectUnifiedLiveBridge(
     lane?: SonioxLaneId
   ) => {
     if (closed || isAborted()) return;
+    if (inputLoopTriggeredTurnIds.has(turnId)) return;
     const key = `${lane ?? 'all'}:${turnId}`;
     const existing = provisionalStateByKey.get(key);
     const trimmed = text.trim();
@@ -1764,6 +1813,13 @@ export async function connectUnifiedLiveBridge(
       turnMetaById.delete(turnId);
       turnTelemetryById.delete(turnId);
       committedInputTextByTurnId.delete(turnId);
+      if (inputLoopTriggeredTurnIds.has(turnId)) {
+        // Keep inputLoopTriggeredTurnIds armed until the open router turn
+        // dispatches or drops so subsequent looped tokens and late dispatch
+        // never leak to iOS or emit a duplicate turnComplete.
+        earlyCompletedInputLoopTurnIds.add(turnId);
+      }
+      notedRepetitionLoopTurnIds.delete(turnId);
       bargeInEmittedForTurnIds.delete(turnId);
       echoDroppedTurnIds.delete(turnId);
       clearProvisionalStateForTurn(turnId);
@@ -2073,6 +2129,8 @@ export async function connectUnifiedLiveBridge(
     emitTurnTelemetry,
     noteTurnPolishOutcome,
     noteTurnClauseSeal,
+    noteSttRepetitionLoop,
+    requestSttFinalizeForLoop,
     emitRuntimeError: (message) => {
       if (!closed && !isAborted()) {
         options.onRuntimeError(message);
@@ -2442,6 +2500,20 @@ export async function connectUnifiedLiveBridge(
     lane?: SonioxLaneId
   ) => {
     clearProvisionalStateForTurn(turnId);
+    const hadEarlyInputLoopCompletion =
+      earlyCompletedInputLoopTurnIds.delete(turnId);
+    inputLoopTriggeredTurnIds.delete(turnId);
+    notedRepetitionLoopTurnIds.delete(turnId);
+    if (hadEarlyInputLoopCompletion) {
+      turnSourceLangById.delete(turnId);
+      turnTargetLangById.delete(turnId);
+      turnMetaById.delete(turnId);
+      turnTelemetryById.delete(turnId);
+      committedInputTextByTurnId.delete(turnId);
+      bargeInEmittedForTurnIds.delete(turnId);
+      echoDroppedTurnIds.delete(turnId);
+      return;
+    }
     markServerActiveTurn(turnId);
     const now = Date.now();
     const rawCleaned = cleanLiveTranscript(turn.text);
@@ -2548,6 +2620,7 @@ export async function connectUnifiedLiveBridge(
         `[UnifiedLiveBridge] Dropped turn ${turnId} (${lane ?? 'all'}, ${cleanedOriginal.length} chars, conf=${confLabel}, reason=${dropReason}).`
       );
       emitDroppedTurnTelemetry(turn, turnId, dropReason, now);
+      inputLoopTriggeredTurnIds.delete(turnId);
       translator.onTurnDropped?.(lane, turnId);
       if (!closed && !isAborted()) {
         emitTurnComplete(true, turnId);
@@ -2611,6 +2684,7 @@ export async function connectUnifiedLiveBridge(
             detail: `turn=${turnId} matchedTurn=${prevSpoken.turnId} elapsedMs=${Math.max(0, now - prevSpoken.at)}`,
           });
           emitDroppedTurnTelemetry(turn, turnId, 'echo-oscillation', now);
+          inputLoopTriggeredTurnIds.delete(turnId);
           translator.onTurnDropped?.(lane, turnId);
           if (!closed && !isAborted()) {
             emitTurnComplete(true, turnId);
@@ -2862,6 +2936,25 @@ export async function connectUnifiedLiveBridge(
       onInputTranscript: (text, turnId, lane, liveSpeakerId) => {
         if (closed || isAborted()) return;
         clearProvisionalStateForTurn(turnId);
+        const committed = (committedInputTextByTurnId.get(turnId) ?? '') + text;
+        committedInputTextByTurnId.set(turnId, committed);
+        if (inputLoopTriggeredTurnIds.has(turnId)) {
+          return;
+        }
+        const cleanCommitted = cleanLiveTranscript(committed);
+        const deloopedCommitted = deloopTranscript(cleanCommitted);
+        const isRunawayInputLoop =
+          deloopedCommitted.droppedEntirely ||
+          (deloopedCommitted.hadLoop &&
+            cleanCommitted.length - deloopedCommitted.text.length >= 24);
+        if (isRunawayInputLoop) {
+          inputLoopTriggeredTurnIds.add(turnId);
+          clearProvisionalStateForTurn(turnId);
+          translator.onInputRepetitionLoop?.(lane ?? 'all', turnId, cleanCommitted);
+          noteSttRepetitionLoop(lane ?? 'all', turnId, { inputLoop: true });
+          requestSttFinalizeForLoop(lane ?? 'all', turnId);
+          return;
+        }
         const langs = resolveLangPairForLane(lane);
 
         let liveGatheringSpeakerMeta:
@@ -2891,9 +2984,6 @@ export async function connectUnifiedLiveBridge(
           };
         }
 
-        const committed = (committedInputTextByTurnId.get(turnId) ?? '') + text;
-        committedInputTextByTurnId.set(turnId, committed);
-
         // Confirmed-ASR barge-in: fire when finalized non-echo speech (>= minWords or
         // >= minChars, not matching active playback echo) arrives while TTS is active.
         const now = Date.now();
@@ -2907,7 +2997,6 @@ export async function connectUnifiedLiveBridge(
           !bargeInEmittedForTurnIds.has(turnId) &&
           !isOwnSpeakingTurn
         ) {
-          const cleanCommitted = cleanLiveTranscript(committed);
           const resolvedSourceLang =
             langs?.sourceLang ??
             detectPrimaryLanguage(cleanCommitted, params.partnerLang);
@@ -2966,6 +3055,9 @@ export async function connectUnifiedLiveBridge(
       onEmptyTurnComplete: (turnId, lane, meta) => {
         if (isAborted()) return;
         clearProvisionalStateForTurn(turnId);
+        inputLoopTriggeredTurnIds.delete(turnId);
+        earlyCompletedInputLoopTurnIds.delete(turnId);
+        notedRepetitionLoopTurnIds.delete(turnId);
         const laneLanguages = resolveLangPairForLane(lane);
         const sourceLang = meta?.sourceLang ?? laneLanguages?.sourceLang;
         const targetLang = meta?.targetLang ?? laneLanguages?.targetLang;
@@ -2984,6 +3076,9 @@ export async function connectUnifiedLiveBridge(
       },
       onTurnDiscarded: (turnId, lane) => {
         clearProvisionalStateForTurn(turnId);
+        inputLoopTriggeredTurnIds.delete(turnId);
+        earlyCompletedInputLoopTurnIds.delete(turnId);
+        notedRepetitionLoopTurnIds.delete(turnId);
         markServerTurnInactive(turnId);
         translator.onTurnDropped?.(lane, turnId);
       },
@@ -2993,6 +3088,9 @@ export async function connectUnifiedLiveBridge(
       },
       onEchoDropped: (turn, turnId, lane) => {
         clearProvisionalStateForTurn(turnId);
+        inputLoopTriggeredTurnIds.delete(turnId);
+        earlyCompletedInputLoopTurnIds.delete(turnId);
+        notedRepetitionLoopTurnIds.delete(turnId);
         const langs = resolveLangPairForLane(lane);
         turnMetaById.set(turnId, {
           ...(langs ?? {}),
@@ -3176,6 +3274,10 @@ export async function connectUnifiedLiveBridge(
     turnOutputTextById.clear();
     serverCompletedTurnIds.clear();
     committedInputTextByTurnId.clear();
+    inputLoopTriggeredTurnIds.clear();
+    earlyCompletedInputLoopTurnIds.clear();
+    notedRepetitionLoopTurnIds.clear();
+    recentRepetitionLoopTimestamps.length = 0;
     bargeInEmittedForTurnIds.clear();
     echoDroppedTurnIds.clear();
     polishOutcomeByTurn.clear();

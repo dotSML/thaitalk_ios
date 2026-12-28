@@ -2095,6 +2095,37 @@ export class SonioxLiveTurnAssembler {
             completeAtBoundary('endpoint', false);
             pendingSwitchDeltaMarker = null;
           }
+        } else if (this.turnMode === 'auto' && !this.gatheringOpenTurnCaps) {
+          // Conservative non-gathering runaway safety cap: leaves normal Face-to-Face
+          // turns untouched while preventing infinite un-endpointed / looping turns.
+          const trimmedFinal = this.finalizedOriginal.trim();
+          const trimmedLen = trimmedFinal.length;
+          const turnSpanMs =
+            this.firstFinalStartMs !== undefined && endMs !== undefined
+              ? endMs - this.firstFinalStartMs
+              : 0;
+          const sentenceBoundary = /[.!?…]\s*$/.test(this.finalizedOriginal);
+          const thaiCount =
+            trimmedFinal.match(OUTPUT_THAI_CHAR_RE)?.length ?? 0;
+          const latinCount =
+            trimmedFinal.match(OUTPUT_LATIN_CHAR_RE)?.length ?? 0;
+          const thaiDominant = thaiCount >= 4 && thaiCount >= latinCount;
+          const thaiPoliteBoundary =
+            thaiDominant &&
+            /(?:ครับ|ค่ะ|คะ|นะ|นะครับ|นะคะ|จ้า)$/u.test(trimmedFinal);
+          if (
+            (trimmedLen >= 420 || turnSpanMs >= 25_000) &&
+            (sentenceBoundary || thaiPoliteBoundary)
+          ) {
+            completeAtBoundary('endpoint', false);
+            pendingSwitchDeltaMarker = null;
+          } else if (
+            (trimmedLen >= 650 || turnSpanMs >= 35_000) &&
+            (ALPHANUM_TOKEN_RE.test(text) || /\s$/.test(text))
+          ) {
+            completeAtBoundary('endpoint', false);
+            pendingSwitchDeltaMarker = null;
+          }
         }
       } else {
         sawProvisionalInSegment = true;

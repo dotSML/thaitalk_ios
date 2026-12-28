@@ -3820,3 +3820,407 @@ test('sonioxDirectTurnTranslator direct fast mode forwards knownTerms to final l
     translator.dispose();
   }
 });
+
+test('sonioxDirectTurnTranslator bounded mid-stream rescue settles when <end> never arrives and fast coordinator becomes idle', async () => {
+  const params = makeParams({
+    liveModel: 'soniox_sts_v6',
+    liveTts: 'soniox-tts-rt-v2',
+    simultaneousSpeech: true,
+  });
+  const harness = createHostHarness(params);
+  const hostEvents: string[] = [];
+  const fallbackSources: string[] = [];
+  const trackedHost: LiveTranslatorHost = {
+    ...harness.host,
+    noteSttRepetitionLoop: (lane, turnId) => {
+      hostEvents.push(`loop:${lane}:${turnId}`);
+    },
+    requestSttFinalizeForLoop: (lane, turnId) => {
+      hostEvents.push(`finalize:${lane}:${turnId}`);
+    },
+  };
+  const translator = createSonioxDirectTurnTranslator(
+    trackedHost,
+    makeOptions(harness, {
+      canUseGeminiFallback: () => true,
+      simultaneousFirstAudioSealMs: 60_000,
+      midStreamRescueWaitMs: 100,
+      streamTextTranslation: async (streamParams) => {
+        fallbackSources.push(streamParams.sourceText ?? '');
+        return makeStreamResult('สวัสดีครับ', { model: 'claude-haiku-5-5' });
+      },
+    })
+  );
+  try {
+    translator.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    feedTokens(translator, [
+      originalToken('Hello okay okay okay'),
+      translationToken('สวัสดีครับ, ไปกินข้าวด้วยกันนะครับ', {
+        language: 'th',
+      }),
+    ]);
+    await waitForCondition(
+      () => harness.tts.starts.length === 1,
+      2_000,
+      'simultaneous TTS start before bounded rescue'
+    );
+    feedTokens(translator, [
+      translationToken(' โอเค โอเค โอเค', { language: 'th' }),
+    ]);
+    await waitForCondition(
+      () => harness.guardrail.length === 1,
+      2_000,
+      'mid-stream guardrail event before bounded rescue'
+    );
+    assert.equal(harness.guardrail[0]?.reason, 'repetition_loop');
+    assert.equal(harness.guardrail[0]?.action, 'fallback');
+    assert.deepEqual(hostEvents, ['loop:all:1', 'finalize:all:1']);
+    assert.equal(translator.isFastCoordinatorIdle(), true);
+    assert.deepEqual(fallbackSources, []);
+
+    // Wave 2 audit regression: async onDone from the cancelled TTS stream and
+    // a scoped cancelPlayback for the flagged turn must NOT kill midStreamRescueTimer.
+    harness.tts.starts[0]?.onDone({ hadError: false, receivedAudio: false });
+    translator.onCancelPlayback(1);
+
+    await waitForCondition(
+      () => fallbackSources.length === 1,
+      2_000,
+      'bounded rescue fires from delooped provisional source'
+    );
+    assert.deepEqual(fallbackSources, ['Hello']);
+    await waitForCondition(
+      () => harness.tts.starts.length === 2,
+      2_000,
+      'rescued fallback TTS start'
+    );
+    assert.equal(harness.tts.starts[1]?.initialText, 'สวัสดีครับ');
+    harness.tts.starts[1]?.onAudio(makePcmBase64());
+    harness.tts.starts[1]?.onDone({ hadError: false, receivedAudio: true });
+    await waitForCondition(
+      () => harness.completes.length === 1,
+      2_000,
+      'bounded rescue turn completion'
+    );
+    assert.equal(harness.completes[0]?.empty, false);
+    assert.equal(harness.finals.at(-1)?.text, 'สวัสดีครับ');
+    assert.equal(translator.isFastCoordinatorIdle(), true);
+  } finally {
+    translator.dispose();
+  }
+});
+
+test('sonioxDirectTurnTranslator simultaneous opening 2x duplicate holds TTS and releases on distinct continuation or rejects on 3rd repeat with zero audio', async () => {
+  for (const opening of [
+    'แบบว่า แบบว่า',
+    'แบบว่าแบบว่า',
+    'like, like',
+    'โอเค โอเค',
+  ]) {
+    const params = makeParams({
+      liveModel: 'soniox_sts_v6',
+      liveTts: 'soniox-tts-rt-v2',
+      simultaneousSpeech: true,
+      devConfig: { simultaneousMinStartChars: 2 },
+    });
+    const harness = createHostHarness(params);
+    const translator = createSonioxDirectTurnTranslator(
+      harness.host,
+      makeOptions(harness, { canUseGeminiFallback: () => false })
+    );
+    try {
+      translator.onInputTranscriptEmitted?.('all', 1, {
+        sourceLang: 'en',
+        targetLang: 'th',
+      });
+      feedTokens(translator, [translationToken(opening, { language: 'th' })]);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      assert.equal(
+        harness.tts.starts.length,
+        0,
+        `${opening} must hold simultaneous TTS start`
+      );
+    } finally {
+      translator.dispose();
+    }
+  }
+
+  const continuationParams = makeParams({
+    liveModel: 'soniox_sts_v6',
+    liveTts: 'soniox-tts-rt-v2',
+    simultaneousSpeech: true,
+    devConfig: { simultaneousMinStartChars: 2 },
+  });
+  const continuationHarness = createHostHarness(continuationParams);
+  const continuationTranslator = createSonioxDirectTurnTranslator(
+    continuationHarness.host,
+    makeOptions(continuationHarness, {
+      canUseGeminiFallback: () => false,
+      simultaneousFirstAudioSealMs: 60_000,
+    })
+  );
+  try {
+    continuationTranslator.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    feedTokens(continuationTranslator, [
+      translationToken('แบบว่า แบบว่า', { language: 'th' }),
+    ]);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(continuationHarness.tts.starts.length, 0);
+    feedTokens(continuationTranslator, [
+      translationToken(' มาก', { language: 'th' }),
+    ]);
+    await waitForCondition(
+      () => continuationHarness.tts.starts.length === 1,
+      1_000,
+      'TTS starts on distinct continuation after 2x duplicate hold'
+    );
+    assert.equal(continuationHarness.tts.starts[0]?.textEnd, false);
+  } finally {
+    continuationTranslator.dispose();
+  }
+
+  const repeatParams = makeParams({
+    liveModel: 'soniox_sts_v6',
+    liveTts: 'soniox-tts-rt-v2',
+    simultaneousSpeech: true,
+    devConfig: { simultaneousMinStartChars: 2 },
+  });
+  const repeatHarness = createHostHarness(repeatParams);
+  const repeatTranslator = createSonioxDirectTurnTranslator(
+    repeatHarness.host,
+    makeOptions(repeatHarness, {
+      canUseGeminiFallback: () => false,
+      simultaneousFirstAudioSealMs: 60_000,
+    })
+  );
+  try {
+    repeatTranslator.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    feedTokens(repeatTranslator, [
+      translationToken('แบบว่า แบบว่า', { language: 'th' }),
+    ]);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(repeatHarness.tts.starts.length, 0);
+    feedTokens(repeatTranslator, [
+      translationToken(' แบบว่า', { language: 'th' }),
+    ]);
+    await waitForCondition(
+      () => repeatHarness.completes.length === 1,
+      1_000,
+      '3rd repeat rejection completion'
+    );
+    assert.equal(repeatHarness.tts.starts.length, 0);
+    assert.equal(repeatHarness.emittedAudio.length, 0);
+    assert.equal(repeatHarness.completes[0]?.empty, true);
+    assert.ok(
+      repeatHarness.guardrail.some(
+        (event) =>
+          event.reason === 'repetition_loop' && event.action === 'rejected'
+      )
+    );
+  } finally {
+    repeatTranslator.dispose();
+  }
+
+  // Wave 2 audit regression: non-trailing duplicates (distinct continuation
+  // already present in the opening chunk) must start TTS immediately with 0ms hold.
+  for (const normalOpening of [
+    'This is very very good, let us go.',
+    'ทีละทีละ ครับ',
+  ]) {
+    const isThai = normalOpening.includes('ครับ');
+    const normalParams = makeParams({
+      direction: isThai ? 'en-to-th' : 'th-to-en',
+      liveModel: 'soniox_sts_v6',
+      liveTts: 'soniox-tts-rt-v2',
+      simultaneousSpeech: true,
+      devConfig: { simultaneousMinStartChars: 2 },
+    });
+    const normalHarness = createHostHarness(normalParams);
+    const normalTranslator = createSonioxDirectTurnTranslator(
+      normalHarness.host,
+      makeOptions(normalHarness, {
+        canUseGeminiFallback: () => false,
+        simultaneousFirstAudioSealMs: 60_000,
+      })
+    );
+    try {
+      normalTranslator.onInputTranscriptEmitted?.('all', 1, {
+        sourceLang: isThai ? 'en' : 'th',
+        targetLang: isThai ? 'th' : 'en',
+      });
+      feedTokens(normalTranslator, [
+        translationToken(normalOpening, {
+          language: isThai ? 'th' : 'en',
+          source_language: isThai ? 'en' : 'th',
+        }),
+      ]);
+      await waitForCondition(
+        () => normalHarness.tts.starts.length === 1,
+        1_000,
+        `${normalOpening} starts TTS without duplicate hold`
+      );
+    } finally {
+      normalTranslator.dispose();
+    }
+  }
+});
+
+test('sonioxDirectTurnTranslator continuation clause #2+ seals on first-audio stall and open clauses seal on continuation idle', async () => {
+  const params = makeParams({
+    liveModel: 'soniox-direct',
+    liveTts: 'soniox-tts-rt-v2',
+    simultaneousSpeech: true,
+  });
+  const harness = createHostHarness(params);
+  const translator = createSonioxDirectTurnTranslator(
+    harness.host,
+    makeOptions(harness, {
+      simultaneousFirstAudioSealMs: 20,
+      simultaneousContinuationIdleSealMs: 5_000,
+    })
+  );
+  try {
+    translator.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    feedTokens(translator, [
+      translationToken('สวัสดีครับ, ', { language: 'th' }),
+    ]);
+    await waitForCondition(
+      () => harness.tts.starts.length === 1,
+      1_000,
+      'clause 1 TTS start'
+    );
+    await waitForCondition(
+      () => harness.clauseSeals.length === 1,
+      1_000,
+      'clause 1 first-audio seal'
+    );
+    feedTokens(translator, [
+      translationToken('ไปกินข้าวด้วยกันนะครับ, ', { language: 'th' }),
+    ]);
+    harness.tts.starts[0]?.onDone({ hadError: false, receivedAudio: true });
+    await waitForCondition(
+      () => harness.tts.starts.length === 2,
+      1_000,
+      'clause 2 continuation stream start'
+    );
+    assert.equal(harness.tts.starts[1]?.textEnd, false);
+    await waitForCondition(
+      () => harness.clauseSeals.length === 2,
+      1_000,
+      'clause 2 first-audio stall seal'
+    );
+    assert.deepEqual(harness.clauseSeals, [1, 1]);
+    assert.deepEqual(harness.tts.finishes, [1, 1]);
+  } finally {
+    translator.dispose();
+  }
+
+  const idleParams = makeParams({
+    liveModel: 'soniox-direct',
+    liveTts: 'soniox-tts-rt-v2',
+    simultaneousSpeech: true,
+    devConfig: { simultaneousMinStartChars: 2 },
+  });
+  const idleHarness = createHostHarness(idleParams);
+  const idleTranslator = createSonioxDirectTurnTranslator(
+    idleHarness.host,
+    makeOptions(idleHarness, {
+      simultaneousFirstAudioSealMs: 5_000,
+      simultaneousContinuationIdleSealMs: 40,
+    })
+  );
+  try {
+    idleTranslator.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    feedTokens(idleTranslator, [
+      translationToken('สวัสดีครับ ไป', { language: 'th' }),
+    ]);
+    await waitForCondition(
+      () => idleHarness.tts.starts.length === 1,
+      1_000,
+      'idle-test TTS start'
+    );
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    feedTokens(idleTranslator, [
+      translationToken('กินข้าวนะครับ', { language: 'th' }),
+    ]);
+    await waitForCondition(
+      () => idleHarness.clauseSeals.length === 1,
+      500,
+      'continuation idle seal after open-stream append'
+    );
+    assert.deepEqual(idleHarness.tts.finishes, [1]);
+    const submitted =
+      (idleHarness.tts.starts[0]?.initialText ?? '') +
+      idleHarness.tts.appends
+        .filter((entry) => entry.turnId === 1)
+        .map((entry) => entry.delta)
+        .join('');
+    assert.ok(submitted.includes('กินข้าวนะครับ'));
+  } finally {
+    idleTranslator.dispose();
+  }
+});
+
+test('sonioxDirectTurnTranslator onInputRepetitionLoop forces repetition_loop rejection, notifies STT hooks, and settles cleanly', async () => {
+  const params = makeParams({
+    liveModel: 'soniox_sts_v6',
+    liveTts: 'soniox-tts-rt-v2',
+    simultaneousSpeech: true,
+  });
+  const harness = createHostHarness(params);
+  const hostEvents: string[] = [];
+  const trackedHost: LiveTranslatorHost = {
+    ...harness.host,
+    noteSttRepetitionLoop: (lane, turnId) => {
+      hostEvents.push(`loop:${lane}:${turnId}`);
+    },
+    requestSttFinalizeForLoop: (lane, turnId) => {
+      hostEvents.push(`finalize:${lane}:${turnId}`);
+    },
+  };
+  const translator = createSonioxDirectTurnTranslator(
+    trackedHost,
+    makeOptions(harness, {
+      canUseGeminiFallback: () => false,
+      simultaneousFirstAudioSealMs: 60_000,
+    })
+  );
+  try {
+    translator.onInputRepetitionLoop?.('all', 1, 'like like like');
+    await waitForCondition(
+      () => harness.completes.length === 1,
+      1_000,
+      'input repetition loop completion'
+    );
+    assert.equal(harness.completes[0]?.empty, true);
+    assert.deepEqual(hostEvents, ['loop:all:1', 'finalize:all:1']);
+    assert.ok(
+      harness.guardrail.some(
+        (event) =>
+          event.turnId === 1 &&
+          event.reason === 'repetition_loop' &&
+          event.action === 'rejected'
+      )
+    );
+    assert.equal(harness.tts.starts.length, 0);
+    assert.equal(harness.emittedAudio.length, 0);
+    assert.equal(translator.isFastCoordinatorIdle(), true);
+  } finally {
+    translator.dispose();
+  }
+});

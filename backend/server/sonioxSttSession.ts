@@ -50,7 +50,8 @@ export type SonioxSttReconnectCause =
   | 'deaf_asr_no_accepted_tokens'
   | 'deaf_asr_stray_noise_only'
   | 'proc_lag_stall'
-  | 'socket_close';
+  | 'socket_close'
+  | 'loop_recovery';
 const SONIOX_STT_TEARDOWN_TIMEOUT_MS = 300;
 const SONIOX_STT_RECONNECT_TOKEN_MAX_CHARS = 4096;
 const SONIOX_STT_RECONNECT_URL_MAX_CHARS = 4096;
@@ -1078,6 +1079,7 @@ export class SonioxSttSession implements LiveSttSession {
   private memoryRefreshRequestedAt = 0;
   private streamOpenedAt = Date.now();
   private pendingPeriodicFreshRotation = false;
+  private pendingLoopFreshRotation = false;
 
   private droppedUpstreamAudioFrames = 0;
   private lastUpstreamDropHealthAt = 0;
@@ -2043,6 +2045,7 @@ export class SonioxSttSession implements LiveSttSession {
   notifyTurnIdle(): void {
     if (this.closed || this.isAborted() || this.recycleInFlight) return;
     const now = Date.now();
+    if (this.maybeRunPendingFreshRotation(now)) return;
     if (
       !this.pendingPeriodicFreshRotation &&
       now - this.streamOpenedAt < this.maxSessionMs
@@ -2066,6 +2069,36 @@ export class SonioxSttSession implements LiveSttSession {
     }, delayMs);
     timer.unref?.();
     this.periodicRotateTimer = timer;
+  }
+
+  /**
+   * Completes a loop-recovery fresh-stream rotation as soon as the router is
+   * idle and client playback/agent-text activity is quiet.
+   */
+  private maybeRunPendingFreshRotation(
+    _now: number,
+    cause: SonioxSttReconnectCause = 'loop_recovery'
+  ): boolean {
+    if (!this.pendingLoopFreshRotation) return false;
+    if (this.closed || this.isAborted() || this.recycleInFlight) return false;
+    if (!this.isRouterIdle()) return false;
+    if (this.isPlaybackOrAgentTextActive()) return false;
+    void this.recycleSocket('periodic-session-refresh', {
+      freshStream: true,
+      hardAged: true,
+      cause,
+    });
+    return true;
+  }
+
+  /**
+   * Requests a fresh STT stream after an ASR repetition loop. Rotates
+   * immediately when the router is idle, otherwise defers until safe.
+   */
+  requestFreshRotation(cause: 'loop_recovery' = 'loop_recovery'): void {
+    if (this.closed || this.isAborted()) return;
+    this.pendingLoopFreshRotation = true;
+    this.maybeRunPendingFreshRotation(Date.now(), cause);
   }
 
   private maybeRunPeriodicFreshRotation(now: number): boolean {
@@ -2102,6 +2135,9 @@ export class SonioxSttSession implements LiveSttSession {
       return;
     }
     const now = Date.now();
+    if (this.maybeRunPendingFreshRotation(now)) {
+      return;
+    }
     const loudSpeechFreshnessMs = Math.max(this.pingIntervalMs * 3, 10_000);
     if (
       this.loudSpeechStreamStartedAt !== null &&
@@ -2605,6 +2641,7 @@ export class SonioxSttSession implements LiveSttSession {
     this.highProcessingLagTicks = 0;
     this.streamOpenedAt = now;
     this.pendingPeriodicFreshRotation = false;
+    this.pendingLoopFreshRotation = false;
     this.clearPeriodicRotateTimer();
 
     this.attachSocketListeners(nextConn.ws);
@@ -2842,7 +2879,11 @@ export class SonioxSttSession implements LiveSttSession {
             nextConn.detachEarlyListeners();
             terminateSocketQuietly(nextConn.ws);
             this.freshReplayFromSeq = null;
-            this.pendingPeriodicFreshRotation = true;
+            if (recycleOptions?.cause === 'loop_recovery') {
+              this.pendingLoopFreshRotation = true;
+            } else {
+              this.pendingPeriodicFreshRotation = true;
+            }
             return;
           }
         } else {
@@ -2869,6 +2910,12 @@ export class SonioxSttSession implements LiveSttSession {
         }
       }
 
+      if (
+        reason === 'periodic-session-refresh' &&
+        recycleOptions?.cause === 'loop_recovery'
+      ) {
+        this.notifySttReconnect('loop_recovery', { freshStream: true });
+      }
       this.handlers?.onBeforeSocketCommit(reason);
       this.installFreshConnection(nextConn, freshConfigJson);
       if (reason === 'memory_refresh' || reason === 'periodic-session-refresh') {
