@@ -1,5 +1,8 @@
 import type { LanguageCode, PartnerLanguage } from '../types/translator.ts';
 import {
+  DOMINANT_LOOP_STOPWORDS,
+  dominantLoopToken,
+  hasDominantTokenLoop,
   hasRepeatingNgramLoop,
   hasUnspacedThaiLoop,
   isFaithfulRepeatedInterjection,
@@ -81,6 +84,60 @@ export interface DeloopResult {
   text: string;
   hadLoop: boolean;
   droppedEntirely: boolean;
+}
+
+const DOMINANT_LOOP_GLUED_SEP_RE = /([,;—–…])(?=\S)/gu;
+const DOMINANT_LOOP_TRIM_RE =
+  /^[.!?,;:"'“”‘’()[\]…—–]+|[.!?,;:"'“”‘’()[\]…—–]+$/gu;
+
+function normalizeDominantLoopWord(word: string): string {
+  return word.normalize('NFC').toLowerCase().replace(DOMINANT_LOOP_TRIM_RE, '');
+}
+
+function cleanupDominantTokenLoop(
+  input: string,
+  dominantToken: string
+): { text: string; droppedEntirely: boolean } {
+  const expanded = input.replace(DOMINANT_LOOP_GLUED_SEP_RE, '$1 ');
+  const rawWords = expanded.split(/\s+/).filter(Boolean);
+  const normalizedWords = rawWords.map(normalizeDominantLoopWord);
+  const hasNonDominantWord = normalizedWords.some(
+    (word) => word !== dominantToken
+  );
+  const keptWords: string[] = [];
+  let keptFirstDominant = false;
+  const distinctMeaningfulOthers = new Set<string>();
+
+  for (let index = 0; index < rawWords.length; index += 1) {
+    const word = rawWords[index]!;
+    const normalized = normalizedWords[index]!;
+    if (normalized === dominantToken) {
+      if (!keptFirstDominant && hasNonDominantWord) {
+        keptWords.push(word);
+        keptFirstDominant = true;
+      }
+      continue;
+    }
+    keptWords.push(word);
+    if (
+      normalized &&
+      LETTER_OR_DIGIT_REGEX.test(word) &&
+      !DOMINANT_LOOP_STOPWORDS.has(normalized)
+    ) {
+      distinctMeaningfulOthers.add(normalized);
+    }
+  }
+
+  const cleaned = keptWords
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .replace(/\s+([,?!.:;])/g, '$1')
+    .replace(/[,;:\s—–]+$/u, '')
+    .trim();
+  if (distinctMeaningfulOthers.size < 2 || !cleaned) {
+    return { text: '', droppedEntirely: true };
+  }
+  return { text: cleaned, droppedEntirely: false };
 }
 
 /**
@@ -177,6 +234,22 @@ export function deloopTranscript(
   if (latinLoops.hadLoop) hadLoop = true;
   if (!current && hadLoop) {
     return { text: '', hadLoop: true, droppedEntirely: true };
+  }
+
+  // Step 3: non-consecutive dominant-token loop (e.g. interleaved filler drift).
+  // Runs before the consecutive n-gram pass so dense loops like
+  // "like, yeah, like, like, like" are dropped as a whole instead of being
+  // partially trimmed as a trailing n-gram.
+  if (hasDominantTokenLoop(current)) {
+    const dominant = dominantLoopToken(current);
+    if (dominant !== null) {
+      hadLoop = true;
+      const cleaned = cleanupDominantTokenLoop(current, dominant);
+      if (cleaned.droppedEntirely) {
+        return { text: '', hadLoop: true, droppedEntirely: true };
+      }
+      current = cleaned.text;
+    }
   }
 
   // Step 2: Check 1..8 word consecutive n-gram repetition loops (>= 3 consecutive occurrences)

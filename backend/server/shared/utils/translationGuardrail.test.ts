@@ -5,6 +5,7 @@ import {
   detectEnglishMetaPhrase,
   detectEstonianMetaPhrase,
   evaluateTranslationGuardrail,
+  hasDominantTokenLoop,
   isFaithfulRepeatedInterjection,
 } from './translationGuardrail.ts';
 
@@ -997,4 +998,63 @@ test('TranslationGuardrail catches punctuation-separated Latin loops while prese
     targetLang: 'en',
   });
   assert.equal(clean.ok, true, JSON.stringify(clean));
+});
+
+test('TranslationGuardrail catches non-consecutive dominant-token loops while preserving natural speech and faithful interjections', () => {
+  const longSource =
+    'Please tell me what happened at the meeting this afternoon because I was late.';
+  const thaiSource =
+    'กรุณาบอกฉันว่าเกิดอะไรขึ้นในการประชุมตอนบ่ายนี้เพราะฉันมาสาย';
+
+  const dominantLoops = [
+    'like, yeah, like, no, like, wait, like, like',
+    'like, yeah, like, like, like',
+    'แบบว่า นะ แบบว่า คือ แบบว่า ก็ แบบว่า แบบว่า',
+  ];
+  for (const output of dominantLoops) {
+    assert.equal(hasDominantTokenLoop(output), true, output);
+  }
+
+  const naturalOutputs = [
+    'I like coffee and I like tea',
+    "I mean, like, I don't know, like, maybe",
+    'the cat and the dog and the bird and the fish and the mouse',
+  ];
+  for (const output of naturalOutputs) {
+    assert.equal(hasDominantTokenLoop(output), false, output);
+    const verdict = evaluateTranslationGuardrail({
+      sourceText: longSource,
+      outputText: output,
+      targetLang: 'en',
+    });
+    assert.equal(verdict.ok, true, `${output}: ${JSON.stringify(verdict)}`);
+  }
+
+  for (const output of [
+    'like, yeah, like, no, like, wait, like, like',
+    'like, yeah, like, like, like',
+  ]) {
+    const verdict = evaluateTranslationGuardrail({
+      sourceText: longSource,
+      outputText: output,
+      targetLang: 'en',
+    });
+    assert.equal(verdict.ok, false, output);
+    assert.equal(verdict.reason, 'repetition_loop', output);
+  }
+
+  const thaiLoop = evaluateTranslationGuardrail({
+    sourceText: thaiSource,
+    outputText: 'แบบว่า นะ แบบว่า คือ แบบว่า ก็ แบบว่า แบบว่า',
+    targetLang: 'th',
+  });
+  assert.equal(thaiLoop.ok, false, JSON.stringify(thaiLoop));
+  assert.equal(thaiLoop.reason, 'repetition_loop');
+
+  const faithful = evaluateTranslationGuardrail({
+    sourceText: 'No, no, no!',
+    outputText: 'ไม่ ไม่ ไม่!',
+    targetLang: 'th',
+  });
+  assert.equal(faithful.ok, true, JSON.stringify(faithful));
 });

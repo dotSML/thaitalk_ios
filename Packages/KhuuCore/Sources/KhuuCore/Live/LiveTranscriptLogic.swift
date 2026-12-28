@@ -46,7 +46,11 @@ public enum LiveTranscriptLogic {
     )
     private static let unspacedLoopPunctuation = regex("[\\s.!?,;:\"'“”‘’()…]+")
     private static let trailingLoopTrim = regex("[,;:\\s]+$")
+    private static let trailingDominantLoopTrim = regex("[,;:\\s—–]+$")
+    private static let dominantLoopGluedSep = regex("([,;—–…])(?=\\S)")
     private static let loopTokenTrimCharacterSet = CharacterSet(charactersIn: ".!?,;:\"'“”‘’()[]…")
+    private static let dominantLoopTrimCharacterSet = CharacterSet(charactersIn: ".!?,;:\"'“”‘’()[]…—–")
+    private static let letterOrDigit = regex("[A-Za-zÄÖÜÕäöüõŠŽšž\\u0E00-\\u0E7F0-9\\u0E50-\\u0E59]")
 
     private static func replaceAll(
         _ regex: NSRegularExpression,
@@ -88,6 +92,65 @@ public enum LiveTranscriptLogic {
 
     private static func normalizeLoopWord(_ word: String) -> String {
         word.lowercased().trimmingCharacters(in: loopTokenTrimCharacterSet)
+    }
+
+    private static func containsLetterOrDigit(_ text: String) -> Bool {
+        let ns = text as NSString
+        return letterOrDigit.firstMatch(
+            in: text,
+            range: NSRange(location: 0, length: ns.length)
+        ) != nil
+    }
+
+    private static func normalizeDominantLoopWord(_ word: String) -> String {
+        word
+            .precomposedStringWithCanonicalMapping
+            .lowercased()
+            .trimmingCharacters(in: dominantLoopTrimCharacterSet)
+    }
+
+    private static func cleanupDominantTokenLoop(
+        _ input: String,
+        dominantToken: String
+    ) -> (text: String, droppedEntirely: Bool) {
+        let expanded = replaceAll(dominantLoopGluedSep, in: input, template: "$1 ")
+        let rawWords = expanded
+            .split(whereSeparator: { $0.isWhitespace })
+            .map(String.init)
+            .filter { !$0.isEmpty }
+        let normalizedWords = rawWords.map(normalizeDominantLoopWord)
+        let hasNonDominantWord = normalizedWords.contains { $0 != dominantToken }
+        var keptWords: [String] = []
+        var keptFirstDominant = false
+        var distinctMeaningfulOthers = Set<String>()
+
+        for index in rawWords.indices {
+            let word = rawWords[index]
+            let normalized = normalizedWords[index]
+            if normalized == dominantToken {
+                if !keptFirstDominant && hasNonDominantWord {
+                    keptWords.append(word)
+                    keptFirstDominant = true
+                }
+                continue
+            }
+            keptWords.append(word)
+            if !normalized.isEmpty,
+               containsLetterOrDigit(word),
+               !TranslationGuardrail.dominantLoopStopwords.contains(normalized) {
+                distinctMeaningfulOthers.insert(normalized)
+            }
+        }
+
+        var cleaned = keptWords.joined(separator: " ")
+        cleaned = replaceAll(whitespaceRun, in: cleaned, template: " ")
+        cleaned = replaceAll(spaceBeforePunct, in: cleaned, template: "$1")
+        cleaned = replaceAll(trailingDominantLoopTrim, in: cleaned, template: "")
+        cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        if distinctMeaningfulOthers.count < 2 || cleaned.isEmpty {
+            return ("", true)
+        }
+        return (cleaned, false)
     }
 
     private static func processUnspacedLoops(
@@ -169,6 +232,20 @@ public enum LiveTranscriptLogic {
         if latinLoops.hadLoop { hadLoop = true }
         if current.isEmpty && hadLoop {
             return TranscriptDeloopResult(text: "", hadLoop: true, droppedEntirely: true)
+        }
+
+        // Step 3: non-consecutive dominant-token loop (e.g. interleaved filler drift).
+        // Runs before the consecutive n-gram pass so dense loops like
+        // "like, yeah, like, like, like" are dropped as a whole instead of being
+        // partially trimmed as a trailing n-gram.
+        if TranslationGuardrail.hasDominantTokenLoop(current),
+           let dominant = TranslationGuardrail.dominantLoopToken(current) {
+            hadLoop = true
+            let cleaned = cleanupDominantTokenLoop(current, dominantToken: dominant)
+            if cleaned.droppedEntirely {
+                return TranscriptDeloopResult(text: "", hadLoop: true, droppedEntirely: true)
+            }
+            current = cleaned.text
         }
 
         // Step 2: 1..8-word consecutive n-gram repetition loops (>=3 occurrences).
