@@ -596,22 +596,66 @@ final class AudioCapturePipeline: @unchecked Sendable {
         let count = Int(outputBuffer.frameLength)
         captureScratchSamples.removeAll(keepingCapacity: true)
         captureScratchSamples.append(contentsOf: UnsafeBufferPointer(start: channelData, count: count))
+        // Exact all-zero PCM never occurs on a live unmuted analog/MEMS mic due to ADC noise
+        // floor; detect before the high-pass filter so a hardware-muted zero stream is counted.
+        let isExactAllZero = !captureScratchSamples.contains { $0 != 0 }
         // High-pass filtering runs on dspQueue outside stateLock; only the small append is locked.
         captureHighPassFilter.processInPlace(&captureScratchSamples)
         return stateStore.withLockUnchecked { state -> (Bool, Bool, Int) in
             guard !state.isMuted, state.isCapturing, state.captureGeneration == generation else {
                 return (false, false, 0)
             }
-            // Cap the FIFO at 1 second of samples so a transient DSP stall can never
-            // introduce permanent capture latency; drop the oldest excess frames.
             let sampleRate = state.captureSampleRate > 0
                 ? state.captureSampleRate
                 : Self.fallbackCaptureSampleRate
+            let frameDurationMs = Double(count) * 1000.0 / Double(max(1, sampleRate))
+            if isExactAllZero {
+                state.consecutiveAllZeroCaptureMs += frameDurationMs
+            } else {
+                state.consecutiveAllZeroCaptureMs = 0
+                state.allZeroHardwareUnmuteAttempted = false
+                state.allZeroRecoveryAttempts = 0
+            }
+            // Cap the FIFO at 1 second of samples so a transient DSP stall can never
+            // introduce permanent capture latency; drop the oldest excess frames.
             let droppedBefore = state.pendingCaptureSamples.captureFifoDroppedSamples
             state.pendingCaptureSamples.append(captureScratchSamples, maxBuffered: max(1, sampleRate))
             let droppedDelta = state.pendingCaptureSamples.captureFifoDroppedSamples - droppedBefore
             return (true, state.config.ambientSoundAnalysisEnabled, droppedDelta)
         }
+    }
+
+    /// Test seam: feeds one converted float buffer through zero-tracking + FIFO enqueue and
+    /// reports the resulting consecutive exact-all-zero duration.
+    internal func recordConvertedSamplesForTesting(
+        _ samples: [Float],
+        generation: UInt64
+    ) -> (accepted: Bool, consecutiveAllZeroCaptureMs: Double) {
+        guard !samples.isEmpty,
+              let format = AVAudioFormat(
+                  commonFormat: .pcmFormatFloat32,
+                  sampleRate: Self.defaultCaptureSampleRate,
+                  channels: 1,
+                  interleaved: false
+              ),
+              let buffer = AVAudioPCMBuffer(
+                  pcmFormat: format,
+                  frameCapacity: AVAudioFrameCount(samples.count)
+              ),
+              let channelData = buffer.floatChannelData?[0] else {
+            return (false, 0)
+        }
+        buffer.frameLength = AVAudioFrameCount(samples.count)
+        for index in samples.indices {
+            channelData[index] = samples[index]
+        }
+        let result = enqueueFilteredCaptureSamples(
+            from: buffer,
+            channelData: channelData,
+            generation: generation
+        )
+        let zeroMs = stateStore.withLockUnchecked { $0.consecutiveAllZeroCaptureMs }
+        return (result.shouldProceed, zeroMs)
     }
 
     /// Discards a poisoned converter after a failed conversion so the very next tap buffer

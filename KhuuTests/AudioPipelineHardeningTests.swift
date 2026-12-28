@@ -1173,7 +1173,8 @@ final class AudioPipelineHardeningTests: XCTestCase {
         }
 
         XCTAssertTrue(coordinator.ensureActive(profile: .tabletopSpeakerphone))
-        XCTAssertTrue(coordinator.isSessionActive)
+        XCTAssertEqual(coordinator.sessionStateForTesting, .activating)
+        XCTAssertFalse(coordinator.isSessionActive)
 
         // Wait until the first hardware apply is in-flight on sessionIOQueue.
         var waited = 0
@@ -1187,17 +1188,18 @@ final class AudioPipelineHardeningTests: XCTestCase {
         coordinator.deactivate()
         XCTAssertFalse(coordinator.isSessionActive)
         XCTAssertTrue(coordinator.ensureActive(profile: .headsetEarbuds))
-        XCTAssertTrue(coordinator.isSessionActive)
+        XCTAssertFalse(coordinator.isSessionActive)
+        XCTAssertEqual(coordinator.sessionStateForTesting, .activating)
         XCTAssertEqual(coordinator.activeProfile, .headsetEarbuds)
 
         gate.releaseNow()
 
         var applyWait = 0
-        while applyCalls.withLock({ $0.count }) < 2 && applyWait < 200 {
+        while (applyCalls.withLock({ $0.count }) < 2 || coordinator.sessionStateForTesting != .active)
+            && applyWait < 400 {
             try? await Task.sleep(for: .milliseconds(5))
             applyWait += 1
         }
-        try? await Task.sleep(for: .milliseconds(60))
 
         // The superseded deactivation must be generation-fenced and never run.
         XCTAssertEqual(deactivateCalls.withLock { $0 }, 0)
@@ -1982,7 +1984,8 @@ final class AudioPipelineHardeningTests: XCTestCase {
         }
 
         coordinator.apply(profile: .tabletopSpeakerphone)
-        XCTAssertTrue(coordinator.isSessionActive)
+        XCTAssertEqual(coordinator.sessionStateForTesting, .activating)
+        XCTAssertFalse(coordinator.isSessionActive)
         XCTAssertTrue(coordinator.isSessionDesiredActive)
 
         var waited = 0
@@ -1997,6 +2000,7 @@ final class AudioPipelineHardeningTests: XCTestCase {
             optionsRaw: 0
         )
         XCTAssertFalse(coordinator.isSessionActive)
+        XCTAssertEqual(coordinator.sessionStateForTesting, .inactive)
         XCTAssertFalse(coordinator.isSessionConfiguredForEffectiveProfileForTesting)
         XCTAssertTrue(coordinator.isSessionDesiredActive)
 
@@ -2007,6 +2011,7 @@ final class AudioPipelineHardeningTests: XCTestCase {
             coordinator.isSessionActive,
             "Stale in-flight hardware apply must not flip session active after interruption began"
         )
+        XCTAssertEqual(coordinator.sessionStateForTesting, .inactive)
         XCTAssertFalse(coordinator.isSessionConfiguredForEffectiveProfileForTesting)
 
         coordinator.deactivate()
@@ -2386,6 +2391,397 @@ final class AudioPipelineHardeningTests: XCTestCase {
             env.pipeline.evaluateReplayCompletionWatchdogForTesting()
         }
         XCTAssertEqual(stopped.value, 1)
+    }
+
+    // MARK: - Audio session explicit activation state + serialized mute
+
+    @MainActor
+    func testSessionActivationStateOnlyActiveAfterHardwareSuccessAndFailedStateRetries() async {
+        let coordinator = AudioSessionCoordinator()
+        let gate = AudioHardeningApplyGate()
+        let calls = OSAllocatedUnfairLock<Int>(initialState: 0)
+        coordinator.hardwareApplyOverrideForTesting = { profile, _ in
+            let call = calls.withLock { count -> Int in
+                count += 1
+                return count
+            }
+            if call == 1 {
+                gate.markStarted()
+                gate.waitForRelease()
+                return HardwareApplyOutcome(
+                    effectiveProfile: profile,
+                    isDualRouteActive: false,
+                    isSharedAirPodsSessionConfigured: false,
+                    isSharedAirPodsStereoReady: nil,
+                    fallbackNotice: nil,
+                    errorMessage: "activation failed",
+                    cancelSharedAirPodsRechecks: false,
+                    scheduleSharedAirPodsRecheck: false
+                )
+            }
+            return HardwareApplyOutcome(
+                effectiveProfile: profile,
+                isDualRouteActive: false,
+                isSharedAirPodsSessionConfigured: false,
+                isSharedAirPodsStereoReady: nil,
+                fallbackNotice: nil,
+                errorMessage: nil,
+                cancelSharedAirPodsRechecks: false,
+                scheduleSharedAirPodsRecheck: false
+            )
+        }
+
+        coordinator.apply(profile: .tabletopSpeakerphone)
+        XCTAssertEqual(coordinator.sessionStateForTesting, .activating)
+        XCTAssertFalse(coordinator.isSessionActive)
+        XCTAssertFalse(coordinator.isSessionConfiguredForEffectiveProfileForTesting)
+        XCTAssertTrue(coordinator.isSessionDesiredActive)
+
+        var waited = 0
+        while !gate.hasStarted && waited < 200 {
+            try? await Task.sleep(for: .milliseconds(5))
+            waited += 1
+        }
+        XCTAssertTrue(gate.hasStarted)
+        gate.releaseNow()
+
+        var stateWait = 0
+        while coordinator.sessionStateForTesting == .activating && stateWait < 400 {
+            try? await Task.sleep(for: .milliseconds(5))
+            stateWait += 1
+        }
+        XCTAssertEqual(coordinator.sessionStateForTesting, .failed)
+        XCTAssertFalse(coordinator.isSessionActive)
+        XCTAssertFalse(coordinator.isSessionConfiguredForEffectiveProfileForTesting)
+        XCTAssertFalse(coordinator.isSessionDesiredActive)
+        XCTAssertNotNil(coordinator.lastError)
+
+        XCTAssertTrue(coordinator.ensureActive(profile: .tabletopSpeakerphone))
+        stateWait = 0
+        while coordinator.sessionStateForTesting != .active && stateWait < 400 {
+            try? await Task.sleep(for: .milliseconds(5))
+            stateWait += 1
+        }
+        XCTAssertEqual(coordinator.sessionStateForTesting, .active)
+        XCTAssertTrue(coordinator.isSessionActive)
+        XCTAssertTrue(coordinator.isSessionConfiguredForEffectiveProfileForTesting)
+        XCTAssertNil(coordinator.lastError)
+        XCTAssertEqual(calls.withLock { $0 }, 2)
+        coordinator.hardwareDeactivateOverrideForTesting = {}
+        coordinator.deactivate()
+    }
+
+    @MainActor
+    func testHardwareInputMuteIsSerializedAfterSessionApplyOnSessionIOQueue() async {
+        let coordinator = AudioSessionCoordinator()
+        let events = OSAllocatedUnfairLock<[String]>(initialState: [])
+        coordinator.hardwareApplyOverrideForTesting = { profile, _ in
+            events.withLock { $0.append("apply") }
+            return HardwareApplyOutcome(
+                effectiveProfile: profile,
+                isDualRouteActive: false,
+                isSharedAirPodsSessionConfigured: false,
+                isSharedAirPodsStereoReady: nil,
+                fallbackNotice: nil,
+                errorMessage: nil,
+                cancelSharedAirPodsRechecks: false,
+                scheduleSharedAirPodsRecheck: false
+            )
+        }
+        coordinator.hardwareDeactivateOverrideForTesting = {}
+        AudioSessionCoordinator.setHardwareInputMuteHookForTesting({ muted in
+            events.withLock { $0.append("mute:\(muted)") }
+        })
+        defer { AudioSessionCoordinator.setHardwareInputMuteHookForTesting(nil) }
+
+        coordinator.apply(profile: .tabletopSpeakerphone)
+        coordinator.setHardwareInputMuted(false)
+
+        var waited = 0
+        while events.withLock({ $0.count }) < 2 && waited < 400 {
+            try? await Task.sleep(for: .milliseconds(5))
+            waited += 1
+        }
+        XCTAssertEqual(events.withLock { $0 }, ["apply", "mute:false"])
+        coordinator.deactivate()
+    }
+
+    // MARK: - All-zero capture liveness + runtime VPIO AEC
+
+    func testCapturePipelineTracksConsecutiveExactAllZeroAndResetsOnNoise() {
+        let store = AudioEngineStateStore()
+        let pipeline = AudioCapturePipeline(
+            stateStore: store,
+            dspQueue: DispatchQueue(label: "ee.personal.khuu.tests.capture.zero.tracking"),
+            telemetry: AudioTelemetryPublisher()
+        )
+        store.withLockUnchecked { state in
+            state.isCapturing = true
+            state.captureGeneration = 11
+            state.captureSampleRate = 16_000
+        }
+
+        let zeros = [Float](repeating: 0, count: 320)
+        let first = pipeline.recordConvertedSamplesForTesting(zeros, generation: 11)
+        XCTAssertTrue(first.accepted)
+        XCTAssertEqual(first.consecutiveAllZeroCaptureMs, 20, accuracy: 0.01)
+        let second = pipeline.recordConvertedSamplesForTesting(zeros, generation: 11)
+        XCTAssertEqual(second.consecutiveAllZeroCaptureMs, 40, accuracy: 0.01)
+
+        let noise = [Float](repeating: 0.0005, count: 320)
+        let reset = pipeline.recordConvertedSamplesForTesting(noise, generation: 11)
+        XCTAssertEqual(reset.consecutiveAllZeroCaptureMs, 0, accuracy: 0.001)
+
+        let stale = pipeline.recordConvertedSamplesForTesting(zeros, generation: 10)
+        XCTAssertFalse(stale.accepted)
+        XCTAssertEqual(stale.consecutiveAllZeroCaptureMs, 0, accuracy: 0.001)
+    }
+
+    func testAllZeroCaptureWatchdogRequestsHardwareUnmuteOnceAndBoundsRecoveryAttempts() {
+        let fixture = makeEngineFixture(queueLabel: "ee.personal.khuu.tests.capture.zero.watchdog")
+        let engine = fixture.engine
+        let audioQueue = fixture.audioQueue
+        engine.captureLivenessEngineRunningOverrideForTesting = true
+        engine.captureAllZeroUnmuteThresholdMsForTesting = 100
+        engine.captureAllZeroRecoveryThresholdMsForTesting = 500
+        engine.sessionFormatValidatorForTesting = { false }
+        engine.seedActiveCaptureStateForTesting()
+        engine.seedAllZeroCaptureStateForTesting(consecutiveMs: 150)
+
+        engine.evaluateCaptureLivenessWatchdogForTesting()
+        var zeroState = engine.captureAllZeroStateForTesting
+        XCTAssertTrue(zeroState.hardwareUnmuteAttempted)
+        XCTAssertEqual(zeroState.recoveryAttempts, 0)
+        XCTAssertTrue(engine.isCapturingForTesting)
+
+        // At the hard recovery-attempt bound, persistent simulator/hardware silence must not
+        // rebuild/roll back forever.
+        engine.seedAllZeroCaptureStateForTesting(
+            consecutiveMs: 10_000,
+            recoveryAttempts: 2,
+            hardwareUnmuteAttempted: true
+        )
+        engine.evaluateCaptureLivenessWatchdogForTesting()
+        zeroState = engine.captureAllZeroStateForTesting
+        XCTAssertEqual(zeroState.recoveryAttempts, 2)
+        XCTAssertTrue(engine.isCapturingForTesting)
+
+        engine.stopCapture()
+        audioQueue.sync {}
+    }
+
+    func testRuntimeAecRequiresConfigIntentAndActualVoiceProcessingActivation() {
+        XCTAssertTrue(
+            LiveAudioEngine.effectiveAecConfirmedOn(
+                configIntent: true,
+                runtimeVoiceProcessingActive: true
+            )
+        )
+        XCTAssertFalse(
+            LiveAudioEngine.effectiveAecConfirmedOn(
+                configIntent: true,
+                runtimeVoiceProcessingActive: false
+            )
+        )
+        XCTAssertFalse(
+            LiveAudioEngine.effectiveAecConfirmedOn(
+                configIntent: false,
+                runtimeVoiceProcessingActive: true
+            )
+        )
+        XCTAssertFalse(
+            LiveAudioEngine.effectiveAecConfirmedOn(
+                configIntent: false,
+                runtimeVoiceProcessingActive: false
+            )
+        )
+    }
+
+    // MARK: - Multi-turn modelResponding, turn-scoped cancel, wedged player recovery
+
+    func testTurnScopedModelRespondingWaitsForAllSiblingTurns() {
+        let fixture = makeEngineFixture(queueLabel: "ee.personal.khuu.tests.model.turns")
+        let engine = fixture.engine
+        let audioQueue = fixture.audioQueue
+
+        engine.setModelResponding(true, turnId: 1)
+        engine.setModelResponding(true, turnId: 2)
+        XCTAssertTrue(engine.isModelResponding)
+
+        engine.notifyTurnCompleted(turnId: 1)
+        XCTAssertTrue(
+            engine.isModelResponding,
+            "Completing turn 1 must not clear modelResponding while sibling turn 2 streams"
+        )
+
+        engine.setModelResponding(false, turnId: 2)
+        XCTAssertFalse(engine.isModelResponding)
+
+        engine.setModelResponding(true, turnId: 3)
+        engine.setModelResponding(true, turnId: 4)
+        engine.cancelLivePlayback(turnId: 3)
+        audioQueue.sync {}
+        XCTAssertTrue(
+            engine.isModelResponding,
+            "Cancelling turn 3 must not clear sibling turn 4's modelResponding"
+        )
+        engine.cancelLivePlayback(turnId: 4)
+        audioQueue.sync {}
+        XCTAssertFalse(engine.isModelResponding)
+    }
+
+    func testModelRespondingAbsoluteCapClearsDespitePendingChunks() {
+        let now = AudioHardeningDoubleBox(0)
+        let audioQueue = DispatchQueue(label: "ee.personal.khuu.tests.model.cap.pending.audio")
+        let dspQueue = DispatchQueue(label: "ee.personal.khuu.tests.model.cap.pending.dsp")
+        let engine = LiveAudioEngine(
+            audioQueue: audioQueue,
+            dspQueue: dspQueue,
+            modelRespondingTimeoutMs: 2_500,
+            modelRespondingNowMs: { now.value }
+        )
+        var state = EngineState()
+        state.modelResponding = true
+        state.respondingTurnIds = [1]
+        state.modelRespondingFirstSetAtMs = 0
+        state.modelRespondingAtMs = 0
+        state.modelRespondingDeadlineMs = 2_500
+        state.speakerLane.pendingChunks = [Data(repeating: 0x11, count: 4)]
+        state.speakerLane.pendingSamples = 2
+        state.speakerLane.pendingChunksSinceMs = 0
+
+        XCTAssertFalse(engine.expireModelRespondingIfDeadlineElapsedLocked(&state, nowMs: 2_600))
+        XCTAssertTrue(state.modelResponding)
+
+        XCTAssertTrue(engine.expireModelRespondingIfDeadlineElapsedLocked(&state, nowMs: 15_000))
+        XCTAssertFalse(state.modelResponding)
+        XCTAssertEqual(state.modelRespondingTimeoutCount, 1)
+    }
+
+    func testPendingChunkPlaybackActivityFreshnessIsBounded() {
+        XCTAssertFalse(
+            LiveAudioEngine.isPendingChunkActivityFresh(
+                pendingChunkCount: 0,
+                pendingChunksSinceMs: 1_000,
+                nowMs: 1_500,
+                maxAgeMs: 5_000
+            )
+        )
+        XCTAssertTrue(
+            LiveAudioEngine.isPendingChunkActivityFresh(
+                pendingChunkCount: 1,
+                pendingChunksSinceMs: 1_000,
+                nowMs: 1_500,
+                maxAgeMs: 5_000
+            )
+        )
+        XCTAssertFalse(
+            LiveAudioEngine.isPendingChunkActivityFresh(
+                pendingChunkCount: 1,
+                pendingChunksSinceMs: 1_000,
+                nowMs: 6_000,
+                maxAgeMs: 5_000
+            )
+        )
+    }
+
+    func testCancelLivePlaybackDropsOnlyMatchingTurnAndKeepsSiblingActive() {
+        let env = makePipeline()
+        let turnOneChunk = Data(repeating: 0x11, count: 4)
+        let turnThreeChunk = Data(repeating: 0x33, count: 4)
+        env.store.withLockUnchecked { state in
+            state.modelResponding = true
+            state.respondingTurnIds = [1, 2]
+            state.modelRespondingFirstSetAtMs = 100
+            state.modelRespondingDeadlineMs = 9_999_999
+            state.speakerLane.generation = 4
+            state.speakerLane.activeBuffers = 1
+            state.speakerLane.activeChunkTurnIds = [2]
+            state.speakerLane.turnActive = true
+            state.speakerLane.pendingChunks = [turnOneChunk, turnThreeChunk]
+            state.speakerLane.pendingChunkTurnIds = [1, 3]
+            state.speakerLane.pendingSamples = 4
+        }
+
+        env.audioQueue.sync {
+            XCTAssertTrue(env.pipeline.cancelLivePlaybackOnQueue(turnId: 1))
+        }
+        var lane = env.store.withLockUnchecked { $0.speakerLane }
+        XCTAssertEqual(lane.activeBuffers, 1, "Sibling active turn 2 must keep playing")
+        XCTAssertEqual(lane.activeChunkTurnIds, [2])
+        XCTAssertEqual(lane.pendingChunks, [turnThreeChunk])
+        XCTAssertEqual(lane.pendingChunkTurnIds, [3])
+        XCTAssertTrue(env.store.withLockUnchecked { $0.modelResponding })
+
+        env.audioQueue.sync {
+            XCTAssertTrue(env.pipeline.cancelLivePlaybackOnQueue(turnId: 2))
+        }
+        lane = env.store.withLockUnchecked { $0.speakerLane }
+        XCTAssertEqual(lane.activeBuffers, 0, "Cancelling the currently playing turn stops active audio")
+        XCTAssertTrue(lane.activeChunkTurnIds.isEmpty)
+        XCTAssertEqual(lane.pendingChunks, [turnThreeChunk])
+
+        env.audioQueue.sync {
+            XCTAssertTrue(env.pipeline.cancelLivePlaybackOnQueue(turnId: 3))
+            env.pipeline.cancelPendingFlushWorkItemsOnQueue()
+        }
+        lane = env.store.withLockUnchecked { $0.speakerLane }
+        XCTAssertTrue(lane.pendingChunks.isEmpty)
+        XCTAssertFalse(env.store.withLockUnchecked { $0.modelResponding })
+    }
+
+    func testForceFinalizeStuckLaneStopsResetsPlayerAndClearsModelResponding() {
+        let env = makePipeline()
+        let engine = AVAudioEngine()
+        let mixer = AVAudioMixerNode()
+        let speaker = AVAudioPlayerNode()
+        let earbud = AVAudioPlayerNode()
+        let both = AVAudioPlayerNode()
+        let replay = AVAudioPlayerNode()
+        let pitch = AVAudioUnitTimePitch()
+        guard let format = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 24_000,
+            channels: 1,
+            interleaved: false
+        ) else {
+            XCTFail("Failed to build 24 kHz mono format")
+            return
+        }
+        env.audioQueue.sync {
+            env.pipeline.attachGraphOnQueue(
+                engine: engine,
+                mixer: mixer,
+                speaker: speaker,
+                earbud: earbud,
+                both: both,
+                replay: replay,
+                pitch: pitch,
+                format: format
+            )
+        }
+        env.store.withLockUnchecked { state in
+            state.modelResponding = true
+            state.respondingTurnIds = [9]
+            state.modelRespondingFirstSetAtMs = 100
+            state.modelRespondingDeadlineMs = 9_999_999
+            state.speakerLane.generation = 5
+            state.speakerLane.activeBuffers = 1
+            state.speakerLane.activeChunkTurnIds = [9]
+            state.speakerLane.turnActive = true
+            state.speakerLane.pendingChunks = [Data([1, 2])]
+            state.speakerLane.pendingChunkTurnIds = [9]
+        }
+
+        env.audioQueue.sync {
+            env.pipeline.forceFinalizeStuckLaneOnQueue(kind: .speaker, expectedGeneration: 5)
+        }
+        let lane = env.store.withLockUnchecked { $0.speakerLane }
+        XCTAssertEqual(lane.activeBuffers, 0)
+        XCTAssertTrue(lane.activeChunkTurnIds.isEmpty)
+        XCTAssertTrue(lane.pendingChunks.isEmpty)
+        XCTAssertFalse(lane.turnActive)
+        XCTAssertFalse(env.store.withLockUnchecked { $0.modelResponding })
     }
 
 }
