@@ -563,6 +563,44 @@ final class WebSocketLifecycleTests: XCTestCase {
         )
     }
 
+    func testLiveWebSocketURLIncludesStableLowercaseClientInstanceId() throws {
+        func queryItems(_ options: LiveSessionStartOptions) throws -> [String: String] {
+            let url = try XCTUnwrap(
+                LiveWebSocketClient.buildWebSocketURL(
+                    baseURLString: "https://khuu.test",
+                    options: options
+                )
+            )
+            let components = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
+            var result: [String: String] = [:]
+            for item in components.queryItems ?? [] {
+                result[item.name] = item.value ?? ""
+            }
+            return result
+        }
+
+        let first = try queryItems(makeLiveOptions())
+        let second = try queryItems(makeLiveOptions(binaryAudioEnabled: false))
+        let clientInstanceId = try XCTUnwrap(first["clientInstanceId"])
+        XCTAssertNotNil(UUID(uuidString: clientInstanceId))
+        XCTAssertEqual(clientInstanceId.count, 36)
+        XCTAssertEqual(clientInstanceId, clientInstanceId.lowercased())
+        XCTAssertEqual(clientInstanceId, second["clientInstanceId"])
+    }
+
+    func testLiveWebSocketClientSocketAttemptIDIncrementsForNewConnections() {
+        let invalidKeychain = makeInvalidBaseURLKeychain(servicePrefix: "livews.attempt")
+        defer { invalidKeychain.cleanup() }
+        let client = LiveWebSocketClient(keychain: invalidKeychain.keychain)
+        XCTAssertEqual(client.currentSocketAttemptID, 0)
+        client.connect(options: makeLiveOptions())
+        XCTAssertEqual(client.currentSocketAttemptID, 1)
+        client.connect(options: makeLiveOptions())
+        XCTAssertEqual(client.currentSocketAttemptID, 2)
+        XCTAssertEqual(RecordingLiveWebSocketProvider().currentSocketAttemptID, 0)
+        client.disconnect()
+    }
+
     func testLiveWebSocketURLBinaryAudioQueryReflectsOption() throws {
         let enabledOptions = makeLiveOptions()
         XCTAssertTrue(enabledOptions.binaryAudioEnabled)

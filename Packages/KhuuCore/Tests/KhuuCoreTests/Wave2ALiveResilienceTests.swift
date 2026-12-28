@@ -7,7 +7,7 @@ struct Wave2AStreamWatchdogTests {
     @Test("Confirmed-speech accumulation ignores invalid frames, resolves clocks, and resets")
     func confirmedSpeechAccumulationAndReset() {
         var watchdog = LiveStreamWatchdog()
-        #expect(watchdog.unansweredSpeechThresholdMs == 18_000)
+        #expect(watchdog.unansweredSpeechThresholdMs == 12_000)
         #expect(watchdog.unansweredSpeechMinDurationMs == 1_200)
         #expect(watchdog.unansweredSpeechStartedAtMs == nil)
         #expect(watchdog.unansweredSpeechAccumulatedMs == 0)
@@ -114,7 +114,7 @@ struct Wave2AStreamWatchdogTests {
             liveState: .listening,
             activeTurnsCount: 0,
             isVoiceDetected: false,
-            nowMs: 17_999
+            nowMs: 11_999
         )
         #expect(beforeThreshold == StreamWatchdogDecision(
             stalled: false,
@@ -130,7 +130,7 @@ struct Wave2AStreamWatchdogTests {
             liveState: .listening,
             activeTurnsCount: 0,
             isVoiceDetected: false,
-            nowMs: 18_000
+            nowMs: 12_000
         )
         #expect(stalled == StreamWatchdogDecision(
             stalled: true,
@@ -146,7 +146,7 @@ struct Wave2AStreamWatchdogTests {
             liveState: .listening,
             activeTurnsCount: 0,
             isVoiceDetected: false,
-            nowMs: 18_100
+            nowMs: 12_100
         )
         #expect(duplicate == StreamWatchdogDecision(
             stalled: true,
@@ -168,7 +168,7 @@ struct Wave2AStreamWatchdogTests {
             liveState: .listening,
             activeTurnsCount: 0,
             isVoiceDetected: false,
-            nowMs: 37_000
+            nowMs: 31_000
         )
         #expect(secondEpisode == StreamWatchdogDecision(
             stalled: true,
@@ -188,7 +188,7 @@ struct Wave2AStreamWatchdogTests {
             liveState: .listening,
             activeTurnsCount: 0,
             isVoiceDetected: false,
-            nowMs: 22_999
+            nowMs: 16_999
         )
         #expect(!before.stalled)
         #expect(!before.shouldForceReconnect)
@@ -198,11 +198,126 @@ struct Wave2AStreamWatchdogTests {
             liveState: .listening,
             activeTurnsCount: 0,
             isVoiceDetected: false,
-            nowMs: 23_000
+            nowMs: 17_000
         )
         #expect(atThreshold.stalled)
         #expect(atThreshold.stallStateChanged)
         #expect(atThreshold.shouldForceReconnect)
+    }
+
+    @Test("Control frames refresh transport liveness without masking deaf-ASR stalls")
+    func controlFramesDoNotMaskDeafASR() {
+        var watchdog = LiveStreamWatchdog()
+        watchdog.noteConfirmedSpeechFrame(durationMs: 1_200, nowMs: 1_000)
+        #expect(watchdog.unansweredSpeechStartedAtMs == 1_000)
+        #expect(watchdog.unansweredSpeechAccumulatedMs == 1_200)
+
+        // A guardrail event or empty turnComplete arrives mid-episode. It proves socket
+        // liveness, but must never count as server translation progress.
+        watchdog.noteControlFrameReceived(nowMs: 6_000)
+        #expect(watchdog.lastControlFrameAtMs == 6_000)
+        #expect(watchdog.lastInboundAtMs == 6_000)
+        #expect(watchdog.lastServerFrameAtMs == 0)
+        #expect(watchdog.lastProgressFrameAtMs == 0)
+        #expect(watchdog.unansweredSpeechStartedAtMs == 1_000)
+        #expect(watchdog.unansweredSpeechAccumulatedMs == 1_200)
+
+        let beforeThreshold = watchdog.evaluate(
+            liveMode: "auto",
+            liveState: .listening,
+            activeTurnsCount: 0,
+            isVoiceDetected: false,
+            nowMs: 12_999
+        )
+        #expect(!beforeThreshold.stalled)
+        #expect(!beforeThreshold.shouldForceReconnect)
+
+        let stalled = watchdog.evaluate(
+            liveMode: "auto",
+            liveState: .listening,
+            activeTurnsCount: 0,
+            isVoiceDetected: false,
+            nowMs: 13_000
+        )
+        #expect(stalled == StreamWatchdogDecision(
+            stalled: true,
+            stallStateChanged: true,
+            shouldForceReconnect: true
+        ))
+
+        // Control traffic during an active deaf-ASR stall must not clear or delay it.
+        let recoveredFromSocketStale = watchdog.noteControlFrameReceived(nowMs: 20_000)
+        #expect(!recoveredFromSocketStale)
+        #expect(watchdog.isStreamStalled)
+        #expect(watchdog.unansweredSpeechStartedAtMs == 1_000)
+        #expect(watchdog.unansweredSpeechAccumulatedMs == 1_200)
+        let stillStalled = watchdog.evaluate(
+            liveMode: "auto",
+            liveState: .listening,
+            activeTurnsCount: 0,
+            isVoiceDetected: false,
+            nowMs: 20_100
+        )
+        #expect(stillStalled == StreamWatchdogDecision(
+            stalled: true,
+            stallStateChanged: false,
+            shouldForceReconnect: false
+        ))
+
+        // A genuine server progress frame still clears the episode.
+        let cleared = watchdog.noteServerFrame(nowMs: 21_000)
+        #expect(cleared)
+        #expect(!watchdog.isStreamStalled)
+        #expect(watchdog.lastProgressFrameAtMs == 21_000)
+        #expect(watchdog.unansweredSpeechStartedAtMs == nil)
+        #expect(watchdog.unansweredSpeechAccumulatedMs == 0)
+
+        // Control-only traffic must not mask an active translation stall either.
+        var translating = LiveStreamWatchdog()
+        _ = translating.noteServerFrame(nowMs: 1_000)
+        _ = translating.evaluate(
+            liveMode: "auto",
+            liveState: .translating,
+            activeTurnsCount: 0,
+            isVoiceDetected: false,
+            nowMs: 1_000
+        )
+        _ = translating.noteControlFrameReceived(nowMs: 4_000)
+        let translatingStalled = translating.evaluate(
+            liveMode: "auto",
+            liveState: .translating,
+            activeTurnsCount: 0,
+            isVoiceDetected: false,
+            nowMs: 7_001
+        )
+        #expect(translatingStalled.stalled)
+    }
+
+    @Test("Control frames heal stale socket liveness without touching translation stall state")
+    func controlFrameSocketLivenessRecovery() {
+        var watchdog = LiveStreamWatchdog()
+        _ = watchdog.evaluateSocketLiveness(
+            isConnected: true,
+            lastInboundAtMs: 1_000,
+            nowMs: 1_000,
+            staleThresholdMs: 100,
+            forceReconnectAfterMs: 200
+        )
+        let stale = watchdog.evaluateSocketLiveness(
+            isConnected: true,
+            nowMs: 1_201,
+            staleThresholdMs: 100,
+            forceReconnectAfterMs: 200
+        )
+        #expect(stale.staleStateChanged)
+        #expect(stale.shouldForceReconnect)
+        #expect(watchdog.isSocketStale)
+
+        let recovered = watchdog.noteControlFrameReceived(nowMs: 2_000)
+        #expect(recovered)
+        #expect(!watchdog.isSocketStale)
+        #expect(!watchdog.didForceReconnectForSocketStale)
+        #expect(watchdog.lastInboundAtMs == 2_000)
     }
 
     @Test("Active translation stall still wins over confirmed-speech path")
@@ -905,6 +1020,80 @@ struct Wave2APlaybackProgressTrackerTests {
         #expect(!completed.hasPendingTurns)
     }
 
+    @Test("drainForPlaybackStop leaves queued completed turns untouched and keeps unplayed emittedStart false")
+    func drainForPlaybackStopQueuedCompletedAndUnplayed() {
+        var tracker = LivePlaybackProgressTracker()
+        tracker.recordChunk(turnId: 1, chunkMs: 300, nowMs: 0, text: "head")
+        tracker.recordChunk(turnId: 2, chunkMs: 400, nowMs: 0, text: "queued")
+        tracker.markStreamCompleted(turnId: 2)
+        #expect(tracker.setPlaybackActive(true, nowMs: 0).isEmpty)
+        #expect(tracker.tick(nowMs: 100) == [
+            .init(turnId: 1, playedMs: 100, durationMs: 300, audioEnded: false, text: "head"),
+        ])
+
+        let paused = tracker.setPlaybackActive(false, nowMs: 150)
+        // Turn 2 is a queued completed stream behind an open head: it must not be finalized
+        // or reported as fully played.
+        #expect(paused == [
+            .init(turnId: 1, playedMs: 100, durationMs: 300, audioEnded: false, text: "head"),
+        ])
+        #expect(tracker.pendingTurnIds == [1, 2])
+
+        // Unplayed open turns never synthesize emittedStart, so cancelTurn treats them unstarted.
+        var unplayed = LivePlaybackProgressTracker()
+        unplayed.recordChunk(turnId: 7, chunkMs: 500, nowMs: 0, text: "unplayed")
+        #expect(unplayed.setPlaybackActive(true, nowMs: 0).isEmpty)
+        #expect(unplayed.setPlaybackActive(false, nowMs: 0) == [
+            .init(turnId: 7, playedMs: 0, durationMs: 500, audioEnded: false, text: "unplayed"),
+        ])
+        #expect(unplayed.cancelTurn(turnId: 7) == nil)
+
+        // Resume drains turn 1, then turn 2 still plays its own 400 ms instead of being skipped.
+        #expect(tracker.setPlaybackActive(true, nowMs: 1_000).isEmpty)
+        #expect(tracker.tick(nowMs: 1_200) == [
+            .init(turnId: 1, playedMs: 300, durationMs: 300, audioEnded: false, text: "head"),
+        ])
+        #expect(tracker.markStreamCompleted(turnId: 1) == .init(
+            turnId: 1,
+            playedMs: 300,
+            durationMs: 300,
+            audioEnded: true,
+            text: "head"
+        ))
+        #expect(tracker.pendingTurnIds == [2])
+        #expect(tracker.tick(nowMs: 1_600) == [
+            .init(turnId: 2, playedMs: 400, durationMs: 400, audioEnded: true, text: "queued"),
+        ])
+        #expect(!tracker.hasPendingTurns)
+    }
+
+    @Test("paused tick evicts stalled drained open head when newer turns are queued")
+    func pausedTickEvictsStalledOpenHead() {
+        var tracker = LivePlaybackProgressTracker(openHeadStallFallbackMs: 500)
+        tracker.recordChunk(turnId: 1, chunkMs: 200, nowMs: 0, text: "one")
+        tracker.recordChunk(turnId: 2, chunkMs: 300, nowMs: 0, text: "two")
+        #expect(tracker.setPlaybackActive(true, nowMs: 0).isEmpty)
+        #expect(tracker.tick(nowMs: 200) == [
+            .init(turnId: 1, playedMs: 200, durationMs: 200, audioEnded: false, text: "one"),
+        ])
+        #expect(tracker.setPlaybackActive(false, nowMs: 200).map(\.turnId) == [1, 2])
+        #expect(tracker.pendingTurnIds == [1, 2])
+        #expect(tracker.tick(nowMs: 499).isEmpty)
+        #expect(tracker.tick(nowMs: 500) == [
+            .init(turnId: 1, playedMs: 200, durationMs: 200, audioEnded: true, text: "one"),
+        ])
+        #expect(tracker.pendingTurnIds == [2])
+
+        // Without a newer queued turn the single open head is still preserved.
+        var single = LivePlaybackProgressTracker(openHeadStallFallbackMs: 500)
+        single.recordChunk(turnId: 3, chunkMs: 200, nowMs: 0, text: "only")
+        #expect(single.setPlaybackActive(true, nowMs: 0).isEmpty)
+        _ = single.tick(nowMs: 200)
+        _ = single.setPlaybackActive(false, nowMs: 200)
+        #expect(single.tick(nowMs: 10_000).isEmpty)
+        #expect(single.pendingTurnIds == [3])
+    }
+
     @Test("tick clamps extreme finite clock deltas to 0...3,600,000ms before Int conversion")
     func tickClampsExtremeDeltas() {
         var tracker = LivePlaybackProgressTracker()
@@ -1001,6 +1190,45 @@ struct Wave2AHandshakeBufferTests {
         #expect(buffered.bufferedBytes == 128_000)
         #expect(buffered.droppedFrames == 0)
         #expect(buffered.droppedBytes == 0)
+    }
+
+    @Test("ManualHandshakeBuffer reset during drain aborts stale delivery and preserves new generation")
+    func handshakeBufferResetDuringDrain() {
+        let buffer = ManualHandshakeBuffer()
+        buffer.reset(mode: "manual")
+        let oldBase64 = Data([1, 2, 3, 4]).base64EncodedString()
+        let oldRaw = Data([5, 6, 7, 8])
+        _ = buffer.acceptCapturedFrames([oldBase64])
+        _ = buffer.acceptCapturedPCM16Frames([oldRaw])
+
+        var sentBase64: [[String]] = []
+        var sentRaw: [[Data]] = []
+        buffer.markReadyAndDrainPayloads(
+            deliverControl: {},
+            sendAudioBase64: { chunks in
+                sentBase64.append(chunks)
+                // Simulate a reconnect reset landing reentrantly from the send callback.
+                buffer.reset(mode: "auto-reconnect")
+                _ = buffer.acceptCapturedFrames([Data([9, 10]).base64EncodedString()])
+            },
+            sendAudioPCM16: { chunks in
+                sentRaw.append(chunks)
+            }
+        )
+        #expect(sentBase64.count == 1)
+        #expect(sentRaw.isEmpty)
+        #expect(!buffer.isReady())
+        #expect(buffer.health().mode == "auto-reconnect")
+        #expect(buffer.health().bufferedFrames == 1)
+
+        var freshBase64: [String] = []
+        buffer.markReadyAndDrainPayloads(
+            deliverControl: {},
+            sendAudioBase64: { freshBase64.append(contentsOf: $0) },
+            sendAudioPCM16: { _ in }
+        )
+        #expect(freshBase64 == [Data([9, 10]).base64EncodedString()])
+        #expect(buffer.isReady())
     }
 
     @Test("BoundedOutboundRingBuffer saturates dropped byte/frame counters instead of trapping")

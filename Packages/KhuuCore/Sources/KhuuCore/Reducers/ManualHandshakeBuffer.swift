@@ -52,6 +52,7 @@ public final class ManualHandshakeBuffer: @unchecked Sendable {
         var mode: String?
         var isReady: Bool = false
         var handshakeInProgress: Bool = false
+        var generation: UInt64 = 0
         var bufferedFrames: [BufferedPCMFrame] = []
         var bufferedBytes: Int = 0
         var droppedFrames: Int = 0
@@ -192,6 +193,7 @@ public final class ManualHandshakeBuffer: @unchecked Sendable {
 
     public func reset(mode: String?) {
         lock.withLock { state in
+            state.generation &+= 1
             state.mode = mode
             state.isReady = false
             state.handshakeInProgress = false
@@ -336,14 +338,23 @@ public final class ManualHandshakeBuffer: @unchecked Sendable {
 
     private func dispatchDrainBatches(
         _ batches: [DrainBatch],
+        generation: UInt64,
         sendBase64: ([String]) -> Void,
         sendPCM16: ([Data]) -> Void
-    ) {
+    ) -> Bool {
         for batch in batches {
+            guard isDrainCurrent(generation) else { return false }
             switch batch {
             case .base64(let chunks): sendBase64(chunks)
             case .raw(let chunks): sendPCM16(chunks)
             }
+        }
+        return isDrainCurrent(generation)
+    }
+
+    private func isDrainCurrent(_ generation: UInt64) -> Bool {
+        lock.withLock { state in
+            state.generation == generation && state.handshakeInProgress
         }
     }
 
@@ -353,33 +364,54 @@ public final class ManualHandshakeBuffer: @unchecked Sendable {
         sendPCM16: ([Data]) -> Void
     ) {
         var initialBatches: [DrainBatch]?
+        var drainGeneration: UInt64 = 0
         lock.withLock { state in
             guard !state.isReady, !state.handshakeInProgress else { return }
             state.handshakeInProgress = true
+            drainGeneration = state.generation
             initialBatches = Self.takeBatchesLocked(&state)
         }
         guard let initialBatches else { return }
 
+        // A reentrant/concurrent reset starts a new generation and must prevent this
+        // drain from delivering stale control/audio or marking the new generation ready.
+        guard isDrainCurrent(drainGeneration) else { return }
         deliverControl()
+        guard isDrainCurrent(drainGeneration) else { return }
         if initialBatches.isEmpty {
             sendBase64([])
-        } else {
-            dispatchDrainBatches(initialBatches, sendBase64: sendBase64, sendPCM16: sendPCM16)
+        } else if !dispatchDrainBatches(
+            initialBatches,
+            generation: drainGeneration,
+            sendBase64: sendBase64,
+            sendPCM16: sendPCM16
+        ) {
+            return
         }
 
-        while true {
+        while isDrainCurrent(drainGeneration) {
             var nextBatches: [DrainBatch]?
+            var becameReady = false
             lock.withLock { state in
-                guard state.handshakeInProgress else { return }
+                guard state.generation == drainGeneration, state.handshakeInProgress else { return }
                 if state.bufferedFrames.isEmpty {
                     state.handshakeInProgress = false
                     state.isReady = true
+                    becameReady = true
                     return
                 }
                 nextBatches = Self.takeBatchesLocked(&state)
             }
-            guard let nextBatches else { break }
-            dispatchDrainBatches(nextBatches, sendBase64: sendBase64, sendPCM16: sendPCM16)
+            if becameReady { return }
+            guard let nextBatches else { return }
+            guard dispatchDrainBatches(
+                nextBatches,
+                generation: drainGeneration,
+                sendBase64: sendBase64,
+                sendPCM16: sendPCM16
+            ) else {
+                return
+            }
         }
     }
 
