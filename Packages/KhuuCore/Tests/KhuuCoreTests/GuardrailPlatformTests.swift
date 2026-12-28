@@ -108,4 +108,116 @@ struct GuardrailPlatformTests {
             #expect(result.reason == .repetitionLoop, "output=\(punctuated) \(result)")
         }
     }
+
+    @Test("Faithful Thai repeats pass including unspaced and embedded forms")
+    func faithfulThaiRepetitionParity() {
+        func evaluate(
+            source: String,
+            output: String,
+            target: LanguageCode = .th
+        ) -> TranslationGuardrailResult {
+            TranslationGuardrail.evaluate(
+                sourceText: source,
+                outputText: output,
+                targetLang: target
+            )
+        }
+
+        #expect(TranslationGuardrail.isFaithfulRepeatedInterjection(
+            output: "ครับ ครับ ครับ",
+            source: "Yes, yes, yes!"
+        ))
+        #expect(TranslationGuardrail.isFaithfulRepeatedInterjection(
+            output: "ไม่ ไม่ ไม่ ครับ",
+            source: "No, no, no!"
+        ))
+        #expect(TranslationGuardrail.isFaithfulRepeatedInterjection(
+            output: "ไม่ไม่ไม่",
+            source: "No, no, no!"
+        ))
+        #expect(TranslationGuardrail.isFaithfulRepeatedInterjection(
+            output: "ใช่ใช่ใช่",
+            source: "Yes, yes, yes!"
+        ))
+        #expect(TranslationGuardrail.isFaithfulRepeatedInterjection(
+            output: "ครับครับครับ",
+            source: "Yes, yes, yes!"
+        ))
+        #expect(TranslationGuardrail.isFaithfulRepeatedInterjection(
+            output: "รอเดี๋ยว รอเดี๋ยว รอเดี๋ยว ฉันกำลังไป",
+            source: "Wait, wait, wait, I'm coming"
+        ))
+        #expect(TranslationGuardrail.isFaithfulRepeatedInterjection(
+            output: "No, no, no, don't go",
+            source: "ไม่ ไม่ ไม่ อย่าไป"
+        ))
+
+        #expect(evaluate(source: "Yes, yes, yes!", output: "ครับ ครับ ครับ").ok)
+        #expect(evaluate(source: "No, no, no!", output: "ไม่ ไม่ ไม่ ครับ").ok)
+        #expect(evaluate(source: "No, no, no!", output: "ไม่ไม่ไม่").ok)
+        #expect(evaluate(source: "Yes, yes, yes!", output: "ใช่ใช่ใช่").ok)
+        #expect(evaluate(source: "Yes, yes, yes!", output: "ครับครับครับ").ok)
+        #expect(evaluate(
+            source: "Wait, wait, wait, I'm coming",
+            output: "รอเดี๋ยว รอเดี๋ยว รอเดี๋ยว ฉันกำลังไป"
+        ).ok)
+        #expect(evaluate(
+            source: "ไม่ ไม่ ไม่ อย่าไป",
+            output: "No, no, no, don't go",
+            target: .en
+        ).ok)
+        // More repeats than the source run still reject.
+        #expect(evaluate(
+            source: "No, no, no!",
+            output: "ครับ ครับ ครับ ครับ"
+        ).reason == .repetitionLoop)
+        #expect(evaluate(
+            source: "No, no, no!",
+            output: "ไม่ ไม่ ไม่ ครับ ครับ"
+        ).reason == .repetitionLoop)
+    }
+
+    @Test("Unspaced 2-scalar Thai overlaps pass while ungrounded Thai and Latin loops reject")
+    func unspacedThaiLoopThresholds() {
+        let longSource = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"
+        func evaluate(
+            source: String = "abcdefghijklmnopqrstuvwxyz",
+            output: String,
+            target: LanguageCode = .th
+        ) -> TranslationGuardrailResult {
+            TranslationGuardrail.evaluate(
+                sourceText: source,
+                outputText: output,
+                targetLang: target
+            )
+        }
+
+        // Accidental unspaced 2-scalar triple inside natural Thai prose passes.
+        #expect(evaluate(
+            source: "The weather is very nice today",
+            output: "วันนี้อากาศดีดีดีนะครับ"
+        ).ok)
+        #expect(evaluate(output: "นะนะนะ").ok)
+
+        for output in [
+            "ไม่ไม่ไม่",
+            "สวัสดีสวัสดีสวัสดี",
+            "ครับครับครับ",
+            "นะ นะ นะ",
+            "นะนะนะนะ",
+            "สวัสดีสวัสดีสวัสดีสวัสดีสวัสดี",
+        ] {
+            let result = evaluate(source: longSource, output: output)
+            #expect(result.reason == .repetitionLoop, "output=\(output) result=\(result)")
+        }
+        for output in [
+            "no no no",
+            "no no no no",
+            "hello hello hello hello hello",
+            "hellohellohello",
+        ] {
+            let result = evaluate(source: longSource, output: output, target: .en)
+            #expect(result.reason == .repetitionLoop, "output=\(output) result=\(result)")
+        }
+    }
 }

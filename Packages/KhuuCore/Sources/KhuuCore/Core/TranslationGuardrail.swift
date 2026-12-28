@@ -58,6 +58,8 @@ public enum TranslationGuardrail {
     private static let minimumRepeatedThaiScalars = 6
     private static let maximumRepeatedThaiRunLength = 16
     private static let requiredThaiRunRepeats = 3
+    private static let thaiRunAlwaysRejectRepeats = 4
+    private static let thaiRunShortChunkScalars = 2
     private static let thaiRunSeparatorScalars: Set<UInt32> = [
         0x20, 0x09, 0x0A, 0x2C, 0x2E, 0x3B, 0x3A, 0x21, 0x3F,
         0x2026, 0x2014, 0x2013, 0x2D,
@@ -65,7 +67,11 @@ public enum TranslationGuardrail {
 
     private static let minimumRepeatingTokenCount = 3
     private static let maximumRepeatingSpan = 8
-    private static let tokenTrimCharacterSet = CharacterSet(charactersIn: ".!?,;:\"'“”‘’()[]…")
+    private static let maxFaithfulRepeatedInterjectionCount = 4
+    private static let maxFaithfulSourceExtraTokensPure = 1
+    private static let maxFaithfulSourceExtraTokensEmbedded = 2
+    private static let maxFaithfulOutputExtraTokensEmbedded = 3
+    private static let tokenTrimCharacterSet = CharacterSet(charactersIn: ".!?,;:\"'“”‘’()[]…—–-")
 
     private static let gzipHeaderTrailerOverhead = 18
     private static let maximumLzMatchDistance = 32_768
@@ -798,40 +804,332 @@ public enum TranslationGuardrail {
         return tokens
     }
 
+    private struct ThaiRepeatMeasurement {
+        let repeats: Int
+        let hadSeparatorBetweenCopies: Bool
+        let end: Int
+    }
+
+    private struct ThaiRepeatAnalysis {
+        let maxRepeats: Int
+        let hasTrailingContent: Bool
+    }
+
+    private struct TokenRepeatAnalysis {
+        let maxRun: Int
+        let hasTrailingContent: Bool
+    }
+
+    private struct SourceRepeatProfile {
+        let maxRepeatCount: Int
+        let tokenCount: Int
+        let hasTrailingContent: Bool
+    }
+
+    private static func measureThaiRepeat(
+        scalars: [Unicode.Scalar],
+        start: Int,
+        length: Int
+    ) -> ThaiRepeatMeasurement {
+        var cursor = start + length
+        var repeats = 1
+        var hadSeparatorBetweenCopies = false
+        while true {
+            var probe = cursor
+            var skippedSeparator = false
+            while probe < scalars.count, isThaiRunSeparator(scalars[probe]) {
+                probe += 1
+                skippedSeparator = true
+            }
+            let probeEnd = probe + length
+            guard probeEnd <= scalars.count else { break }
+            var same = true
+            for offset in 0..<length {
+                if scalars[probe + offset] != scalars[start + offset] {
+                    same = false
+                    break
+                }
+            }
+            guard same else { break }
+            repeats += 1
+            if skippedSeparator { hadSeparatorBetweenCopies = true }
+            cursor = probeEnd
+        }
+        return ThaiRepeatMeasurement(
+            repeats: repeats,
+            hadSeparatorBetweenCopies: hadSeparatorBetweenCopies,
+            end: cursor
+        )
+    }
+
+    private static func hasNonSeparatorAfter(
+        _ scalars: [Unicode.Scalar],
+        from index: Int
+    ) -> Bool {
+        var probe = index
+        while probe < scalars.count, isThaiRunSeparator(scalars[probe]) {
+            probe += 1
+        }
+        return probe < scalars.count
+    }
+
+    /// Tightened unspaced Thai loop detector mirroring TS `hasUnspacedThaiLoop`:
+    /// rejects >=4 repeats of any 2..16-scalar chunk, >=3 repeats of a >=3-scalar
+    /// chunk, or >=3 separated repeats of a 2-scalar chunk; an unspaced 2-scalar
+    /// triple is treated as natural/accidental overlap.
+    private static func hasUnspacedThaiLoop(_ output: String) -> Bool {
+        let scalars = Array(output.unicodeScalars)
+        guard scalars.count >= minimumRepeatedThaiScalars else { return false }
+        for start in 0..<scalars.count {
+            guard isThaiScalar(scalars[start]) else { continue }
+            let maxLength = min(maximumRepeatedThaiRunLength, scalars.count - start)
+            guard maxLength >= 2 else { continue }
+            for length in 2...maxLength {
+                let groupEnd = start + length
+                let group = scalars[start..<groupEnd]
+                guard group.allSatisfy(isThaiScalar) else { break }
+                let measurement = measureThaiRepeat(scalars: scalars, start: start, length: length)
+                if measurement.repeats >= thaiRunAlwaysRejectRepeats {
+                    return true
+                }
+                if measurement.repeats >= requiredThaiRunRepeats {
+                    if length > thaiRunShortChunkScalars {
+                        return true
+                    }
+                    if length == thaiRunShortChunkScalars && measurement.hadSeparatorBetweenCopies {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private static func analyzeThaiRepeatSource(_ source: String) -> ThaiRepeatAnalysis {
+        let scalars = Array(source.unicodeScalars)
+        guard scalars.count >= minimumRepeatedThaiScalars else {
+            return ThaiRepeatAnalysis(maxRepeats: 0, hasTrailingContent: false)
+        }
+        var maxRepeats = 0
+        var hasTrailingContent = false
+        for start in 0..<scalars.count {
+            guard isThaiScalar(scalars[start]) else { continue }
+            let maxLength = min(maximumRepeatedThaiRunLength, scalars.count - start)
+            guard maxLength >= 2 else { continue }
+            for length in 2...maxLength {
+                let groupEnd = start + length
+                let group = scalars[start..<groupEnd]
+                guard group.allSatisfy(isThaiScalar) else { break }
+                let measurement = measureThaiRepeat(scalars: scalars, start: start, length: length)
+                guard measurement.repeats >= requiredThaiRunRepeats else { continue }
+                let trailing = hasNonSeparatorAfter(scalars, from: measurement.end)
+                if measurement.repeats > maxRepeats {
+                    maxRepeats = measurement.repeats
+                    hasTrailingContent = trailing
+                } else if measurement.repeats == maxRepeats && trailing {
+                    hasTrailingContent = true
+                }
+            }
+        }
+        return ThaiRepeatAnalysis(maxRepeats: maxRepeats, hasTrailingContent: hasTrailingContent)
+    }
+
+    private static func analyzeTokenRepeatSource(_ tokens: [String]) -> TokenRepeatAnalysis {
+        guard !tokens.isEmpty else {
+            return TokenRepeatAnalysis(maxRun: 0, hasTrailingContent: false)
+        }
+        var maxRun = 0
+        var hasTrailingContent = false
+        var index = 0
+        while index < tokens.count {
+            let token = tokens[index]
+            var end = index + 1
+            while end < tokens.count, tokens[end] == token {
+                end += 1
+            }
+            let runLength = end - index
+            let trailing = end < tokens.count
+            if runLength > maxRun {
+                maxRun = runLength
+                hasTrailingContent = trailing
+            } else if runLength == maxRun && trailing {
+                hasTrailingContent = true
+            }
+            index = end
+        }
+        return TokenRepeatAnalysis(maxRun: maxRun, hasTrailingContent: hasTrailingContent)
+    }
+
+    private static func resolveSourceRepeatProfile(_ source: String) -> SourceRepeatProfile? {
+        let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let sourceTokens = normalizeGuardrailLoopTokens(source)
+        let tokenAnalysis = analyzeTokenRepeatSource(sourceTokens)
+        let thaiAnalysis = analyzeThaiRepeatSource(source)
+        let maxRepeatCount = max(tokenAnalysis.maxRun, thaiAnalysis.maxRepeats)
+        guard maxRepeatCount >= minimumRepeatingTokenCount,
+              maxRepeatCount <= maxFaithfulRepeatedInterjectionCount else {
+            return nil
+        }
+        var hasTrailingContent = false
+        if tokenAnalysis.maxRun == maxRepeatCount {
+            hasTrailingContent = hasTrailingContent || tokenAnalysis.hasTrailingContent
+        }
+        if thaiAnalysis.maxRepeats == maxRepeatCount {
+            hasTrailingContent = hasTrailingContent || thaiAnalysis.hasTrailingContent
+        }
+        return SourceRepeatProfile(
+            maxRepeatCount: maxRepeatCount,
+            tokenCount: sourceTokens.count,
+            hasTrailingContent: hasTrailingContent
+        )
+    }
+
+    private static func pureUnspacedThaiRepeatCount(_ token: String) -> Int? {
+        let scalars = Array(token.unicodeScalars)
+        guard scalars.count >= 2 * requiredThaiRunRepeats,
+              scalars.allSatisfy(isThaiScalar) else {
+            return nil
+        }
+        let maxPeriod = min(
+            maximumRepeatedThaiRunLength,
+            scalars.count / requiredThaiRunRepeats
+        )
+        guard maxPeriod >= 2 else { return nil }
+        for period in 2...maxPeriod {
+            guard scalars.count % period == 0 else { continue }
+            let repeatCount = scalars.count / period
+            guard repeatCount >= requiredThaiRunRepeats else { continue }
+            var matches = true
+            for index in 0..<scalars.count {
+                if scalars[index] != scalars[index % period] {
+                    matches = false
+                    break
+                }
+            }
+            if matches { return repeatCount }
+        }
+        return nil
+    }
+
     /// Mirrors TS `isFaithfulRepeatedInterjection`: allows a literal translation of a
     /// genuinely 3x/4x-repeated emphatic source interjection (e.g. "No, no, no!" ->
-    /// "ไม่ ไม่ ไม่!"), with at most one trailing Thai polite particle.
+    /// "ไม่ ไม่ ไม่!" / "ไม่ไม่ไม่", or a short embedded repeat), with at most one
+    /// distinct trailing Thai polite particle. No 5+ repeats, multi-span loops, or
+    /// secondary loops are allowed.
     public static func isFaithfulRepeatedInterjection(output: String, source: String) -> Bool {
-        let sourceTokens = normalizeGuardrailLoopTokens(source)
-        guard sourceTokens.count >= 3 else { return false }
-        var sourceMaxRun = 0
-        var currentRun = 0
-        var previous: String?
-        for token in sourceTokens {
-            if token == previous {
-                currentRun += 1
-            } else {
-                currentRun = 1
-                previous = token
-            }
-            sourceMaxRun = max(sourceMaxRun, currentRun)
-        }
-        guard sourceMaxRun >= 3 else { return false }
-        guard sourceTokens.count <= sourceMaxRun + 1 else { return false }
-
-        var outputTokens = normalizeGuardrailLoopTokens(output)
+        guard let sourceProfile = resolveSourceRepeatProfile(source) else { return false }
+        let outputTokens = normalizeGuardrailLoopTokens(output)
+        guard !outputTokens.isEmpty else { return false }
         let politeParticles: Set<String> = [
             "ครับ", "ค่ะ", "คะ", "นะ", "นะครับ", "นะคะ", "จ้า", "ครับผม",
         ]
-        if let last = outputTokens.last, politeParticles.contains(last) {
-            outputTokens.removeLast()
+        var coreOutput = outputTokens
+        if outputTokens.count >= 4,
+           let last = outputTokens.last,
+           politeParticles.contains(last),
+           last != outputTokens[outputTokens.count - 2] {
+            coreOutput.removeLast()
         }
-        guard outputTokens.count >= 3, outputTokens.count <= 4 else { return false }
-        guard let first = outputTokens.first,
-              outputTokens.allSatisfy({ $0 == first }) else {
+        let maxCount = sourceProfile.maxRepeatCount
+        let pureSourceBound =
+            sourceProfile.tokenCount <= maxCount + maxFaithfulSourceExtraTokensPure
+
+        if coreOutput.count >= minimumRepeatingTokenCount,
+           coreOutput.count <= maxCount,
+           let first = coreOutput.first,
+           coreOutput.allSatisfy({ $0 == first }),
+           pureSourceBound,
+           !hasRawRepetitionLoop(first),
+           pureUnspacedThaiRepeatCount(first) == nil {
+            return true
+        }
+
+        if outputTokens.count == 1,
+           pureSourceBound,
+           let repeatCount = pureUnspacedThaiRepeatCount(outputTokens[0]),
+           repeatCount >= minimumRepeatingTokenCount,
+           repeatCount <= maxCount {
+            return true
+        }
+
+        guard sourceProfile.hasTrailingContent,
+              sourceProfile.tokenCount <=
+                maxCount + maxFaithfulSourceExtraTokensEmbedded else {
             return false
         }
-        return outputTokens.count <= sourceMaxRun
+
+        let firstToken = outputTokens[0]
+        var runCount = 0
+        while runCount < outputTokens.count, outputTokens[runCount] == firstToken {
+            runCount += 1
+        }
+        if runCount >= minimumRepeatingTokenCount,
+           runCount <= maxCount,
+           runCount < outputTokens.count,
+           outputTokens.count <= runCount + maxFaithfulOutputExtraTokensEmbedded,
+           !hasRawRepetitionLoop(firstToken),
+           pureUnspacedThaiRepeatCount(firstToken) == nil {
+            let trailingTokens = outputTokens[runCount...]
+            if !hasRawRepetitionLoop(trailingTokens.joined(separator: " ")) {
+                return true
+            }
+        }
+
+        if outputTokens.count >= 2,
+           let repeatCount = pureUnspacedThaiRepeatCount(firstToken),
+           repeatCount >= minimumRepeatingTokenCount,
+           repeatCount <= maxCount,
+           outputTokens.count <= repeatCount + maxFaithfulOutputExtraTokensEmbedded {
+            let trailingTokens = outputTokens[1...]
+            if !hasRawRepetitionLoop(trailingTokens.joined(separator: " ")) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    private static func hasRawRepetitionLoop(_ output: String) -> Bool {
+        if hasUnspacedThaiLoop(output) {
+            return true
+        }
+        if output.range(
+            of: #"([A-Za-zÄÖÜÕäöüõŠŽšž]{3,16})\1{2,}"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil {
+            return true
+        }
+        return hasRepeatingTokenSpanLoop(normalizeGuardrailLoopTokens(output))
+    }
+
+    private static func hasRepeatingTokenSpanLoop(_ tokens: [String]) -> Bool {
+        guard tokens.count >= minimumRepeatingTokenCount else { return false }
+        let maxSpan = min(maximumRepeatingSpan, tokens.count / 3)
+        guard maxSpan >= 1 else { return false }
+
+        for span in 1...maxSpan {
+            for start in 0...(tokens.count - span * 3) {
+                var repeats = 1
+                while start + (repeats + 1) * span <= tokens.count {
+                    let next = tokens[(start + repeats * span)..<(start + (repeats + 1) * span)]
+                    let base = tokens[start..<(start + span)]
+                    if next.elementsEqual(base) { repeats += 1 } else { break }
+                }
+                guard repeats >= 3 else { continue }
+                if span == 1 {
+                    if repeats >= 4 { return true }
+                    let token = tokens[start]
+                    let scalars = token.unicodeScalars
+                    let hasEnoughScalars = scalars.count >= 2
+                        || scalars.contains { isThaiScalar($0) }
+                    if hasEnoughScalars { return true }
+                } else {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     private static func hasRepeatingLoop(_ output: String, source: String) -> Bool {
@@ -844,45 +1142,11 @@ public enum TranslationGuardrail {
         return hasRepeatingNgramLoop(output, source: source)
     }
 
-    /// Mirrors backend `hasRepeatingNgramLoop`: scans 1..8-token spans for
-    /// >=3 consecutive repetitions. Single-token repeats reject at 4+ copies
-    /// unconditionally, and at 3 copies for real words unless the output is a
-    /// faithful literal translation of a genuinely repeated source interjection.
     private static func hasRepeatingNgramLoop(_ output: String, source: String) -> Bool {
-        let tokens = normalizeGuardrailLoopTokens(output)
-        guard tokens.count >= minimumRepeatingTokenCount else { return false }
-        let maxSpan = min(maximumRepeatingSpan, tokens.count / 3)
-        guard maxSpan >= 1 else { return false }
-        let faithfulRepeatedInterjection = isFaithfulRepeatedInterjection(output: output, source: source)
-
-        for span in 1...maxSpan {
-            for start in 0...(tokens.count - span * 3) {
-                var repeats = 1
-                while start + (repeats + 1) * span <= tokens.count {
-                    let next = tokens[(start + repeats * span)..<(start + (repeats + 1) * span)]
-                    let base = tokens[start..<(start + span)]
-                    if next.elementsEqual(base) { repeats += 1 } else { break }
-                }
-                guard repeats >= 3 else { continue }
-                if span == 1 {
-                    if repeats >= 4 {
-                        if faithfulRepeatedInterjection { continue }
-                        return true
-                    }
-                    let token = tokens[start]
-                    let scalars = token.unicodeScalars
-                    let hasEnoughScalars = scalars.count >= 2
-                        || scalars.contains { isThaiScalar($0) }
-                    if hasEnoughScalars {
-                        if faithfulRepeatedInterjection { continue }
-                        return true
-                    }
-                } else {
-                    return true
-                }
-            }
+        if isFaithfulRepeatedInterjection(output: output, source: source) {
+            return false
         }
-        return false
+        return hasRepeatingTokenSpanLoop(normalizeGuardrailLoopTokens(output))
     }
 
     private static func isThaiRunSeparator(_ scalar: Unicode.Scalar) -> Bool {
@@ -898,33 +1162,7 @@ public enum TranslationGuardrail {
         if isFaithfulRepeatedInterjection(output: output, source: source) {
             return false
         }
-        let scalars = Array(output.unicodeScalars)
-        guard scalars.count >= minimumRepeatedThaiScalars else { return false }
-        for start in 0..<scalars.count {
-            guard isThaiScalar(scalars[start]) else { continue }
-            let maxLength = min(maximumRepeatedThaiRunLength, scalars.count - start)
-            guard maxLength >= 2 else { continue }
-            for length in 2...maxLength {
-                let groupEnd = start + length
-                let group = scalars[start..<groupEnd]
-                guard group.allSatisfy(isThaiScalar) else { break }
-                var cursor = groupEnd
-                var repeats = 1
-                while repeats < requiredThaiRunRepeats {
-                    var probe = cursor
-                    while probe < scalars.count, isThaiRunSeparator(scalars[probe]) {
-                        probe += 1
-                    }
-                    let probeEnd = probe + length
-                    guard probeEnd <= scalars.count else { break }
-                    guard scalars[probe..<probeEnd].elementsEqual(group) else { break }
-                    repeats += 1
-                    cursor = probeEnd
-                }
-                if repeats >= requiredThaiRunRepeats { return true }
-            }
-        }
-        return false
+        return hasUnspacedThaiLoop(output)
     }
 
     /// Deterministic cross-platform compressed-size estimate (greedy LZ77 with a

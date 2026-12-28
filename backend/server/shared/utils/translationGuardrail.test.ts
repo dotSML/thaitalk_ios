@@ -834,7 +834,14 @@ test('isFaithfulRepeatedInterjection enforces strict repeated-interjection shape
     ['No, no, no!', 'ไม่ ไม่ ไม่!'],
     ['No, no, no!', 'ไม่ ไม่ ไม่ ครับ'],
     ['No, no, no, no!', 'ไม่ ไม่ ไม่ ไม่!'],
+    ['No, no, no, no!', 'ไม่ ไม่ ไม่ ครับ'],
     ['Oh no, no, no!', 'ไม่ ไม่ ไม่!'],
+    ['Yes, yes, yes!', 'ครับ ครับ ครับ'],
+    ['Yes, yes, yes!', 'ใช่ใช่ใช่'],
+    ['Yes, yes, yes!', 'ครับครับครับ'],
+    ['No, no, no!', 'ไม่ไม่ไม่'],
+    ["Wait, wait, wait, I'm coming", 'รอเดี๋ยว รอเดี๋ยว รอเดี๋ยว ฉันกำลังไป'],
+    ['ไม่ ไม่ ไม่ อย่าไป', "No, no, no, don't go"],
   ];
   for (const [source, output] of allowed) {
     assert.equal(
@@ -849,9 +856,12 @@ test('isFaithfulRepeatedInterjection enforces strict repeated-interjection shape
     ['No, no, no!', 'ไม่ ไม่ ไม่ ไม่ ไม่'],
     ['Okay', 'โอเค โอเค โอเค'],
     ['', 'okay okay okay'],
-    ['No, no, no!', 'ไม่ไม่ไม่'],
     ['No, no, no, I really mean it!', 'ไม่ ไม่ ไม่!'],
     ['No, no, no!', 'ไม่ ไม่ ไม่ ครับ ครับ'],
+    ['No, no, no!', 'ครับ ครับ ครับ ครับ'],
+    ['No, no, no!', 'ไม่ไม่ไม่ไม่'],
+    ['No, no, no, no, no!', 'ไม่ ไม่ ไม่ ไม่ ไม่'],
+    ["Wait, wait, wait, I'm coming", 'รอเดี๋ยว รอเดี๋ยว รอเดี๋ยว รอเดี๋ยว ฉันกำลังไป'],
   ];
   for (const [source, output] of rejected) {
     assert.equal(
@@ -867,6 +877,12 @@ test('TranslationGuardrail allows strictly faithful repeated interjections and r
     ['No, no, no!', 'ไม่ ไม่ ไม่!'],
     ['No, no, no!', 'ไม่ ไม่ ไม่ ครับ'],
     ['No, no, no, no!', 'ไม่ ไม่ ไม่ ไม่!'],
+    ['No, no, no, no!', 'ไม่ ไม่ ไม่ ครับ'],
+    ['Yes, yes, yes!', 'ครับ ครับ ครับ'],
+    ['Yes, yes, yes!', 'ใช่ใช่ใช่'],
+    ['Yes, yes, yes!', 'ครับครับครับ'],
+    ['No, no, no!', 'ไม่ไม่ไม่'],
+    ["Wait, wait, wait, I'm coming", 'รอเดี๋ยว รอเดี๋ยว รอเดี๋ยว ฉันกำลังไป'],
   ];
   for (const [sourceText, outputText] of faithfulPass) {
     const verdict = evaluateTranslationGuardrail({
@@ -881,12 +897,21 @@ test('TranslationGuardrail allows strictly faithful repeated interjections and r
     );
   }
 
+  const englishEmbedded = evaluateTranslationGuardrail({
+    sourceText: 'ไม่ ไม่ ไม่ อย่าไป',
+    outputText: "No, no, no, don't go",
+    targetLang: 'en',
+    sourceLang: 'th',
+  });
+  assert.equal(englishEmbedded.ok, true, JSON.stringify(englishEmbedded));
+
   const faithfulReject: Array<[string, string]> = [
     ['No, no, no!', 'ครับ okay okay okay'],
     ['No, no, no!', 'ไม่ ไม่ ไม่ ไม่ ไม่'],
     ['Okay', 'โอเค โอเค โอเค'],
     ['', 'okay okay okay'],
-    ['No, no, no!', 'ไม่ไม่ไม่'],
+    ['No, no, no!', 'ครับ ครับ ครับ ครับ'],
+    ['No, no, no!', 'ไม่ไม่ไม่ไม่'],
   ];
   for (const [sourceText, outputText] of faithfulReject) {
     const verdict = evaluateTranslationGuardrail({
@@ -904,6 +929,50 @@ test('TranslationGuardrail allows strictly faithful repeated interjections and r
       'repetition_loop',
       `${sourceText} -> ${outputText}: ${JSON.stringify(verdict)}`
     );
+  }
+});
+
+test('TranslationGuardrail tightens unspaced Thai loops while allowing source-matched repeats', () => {
+  const naturalSource = 'The weather is very nice today';
+  const accidental = evaluateTranslationGuardrail({
+    sourceText: naturalSource,
+    outputText: 'วันนี้อากาศดีดีดีนะครับ',
+    targetLang: 'th',
+  });
+  assert.equal(accidental.ok, true, JSON.stringify(accidental));
+
+  const twoScalarTriple = evaluateTranslationGuardrail({
+    sourceText: 'abcdefghijklmnopqrstuvwxyz',
+    outputText: 'นะนะนะ',
+    targetLang: 'th',
+  });
+  assert.equal(twoScalarTriple.ok, true, JSON.stringify(twoScalarTriple));
+
+  const ungroundedLoops: Array<[string, 'th' | 'en']> = [
+    ['ไม่ไม่ไม่', 'th'],
+    ['สวัสดีสวัสดีสวัสดี', 'th'],
+    ['ครับครับครับ', 'th'],
+    ['นะ นะ นะ', 'th'],
+    ['นะนะนะนะ', 'th'],
+    ['สวัสดีสวัสดีสวัสดีสวัสดีสวัสดี', 'th'],
+    ['no no no', 'en'],
+    ['no no no no', 'en'],
+    ['hello hello hello hello hello', 'en'],
+    ['hellohellohello', 'en'],
+  ];
+  const longSource = 'abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz';
+  for (const [outputText, targetLang] of ungroundedLoops) {
+    const verdict = evaluateTranslationGuardrail({
+      sourceText: longSource,
+      outputText,
+      targetLang,
+    });
+    assert.equal(
+      verdict.ok,
+      false,
+      `${outputText}: ${JSON.stringify(verdict)}`
+    );
+    assert.equal(verdict.reason, 'repetition_loop', outputText);
   }
 });
 

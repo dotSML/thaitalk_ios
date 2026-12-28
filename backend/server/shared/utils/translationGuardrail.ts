@@ -90,12 +90,23 @@ const TH_META_PHRASES: ReadonlyArray<string> = [
   'หมายเหตุ',
 ];
 
-const UNSPACED_THAI_LOOP_RE =
-  /([\u0E00-\u0E7F]{2,16})(?:[\s,.;:!?…—–-]*\1){2,}/u;
 const UNSPACED_LATIN_LOOP_RE =
   /([A-Za-zÄÖÜÕŠŽäöüõšž]{3,16})\1{2,}/iu;
 const TRAILING_PARENTHETICAL_RE = /\([^()]*\)\s*[.!?…]*$/u;
 const TRAILING_DASH_GLOSS_RE = /(?:—|–|--|\s-\s)([^—–]*?)\s*[.!?…]*$/u;
+
+const THAI_REPEAT_MIN_CHUNK_SCALARS = 2;
+const THAI_REPEAT_MAX_CHUNK_SCALARS = 16;
+const THAI_REPEAT_MIN_REPEATS = 3;
+const THAI_REPEAT_UNCONDITIONAL_REPEATS = 4;
+const THAI_REPEAT_SHORT_CHUNK_SCALARS = 2;
+const THAI_RUN_SEPARATOR_PUNCT_CODES: ReadonlySet<number> = new Set([
+  0x2c, 0x2e, 0x3b, 0x3a, 0x21, 0x3f, 0x2026, 0x2014, 0x2013, 0x2d,
+]);
+const MAX_FAITHFUL_REPEAT_COUNT = 4;
+const MAX_FAITHFUL_SOURCE_EXTRA_TOKENS_PURE = 1;
+const MAX_FAITHFUL_SOURCE_EXTRA_TOKENS_EMBEDDED = 2;
+const MAX_FAITHFUL_OUTPUT_EXTRA_TOKENS_EMBEDDED = 3;
 
 const SHORT_SOURCE_MAX_LEN = 12;
 const MEDIUM_SOURCE_MAX_LEN = 40;
@@ -262,57 +273,257 @@ function normalizeGuardrailLoopTokens(value: string): string[] {
     .filter(Boolean);
 }
 
-function maxConsecutiveSingleTokenRun(tokens: readonly string[]): number {
-  if (tokens.length === 0) return 0;
-  let maxRun = 1;
-  let runLength = 1;
-  for (let i = 1; i < tokens.length; i += 1) {
-    if (tokens[i] === tokens[i - 1]) {
-      runLength += 1;
-      if (runLength > maxRun) maxRun = runLength;
-    } else {
-      runLength = 1;
+function isThaiScalarChar(value: string): boolean {
+  const code = value.codePointAt(0);
+  return code !== undefined && code >= 0x0e00 && code <= 0x0e7f;
+}
+
+function isThaiRunSeparatorChar(value: string): boolean {
+  if (/\s/u.test(value)) return true;
+  const code = value.codePointAt(0);
+  return (
+    code !== undefined && THAI_RUN_SEPARATOR_PUNCT_CODES.has(code)
+  );
+}
+
+interface ThaiRepeatMeasurement {
+  repeats: number;
+  hadSeparatorBetweenCopies: boolean;
+  end: number;
+}
+
+function measureThaiRepeat(
+  scalars: readonly string[],
+  start: number,
+  length: number
+): ThaiRepeatMeasurement {
+  let cursor = start + length;
+  let repeats = 1;
+  let hadSeparatorBetweenCopies = false;
+  for (;;) {
+    let probe = cursor;
+    let skippedSeparator = false;
+    while (
+      probe < scalars.length &&
+      isThaiRunSeparatorChar(scalars[probe]!)
+    ) {
+      probe += 1;
+      skippedSeparator = true;
     }
+    const probeEnd = probe + length;
+    if (probeEnd > scalars.length) break;
+    let same = true;
+    for (let offset = 0; offset < length; offset += 1) {
+      if (scalars[probe + offset] !== scalars[start + offset]) {
+        same = false;
+        break;
+      }
+    }
+    if (!same) break;
+    repeats += 1;
+    if (skippedSeparator) hadSeparatorBetweenCopies = true;
+    cursor = probeEnd;
   }
-  return maxRun;
+  return { repeats, hadSeparatorBetweenCopies, end: cursor };
+}
+
+function hasNonSeparatorAfter(
+  scalars: readonly string[],
+  index: number
+): boolean {
+  let probe = index;
+  while (
+    probe < scalars.length &&
+    isThaiRunSeparatorChar(scalars[probe]!)
+  ) {
+    probe += 1;
+  }
+  return probe < scalars.length;
 }
 
 /**
- * Strictly recognizes a literal 3x/4x repeated interjection translation (e.g.
- * "No, no, no!" -> "ไม่ ไม่ ไม่!") where the source itself is a short repeated
- * interjection and the output core is an identical-token run no longer than the
- * source run. Allows at most one trailing Thai polite particle.
+ * Tightened unspaced Thai loop detector shared by the guardrail and transcript
+ * delooping. Rejects >=4 contiguous repeats of any 2..16-scalar chunk, >=3
+ * repeats of a >=3-scalar chunk, or >=3 separated repeats of a 2-scalar chunk;
+ * an unspaced 2-scalar triple is treated as natural/accidental overlap.
  */
-export function isFaithfulRepeatedInterjection(
-  output: string,
-  source: string
-): boolean {
-  const sourceTokens = normalizeGuardrailLoopTokens(source);
-  if (sourceTokens.length < 3) return false;
-  const sourceMaxRun = maxConsecutiveSingleTokenRun(sourceTokens);
-  if (sourceMaxRun < 3 || sourceTokens.length > sourceMaxRun + 1) {
+export function hasUnspacedThaiLoop(output: string): boolean {
+  const scalars = Array.from(output);
+  if (
+    scalars.length <
+    THAI_REPEAT_MIN_CHUNK_SCALARS * THAI_REPEAT_MIN_REPEATS
+  ) {
     return false;
   }
-
-  const outputTokens = normalizeGuardrailLoopTokens(output);
-  const lastToken = outputTokens[outputTokens.length - 1];
-  const coreOutput =
-    lastToken !== undefined && THAI_POLITE_PARTICLES.has(lastToken)
-      ? outputTokens.slice(0, -1)
-      : outputTokens;
-  if (coreOutput.length < 3 || coreOutput.length > 4) return false;
-  const firstToken = coreOutput[0];
-  if (!coreOutput.every((token) => token === firstToken)) return false;
-  return coreOutput.length <= sourceMaxRun;
+  for (let start = 0; start < scalars.length; start += 1) {
+    if (!isThaiScalarChar(scalars[start]!)) continue;
+    const maxLength = Math.min(
+      THAI_REPEAT_MAX_CHUNK_SCALARS,
+      scalars.length - start
+    );
+    for (
+      let length = THAI_REPEAT_MIN_CHUNK_SCALARS;
+      length <= maxLength;
+      length += 1
+    ) {
+      if (!isThaiScalarChar(scalars[start + length - 1]!)) break;
+      const measurement = measureThaiRepeat(scalars, start, length);
+      if (measurement.repeats >= THAI_REPEAT_UNCONDITIONAL_REPEATS) {
+        return true;
+      }
+      if (measurement.repeats >= THAI_REPEAT_MIN_REPEATS) {
+        if (length > THAI_REPEAT_SHORT_CHUNK_SCALARS) return true;
+        if (
+          length === THAI_REPEAT_SHORT_CHUNK_SCALARS &&
+          measurement.hadSeparatorBetweenCopies
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
 }
 
-function hasRepeatingNgramLoop(output: string, source = ''): boolean {
-  if (isFaithfulRepeatedInterjection(output, source)) return false;
+interface ThaiRepeatAnalysis {
+  maxRepeats: number;
+  hasTrailingContent: boolean;
+}
 
-  if (UNSPACED_THAI_LOOP_RE.test(output)) return true;
-  if (UNSPACED_LATIN_LOOP_RE.test(output)) return true;
+function analyzeThaiRepeatSource(source: string): ThaiRepeatAnalysis {
+  const scalars = Array.from(source);
+  let maxRepeats = 0;
+  let hasTrailingContent = false;
+  if (
+    scalars.length <
+    THAI_REPEAT_MIN_CHUNK_SCALARS * THAI_REPEAT_MIN_REPEATS
+  ) {
+    return { maxRepeats, hasTrailingContent };
+  }
+  for (let start = 0; start < scalars.length; start += 1) {
+    if (!isThaiScalarChar(scalars[start]!)) continue;
+    const maxLength = Math.min(
+      THAI_REPEAT_MAX_CHUNK_SCALARS,
+      scalars.length - start
+    );
+    for (
+      let length = THAI_REPEAT_MIN_CHUNK_SCALARS;
+      length <= maxLength;
+      length += 1
+    ) {
+      if (!isThaiScalarChar(scalars[start + length - 1]!)) break;
+      const measurement = measureThaiRepeat(scalars, start, length);
+      if (measurement.repeats < THAI_REPEAT_MIN_REPEATS) continue;
+      const trailing = hasNonSeparatorAfter(scalars, measurement.end);
+      if (measurement.repeats > maxRepeats) {
+        maxRepeats = measurement.repeats;
+        hasTrailingContent = trailing;
+      } else if (measurement.repeats === maxRepeats && trailing) {
+        hasTrailingContent = true;
+      }
+    }
+  }
+  return { maxRepeats, hasTrailingContent };
+}
 
-  const tokens = normalizeGuardrailLoopTokens(output);
+interface TokenRepeatAnalysis {
+  maxRun: number;
+  hasTrailingContent: boolean;
+}
+
+function analyzeTokenRepeatSource(
+  tokens: readonly string[]
+): TokenRepeatAnalysis {
+  let maxRun = 0;
+  let hasTrailingContent = false;
+  let index = 0;
+  while (index < tokens.length) {
+    let end = index + 1;
+    while (end < tokens.length && tokens[end] === tokens[index]) {
+      end += 1;
+    }
+    const runLength = end - index;
+    const trailing = end < tokens.length;
+    if (runLength > maxRun) {
+      maxRun = runLength;
+      hasTrailingContent = trailing;
+    } else if (runLength === maxRun && trailing) {
+      hasTrailingContent = true;
+    }
+    index = end;
+  }
+  return { maxRun, hasTrailingContent };
+}
+
+interface SourceRepeatProfile {
+  maxRepeatCount: number;
+  tokenCount: number;
+  hasTrailingContent: boolean;
+}
+
+function resolveSourceRepeatProfile(
+  source: string
+): SourceRepeatProfile | null {
+  if (!source.trim()) return null;
+  const sourceTokens = normalizeGuardrailLoopTokens(source);
+  const tokenProfile = analyzeTokenRepeatSource(sourceTokens);
+  const thaiProfile = analyzeThaiRepeatSource(source);
+  const maxRepeatCount = Math.max(
+    tokenProfile.maxRun,
+    thaiProfile.maxRepeats
+  );
+  if (
+    maxRepeatCount < 3 ||
+    maxRepeatCount > MAX_FAITHFUL_REPEAT_COUNT
+  ) {
+    return null;
+  }
+  let hasTrailingContent = false;
+  if (tokenProfile.maxRun === maxRepeatCount) {
+    hasTrailingContent =
+      hasTrailingContent || tokenProfile.hasTrailingContent;
+  }
+  if (thaiProfile.maxRepeats === maxRepeatCount) {
+    hasTrailingContent =
+      hasTrailingContent || thaiProfile.hasTrailingContent;
+  }
+  return {
+    maxRepeatCount,
+    tokenCount: sourceTokens.length,
+    hasTrailingContent,
+  };
+}
+
+function pureUnspacedThaiRepeatCount(token: string): number | null {
+  const scalars = Array.from(token);
+  if (
+    scalars.length <
+      THAI_REPEAT_MIN_CHUNK_SCALARS * THAI_REPEAT_MIN_REPEATS ||
+    !scalars.every((scalar) => isThaiScalarChar(scalar))
+  ) {
+    return null;
+  }
+  const maxPeriod = Math.min(
+    THAI_REPEAT_MAX_CHUNK_SCALARS,
+    Math.floor(scalars.length / THAI_REPEAT_MIN_REPEATS)
+  );
+  for (let period = THAI_REPEAT_MIN_CHUNK_SCALARS; period <= maxPeriod; period += 1) {
+    if (scalars.length % period !== 0) continue;
+    const repeatCount = scalars.length / period;
+    if (repeatCount < THAI_REPEAT_MIN_REPEATS) continue;
+    let matches = true;
+    for (let index = 0; index < scalars.length; index += 1) {
+      if (scalars[index] !== scalars[index % period]) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) return repeatCount;
+  }
+  return null;
+}
+
+function hasRepeatingTokenSpanLoop(tokens: readonly string[]): boolean {
   if (tokens.length < 3) return false;
 
   const maxSpan = Math.min(8, Math.floor(tokens.length / 3));
@@ -342,6 +553,130 @@ function hasRepeatingNgramLoop(output: string, source = ''): boolean {
     }
   }
   return false;
+}
+
+function hasRawRepetitionLoop(output: string): boolean {
+  if (hasUnspacedThaiLoop(output)) return true;
+  if (UNSPACED_LATIN_LOOP_RE.test(output)) return true;
+  return hasRepeatingTokenSpanLoop(normalizeGuardrailLoopTokens(output));
+}
+
+/**
+ * Strictly recognizes a literal 3x/4x repeated interjection translation (e.g.
+ * "No, no, no!" -> "ไม่ ไม่ ไม่!", "No, no, no!" -> "ไม่ไม่ไม่", or a short
+ * embedded repeat such as "Wait, wait, wait, I'm coming" ->
+ * "รอเดี๋ยว รอเดี๋ยว รอเดี๋ยว ฉันกำลังไป"). The source must itself contain a
+ * genuine 3x/4x repeated token or unspaced Thai chunk; the output may contain
+ * exactly one bounded matching repeat no longer than the source run (capped at
+ * 4), with at most one distinct trailing Thai polite particle. No 5+ repeats,
+ * multi-span loops, or secondary loops are allowed.
+ */
+export function isFaithfulRepeatedInterjection(
+  output: string,
+  source: string
+): boolean {
+  const sourceProfile = resolveSourceRepeatProfile(source);
+  if (!sourceProfile) return false;
+
+  const outputTokens = normalizeGuardrailLoopTokens(output);
+  if (outputTokens.length === 0) return false;
+
+  const lastIndex = outputTokens.length - 1;
+  const lastToken = outputTokens[lastIndex];
+  const previousToken = outputTokens[lastIndex - 1];
+  const coreOutput =
+    outputTokens.length >= 4 &&
+    lastToken !== undefined &&
+    previousToken !== undefined &&
+    THAI_POLITE_PARTICLES.has(lastToken) &&
+    lastToken !== previousToken
+      ? outputTokens.slice(0, -1)
+      : outputTokens;
+
+  const maxCount = sourceProfile.maxRepeatCount;
+  const pureSourceBound =
+    sourceProfile.tokenCount <=
+    maxCount + MAX_FAITHFUL_SOURCE_EXTRA_TOKENS_PURE;
+
+  if (coreOutput.length >= 3 && coreOutput.length <= maxCount) {
+    const firstToken = coreOutput[0]!;
+    if (
+      coreOutput.every((token) => token === firstToken) &&
+      pureSourceBound &&
+      !hasRawRepetitionLoop(firstToken) &&
+      pureUnspacedThaiRepeatCount(firstToken) === null
+    ) {
+      return true;
+    }
+  }
+
+  if (outputTokens.length === 1 && pureSourceBound) {
+    const repeatCount = pureUnspacedThaiRepeatCount(outputTokens[0]!);
+    if (
+      repeatCount !== null &&
+      repeatCount >= 3 &&
+      repeatCount <= maxCount
+    ) {
+      return true;
+    }
+  }
+
+  if (
+    !sourceProfile.hasTrailingContent ||
+    sourceProfile.tokenCount >
+      maxCount + MAX_FAITHFUL_SOURCE_EXTRA_TOKENS_EMBEDDED
+  ) {
+    return false;
+  }
+
+  const firstToken = outputTokens[0]!;
+  let runCount = 0;
+  while (
+    runCount < outputTokens.length &&
+    outputTokens[runCount] === firstToken
+  ) {
+    runCount += 1;
+  }
+  if (
+    runCount >= 3 &&
+    runCount <= maxCount &&
+    runCount < outputTokens.length &&
+    outputTokens.length <=
+      runCount + MAX_FAITHFUL_OUTPUT_EXTRA_TOKENS_EMBEDDED &&
+    !hasRawRepetitionLoop(firstToken) &&
+    pureUnspacedThaiRepeatCount(firstToken) === null
+  ) {
+    const trailingTokens = outputTokens.slice(runCount);
+    if (!hasRawRepetitionLoop(trailingTokens.join(' '))) {
+      return true;
+    }
+  }
+
+  if (outputTokens.length >= 2) {
+    const repeatCount = pureUnspacedThaiRepeatCount(firstToken);
+    if (
+      repeatCount !== null &&
+      repeatCount >= 3 &&
+      repeatCount <= maxCount &&
+      outputTokens.length <=
+        repeatCount + MAX_FAITHFUL_OUTPUT_EXTRA_TOKENS_EMBEDDED
+    ) {
+      const trailingTokens = outputTokens.slice(1);
+      if (!hasRawRepetitionLoop(trailingTokens.join(' '))) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+export function hasRepeatingNgramLoop(
+  output: string,
+  source = ''
+): boolean {
+  if (isFaithfulRepeatedInterjection(output, source)) return false;
+  return hasRawRepetitionLoop(output);
 }
 
 export interface EstonianMetaCheckParams {

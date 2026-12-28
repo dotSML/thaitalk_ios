@@ -20,8 +20,11 @@ import {
   isForeignOrNoiseHallucination,
   isInterpreterMetaCommentary,
 } from './translationLogic.ts';
-import { deloopTranscript } from './liveTranscriptLogic.ts';
-import { evaluateTranslationGuardrail } from './translationGuardrail.ts';
+import {
+  evaluateTranslationGuardrail,
+  hasRepeatingNgramLoop,
+  isFaithfulRepeatedInterjection,
+} from './translationGuardrail.ts';
 import {
   resolveDefaultAmericanSonioxVoice,
   resolveStarterMatchedSonioxVoice,
@@ -61,81 +64,15 @@ const LATIN_SCRIPT_RE = /[A-Za-zÄÖÜÕäöüõŠŽšž]/;
 const LATIN_SCRIPT_GLOBAL_RE = /[A-Za-zÄÖÜÕäöüõŠŽšž]/g;
 const LEAKED_DIRECTIVE_RE =
   /\[(?:Translate\s+[A-Za-z]+\s*->|INTERPRETER\s+REGISTER\s+UPDATE)/i;
-const PUNCTUATED_THAI_REPEAT_RE =
-  /([\u0E00-\u0E7F]{2,16})(?:[\s,.;:!?…—–-]*\1){2,}/u;
 const FAST_SPEECH_CHAR_RE = /[\p{L}\p{N}]/u;
 
 /**
- * Detects any repetition loop (unspaced Thai/Latin, 1-4 word n-gram loops, or
- * punctuated Thai chunk repeats) via `deloopTranscript` + punctuated Thai regex.
+ * Detects repetition loops using the unified source-aware guardrail helper
+ * (unspaced Thai/Latin, 1..8-token n-gram spans, and tightened Thai chunk rules).
  */
 export function hasFastTranslationRepetitionLoop(text: string): boolean {
   if (!text) return false;
-  if (deloopTranscript(text).hadLoop) return true;
-  return PUNCTUATED_THAI_REPEAT_RE.test(text);
-}
-
-const FAST_INTERJECTION_TOKEN_SPLIT_RE = /(?:\s|[,;—–…]|\.{2,})+/u;
-const FAST_INTERJECTION_OUTER_PUNCT_RE =
-  /^[\p{P}\p{S}]+|[\p{P}\p{S}]+$/gu;
-const FAST_THAI_TRAILING_POLITE_PARTICLE_RE =
-  /(?:ครับผม|นะครับ|นะคะ|ครับ|ค่ะ|คะ|นะ|จ้า)$/u;
-
-function normalizeFastInterjectionTokens(text: string): string[] {
-  return text
-    .split(FAST_INTERJECTION_TOKEN_SPLIT_RE)
-    .map((token) =>
-      token
-        .replace(FAST_INTERJECTION_OUTER_PUNCT_RE, '')
-        .toLowerCase()
-    )
-    .filter((token) => token.length > 0);
-}
-
-/**
- * Allows a faithful spaced translation of a source-driven repeated interjection
- * (e.g. "No, no, no!" -> "ไม่ ไม่ ไม่!" / "ไม่ ไม่ ไม่ ครับ") while still
- * rejecting decoder repetition loops. Self-contained so Fast Live validation does
- * not depend on translationGuardrail internals.
- */
-function isFaithfulRepeatedInterjection(
-  sourceText: string,
-  outputText: string
-): boolean {
-  const sourceTokens = normalizeFastInterjectionTokens(sourceText);
-  if (sourceTokens.length === 0) return false;
-  let sourceMaxRun = 1;
-  let currentRun = 1;
-  for (let i = 1; i < sourceTokens.length; i += 1) {
-    if (sourceTokens[i] === sourceTokens[i - 1]) {
-      currentRun += 1;
-      if (currentRun > sourceMaxRun) sourceMaxRun = currentRun;
-    } else {
-      currentRun = 1;
-    }
-  }
-  const coreOutput = normalizeFastInterjectionTokens(outputText);
-  if (coreOutput.length === 0) return false;
-  // Strip at most 1 trailing Thai polite particle from the output.
-  const lastIndex = coreOutput.length - 1;
-  const lastToken = coreOutput[lastIndex]!;
-  const strippedLast = lastToken.replace(
-    FAST_THAI_TRAILING_POLITE_PARTICLE_RE,
-    ''
-  );
-  if (strippedLast !== lastToken) {
-    if (strippedLast) {
-      coreOutput[lastIndex] = strippedLast;
-    } else {
-      coreOutput.pop();
-    }
-  }
-  if (coreOutput.length < 3 || coreOutput.length > 4) return false;
-  const firstToken = coreOutput[0]!;
-  if (!coreOutput.every((token) => token === firstToken)) return false;
-  if (coreOutput.length > sourceMaxRun) return false;
-  if (sourceTokens.length > sourceMaxRun + 1) return false;
-  return true;
+  return hasRepeatingNgramLoop(text);
 }
 
 export interface SonioxTtsStreamConfigPayload {
@@ -759,14 +696,7 @@ export function isInvalidFastTranslationMidStream(params: {
 }): boolean {
   const outClean = params.outputText.replace(/\s+/g, ' ').trim();
   if (!outClean) return false;
-  const faithfulRepeatedInterjection = isFaithfulRepeatedInterjection(
-    params.sourceText,
-    outClean
-  );
-  if (
-    !faithfulRepeatedInterjection &&
-    hasFastTranslationRepetitionLoop(outClean)
-  ) {
+  if (hasRepeatingNgramLoop(outClean, params.sourceText)) {
     return true;
   }
   if (LEAKED_DIRECTIVE_RE.test(outClean)) return true;
@@ -814,13 +744,10 @@ export function isInvalidFastTranslationFinal(params: {
   const outClean = params.outputText.replace(/\s+/g, ' ').trim();
   if (!outClean) return true;
   const faithfulRepeatedInterjection = isFaithfulRepeatedInterjection(
-    params.sourceText,
-    outClean
+    outClean,
+    params.sourceText
   );
-  if (
-    !faithfulRepeatedInterjection &&
-    hasFastTranslationRepetitionLoop(outClean)
-  ) {
+  if (hasRepeatingNgramLoop(outClean, params.sourceText)) {
     return true;
   }
   if (LEAKED_DIRECTIVE_RE.test(outClean)) return true;

@@ -666,11 +666,51 @@ test('deloopTranscript and hasTranscriptRepetitionLoop respect strictly faithful
   });
   assert.equal(hasTranscriptRepetitionLoop('okay okay okay', ''), true);
 
-  // Unspaced Thai loops are never exempt even with a repeated source.
+  // Unspaced Thai repeats match a repeated source and stay untouched.
   assert.deepEqual(deloopTranscript('ไม่ไม่ไม่', 'No, no, no!'), {
-    text: '',
-    hadLoop: true,
-    droppedEntirely: true,
+    text: 'ไม่ไม่ไม่',
+    hadLoop: false,
+    droppedEntirely: false,
   });
-  assert.equal(hasTranscriptRepetitionLoop('ไม่ไม่ไม่', 'No, no, no!'), true);
+  assert.equal(hasTranscriptRepetitionLoop('ไม่ไม่ไม่', 'No, no, no!'), false);
+
+  // Embedded/short-utterance faithful repeats and polite-particle repeats pass.
+  const embeddedFaithful: Array<[string, string]> = [
+    ['ครับ ครับ ครับ', 'Yes, yes, yes'],
+    ['ใช่ใช่ใช่', 'Yes, yes, yes'],
+    ['รอเดี๋ยว รอเดี๋ยว รอเดี๋ยว ฉันกำลังไป', "Wait, wait, wait, I'm coming"],
+    ["No, no, no, don't go", 'ไม่ ไม่ ไม่ อย่าไป'],
+  ];
+  for (const [output, source] of embeddedFaithful) {
+    assert.deepEqual(deloopTranscript(output, source), {
+      text: output,
+      hadLoop: false,
+      droppedEntirely: false,
+    });
+    assert.equal(hasTranscriptRepetitionLoop(output, source), false, output);
+  }
+
+  // Ungrounded 3x/4x/5x Thai and Latin loops are still rejected, while an
+  // accidental unspaced 2-scalar Thai triple is not flagged.
+  for (const loop of [
+    'ไม่ไม่ไม่',
+    'ครับครับครับ',
+    'นะนะนะนะ',
+    'hellohellohello',
+    'thank you thank you thank you',
+  ]) {
+    assert.equal(hasTranscriptRepetitionLoop(loop), true, loop);
+  }
+  assert.deepEqual(deloopTranscript('นะนะนะ'), {
+    text: 'นะนะนะ',
+    hadLoop: false,
+    droppedEntirely: false,
+  });
+  assert.equal(hasTranscriptRepetitionLoop('นะนะนะ'), false);
+  assert.deepEqual(deloopTranscript('วันนี้อากาศดีดีดีนะครับ'), {
+    text: 'วันนี้อากาศดีดีดีนะครับ',
+    hadLoop: false,
+    droppedEntirely: false,
+  });
+  assert.equal(hasTranscriptRepetitionLoop('นะ นะ นะ'), true);
 });
