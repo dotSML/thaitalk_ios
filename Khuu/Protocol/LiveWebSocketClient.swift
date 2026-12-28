@@ -115,6 +115,8 @@ public protocol LiveWebSocketProviding: AnyObject, Sendable {
     var optionsProvider: (@Sendable () -> LiveSessionStartOptions?)? { get set }
     /// Latest server-assigned zero-PII session correlation token (`ready.sid`), if any.
     var currentSessionId: String? { get }
+    /// Monotonic attempt identifier incremented whenever a new connection/reconnect attempt starts.
+    var currentSocketAttemptID: UInt64 { get }
 
     func connect(options: LiveSessionStartOptions)
     func disconnect()
@@ -157,6 +159,7 @@ public extension LiveWebSocketProviding {
     }
 
     var currentSessionId: String? { nil }
+    var currentSocketAttemptID: UInt64 { 0 }
 
     /// Default raw-PCM send: falls back to the JSON v1 audio frame for test/fake providers.
     func sendAudioPCM16(_ pcm16LE: Data) {
@@ -178,6 +181,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
     private static let maxBufferedAudioDurationMs = ManualTurnResilience.reconnectAudioMaxDurationMs
     private static let livenessProbeRecentFrameWindowSeconds: Double = 5.0
     private static let livenessProbeTimeoutSeconds: Double = 3.5
+    private static let processClientInstanceId = UUID().uuidString.lowercased()
     internal static let networkHandoffAudioKeepMs: Double = 300.0
     internal static let reconnectAudioKeepMs: Double = 1_500.0
 
@@ -193,6 +197,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         var isExplicitlyClosed: Bool = false
         var didEmitFatalError: Bool = false
         var activeGeneration: UInt64 = 0
+        var socketAttemptID: UInt64 = 0
         var lastOptions: LiveSessionStartOptions?
         var optionsProvider: (@Sendable () -> LiveSessionStartOptions?)?
         var reconnectAttempt: Int = 0
@@ -204,6 +209,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         var awaitingReady: Bool = false
         var lastForceReconnectUptime: TimeInterval = 0
         var lastSocketInputSampleRate: Int = 0
+        var socketBinaryAudioEnabled: Bool = false
         var lastServerErrorMessage: String?
         var inFlightSends: Int = 0
         var handshakePending: Bool = false
@@ -274,6 +280,10 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
 
     public var currentSessionId: String? {
         lock.withLock { $0.currentSessionId }
+    }
+
+    public var currentSocketAttemptID: UInt64 {
+        lock.withLock { $0.socketAttemptID }
     }
 
     public func currentRecoverySnapshot() -> WebSocketRecoverySnapshot {
@@ -407,15 +417,11 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
 
     public func updateOptions(_ options: LiveSessionStartOptions) {
         lock.withLock { state in
-            if !state.isExplicitlyClosed {
-                let previous = state.lastOptions
-                state.lastOptions = options
-                if previous?.binaryAudioEnabled != options.binaryAudioEnabled
-                    || previous?.inputSampleRate != options.inputSampleRate {
-                    state.binaryAudioNegotiated = false
-                    state.binaryTtsNegotiated = false
-                }
-            }
+            guard !state.isExplicitlyClosed else { return }
+            // Options only take effect on the next fresh socket open/reconnect: mutating
+            // already-negotiated wire flags mid-socket would desynchronize KPA1/KPT1 framing
+            // from the server bridge without re-running the `ready` handshake.
+            state.lastOptions = options
         }
     }
 
@@ -431,6 +437,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             Task<Void, Never>?
         ) = lock.withLock { state in
             state.activeGeneration &+= 1
+            state.socketAttemptID &+= 1
             state.isExplicitlyClosed = false
             state.didEmitFatalError = false
             state.lastFrameReceivedUptime = 0
@@ -454,6 +461,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.nextFrameSequence = 0
             state.binaryAudioNegotiated = false
             state.binaryTtsNegotiated = false
+            state.socketBinaryAudioEnabled = false
             state.nextBinaryAudioSequence = 0
             state.turnReplayGuard.reset()
             state.recoveryPhase = .connecting
@@ -531,6 +539,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.inFlightFrames.removeAll(keepingCapacity: false)
             state.binaryAudioNegotiated = false
             state.binaryTtsNegotiated = false
+            state.socketBinaryAudioEnabled = false
             state.nextBinaryAudioSequence = 0
             state.turnReplayGuard.reset()
             state.recoveryPhase = .idle
@@ -603,6 +612,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                 turnMode: opts.turnMode
             )
             state.activeGeneration &+= 1
+            state.socketAttemptID &+= 1
             return (opts, state.activeGeneration, sleepTask, livenessTask)
         }
         guard let (opts, gen, sleepTask, livenessTask) = retryInfo else { return }
@@ -621,8 +631,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
     }
 
     private struct ForceReconnectPlan: Sendable {
-        let deferredSeconds: Double?
-        let options: LiveSessionStartOptions?
+        let options: LiveSessionStartOptions
         let attempt: Int
         let generation: UInt64
         let oldTask: URLSessionWebSocketTask?
@@ -634,137 +643,145 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         let onReconnecting: (@Sendable (Int) -> Void)?
     }
 
-    public func forceReconnect(reason: LiveReconnectReason) {
-        let plan: ForceReconnectPlan = lock.withLock { state in
-            guard !state.isExplicitlyClosed,
-                  let fallback = state.lastOptions else {
-                return ForceReconnectPlan(
-                    deferredSeconds: nil,
-                    options: nil,
-                    attempt: state.reconnectAttempt,
-                    generation: state.activeGeneration,
-                    oldTask: nil,
-                    oldRecv: nil,
-                    oldPing: nil,
-                    oldWatchdog: nil,
-                    oldSleep: nil,
-                    oldLiveness: nil,
-                    onReconnecting: nil
-                )
+    private enum ForceReconnectPlanOutcome: Sendable {
+        case noAction
+        case deferred(Double)
+        case execute(ForceReconnectPlan)
+    }
+
+    private enum SocketFailureReason: Sendable {
+        case sendError(generation: UInt64)
+        case livenessProbeTimeout(generation: UInt64, sentAt: TimeInterval)
+        case handshakeTimeout(generation: UInt64)
+        case pongTimeout(generation: UInt64, sentAt: TimeInterval)
+        case forceReconnect(LiveReconnectReason)
+
+        var generation: UInt64? {
+            switch self {
+            case .sendError(let generation),
+                 .livenessProbeTimeout(let generation, _),
+                 .handshakeTimeout(let generation),
+                 .pongTimeout(let generation, _):
+                return generation
+            case .forceReconnect:
+                return nil
             }
-            let opts = state.optionsProvider?() ?? fallback
-            let sampleRateChanged = state.lastSocketInputSampleRate != 0
-                && state.lastSocketInputSampleRate != opts.inputSampleRate
-            let configReconnect = reason == .serverConfigChanged
-                || reason == .sampleRateChanged
-                || sampleRateChanged
-            // With no live socket (backoff wait or degraded/offline after budget exhaustion),
-            // always allow an immediate reopen on network-return/foreground/retry triggers.
-            let bypassCooldown = configReconnect || state.task == nil
-            let nowUptime = ProcessInfo.processInfo.systemUptime
-            let cooldownSeconds: Double
-            switch reason {
-            case .serverConfigChanged, .sampleRateChanged:
-                // Config/sample-rate transitions must apply immediately.
-                cooldownSeconds = 0
-            case .networkChanged:
-                cooldownSeconds = WebSocketReconnectPolicy.networkTransitionCooldownSeconds
-            case .userRequested, .watchdog:
-                cooldownSeconds = WebSocketReconnectPolicy.forceReconnectCooldownSeconds
+        }
+
+        var description: String {
+            switch self {
+            case .sendError:
+                return "send-error"
+            case .livenessProbeTimeout:
+                return "liveness-probe-timeout"
+            case .handshakeTimeout:
+                return "handshake-timeout"
+            case .pongTimeout:
+                return "pong-timeout"
+            case .forceReconnect(let reason):
+                return "force-reconnect(\(reason.rawValue))"
             }
-            let allowed = bypassCooldown || WebSocketReconnectPolicy.shouldAllowForceReconnect(
-                lastForceReconnectUptime: state.lastForceReconnectUptime,
-                nowUptime: nowUptime,
-                cooldownSeconds: cooldownSeconds
-            )
-            guard allowed else {
-                // A path transition or watchdog request landing inside the cooldown window
-                // must not be silently dropped: schedule a deferred reconnect for expiry.
-                if reason == .networkChanged || reason == .watchdog {
-                    let elapsed = max(0, nowUptime - state.lastForceReconnectUptime)
-                    let remaining = max(0, cooldownSeconds - elapsed)
-                    if remaining > 0 {
-                        return ForceReconnectPlan(
-                            deferredSeconds: remaining,
-                            options: nil,
-                            attempt: state.reconnectAttempt,
-                            generation: state.activeGeneration,
-                            oldTask: nil,
-                            oldRecv: nil,
-                            oldPing: nil,
-                            oldWatchdog: nil,
-                            oldSleep: nil,
-                            oldLiveness: nil,
-                            onReconnecting: nil
-                        )
-                    }
+        }
+    }
+
+    private static func buildForceReconnectPlanLocked(
+        _ state: inout State,
+        reason: LiveReconnectReason
+    ) -> ForceReconnectPlanOutcome {
+        guard !state.isExplicitlyClosed,
+              let fallback = state.lastOptions else {
+            return .noAction
+        }
+        let opts = state.optionsProvider?() ?? fallback
+        let sampleRateChanged = state.lastSocketInputSampleRate != 0
+            && state.lastSocketInputSampleRate != opts.inputSampleRate
+        let configReconnect = reason == .serverConfigChanged
+            || reason == .sampleRateChanged
+            || sampleRateChanged
+        // With no live socket (backoff wait or degraded/offline after budget exhaustion),
+        // always allow an immediate reopen on network-return/foreground/retry triggers.
+        let bypassCooldown = configReconnect || state.task == nil
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let cooldownSeconds: Double
+        switch reason {
+        case .serverConfigChanged, .sampleRateChanged:
+            // Config/sample-rate transitions must apply immediately.
+            cooldownSeconds = 0
+        case .networkChanged:
+            cooldownSeconds = WebSocketReconnectPolicy.networkTransitionCooldownSeconds
+        case .userRequested, .watchdog:
+            cooldownSeconds = WebSocketReconnectPolicy.forceReconnectCooldownSeconds
+        }
+        let allowed = bypassCooldown || WebSocketReconnectPolicy.shouldAllowForceReconnect(
+            lastForceReconnectUptime: state.lastForceReconnectUptime,
+            nowUptime: nowUptime,
+            cooldownSeconds: cooldownSeconds
+        )
+        guard allowed else {
+            // A path transition or watchdog request landing inside the cooldown window
+            // must not be silently dropped: schedule a deferred reconnect for expiry.
+            if reason == .networkChanged || reason == .watchdog {
+                let elapsed = max(0, nowUptime - state.lastForceReconnectUptime)
+                let remaining = max(0, cooldownSeconds - elapsed)
+                if remaining > 0 {
+                    return .deferred(remaining)
                 }
-                return ForceReconnectPlan(
-                    deferredSeconds: nil,
-                    options: nil,
-                    attempt: state.reconnectAttempt,
-                    generation: state.activeGeneration,
-                    oldTask: nil,
-                    oldRecv: nil,
-                    oldPing: nil,
-                    oldWatchdog: nil,
-                    oldSleep: nil,
-                    oldLiveness: nil,
-                    onReconnecting: nil
-                )
             }
-            state.lastForceReconnectUptime = nowUptime
-            state.deferredReconnectTask?.cancel()
-            state.deferredReconnectTask = nil
-            state.currentSessionId = nil
-            state.lastOptions = opts
-            state.connectedAtUptime = 0
-            state.socketOpenedAtUptime = 0
-            state.awaitingReady = false
-            state.lastServerErrorMessage = nil
-            let oldTask = state.task
-            let oldRecv = state.receiveLoopTask
-            let oldPing = state.pingLoopTask
-            let oldWatchdog = state.handshakeWatchdogTask
-            let oldSleep = state.reconnectSleepTask
-            let oldLiveness = state.livenessProbeTask
-            state.task = nil
-            state.receiveLoopTask = nil
-            state.pingLoopTask = nil
-            state.handshakeWatchdogTask = nil
-            state.reconnectSleepTask = nil
-            state.livenessProbeTask = nil
-            state.awaitingPongSinceUptime = nil
-            state.lastFrameReceivedUptime = 0
-            state.binaryAudioNegotiated = false
-            state.binaryTtsNegotiated = false
-            if configReconnect {
-                // Sample-rate/server-config changes invalidate previously captured PCM.
-                state.outboundBuffer.reset()
-                state.inFlightFrames.removeAll(keepingCapacity: false)
-                state.nextBinaryAudioSequence = 0
-                state.turnReplayGuard.reset()
-            } else {
-                Self.requeueInFlightFramesLocked(&state)
-                let keepMs = reason == .networkChanged
-                    ? Self.networkHandoffAudioKeepMs
-                    : Self.reconnectAudioKeepMs
-                Self.pruneStaleBufferedAudioLocked(
-                    &state,
-                    keepMs: keepMs,
-                    turnMode: opts.turnMode
-                )
-            }
-            state.inFlightSends = 0
-            state.handshakePending = false
-            let attempt = reason == .userRequested ? 0 : 1
-            state.reconnectAttempt = attempt
-            state.recoveryPhase = .reconnecting
-            state.recoveryMessage = nil
-            state.recoveryIsRetryableDegraded = false
-            state.activeGeneration &+= 1
-            return ForceReconnectPlan(
-                deferredSeconds: nil,
+            return .noAction
+        }
+        state.lastForceReconnectUptime = nowUptime
+        state.deferredReconnectTask?.cancel()
+        state.deferredReconnectTask = nil
+        state.currentSessionId = nil
+        state.lastOptions = opts
+        state.connectedAtUptime = 0
+        state.socketOpenedAtUptime = 0
+        state.awaitingReady = false
+        state.lastServerErrorMessage = nil
+        let oldTask = state.task
+        let oldRecv = state.receiveLoopTask
+        let oldPing = state.pingLoopTask
+        let oldWatchdog = state.handshakeWatchdogTask
+        let oldSleep = state.reconnectSleepTask
+        let oldLiveness = state.livenessProbeTask
+        state.task = nil
+        state.receiveLoopTask = nil
+        state.pingLoopTask = nil
+        state.handshakeWatchdogTask = nil
+        state.reconnectSleepTask = nil
+        state.livenessProbeTask = nil
+        state.awaitingPongSinceUptime = nil
+        state.lastFrameReceivedUptime = 0
+        state.binaryAudioNegotiated = false
+        state.binaryTtsNegotiated = false
+        if configReconnect {
+            // Sample-rate/server-config changes invalidate previously captured PCM.
+            state.outboundBuffer.reset()
+            state.inFlightFrames.removeAll(keepingCapacity: false)
+            state.nextBinaryAudioSequence = 0
+            state.turnReplayGuard.reset()
+        } else {
+            Self.requeueInFlightFramesLocked(&state)
+            let keepMs = reason == .networkChanged
+                ? Self.networkHandoffAudioKeepMs
+                : Self.reconnectAudioKeepMs
+            Self.pruneStaleBufferedAudioLocked(
+                &state,
+                keepMs: keepMs,
+                turnMode: opts.turnMode
+            )
+        }
+        state.inFlightSends = 0
+        state.handshakePending = false
+        let attempt = reason == .userRequested ? 0 : 1
+        state.reconnectAttempt = attempt
+        state.recoveryPhase = .reconnecting
+        state.recoveryMessage = nil
+        state.recoveryIsRetryableDegraded = false
+        state.activeGeneration &+= 1
+        state.socketAttemptID &+= 1
+        return .execute(
+            ForceReconnectPlan(
                 options: opts,
                 attempt: attempt,
                 generation: state.activeGeneration,
@@ -776,28 +793,23 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                 oldLiveness: oldLiveness,
                 onReconnecting: state.onReconnecting
             )
-        }
-        if let deferredSeconds = plan.deferredSeconds {
-            scheduleDeferredReconnect(after: deferredSeconds, reason: reason)
-            return
-        }
-        guard let opts = plan.options else { return }
-        let gen = plan.generation
-        plan.oldSleep?.cancel()
-        plan.oldRecv?.cancel()
-        plan.oldPing?.cancel()
-        plan.oldWatchdog?.cancel()
-        plan.oldLiveness?.cancel()
-        plan.oldTask?.cancel(with: .goingAway, reason: nil)
-        emitRecoverySnapshot(
-            Self.recoverySnapshot(phase: .reconnecting, attempt: plan.attempt),
-            generation: gen
         )
-        if isGenerationCurrent(gen, requireOpen: true) {
-            plan.onReconnecting?(plan.attempt)
+    }
+
+    public func forceReconnect(reason: LiveReconnectReason) {
+        // All active-socket teardown paths (including intentional force reconnect) funnel
+        // through failActiveSocket so stale tasks can never cancel a newer active socket.
+        for _ in 0..<4 {
+            let currentTask = lock.withLock { $0.task }
+            if failActiveSocket(
+                task: currentTask,
+                reason: .forceReconnect(reason),
+                closeCode: .goingAway,
+                error: nil
+            ) {
+                return
+            }
         }
-        logger.notice("Live WS force reconnect (reason=\(reason.rawValue, privacy: .public))")
-        openSocket(options: opts, generation: gen)
     }
 
     private func scheduleDeferredReconnect(after seconds: Double, reason: LiveReconnectReason) {
@@ -953,7 +965,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                 let probeTask = Task<Void, Never> { [weak self] in
                     try? await Task.sleep(for: .seconds(Self.livenessProbeTimeoutSeconds))
                     guard !Task.isCancelled, let self else { return }
-                    let shouldCancel = self.lock.withLock { state -> Bool in
+                    let shouldFail = self.lock.withLock { state -> Bool in
                         guard state.activeGeneration == generation else { return false }
                         if state.task === taskBox.task {
                             state.livenessProbeTask = nil
@@ -965,9 +977,16 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                         }
                         return true
                     }
-                    if shouldCancel {
-                        self.logger.warning("Live WS liveness probe timed out after \(Self.livenessProbeTimeoutSeconds)s; forcing reconnect")
-                        taskBox.task.cancel(with: .goingAway, reason: nil)
+                    if shouldFail {
+                        let failed = self.failActiveSocket(
+                            task: taskBox.task,
+                            reason: .livenessProbeTimeout(generation: generation, sentAt: sentAt),
+                            closeCode: .goingAway,
+                            error: nil
+                        )
+                        if failed {
+                            self.logger.warning("Live WS liveness probe timed out after \(Self.livenessProbeTimeoutSeconds)s; forcing reconnect")
+                        }
                     }
                 }
                 let stored = self.lock.withLock { state -> Bool in
@@ -1340,6 +1359,13 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         generation: UInt64,
         useBinary: Bool
     ) {
+        guard lock.withLock({ state in
+            state.activeGeneration == generation
+                && !state.isExplicitlyClosed
+                && state.task === box.task
+        }) else {
+            return
+        }
         let message: URLSessionWebSocketTask.Message
         if useBinary, let binaryPayload = frame.binaryPayload, !binaryPayload.isEmpty {
             message = .data(binaryPayload)
@@ -1531,6 +1557,12 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                 )
             )
         }
+        items.append(
+            URLQueryItem(
+                name: "clientInstanceId",
+                value: processClientInstanceId
+            )
+        )
         return KhuuURLBuilder.buildWebSocketURL(
             baseURLString: baseURLString,
             path: "/ws/live-translate",
@@ -1578,8 +1610,12 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                 state.isExplicitlyClosed = true
                 state.awaitingReady = false
                 state.handshakePending = false
+                state.inFlightSends = 0
+                state.nextScheduledWireSendUptime = 0
                 state.outboundBuffer.reset()
                 state.inFlightFrames.removeAll(keepingCapacity: false)
+                state.nextBinaryAudioSequence = 0
+                state.socketBinaryAudioEnabled = false
                 state.binaryAudioNegotiated = false
                 state.binaryTtsNegotiated = false
                 state.recoveryPhase = .degraded
@@ -1625,13 +1661,17 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.socketOpenedAtUptime = ProcessInfo.processInfo.systemUptime
             state.awaitingReady = true
             state.lastSocketInputSampleRate = options.inputSampleRate
+            state.socketBinaryAudioEnabled = options.binaryAudioEnabled
             state.awaitingPongSinceUptime = nil
             state.lastPingSentUptime = 0
+            state.lastFrameReceivedUptime = 0
             state.inFlightSends = 0
+            state.inFlightFrames.removeAll(keepingCapacity: false)
             state.handshakePending = true
             state.nextScheduledWireSendUptime = 0
             state.binaryAudioNegotiated = false
             state.binaryTtsNegotiated = false
+            state.nextBinaryAudioSequence = 0
             state.currentSessionId = nil
             // A new socket is a new server bridge/turn-id session; stale replay signatures
             // from the previous connection must not suppress its first legitimate turn.
@@ -1646,7 +1686,28 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             return
         }
 
+        // Re-validate immediately before resume so a task superseded while we were outside
+        // the lock never opens a zombie server socket without sessionInit. Re-check after
+        // resume too, canceling immediately if a newer attempt superseded us in the gap.
+        let canResume = lock.withLock { state -> Bool in
+            state.activeGeneration == generation
+                && !state.isExplicitlyClosed
+                && state.task === wsTask
+        }
+        guard canResume else {
+            wsTask.cancel(with: .normalClosure, reason: nil)
+            return
+        }
         wsTask.resume()
+        let stillCurrent = lock.withLock { state -> Bool in
+            state.activeGeneration == generation
+                && !state.isExplicitlyClosed
+                && state.task === wsTask
+        }
+        guard stillCurrent else {
+            wsTask.cancel(with: .normalClosure, reason: nil)
+            return
+        }
 
         // Enqueue sessionInit on THIS wsTask through the same serial send queue used for
         // all subsequent frames so control/audio traffic cannot race ahead of the handshake.
@@ -1711,18 +1772,133 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
     }
 
     private func handleSendError(_ error: Error, task: URLSessionWebSocketTask, generation: UInt64) {
-        let shouldAbortTask = lock.withLock { state in
-            state.activeGeneration == generation && !state.isExplicitlyClosed && state.task === task
-        }
-        if shouldAbortTask {
+        let handled = failActiveSocket(
+            task: task,
+            reason: .sendError(generation: generation),
+            closeCode: .goingAway,
+            error: error
+        )
+        if handled {
             logger.notice("Live WS send error: \(error.localizedDescription, privacy: .public)")
-            task.cancel(with: .goingAway, reason: nil)
         }
+    }
+
+    /// Single lock-safe teardown entry for send errors, liveness probes, handshake/pong
+    /// watchdogs, and intentional force reconnect. Stale tasks can never cancel or mutate a
+    /// newer active socket because identity is validated under `lock` before any state change.
+    /// Returns false only when `state.task !== task` (superseded/stale race).
+    @discardableResult
+    private func failActiveSocket(
+        task: URLSessionWebSocketTask?,
+        reason: SocketFailureReason,
+        closeCode: URLSessionWebSocketTask.CloseCode,
+        error: Error?
+    ) -> Bool {
+        if case .forceReconnect(let forceReason) = reason {
+            let outcome: ForceReconnectPlanOutcome? = lock.withLock { state in
+                guard state.task === task else { return nil }
+                return Self.buildForceReconnectPlanLocked(&state, reason: forceReason)
+            }
+            guard let outcome else { return false }
+            switch outcome {
+            case .noAction:
+                return true
+            case .deferred(let seconds):
+                scheduleDeferredReconnect(after: seconds, reason: forceReason)
+                return true
+            case .execute(let plan):
+                plan.oldSleep?.cancel()
+                plan.oldRecv?.cancel()
+                plan.oldPing?.cancel()
+                plan.oldWatchdog?.cancel()
+                plan.oldLiveness?.cancel()
+                plan.oldTask?.cancel(with: closeCode, reason: nil)
+                emitRecoverySnapshot(
+                    Self.recoverySnapshot(phase: .reconnecting, attempt: plan.attempt),
+                    generation: plan.generation
+                )
+                if isGenerationCurrent(plan.generation, requireOpen: true) {
+                    plan.onReconnecting?(plan.attempt)
+                }
+                logger.notice("Live WS force reconnect (reason=\(forceReason.rawValue, privacy: .public))")
+                openSocket(options: plan.options, generation: plan.generation)
+                return true
+            }
+        }
+
+        guard let task, let generation = reason.generation else { return false }
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let failureError = error ?? Self.failureError(for: reason)
+        let decision: FailureDecision? = lock.withLock { state in
+            guard state.activeGeneration == generation,
+                  state.task === task,
+                  !state.isExplicitlyClosed else {
+                return nil
+            }
+            switch reason {
+            case .livenessProbeTimeout(_, let sentAt):
+                guard state.lastFrameReceivedUptime < sentAt else { return nil }
+            case .handshakeTimeout:
+                guard state.awaitingReady,
+                      WebSocketReconnectPolicy.handshakeTimedOut(
+                          startedAtUptime: state.socketOpenedAtUptime,
+                          nowUptime: nowUptime
+                      ) else {
+                    return nil
+                }
+            case .pongTimeout(_, let sentAt):
+                guard let waitingSince = state.awaitingPongSinceUptime,
+                      waitingSince == sentAt,
+                      state.lastFrameReceivedUptime < sentAt else {
+                    return nil
+                }
+            case .sendError, .forceReconnect:
+                break
+            }
+            return self.processSocketFailureLocked(
+                &state,
+                task: task,
+                generation: generation,
+                error: failureError,
+                closeCode: closeCode,
+                nowUptime: nowUptime
+            )
+        }
+        guard let decision else { return false }
+        completeSocketFailure(decision, generation: generation)
+        return true
+    }
+
+    private static func failureError(for reason: SocketFailureReason) -> Error {
+        let message: String
+        switch reason {
+        case .livenessProbeTimeout:
+            message = "Live WebSocket liveness probe timed out."
+        case .handshakeTimeout:
+            message = "Live WebSocket handshake timed out."
+        case .pongTimeout:
+            message = "Live WebSocket pong timed out."
+        case .sendError:
+            message = "Live WebSocket send failed."
+        case .forceReconnect:
+            message = "Live WebSocket reconnecting."
+        }
+        return NSError(
+            domain: NSURLErrorDomain,
+            code: URLError.timedOut.rawValue,
+            userInfo: [NSLocalizedDescriptionKey: message]
+        )
     }
 
     private func runReceiveLoop(task: URLSessionWebSocketTask, generation: UInt64) async {
         let receiveTaskBox = TaskBox(task)
         while !Task.isCancelled {
+            let isActiveSocket = lock.withLock { state in
+                state.activeGeneration == generation
+                    && !state.isExplicitlyClosed
+                    && state.task === task
+            }
+            guard isActiveSocket else { return }
             do {
                 let message = try await task.receive()
                 let data: Data
@@ -1740,13 +1916,15 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                             (@Sendable (LiveBinaryTtsFrame) -> Void)?,
                             (@Sendable (ServerLiveFrame) -> Void)?
                         ) = lock.withLock { state in
-                            guard state.activeGeneration == generation, !state.isExplicitlyClosed else {
+                            guard state.activeGeneration == generation,
+                                  !state.isExplicitlyClosed,
+                                  state.task === task else {
                                 return (nil, nil)
                             }
                             state.lastFrameReceivedUptime = receivedAt
                             return (state.onBinaryAudio, state.onFrame)
                         }
-                        guard isGenerationCurrent(generation, requireOpen: false) else {
+                        guard isSocketCurrent(generation: generation, task: task) else {
                             continue
                         }
                         if let onBinaryAudio = callbacks.0 {
@@ -1776,7 +1954,9 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
 
                 if case .pong = frame {
                     let (rtt, rttCb, frameCb): (Double?, (@Sendable (Double) -> Void)?, (@Sendable (ServerLiveFrame) -> Void)?) = lock.withLock { state in
-                        guard state.activeGeneration == generation, !state.isExplicitlyClosed else {
+                        guard state.activeGeneration == generation,
+                              !state.isExplicitlyClosed,
+                              state.task === task else {
                             return (nil, nil, nil)
                         }
                         state.lastFrameReceivedUptime = receivedAt
@@ -1787,10 +1967,10 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                         state.lastPingSentUptime = 0
                         return (ms, state.onRttMeasured, onFrame)
                     }
-                    if let rtt, isGenerationCurrent(generation, requireOpen: false) {
+                    if let rtt, isSocketCurrent(generation: generation, task: task) {
                         rttCb?(rtt)
                     }
-                    if isGenerationCurrent(generation, requireOpen: false) {
+                    if isSocketCurrent(generation: generation, task: task) {
                         frameCb?(frame)
                     }
                     continue
@@ -1813,17 +1993,21 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                     let callback: (@Sendable (ServerLiveFrame) -> Void)?
                     let recoverySnapshot: WebSocketRecoverySnapshot?
                     let shouldTearDown: Bool
+                    let shouldCancelTask: Bool
                     let emitFrame: Bool
                     let framesToTransmit: [(TaskBox, UInt64, BufferedOutboundFrame, Bool)]
                     let remainingBufferedAudioFrames: Int
                 }
 
                 let decision = lock.withLock { state -> InboundDecision in
-                    guard state.activeGeneration == generation, !state.isExplicitlyClosed else {
+                    guard state.activeGeneration == generation,
+                          !state.isExplicitlyClosed,
+                          state.task === task else {
                         return InboundDecision(
                             callback: nil,
                             recoverySnapshot: nil,
                             shouldTearDown: true,
+                            shouldCancelTask: false,
                             emitFrame: false,
                             framesToTransmit: [],
                             remainingBufferedAudioFrames: 0
@@ -1837,6 +2021,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                         // Do not reset the retry budget here: a server that sends ready and
                         // immediately drops would otherwise reconnect forever. The budget is
                         // only reset once the connection has stayed healthy (handleSocketFailure).
+                        let isInitialReadyNegotiation = state.awaitingReady
                         state.connectedAtUptime = ProcessInfo.processInfo.systemUptime
                         state.awaitingReady = false
                         state.handshakeWatchdogTask?.cancel()
@@ -1846,10 +2031,18 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                         state.recoveryMessage = nil
                         state.recoveryIsRetryableDegraded = false
                         state.currentSessionId = readySessionId
-                        state.binaryAudioNegotiated = (state.lastOptions?.binaryAudioEnabled == true)
+                        state.binaryAudioNegotiated = state.socketBinaryAudioEnabled
                             && readyBinaryAudioNegotiated
-                        state.binaryTtsNegotiated = (state.lastOptions?.binaryAudioEnabled == true)
+                        state.binaryTtsNegotiated = state.socketBinaryAudioEnabled
                             && readyBinaryTtsNegotiated
+                        if isInitialReadyNegotiation {
+                            if state.binaryAudioNegotiated {
+                                // A fresh server bridge expects KPA1 sequence numbers to restart at 1.
+                                Self.renumberQueuedBinaryAudioFramesLocked(&state)
+                            } else {
+                                state.nextBinaryAudioSequence = 0
+                            }
+                        }
                         // Only now is it safe to flush pre-ready buffered frames: the server
                         // accepts audio/control after setupComplete and binary negotiation is known.
                         state.handshakePending = false
@@ -1873,14 +2066,32 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                             state.didEmitFatalError = true
                             state.awaitingReady = false
                             state.handshakePending = false
+                            state.inFlightSends = 0
+                            state.inFlightFrames.removeAll(keepingCapacity: false)
+                            state.nextScheduledWireSendUptime = 0
                             state.pingLoopTask?.cancel()
                             state.pingLoopTask = nil
                             state.handshakeWatchdogTask?.cancel()
                             state.handshakeWatchdogTask = nil
+                            state.livenessProbeTask?.cancel()
+                            state.livenessProbeTask = nil
+                            state.reconnectSleepTask?.cancel()
+                            state.reconnectSleepTask = nil
+                            state.deferredReconnectTask?.cancel()
+                            state.deferredReconnectTask = nil
+                            state.awaitingPongSinceUptime = nil
+                            state.lastPingSentUptime = 0
+                            state.connectedAtUptime = 0
+                            state.socketOpenedAtUptime = 0
+                            state.currentSessionId = nil
+                            state.task = nil
+                            state.receiveLoopTask = nil
                             state.outboundBuffer.clearQueue()
-                            state.inFlightFrames.removeAll(keepingCapacity: false)
                             state.binaryAudioNegotiated = false
                             state.binaryTtsNegotiated = false
+                            state.socketBinaryAudioEnabled = false
+                            state.nextBinaryAudioSequence = 0
+                            state.turnReplayGuard.reset()
                             state.recoveryPhase = .degraded
                             state.recoveryMessage = message
                             state.recoveryIsRetryableDegraded = false
@@ -1894,6 +2105,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                                 callback: state.onFrame,
                                 recoverySnapshot: recoverySnapshot,
                                 shouldTearDown: true,
+                                shouldCancelTask: true,
                                 emitFrame: true,
                                 framesToTransmit: [],
                                 remainingBufferedAudioFrames: 0
@@ -1937,6 +2149,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                                     callback: nil,
                                     recoverySnapshot: recoverySnapshot,
                                     shouldTearDown: false,
+                                    shouldCancelTask: false,
                                     emitFrame: false,
                                     framesToTransmit: framesToTransmit,
                                     remainingBufferedAudioFrames: remainingBufferedAudioFrames
@@ -1948,6 +2161,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                         callback: state.onFrame,
                         recoverySnapshot: recoverySnapshot,
                         shouldTearDown: false,
+                        shouldCancelTask: false,
                         emitFrame: true,
                         framesToTransmit: framesToTransmit,
                         remainingBufferedAudioFrames: remainingBufferedAudioFrames
@@ -1965,15 +2179,60 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                 if decision.emitFrame, isGenerationCurrent(generation, requireOpen: false) {
                     decision.callback?(frame)
                 }
-                if decision.shouldTearDown {
+                if decision.shouldCancelTask {
                     task.cancel(with: .normalClosure, reason: nil)
+                }
+                if decision.shouldTearDown {
                     return
                 }
             } catch {
-                await handleSocketFailure(task: task, error: error, generation: generation)
+                handleSocketFailure(task: task, error: error, generation: generation)
                 return
             }
         }
+    }
+
+    private func isSocketCurrent(generation: UInt64, task: URLSessionWebSocketTask) -> Bool {
+        lock.withLock { state in
+            state.activeGeneration == generation
+                && !state.isExplicitlyClosed
+                && state.task === task
+        }
+    }
+
+    private static func renumberQueuedBinaryAudioFramesLocked(_ state: inout State) {
+        let queued = state.outboundBuffer.drain()
+        guard !queued.isEmpty else {
+            state.nextBinaryAudioSequence = 0
+            return
+        }
+        var nextSequence: UInt32 = 0
+        var renumbered: [BufferedOutboundFrame] = []
+        renumbered.reserveCapacity(queued.count)
+        for frame in queued {
+            guard let binary = frame.binaryPayload,
+                  binary.count >= LiveBinaryAudioFrame.headerByteCount,
+                  Array(binary.prefix(4)) == LiveBinaryAudioFrame.magicBytes else {
+                renumbered.append(frame)
+                continue
+            }
+            nextSequence &+= 1
+            var patched = binary
+            patchBinaryAudioSequenceInPlace(&patched, sequence: nextSequence)
+            renumbered.append(
+                BufferedOutboundFrame(
+                    payload: frame.payload,
+                    isAudio: frame.isAudio,
+                    isTurnBoundary: frame.isTurnBoundary,
+                    byteCount: frame.byteCount,
+                    durationMs: frame.durationMs,
+                    sequence: frame.sequence,
+                    binaryPayload: patched
+                )
+            )
+        }
+        state.nextBinaryAudioSequence = nextSequence
+        state.outboundBuffer.prepend(contentsOf: renumbered)
     }
 
     /// Bounded handshake watchdog: a socket that never delivers `ready` within
@@ -1994,8 +2253,15 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             )
         }
         if shouldAbort {
-            logger.warning("Live WS handshake timed out after \(timeout)s; forcing reconnect")
-            task.cancel(with: .goingAway, reason: nil)
+            let failed = failActiveSocket(
+                task: task,
+                reason: .handshakeTimeout(generation: generation),
+                closeCode: .goingAway,
+                error: nil
+            )
+            if failed {
+                logger.warning("Live WS handshake timed out after \(timeout)s; forcing reconnect")
+            }
         }
     }
 
@@ -2077,9 +2343,16 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                 return waitingSince == sentAt
             }
             if timedOut {
-                logger.warning("Live WS pong watchdog timed out after \(Self.pongTimeoutSeconds)s; forcing reconnect")
-                task.cancel(with: .goingAway, reason: nil)
-                return
+                let failed = failActiveSocket(
+                    task: task,
+                    reason: .pongTimeout(generation: generation, sentAt: sentAt),
+                    closeCode: .goingAway,
+                    error: nil
+                )
+                if failed {
+                    logger.warning("Live WS pong watchdog timed out after \(Self.pongTimeoutSeconds)s; forcing reconnect")
+                    return
+                }
             }
         }
     }
@@ -2115,208 +2388,257 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         }
     }
 
-    private func handleSocketFailure(task: URLSessionWebSocketTask, error: Error, generation: UInt64) async {
+    private struct FailureDecision {
+        let shouldReconnect: Bool
+        let shouldEmitTerminalCallbacks: Bool
+        let attempt: Int
+        let options: LiveSessionStartOptions?
+        let oldTask: URLSessionWebSocketTask?
+        let oldTaskCloseCode: URLSessionWebSocketTask.CloseCode
+        let tasksToCancel: [Task<Void, Never>]
+        let onReconnecting: (@Sendable (Int) -> Void)?
+        let onDisconnected: (@Sendable (String?) -> Void)?
+        let disconnectMessage: String?
+        let recoverySnapshot: WebSocketRecoverySnapshot?
+    }
+
+    /// Idempotent per task/generation: a subsequent receive/send error from an already-failed
+    /// task is a clean no-op because the task identity was cleared or replaced under `lock`.
+    private func handleSocketFailure(task: URLSessionWebSocketTask, error: Error, generation: UInt64) {
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let decision = lock.withLock { state -> FailureDecision? in
+            self.processSocketFailureLocked(
+                &state,
+                task: task,
+                generation: generation,
+                error: error,
+                closeCode: .goingAway,
+                nowUptime: nowUptime
+            )
+        }
+        guard let decision else { return }
+        completeSocketFailure(decision, generation: generation)
+    }
+
+    private func processSocketFailureLocked(
+        _ state: inout State,
+        task: URLSessionWebSocketTask,
+        generation: UInt64,
+        error: Error,
+        closeCode: URLSessionWebSocketTask.CloseCode,
+        nowUptime: TimeInterval
+    ) -> FailureDecision? {
+        guard state.activeGeneration == generation,
+              state.task === task else {
+            return nil
+        }
         let nonRetryableMessage = Self.isNonRetryableFailure(task: task, error: error)
         let hasConnectivity = !WebSocketReconnectPolicy.isOfflineError(error)
 
-        struct FailureDecision {
-            let shouldReconnect: Bool
-            let shouldEmitTerminalCallbacks: Bool
-            let attempt: Int
-            let options: LiveSessionStartOptions?
-            let oldTask: URLSessionWebSocketTask?
-            let onReconnecting: (@Sendable (Int) -> Void)?
-            let onDisconnected: (@Sendable (String?) -> Void)?
-            let disconnectMessage: String?
-            let recoverySnapshot: WebSocketRecoverySnapshot?
+        var tasksToCancel: [Task<Void, Never>] = []
+        if let pingTask = state.pingLoopTask {
+            tasksToCancel.append(pingTask)
         }
+        state.pingLoopTask = nil
+        if let livenessTask = state.livenessProbeTask {
+            tasksToCancel.append(livenessTask)
+        }
+        state.livenessProbeTask = nil
+        if let handshakeTask = state.handshakeWatchdogTask {
+            tasksToCancel.append(handshakeTask)
+        }
+        state.handshakeWatchdogTask = nil
+        if let receiveTask = state.receiveLoopTask {
+            tasksToCancel.append(receiveTask)
+        }
+        state.receiveLoopTask = nil
+        if let sleepTask = state.reconnectSleepTask {
+            tasksToCancel.append(sleepTask)
+        }
+        state.reconnectSleepTask = nil
+        if let deferredTask = state.deferredReconnectTask {
+            tasksToCancel.append(deferredTask)
+        }
+        state.deferredReconnectTask = nil
+        state.awaitingPongSinceUptime = nil
+        state.awaitingReady = false
+        state.socketOpenedAtUptime = 0
+        state.currentSessionId = nil
+        state.inFlightSends = 0
+        state.handshakePending = false
+        state.nextScheduledWireSendUptime = 0
+        state.binaryAudioNegotiated = false
+        state.binaryTtsNegotiated = false
+        let prevTask = state.task
+        state.task = nil
 
-        let decision = lock.withLock { state -> FailureDecision in
-            guard state.activeGeneration == generation else {
-                return FailureDecision(
-                    shouldReconnect: false,
-                    shouldEmitTerminalCallbacks: false,
-                    attempt: 0,
-                    options: nil,
-                    oldTask: nil,
-                    onReconnecting: nil,
-                    onDisconnected: nil,
-                    disconnectMessage: nil,
-                    recoverySnapshot: nil
-                )
-            }
-            state.pingLoopTask?.cancel()
-            state.pingLoopTask = nil
-            state.livenessProbeTask?.cancel()
-            state.livenessProbeTask = nil
-            state.handshakeWatchdogTask?.cancel()
-            state.handshakeWatchdogTask = nil
-            state.awaitingPongSinceUptime = nil
-            state.awaitingReady = false
-            state.socketOpenedAtUptime = 0
-            state.deferredReconnectTask?.cancel()
-            state.deferredReconnectTask = nil
-            state.currentSessionId = nil
-            state.inFlightSends = 0
-            state.binaryAudioNegotiated = false
-            state.binaryTtsNegotiated = false
-            let prevTask = state.task
-            state.task = nil
-            state.receiveLoopTask = nil
-            let nowUptime = ProcessInfo.processInfo.systemUptime
-
-            // Do not overwrite fatal server errors or fire callbacks after explicit close.
-            if state.isExplicitlyClosed || state.didEmitFatalError {
-                state.inFlightFrames.removeAll(keepingCapacity: false)
-                state.outboundBuffer.clearQueue()
-                return FailureDecision(
-                    shouldReconnect: false,
-                    shouldEmitTerminalCallbacks: false,
-                    attempt: state.reconnectAttempt,
-                    options: nil,
-                    oldTask: prevTask,
-                    onReconnecting: nil,
-                    onDisconnected: nil,
-                    disconnectMessage: nil,
-                    recoverySnapshot: nil
-                )
-            }
-
-            if let nonRetryableMessage {
-                state.isExplicitlyClosed = true
-                state.handshakePending = false
-                state.outboundBuffer.clearQueue()
-                state.inFlightFrames.removeAll(keepingCapacity: false)
-                state.recoveryPhase = .degraded
-                state.recoveryMessage = nonRetryableMessage
-                state.recoveryIsRetryableDegraded = false
-                let snapshot = Self.recoverySnapshot(
-                    phase: .degraded,
-                    attempt: state.reconnectAttempt,
-                    message: nonRetryableMessage,
-                    isRetryableDegraded: false
-                )
-                return FailureDecision(
-                    shouldReconnect: false,
-                    shouldEmitTerminalCallbacks: true,
-                    attempt: state.reconnectAttempt,
-                    options: nil,
-                    oldTask: prevTask,
-                    onReconnecting: nil,
-                    onDisconnected: state.onDisconnected,
-                    disconnectMessage: nonRetryableMessage,
-                    recoverySnapshot: snapshot
-                )
-            }
-
-            guard let fallbackOpts = state.lastOptions else {
-                let message = state.lastServerErrorMessage ?? error.localizedDescription
-                state.handshakePending = false
-                state.recoveryPhase = hasConnectivity ? .degraded : .offline
-                state.recoveryMessage = message
-                state.recoveryIsRetryableDegraded = false
-                state.outboundBuffer.clearQueue()
-                state.inFlightFrames.removeAll(keepingCapacity: false)
-                let snapshot = Self.recoverySnapshot(
-                    phase: state.recoveryPhase,
-                    attempt: state.reconnectAttempt,
-                    message: message,
-                    isRetryableDegraded: false
-                )
-                return FailureDecision(
-                    shouldReconnect: false,
-                    shouldEmitTerminalCallbacks: true,
-                    attempt: state.reconnectAttempt,
-                    options: nil,
-                    oldTask: prevTask,
-                    onReconnecting: nil,
-                    onDisconnected: state.onDisconnected,
-                    disconnectMessage: message,
-                    recoverySnapshot: snapshot
-                )
-            }
-
-            let budgetDecision = WebSocketReconnectPolicy.reconnectDecision(
-                attempt: state.reconnectAttempt,
-                maxAttempts: Self.maxReconnectAttempts,
-                connectedAtUptime: state.connectedAtUptime,
-                failedAtUptime: nowUptime,
-                hasConnectivity: hasConnectivity,
-                reason: state.lastServerErrorMessage
-            )
-            state.connectedAtUptime = 0
-
-            guard fallbackOpts.turnMode == "auto", budgetDecision.shouldRetry else {
-                let message = budgetDecision.message
-                    ?? state.lastServerErrorMessage
-                    ?? error.localizedDescription
-                let retryableDegraded = Self.isRetryableDegraded(
-                    turnMode: fallbackOpts.turnMode,
-                    budgetDecision: budgetDecision
-                )
-                state.reconnectAttempt = budgetDecision.nextAttempt
-                state.handshakePending = false
-                state.recoveryPhase = fallbackOpts.turnMode == "auto"
-                    ? budgetDecision.phase
-                    : (hasConnectivity ? .degraded : .offline)
-                state.recoveryMessage = message
-                state.recoveryIsRetryableDegraded = retryableDegraded
-                state.outboundBuffer.clearQueue()
-                state.inFlightFrames.removeAll(keepingCapacity: false)
-                let snapshot = Self.recoverySnapshot(
-                    phase: state.recoveryPhase,
-                    attempt: state.reconnectAttempt,
-                    message: message,
-                    isRetryableDegraded: retryableDegraded
-                )
-                return FailureDecision(
-                    shouldReconnect: false,
-                    shouldEmitTerminalCallbacks: true,
-                    attempt: state.reconnectAttempt,
-                    options: nil,
-                    oldTask: prevTask,
-                    onReconnecting: nil,
-                    onDisconnected: state.onDisconnected,
-                    disconnectMessage: message,
-                    recoverySnapshot: snapshot
-                )
-            }
-
-            state.reconnectAttempt = budgetDecision.nextAttempt
-            let nextOpts = state.optionsProvider?() ?? fallbackOpts
-            state.lastOptions = nextOpts
-            state.recoveryPhase = .reconnecting
-            state.recoveryMessage = nil
-            state.recoveryIsRetryableDegraded = false
-            // Preserve in-flight frames (put them back ahead of newly buffered frames) and
-            // keep the bounded outbound ring intact while the socket is rebuilt, pruned to
-            // fresh audio and without stale old-session Auto turn boundaries.
-            Self.requeueInFlightFramesLocked(&state)
-            Self.pruneStaleBufferedAudioLocked(
-                &state,
-                keepMs: Self.reconnectAudioKeepMs,
-                turnMode: nextOpts.turnMode
-            )
-            let backoffSeconds = Self.reconnectBackoffSeconds(attempt: budgetDecision.nextAttempt)
-            let snapshot = Self.recoverySnapshot(
-                phase: .reconnecting,
-                attempt: budgetDecision.nextAttempt,
-                retryDelaySeconds: backoffSeconds
-            )
+        // Do not overwrite fatal server errors or fire callbacks after explicit close.
+        if state.isExplicitlyClosed || state.didEmitFatalError {
+            state.inFlightFrames.removeAll(keepingCapacity: false)
+            state.outboundBuffer.clearQueue()
             return FailureDecision(
-                shouldReconnect: true,
+                shouldReconnect: false,
                 shouldEmitTerminalCallbacks: false,
-                attempt: budgetDecision.nextAttempt,
-                options: nextOpts,
+                attempt: state.reconnectAttempt,
+                options: nil,
                 oldTask: prevTask,
-                onReconnecting: state.onReconnecting,
+                oldTaskCloseCode: closeCode,
+                tasksToCancel: tasksToCancel,
+                onReconnecting: nil,
                 onDisconnected: nil,
                 disconnectMessage: nil,
+                recoverySnapshot: nil
+            )
+        }
+
+        if let nonRetryableMessage {
+            state.isExplicitlyClosed = true
+            state.handshakePending = false
+            state.outboundBuffer.clearQueue()
+            state.inFlightFrames.removeAll(keepingCapacity: false)
+            state.recoveryPhase = .degraded
+            state.recoveryMessage = nonRetryableMessage
+            state.recoveryIsRetryableDegraded = false
+            let snapshot = Self.recoverySnapshot(
+                phase: .degraded,
+                attempt: state.reconnectAttempt,
+                message: nonRetryableMessage,
+                isRetryableDegraded: false
+            )
+            return FailureDecision(
+                shouldReconnect: false,
+                shouldEmitTerminalCallbacks: true,
+                attempt: state.reconnectAttempt,
+                options: nil,
+                oldTask: prevTask,
+                oldTaskCloseCode: closeCode,
+                tasksToCancel: tasksToCancel,
+                onReconnecting: nil,
+                onDisconnected: state.onDisconnected,
+                disconnectMessage: nonRetryableMessage,
                 recoverySnapshot: snapshot
             )
         }
 
-        decision.oldTask?.cancel(with: .goingAway, reason: nil)
+        guard let fallbackOpts = state.lastOptions else {
+            let message = state.lastServerErrorMessage ?? error.localizedDescription
+            state.handshakePending = false
+            state.recoveryPhase = hasConnectivity ? .degraded : .offline
+            state.recoveryMessage = message
+            state.recoveryIsRetryableDegraded = false
+            state.outboundBuffer.clearQueue()
+            state.inFlightFrames.removeAll(keepingCapacity: false)
+            let snapshot = Self.recoverySnapshot(
+                phase: state.recoveryPhase,
+                attempt: state.reconnectAttempt,
+                message: message,
+                isRetryableDegraded: false
+            )
+            return FailureDecision(
+                shouldReconnect: false,
+                shouldEmitTerminalCallbacks: true,
+                attempt: state.reconnectAttempt,
+                options: nil,
+                oldTask: prevTask,
+                oldTaskCloseCode: closeCode,
+                tasksToCancel: tasksToCancel,
+                onReconnecting: nil,
+                onDisconnected: state.onDisconnected,
+                disconnectMessage: message,
+                recoverySnapshot: snapshot
+            )
+        }
+
+        let budgetDecision = WebSocketReconnectPolicy.reconnectDecision(
+            attempt: state.reconnectAttempt,
+            maxAttempts: Self.maxReconnectAttempts,
+            connectedAtUptime: state.connectedAtUptime,
+            failedAtUptime: nowUptime,
+            hasConnectivity: hasConnectivity,
+            reason: state.lastServerErrorMessage
+        )
+        state.connectedAtUptime = 0
+
+        guard fallbackOpts.turnMode == "auto", budgetDecision.shouldRetry else {
+            let message = budgetDecision.message
+                ?? state.lastServerErrorMessage
+                ?? error.localizedDescription
+            let retryableDegraded = Self.isRetryableDegraded(
+                turnMode: fallbackOpts.turnMode,
+                budgetDecision: budgetDecision
+            )
+            state.reconnectAttempt = budgetDecision.nextAttempt
+            state.handshakePending = false
+            state.recoveryPhase = fallbackOpts.turnMode == "auto"
+                ? budgetDecision.phase
+                : (hasConnectivity ? .degraded : .offline)
+            state.recoveryMessage = message
+            state.recoveryIsRetryableDegraded = retryableDegraded
+            state.outboundBuffer.clearQueue()
+            state.inFlightFrames.removeAll(keepingCapacity: false)
+            let snapshot = Self.recoverySnapshot(
+                phase: state.recoveryPhase,
+                attempt: state.reconnectAttempt,
+                message: message,
+                isRetryableDegraded: retryableDegraded
+            )
+            return FailureDecision(
+                shouldReconnect: false,
+                shouldEmitTerminalCallbacks: true,
+                attempt: state.reconnectAttempt,
+                options: nil,
+                oldTask: prevTask,
+                oldTaskCloseCode: closeCode,
+                tasksToCancel: tasksToCancel,
+                onReconnecting: nil,
+                onDisconnected: state.onDisconnected,
+                disconnectMessage: message,
+                recoverySnapshot: snapshot
+            )
+        }
+
+        state.reconnectAttempt = budgetDecision.nextAttempt
+        let nextOpts = state.optionsProvider?() ?? fallbackOpts
+        state.lastOptions = nextOpts
+        state.recoveryPhase = .reconnecting
+        state.recoveryMessage = nil
+        state.recoveryIsRetryableDegraded = false
+        // Preserve in-flight frames (put them back ahead of newly buffered frames) and
+        // keep the bounded outbound ring intact while the socket is rebuilt, pruned to
+        // fresh audio and without stale old-session Auto turn boundaries.
+        Self.requeueInFlightFramesLocked(&state)
+        Self.pruneStaleBufferedAudioLocked(
+            &state,
+            keepMs: Self.reconnectAudioKeepMs,
+            turnMode: nextOpts.turnMode
+        )
+        state.socketAttemptID &+= 1
+        let backoffSeconds = Self.reconnectBackoffSeconds(attempt: budgetDecision.nextAttempt)
+        let snapshot = Self.recoverySnapshot(
+            phase: .reconnecting,
+            attempt: budgetDecision.nextAttempt,
+            retryDelaySeconds: backoffSeconds
+        )
+        return FailureDecision(
+            shouldReconnect: true,
+            shouldEmitTerminalCallbacks: false,
+            attempt: budgetDecision.nextAttempt,
+            options: nextOpts,
+            oldTask: prevTask,
+            oldTaskCloseCode: closeCode,
+            tasksToCancel: tasksToCancel,
+            onReconnecting: state.onReconnecting,
+            onDisconnected: nil,
+            disconnectMessage: nil,
+            recoverySnapshot: snapshot
+        )
+    }
+
+    private func completeSocketFailure(_ decision: FailureDecision, generation: UInt64) {
+        for task in decision.tasksToCancel {
+            task.cancel()
+        }
+        decision.oldTask?.cancel(with: decision.oldTaskCloseCode, reason: nil)
 
         guard decision.shouldReconnect else {
             guard decision.shouldEmitTerminalCallbacks else { return }
@@ -2342,11 +2664,30 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         if isGenerationCurrent(generation, requireOpen: true) {
             decision.onReconnecting?(decision.attempt)
         }
-        let sleepTask = Task<Void, Never> {
+        let sleepTask = Task<Void, Never> { [weak self] in
             try? await Task.sleep(for: .seconds(backoffSeconds))
+            guard !Task.isCancelled, let self else { return }
+            let latestOptions: LiveSessionStartOptions? = self.lock.withLock { state in
+                if state.activeGeneration == generation {
+                    state.reconnectSleepTask = nil
+                }
+                guard state.activeGeneration == generation,
+                      !state.isExplicitlyClosed,
+                      state.task == nil else {
+                    return nil
+                }
+                let resolved = state.optionsProvider?() ?? state.lastOptions ?? opts
+                state.lastOptions = resolved
+                return resolved
+            }
+            if let latestOptions {
+                self.openSocket(options: latestOptions, generation: generation)
+            }
         }
         let storedSleep = lock.withLock { state -> Bool in
-            guard state.activeGeneration == generation, !state.isExplicitlyClosed else {
+            guard state.activeGeneration == generation,
+                  !state.isExplicitlyClosed,
+                  state.task == nil else {
                 return false
             }
             state.reconnectSleepTask = sleepTask
@@ -2354,22 +2695,6 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         }
         if !storedSleep {
             sleepTask.cancel()
-            return
-        }
-
-        await sleepTask.value
-
-        let latestOptions: LiveSessionStartOptions? = lock.withLock { state in
-            if state.activeGeneration == generation {
-                state.reconnectSleepTask = nil
-            }
-            guard state.activeGeneration == generation, !state.isExplicitlyClosed else { return nil }
-            let resolved = state.optionsProvider?() ?? state.lastOptions ?? opts
-            state.lastOptions = resolved
-            return resolved
-        }
-        if let latestOptions {
-            openSocket(options: latestOptions, generation: generation)
         }
     }
 }

@@ -144,6 +144,64 @@ struct SimultaneousSpeechCoreTests {
         #expect(!tracker.hasPendingTurns)
     }
 
+    @Test("Playback stop does not finalize a queued completed turn behind an open head")
+    func playbackTrackerQueuedCompletedTurnBehindOpenHeadSurvivesStop() {
+        var tracker = LivePlaybackProgressTracker()
+        tracker.recordChunk(turnId: 1, chunkMs: 300, nowMs: 0, text: "head")
+        tracker.recordChunk(turnId: 2, chunkMs: 400, nowMs: 0, text: "queued")
+        tracker.markStreamCompleted(turnId: 2)
+        _ = tracker.setPlaybackActive(true, nowMs: 0)
+        #expect(tracker.tick(nowMs: 100) == [
+            .init(turnId: 1, playedMs: 100, durationMs: 300, audioEnded: false, text: "head"),
+        ])
+
+        let paused = tracker.setPlaybackActive(false, nowMs: 150)
+        #expect(paused == [
+            .init(turnId: 1, playedMs: 100, durationMs: 300, audioEnded: false, text: "head"),
+        ])
+        #expect(tracker.pendingTurnIds == [1, 2])
+        // Turn 2 must still be cancellable/unstarted rather than falsely marked played/ended.
+        #expect(tracker.cancelTurn(turnId: 2, includeUnstarted: true) == .init(
+            turnId: 2,
+            playedMs: 0,
+            durationMs: 400,
+            audioEnded: true,
+            text: "queued"
+        ))
+        #expect(tracker.pendingTurnIds == [1])
+    }
+
+    @Test("Playback stop keeps zero-played open turns unstarted")
+    func playbackTrackerStopKeepsUnplayedOpenTurnUnstarted() {
+        var tracker = LivePlaybackProgressTracker()
+        tracker.recordChunk(turnId: 1, chunkMs: 500, nowMs: 0, text: "unplayed")
+        _ = tracker.setPlaybackActive(true, nowMs: 0)
+        let stopped = tracker.setPlaybackActive(false, nowMs: 0)
+        #expect(stopped == [
+            .init(turnId: 1, playedMs: 0, durationMs: 500, audioEnded: false, text: "unplayed"),
+        ])
+        #expect(tracker.pendingTurnIds == [1])
+        #expect(tracker.cancelTurn(turnId: 1) == nil)
+    }
+
+    @Test("Paused tick evicts a stalled drained open head with a queued newer turn")
+    func playbackTrackerPausedTickEvictsStalledOpenHead() {
+        var tracker = LivePlaybackProgressTracker(openHeadStallFallbackMs: 500)
+        tracker.recordChunk(turnId: 1, chunkMs: 200, nowMs: 0, text: "one")
+        tracker.recordChunk(turnId: 2, chunkMs: 300, nowMs: 0, text: "two")
+        _ = tracker.setPlaybackActive(true, nowMs: 0)
+        #expect(tracker.tick(nowMs: 200) == [
+            .init(turnId: 1, playedMs: 200, durationMs: 200, audioEnded: false, text: "one"),
+        ])
+        _ = tracker.setPlaybackActive(false, nowMs: 200)
+        #expect(tracker.pendingTurnIds == [1, 2])
+        #expect(tracker.tick(nowMs: 499).isEmpty)
+        #expect(tracker.tick(nowMs: 500) == [
+            .init(turnId: 1, playedMs: 200, durationMs: 200, audioEnded: true, text: "one"),
+        ])
+        #expect(tracker.pendingTurnIds == [2])
+    }
+
     // MARK: - LiveSpeechGate
 
     @Test("simultaneousMode clamps open gate hangover on playback start while default mode closes")

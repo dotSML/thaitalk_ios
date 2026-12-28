@@ -41,10 +41,18 @@ public struct LiveStreamWatchdog: Sendable, Equatable {
     /// sustained speech (`>= unansweredSpeechMinDurationMs`) but the server never responds,
     /// the stream is marked stalled after `unansweredSpeechThresholdMs` and force-reconnected
     /// once per episode.
-    public var unansweredSpeechThresholdMs: Double = 18_000
+    public var unansweredSpeechThresholdMs: Double = 12_000
     public var unansweredSpeechMinDurationMs: Double = 1_200
     public private(set) var unansweredSpeechStartedAtMs: Double? = nil
     public private(set) var unansweredSpeechAccumulatedMs: Double = 0
+
+    /// Timestamp of the latest genuine server translation/progress frame (updated by
+    /// `noteServerFrame`, never by control-only frames). The deaf-ASR baseline uses this
+    /// and `lastServerFrameAtMs` so control traffic cannot mask missing server output.
+    public var lastProgressFrameAtMs: Double = 0
+    /// Timestamp of the latest valid control-only inbound frame (e.g. guardrail event or
+    /// empty turn completion). Refreshes transport/socket liveness only.
+    public var lastControlFrameAtMs: Double = 0
 
     /// Connection-level liveness tracking (independent of translation stall expectations).
     public var lastInboundAtMs: Double = 0
@@ -66,6 +74,8 @@ public struct LiveStreamWatchdog: Sendable, Equatable {
         isStreamStalled = false
         unansweredSpeechStartedAtMs = nil
         unansweredSpeechAccumulatedMs = 0
+        lastProgressFrameAtMs = 0
+        lastControlFrameAtMs = 0
         lastInboundAtMs = 0
         isSocketStale = false
         didForceReconnectForSocketStale = false
@@ -87,6 +97,7 @@ public struct LiveStreamWatchdog: Sendable, Equatable {
     public mutating func noteServerFrame(nowMs: Double) -> Bool {
         let safeNow = Self.resolvedNowMs(nowMs)
         lastServerFrameAtMs = safeNow
+        lastProgressFrameAtMs = safeNow
         lastInboundAtMs = safeNow
         stallFirstObservedAtMs = nil
         didForceReconnectForStall = false
@@ -100,6 +111,25 @@ public struct LiveStreamWatchdog: Sendable, Equatable {
         let changed = isStreamStalled
         isStreamStalled = false
         return changed
+    }
+
+    /// Records a valid control-only inbound frame (e.g. `.guardrailEvent` or an empty
+    /// `.turnComplete`) that proves socket liveness but is not translation progress.
+    /// It never advances `lastServerFrameAtMs`/`lastProgressFrameAtMs`, never resets
+    /// `unansweredSpeechStartedAtMs`/`unansweredSpeechAccumulatedMs`, and never clears an
+    /// active stream-stall state, so deaf-ASR detection cannot be delayed or masked.
+    /// Returns true when a stale socket transitioned back to healthy transport liveness.
+    @discardableResult
+    public mutating func noteControlFrameReceived(nowMs: Double) -> Bool {
+        let safeNow = Self.resolvedNowMs(nowMs)
+        if safeNow.isFinite {
+            lastControlFrameAtMs = max(lastControlFrameAtMs, safeNow)
+            lastInboundAtMs = max(lastInboundAtMs, safeNow)
+        }
+        let recoveredSocket = isSocketStale
+        isSocketStale = false
+        didForceReconnectForSocketStale = false
+        return recoveredSocket
     }
 
     /// Tracks a connected socket with no valid inbound frames (captive portal, half-open
@@ -273,7 +303,10 @@ public struct LiveStreamWatchdog: Sendable, Equatable {
             (unansweredSpeechAccumulatedMs >= unansweredSpeechMinDurationMs) &&
             (unansweredSpeechStartedAtMs != nil)
         if expectingFromConfirmedSpeech {
-            let speechBaseline = max(lastServerFrameAtMs, unansweredSpeechStartedAtMs ?? safeNow)
+            let speechBaseline = max(
+                max(lastServerFrameAtMs, lastProgressFrameAtMs),
+                unansweredSpeechStartedAtMs ?? safeNow
+            )
             let stalled = (safeNow - speechBaseline) >= unansweredSpeechThresholdMs
             let stateChanged = stalled != isStreamStalled
             if stateChanged {

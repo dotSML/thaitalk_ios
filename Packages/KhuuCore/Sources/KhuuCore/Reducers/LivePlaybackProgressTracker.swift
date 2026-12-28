@@ -289,29 +289,51 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
             }
             return tick(nowMs: nowMs)
         }
+        let wasPlaying = isPlaying
         isPlaying = false
         lastTickAtMs = nil
-        return drainForPlaybackStop()
+        return drainForPlaybackStop(wasPlaying: wasPlaying)
     }
 
-    private mutating func drainForPlaybackStop() -> [Update] {
+    private mutating func drainForPlaybackStop(wasPlaying: Bool) -> [Update] {
         var updates: [Update] = []
         var remaining: [Entry] = []
+        remaining.reserveCapacity(entries.count)
+        // Once an unfinished open/queued head is encountered, later turns are still queued
+        // behind it and must never be marked finished/drained just because playback stopped.
+        var leadingBlocked = false
         for var entry in entries {
             if entry.finished {
                 remaining.append(entry)
                 continue
             }
             if entry.streamCompleted {
-                entry.finished = true
-                remaining.append(entry)
-                updates.append(entry.makeUpdate(playedMs: entry.durationMs, audioEnded: true))
+                // Finalize only leading completed streams. Preserve the back-to-back
+                // completed-stream stop contract, and never finalize unplayed completed
+                // turns queued behind an open simultaneous head.
+                let canFinalize = !leadingBlocked
+                    && (entry.emittedStart || entry.playedMs > 0 || wasPlaying)
+                if canFinalize {
+                    entry.finished = true
+                    entry.playedMs = entry.durationMs
+                    remaining.append(entry)
+                    updates.append(entry.makeUpdate(playedMs: entry.durationMs, audioEnded: true))
+                } else {
+                    // Leave queued unplayed turns untouched so later chunks and progress
+                    // accounting are not locked out or falsely reported as fully played.
+                    leadingBlocked = true
+                    remaining.append(entry)
+                }
             } else {
                 // Keep an open simultaneous turn buffered for further clauses; preserve the
                 // actual played progress without terminating the backend `agent_text` segment
                 // or falsely reporting unplayed audio as drained.
                 entry.playedMs = min(max(0, entry.playedMs), entry.durationMs)
-                entry.emittedStart = true
+                if entry.playedMs > 0 {
+                    entry.emittedStart = true
+                }
+                // Never synthesize `emittedStart` for a turn that played zero audio.
+                leadingBlocked = true
                 remaining.append(entry)
                 if entry.durationMs > 0 {
                     updates.append(entry.makeUpdate(playedMs: entry.playedMs, audioEnded: false))
@@ -343,7 +365,12 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
         }
         guard isPlaying else {
             guard nowMs.isFinite else { return [] }
-            return finalizeStalledCompletedStreams(nowMs: nowMs)
+            var updates: [Update] = []
+            if let openHeadUpdate = finalizeStalledOpenHeadWhilePaused(nowMs: nowMs) {
+                updates.append(openHeadUpdate)
+            }
+            updates.append(contentsOf: finalizeStalledCompletedStreams(nowMs: nowMs))
+            return updates
         }
         let delta: Int
         if let last = lastTickAtMs, nowMs.isFinite, last.isFinite {
@@ -416,6 +443,24 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
         }
         removeFinishedLeadingEntries()
         return updates
+    }
+
+    /// Bounded paused-playback fallback: an already-drained open simultaneous head that
+    /// stopped receiving chunks while newer turns are queued behind it must not wedge FIFO
+    /// progress forever when a `turnComplete` was dropped during a playback pause.
+    private mutating func finalizeStalledOpenHeadWhilePaused(nowMs: Double) -> Update? {
+        guard nowMs.isFinite,
+              let idx = entries.firstIndex(where: { !$0.finished }) else {
+            return nil
+        }
+        let entry = entries[idx]
+        guard !entry.streamCompleted,
+              entry.playedMs >= entry.durationMs,
+              hasQueuedNewerTurn(after: idx),
+              isOpenHeadStalled(entry, nowMs: nowMs) else {
+            return nil
+        }
+        return finalizeEntry(at: idx)
     }
 
     private mutating func finalizeStalledCompletedStreams(nowMs: Double) -> [Update] {
