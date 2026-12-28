@@ -207,8 +207,10 @@ private final class FakeLiveWebSocket: LiveWebSocketProviding, @unchecked Sendab
         var forceReconnectCount: Int = 0
         var forceReconnectReasons: [LiveReconnectReason] = []
         var probeLivenessCount: Int = 0
+        var reconnectNowIfWaitingCount: Int = 0
         var emitLifecycleRecoverySnapshots: Bool = false
         var currentSessionId: String? = nil
+        var socketAttemptID: UInt64 = 0
     }
 
     private let lock = OSAllocatedUnfairLock(uncheckedState: State())
@@ -248,6 +250,7 @@ private final class FakeLiveWebSocket: LiveWebSocketProviding, @unchecked Sendab
     var forceReconnectCount: Int { lock.withLockUnchecked { $0.forceReconnectCount } }
     var forceReconnectReasons: [LiveReconnectReason] { lock.withLockUnchecked { $0.forceReconnectReasons } }
     var probeLivenessCount: Int { lock.withLockUnchecked { $0.probeLivenessCount } }
+    var reconnectNowIfWaitingCount: Int { lock.withLockUnchecked { $0.reconnectNowIfWaitingCount } }
     var emitLifecycleRecoverySnapshots: Bool {
         get { lock.withLockUnchecked { $0.emitLifecycleRecoverySnapshots } }
         set { lock.withLockUnchecked { $0.emitLifecycleRecoverySnapshots = newValue } }
@@ -255,6 +258,10 @@ private final class FakeLiveWebSocket: LiveWebSocketProviding, @unchecked Sendab
     var currentSessionId: String? {
         get { lock.withLockUnchecked { $0.currentSessionId } }
         set { lock.withLockUnchecked { $0.currentSessionId = newValue } }
+    }
+    var currentSocketAttemptID: UInt64 {
+        get { lock.withLockUnchecked { $0.socketAttemptID } }
+        set { lock.withLockUnchecked { $0.socketAttemptID = newValue } }
     }
 
     func setRecoverySnapshot(_ snapshot: WebSocketRecoverySnapshot) {
@@ -293,7 +300,9 @@ private final class FakeLiveWebSocket: LiveWebSocketProviding, @unchecked Sendab
     func updateOptions(_ options: LiveSessionStartOptions) {
         lock.withLockUnchecked { $0.updatedOptions.append(options) }
     }
-    func reconnectNowIfWaiting() {}
+    func reconnectNowIfWaiting() {
+        lock.withLockUnchecked { $0.reconnectNowIfWaitingCount += 1 }
+    }
     func forceReconnect() {
         lock.withLockUnchecked { $0.forceReconnectCount += 1 }
     }
@@ -337,8 +346,12 @@ private final class FakeLiveAudioEngine: LiveAudioEngineProviding, @unchecked Se
         var enqueueBase64Count: Int = 0
         var stopCaptureCount: Int = 0
         var modelRespondingTrueCount: Int = 0
+        var modelRespondingTurnIds: [Int] = []
         var noteModelProgressCount: Int = 0
         var flushPlaybackCount: Int = 0
+        var cancelLivePlaybackTurnIds: [Int] = []
+        var notifyTurnCompletedTurnIds: [Int] = []
+        var notifyTurnCompletedCount: Int = 0
         var clearCapturedTurnAudioCount: Int = 0
         var hasPendingLivePlayback: Bool = false
     }
@@ -379,8 +392,12 @@ private final class FakeLiveAudioEngine: LiveAudioEngineProviding, @unchecked Se
     var enqueueBase64Count: Int { lock.withLockUnchecked { $0.enqueueBase64Count } }
     var stopCaptureCount: Int { lock.withLockUnchecked { $0.stopCaptureCount } }
     var modelRespondingTrueCount: Int { lock.withLockUnchecked { $0.modelRespondingTrueCount } }
+    var modelRespondingTurnIds: [Int] { lock.withLockUnchecked { $0.modelRespondingTurnIds } }
     var noteModelProgressCount: Int { lock.withLockUnchecked { $0.noteModelProgressCount } }
     var flushPlaybackCount: Int { lock.withLockUnchecked { $0.flushPlaybackCount } }
+    var cancelLivePlaybackTurnIds: [Int] { lock.withLockUnchecked { $0.cancelLivePlaybackTurnIds } }
+    var notifyTurnCompletedTurnIds: [Int] { lock.withLockUnchecked { $0.notifyTurnCompletedTurnIds } }
+    var notifyTurnCompletedCount: Int { lock.withLockUnchecked { $0.notifyTurnCompletedCount } }
     var clearCapturedTurnAudioCount: Int { lock.withLockUnchecked { $0.clearCapturedTurnAudioCount } }
     var hasPendingLivePlayback: Bool { lock.withLockUnchecked { $0.hasPendingLivePlayback } }
 
@@ -416,9 +433,22 @@ private final class FakeLiveAudioEngine: LiveAudioEngineProviding, @unchecked Se
             lock.withLockUnchecked { $0.modelRespondingTrueCount += 1 }
         }
     }
+    func setModelResponding(_ responding: Bool, turnId: Int) {
+        if responding {
+            lock.withLockUnchecked {
+                $0.modelRespondingTrueCount += 1
+                $0.modelRespondingTurnIds.append(turnId)
+            }
+        }
+    }
     func noteModelProgress() { lock.withLockUnchecked { $0.noteModelProgressCount += 1 } }
     func setForcedHold(ms: Double) {}
-    func notifyTurnCompleted() {}
+    func notifyTurnCompleted() {
+        lock.withLockUnchecked { $0.notifyTurnCompletedCount += 1 }
+    }
+    func notifyTurnCompleted(turnId: Int) {
+        lock.withLockUnchecked { $0.notifyTurnCompletedTurnIds.append(turnId) }
+    }
     func hasRecentSpeechActivity(windowMs: Double) -> Bool { false }
     func clearManualCaptureBuffer() {}
     func exportManualCaptureWavBase64() -> String? { lock.withLockUnchecked { $0.manualWavBase64 } }
@@ -444,6 +474,9 @@ private final class FakeLiveAudioEngine: LiveAudioEngineProviding, @unchecked Se
         }
     }
     func flushLivePlayback() { lock.withLockUnchecked { $0.flushPlaybackCount += 1 } }
+    func cancelLivePlayback(turnId: Int) {
+        lock.withLockUnchecked { $0.cancelLivePlaybackTurnIds.append(turnId) }
+    }
     func clearCapturedTurnAudio() { lock.withLockUnchecked { $0.clearCapturedTurnAudioCount += 1 } }
     func playWavData(_ wavData: Data, playbackRate: Float, bus: AudioOutputBus, onComplete: (@Sendable () -> Void)?) {
         lock.withLockUnchecked { $0.playedWavCount += 1 }
@@ -4082,17 +4115,17 @@ final class ConversationViewModelTests: XCTestCase {
         env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 1, targetLang: .th))
         try? await Task.sleep(for: .milliseconds(30))
         env.ws.onFrame?(turnCompleteFrame(turnId: 1, turnSeq: 1, segmentId: "s1"))
-        try? await Task.sleep(for: .milliseconds(40))
-
-        let terminalUpdates = env.ws.sentFrames.compactMap { frame -> (turnId: Int?, text: String?, ended: Bool)? in
-            if case .playbackProgress(let turnId, _, _, let text, _, let audioEnded) = frame {
-                return (turnId, text, audioEnded)
+        let terminalArrived = await waitUntil(timeoutMs: 2_500) {
+            env.ws.sentFrames.contains { frame in
+                if case .playbackProgress(let turnId, _, _, let text, _, let audioEnded) = frame {
+                    return turnId == 1 && audioEnded && text == nil
+                }
+                return false
             }
-            return nil
         }
         XCTAssertTrue(
-            terminalUpdates.contains { $0.turnId == 1 && $0.ended && $0.text == nil },
-            "Expected terminal audioEnded update with nil redundant text for turnId > 0, got \(terminalUpdates)"
+            terminalArrived,
+            "Expected bounded streamCompleted grace to emit terminal audioEnded for recorded-but-unplayed chunks"
         )
     }
 
@@ -4323,8 +4356,19 @@ final class ConversationViewModelTests: XCTestCase {
             targetLang: .th,
             atMs: 120
         ))
-        let rejectedHandled = await waitUntil { env.engine.flushPlaybackCount == 1 }
+        let rejectedHandled = await waitUntil {
+            env.engine.notifyTurnCompletedTurnIds.contains(1)
+        }
         XCTAssertTrue(rejectedHandled)
+        XCTAssertTrue(
+            env.engine.cancelLivePlaybackTurnIds.contains(1),
+            "Rejected guardrail must cancel only the rejected turn's playback"
+        )
+        XCTAssertEqual(
+            env.engine.flushPlaybackCount,
+            0,
+            "Rejected guardrail must not globally flush sibling turns"
+        )
         XCTAssertNil(vm.activePlaybackTargetLang)
         XCTAssertTrue(vm.activeTurns.allSatisfy { $0.output.isEmpty }, "rejected guardrail must clear captions immediately")
         let endedAfterReject = env.ws.sentFrames.contains { frame in
@@ -4479,8 +4523,9 @@ final class ConversationViewModelTests: XCTestCase {
             turnSeq: 1,
             segmentId: "s1"
         ))
-        let flushed = await waitUntil { env.engine.flushPlaybackCount >= 1 }
-        XCTAssertTrue(flushed)
+        let canceledTurn = await waitUntil { env.engine.cancelLivePlaybackTurnIds.contains(1) }
+        XCTAssertTrue(canceledTurn)
+        XCTAssertEqual(env.engine.flushPlaybackCount, 0, "repetition defense must be turn-scoped")
         XCTAssertTrue(env.ws.sentFrames.contains { frame in
             if case .cancelPlayback(let turnId) = frame { return turnId == 1 }
             return false
@@ -4510,7 +4555,8 @@ final class ConversationViewModelTests: XCTestCase {
             vm.activeTurns.contains { $0.turnId == 2 && $0.output == "Hello" }
         }
         XCTAssertTrue(repaired, "Trailing repetition tail must be trimmed to the valid prefix")
-        XCTAssertGreaterThanOrEqual(env.engine.flushPlaybackCount, 2)
+        let canceledTurn2 = await waitUntil { env.engine.cancelLivePlaybackTurnIds.contains(2) }
+        XCTAssertTrue(canceledTurn2)
         XCTAssertTrue(env.ws.sentFrames.contains { frame in
             if case .cancelPlayback(let turnId) = frame { return turnId == 2 }
             return false
@@ -5672,6 +5718,335 @@ final class ConversationViewModelTests: XCTestCase {
         }
         XCTAssertTrue(healed, "onEngineError with dead capture must schedule delayed capture heal")
         XCTAssertNotNil(vm.errorMessage)
+    }
+
+    // MARK: - Live session race hardening regression tests
+
+    func testStaleOnReconnectingAfterReadyDoesNotResetHandshakeBuffer() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.startAutoLive()
+        env.ws.currentSocketAttemptID = 7
+        env.ws.onFrame?(readyFrame())
+        let listening = await waitUntil { vm.liveState == .listening }
+        XCTAssertTrue(listening, "ready must enter .listening")
+        let readyHealth = vm.handshakeBufferHealthForTesting
+        XCTAssertTrue(readyHealth.isReady)
+        XCTAssertEqual(readyHealth.mode, "auto")
+
+        // A late reconnect callback for the already-ready socket attempt must be
+        // dropped instead of resetting handshakeBuffer to auto-reconnect / isReady=false.
+        env.ws.onReconnecting?(1)
+        try? await Task.sleep(for: .milliseconds(50))
+
+        let healthAfter = vm.handshakeBufferHealthForTesting
+        XCTAssertTrue(healthAfter.isReady, "stale onReconnecting must not clear readiness")
+        XCTAssertEqual(healthAfter.mode, "auto", "stale onReconnecting must not reset handshake mode")
+        XCTAssertEqual(vm.liveState, .listening)
+        XCTAssertEqual(vm.diagnostics.wsReconnectCount, 0)
+        XCTAssertEqual(env.engine.flushPlaybackCount, 0)
+    }
+
+    func testSimultaneousGuardrailFallbackUnblocksTurnAudioWithoutFlushingSibling() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.autoPlayAudio = true
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(readyFrame(
+            model: "gemini-live-translate",
+            liveModel: .geminiLiveTranslate,
+            liveTts: .sonioxTtsRtV2,
+            engine: "gemini_live_translate",
+            engineSubMode: "expressive_s2s"
+        ))
+        let ready = await waitUntil { vm.liveState == .listening }
+        XCTAssertTrue(ready)
+
+        let pcm = Data(repeating: 0x33, count: 640).base64EncodedString()
+        // Sibling turn 2 is actively queued/playing.
+        env.ws.onFrame?(outputTranscriptFrame(
+            text: "สวัสดี",
+            turnId: 2,
+            sourceLang: .en,
+            targetLang: .th,
+            turnSeq: 2,
+            segmentId: "s2"
+        ))
+        env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 2, targetLang: .th))
+        let siblingQueued = await waitUntil {
+            vm.activePlaybackTargetLang == .th
+                && env.engine.enqueuedPCM16.contains { $0.turnId == 2 }
+        }
+        XCTAssertTrue(siblingQueued)
+
+        // Turn 1 gets audio queued, then triggers client repetition defense (blocked).
+        env.ws.onFrame?(outputTranscriptFrame(
+            text: "Hello",
+            turnId: 1,
+            turnSeq: 1,
+            segmentId: "s1"
+        ))
+        env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 1, targetLang: .th))
+        let turn1Queued = await waitUntil {
+            env.engine.enqueuedPCM16.contains { $0.turnId == 1 }
+        }
+        XCTAssertTrue(turn1Queued)
+        env.ws.onFrame?(outputTranscriptFrame(
+            text: "",
+            turnId: 1,
+            turnSeq: 1,
+            segmentId: "s1",
+            replaceText: "Hello ขอบคุณขอบคุณขอบคุณ"
+        ))
+        let repetitionHandled = await waitUntil {
+            env.ws.sentFrames.contains { frame in
+                if case .cancelPlayback(let turnId) = frame { return turnId == 1 }
+                return false
+            }
+        }
+        XCTAssertTrue(repetitionHandled, "repetition defense must block/cancel turn 1")
+
+        let enqueuedWhileBlocked = env.engine.enqueuedPCM16.count
+        env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 1, targetLang: .th))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(
+            env.engine.enqueuedPCM16.count,
+            enqueuedWhileBlocked,
+            "Repetition-blocked turn 1 audio must be gated before fallback"
+        )
+
+        let flushBeforeFallback = env.engine.flushPlaybackCount
+        env.ws.onFrame?(.guardrailEvent(
+            turnId: 1,
+            reason: "meta_commentary",
+            detail: nil,
+            action: "fallback",
+            targetLang: .th,
+            atMs: 100
+        ))
+        let fallbackHandled = await waitUntil { vm.diagnostics.guardrailRejectCount == 1 }
+        XCTAssertTrue(fallbackHandled)
+        XCTAssertEqual(
+            env.engine.flushPlaybackCount,
+            flushBeforeFallback,
+            "fallback must not globally flush a sibling turn's audio"
+        )
+        XCTAssertTrue(
+            vm.activeTurns.contains { $0.turnId == 2 && $0.output == "สวัสดี" },
+            "fallback must preserve the sibling turn caption"
+        )
+
+        env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 1, targetLang: .th))
+        let rescuedQueued = await waitUntil {
+            env.engine.enqueuedPCM16.filter { $0.turnId == 1 }.count >= 2
+        }
+        XCTAssertTrue(rescuedQueued, "fallback guardrail must unblock rescued turn audio")
+    }
+
+    func testGuardrailEventRejectedNotifiesTurnCompletionAndRoutesToControlLiveness() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.autoPlayAudio = true
+
+        await vm.startAutoLive()
+        env.ws.setRecoverySnapshot(WebSocketRecoverySnapshot(phase: .connected))
+        env.ws.onFrame?(readyFrame())
+        _ = await assertWaitUntil { vm.liveState == .listening }
+
+        env.ws.onFrame?(outputTranscriptFrame(
+            text: "สวัสดี",
+            turnId: 1,
+            turnSeq: 1,
+            segmentId: "s1"
+        ))
+        _ = await assertWaitUntil { vm.liveState == .translating }
+        let baseMs = ProcessInfo.processInfo.systemUptime * 1000.0
+        vm.evaluateStreamWatchdog(nowMs: baseMs)
+        vm.evaluateStreamWatchdog(nowMs: baseMs + ConversationViewModel.streamStallThresholdMs + 500)
+        XCTAssertTrue(vm.isStreamStalled)
+
+        env.ws.onFrame?(.guardrailEvent(
+            turnId: 1,
+            reason: "meta_commentary",
+            detail: nil,
+            action: "rejected",
+            targetLang: .th,
+            atMs: 100
+        ))
+        let rejectedHandled = await waitUntil { vm.diagnostics.guardrailRejectCount == 1 }
+        XCTAssertTrue(rejectedHandled)
+        XCTAssertTrue(
+            env.engine.notifyTurnCompletedTurnIds.contains(1),
+            "rejected guardrail must clear turn-scoped modelResponding"
+        )
+        XCTAssertTrue(
+            env.engine.cancelLivePlaybackTurnIds.contains(1),
+            "rejected guardrail must cancel only that turn's live playback"
+        )
+        XCTAssertTrue(
+            vm.isStreamStalled,
+            "guardrailEvent must route to control-liveness and not reset translation stall"
+        )
+
+        // Empty turnComplete with no buffered original/translated text is control traffic too.
+        env.ws.onFrame?(turnCompleteFrame(empty: true, turnId: 2))
+        try? await Task.sleep(for: .milliseconds(40))
+        XCTAssertTrue(
+            vm.isStreamStalled,
+            "empty turnComplete must not reset translation-stall watchdog"
+        )
+    }
+
+    func testCaptureHealRetryCountResetsAfterSuccessfulCaptureHeal() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(readyFrame())
+        _ = await assertWaitUntil { vm.liveState == .listening }
+
+        env.engine.setCapturing(false)
+        env.engine.onEngineError?("capture pipeline failed")
+        let scheduled = await waitUntil { vm.captureHealRetryCountForTesting == 1 }
+        XCTAssertTrue(scheduled, "dead capture must schedule a bounded capture heal retry")
+
+        env.engine.setCapturing(true)
+        env.engine.emitStateChangeForTesting()
+        let reset = await waitUntil { vm.captureHealRetryCountForTesting == 0 }
+        XCTAssertTrue(reset, "successful capture start/heal must reset the retry budget")
+    }
+
+    func testToggleAutoLiveCancelsInFlightStartup() async {
+        let gate = OSAllocatedUnfairLock<CheckedContinuation<Bool, Never>?>(initialState: nil)
+        let env = makeEnv(micPermissionProvider: {
+            await withCheckedContinuation { continuation in
+                gate.withLock { $0 = continuation }
+            }
+        })
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        vm.toggleAutoLive()
+        let pendingPermission = await waitUntil(timeoutMs: 2_000) {
+            gate.withLock { $0 != nil }
+        }
+        XCTAssertTrue(pendingPermission, "toggleAutoLive must await async permission startup")
+
+        // Second tap while startup is in flight cancels it and transitions to idle.
+        vm.toggleAutoLive()
+        gate.withLock { continuation in
+            continuation?.resume(returning: true)
+            continuation = nil
+        }
+        try? await Task.sleep(for: .milliseconds(100))
+
+        XCTAssertNil(vm.liveMode)
+        XCTAssertEqual(vm.liveState, .idle)
+        XCTAssertTrue(env.ws.connectedOptions.isEmpty)
+        XCTAssertEqual(env.engine.startCaptureCount, 0)
+    }
+
+    func testManualCaptureStartFailureRollsBackUIWithFeedback() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        env.engine.setCapturing(false)
+
+        await vm.startManualTurn(for: .en)
+        let rolledBack = await waitUntil(timeoutMs: 1_500) {
+            vm.liveMode == nil && vm.liveState == .idle
+        }
+        XCTAssertTrue(rolledBack, "failed manual capture start must roll back to idle")
+        XCTAssertNotNil(vm.errorMessage, "failed manual capture start must surface user feedback")
+        XCTAssertEqual(vm.recordingElapsedSeconds, 0)
+        XCTAssertGreaterThanOrEqual(env.engine.stopAllCount, 1)
+    }
+
+    func testManualLatchCleansUpOnBackgrounding() async {
+        let env = makeEnv(manualFallbackDelayMs: 5_000)
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.startManualTurn(for: .en)
+        XCTAssertEqual(vm.liveMode, "manual")
+        XCTAssertEqual(vm.liveState, .speaking)
+
+        vm.handleAppDidEnterBackground()
+        XCTAssertNil(vm.liveMode)
+        XCTAssertEqual(vm.liveState, .idle)
+        XCTAssertEqual(vm.recordingElapsedSeconds, 0)
+        XCTAssertGreaterThanOrEqual(env.engine.stopAllCount, 1)
+        XCTAssertEqual(env.api.voiceTurnCallCount, 0)
+
+        try? await Task.sleep(for: .milliseconds(1_100))
+        XCTAssertNil(vm.liveMode)
+        XCTAssertEqual(vm.liveState, .idle)
+        XCTAssertEqual(vm.recordingElapsedSeconds, 0)
+    }
+
+    func testSimultaneousPlaybackEndDoesNotEmitTurnlessEndedPlaybackState() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.autoPlayAudio = true
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(readyFrame(
+            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
+            liveModel: .sonioxStsV6,
+            liveTts: .sonioxTtsRtV2,
+            engine: "soniox_sts_v6",
+            engineSubMode: "simultaneous"
+        ))
+        _ = await assertWaitUntil { vm.liveState == .listening }
+
+        let pcm = Data(repeating: 0x33, count: 640).base64EncodedString()
+        env.ws.onFrame?(outputTranscriptFrame(text: "สวัสดี", turnId: 1, turnSeq: 1, segmentId: "s1"))
+        env.ws.onFrame?(outputTranscriptFrame(
+            text: "Hello",
+            turnId: 2,
+            sourceLang: .th,
+            targetLang: .en,
+            turnSeq: 2,
+            segmentId: "s2"
+        ))
+        env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 1, targetLang: .th))
+        env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 2, targetLang: .en))
+        _ = await assertWaitUntil {
+            env.engine.enqueuedPCM16.contains { $0.turnId == 1 }
+                && env.engine.enqueuedPCM16.contains { $0.turnId == 2 }
+        }
+        env.engine.onPlaybackStateChanged?(PlaybackStateEvent(
+            isPlaying: true,
+            isSpeakerAudible: true,
+            remainingMs: 40,
+            hardwareTailMs: 120
+        ))
+        _ = await assertWaitUntil { vm.isPlayingLiveAudio }
+        env.engine.onPlaybackStateChanged?(PlaybackStateEvent(
+            isPlaying: false,
+            isSpeakerAudible: false,
+            remainingMs: 0,
+            hardwareTailMs: 120
+        ))
+        _ = await assertWaitUntil { !vm.isPlayingLiveAudio }
+        try? await Task.sleep(for: .milliseconds(30))
+
+        XCTAssertFalse(
+            env.ws.sentFrames.contains { frame in
+                if case .playbackState(let state, let turnId, _, _, _) = frame {
+                    return state == "ended" && turnId == nil
+                }
+                return false
+            },
+            "Multiple pending turns must rely on per-turn playback_progress, never turn-less ended playbackState"
+        )
     }
 
 }

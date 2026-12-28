@@ -300,6 +300,7 @@ public final class AppContainer {
     public func handleSceneDidEnterBackground() {
         // Keep active background audio running, but allow display sleep while screen is off/backgrounded
         idleTimer.setSceneActive(false)
+        conversationVM.handleAppDidEnterBackground()
         walkieRoom.isWalkieVisible = false
         nearbyDiscovery.pauseForBackground()
         surfaceSync.flushForBackground()

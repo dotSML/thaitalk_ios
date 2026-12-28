@@ -1091,22 +1091,44 @@ public final class TranscriptStageStore {
 
     func startRecordingTimer() {
         stopRecordingTimer()
+        recordingElapsedSeconds = 0
+        let startedAtUptime = ProcessInfo.processInfo.systemUptime
+        let deadlineUptime = startedAtUptime + Self.maxManualRecordingSeconds
         recordingTimerTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
-                guard !Task.isCancelled, let self else { return }
-                if self.sessionConnection.liveMode == "manual" && self.sessionConnection.liveState == .speaking {
-                    self.recordingElapsedSeconds += 1
-                    if self.recordingElapsedSeconds >= 60 {
-                        self.finishManualTurnHook()
-                        return
-                    }
-                } else {
+                guard let self else { return }
+                guard self.sessionConnection.liveMode == "manual",
+                      self.sessionConnection.liveState == .speaking else { return }
+                let nowUptime = ProcessInfo.processInfo.systemUptime
+                let elapsed = max(0, nowUptime - startedAtUptime)
+                if nowUptime >= deadlineUptime {
+                    self.recordingElapsedSeconds = Int(Self.maxManualRecordingSeconds)
+                    self.recordingTimerTask = nil
+                    self.finishManualTurnHook()
+                    return
+                }
+                let wholeSeconds = min(
+                    Int(Self.maxManualRecordingSeconds),
+                    Int(elapsed.rounded(.down))
+                )
+                if self.recordingElapsedSeconds != wholeSeconds {
+                    self.recordingElapsedSeconds = wholeSeconds
+                }
+                let nextBoundaryUptime = min(
+                    deadlineUptime,
+                    startedAtUptime + Double(wholeSeconds + 1)
+                )
+                let remainingMs = max(20.0, (nextBoundaryUptime - nowUptime) * 1000.0)
+                do {
+                    try await Task.sleep(for: .milliseconds(Int(remainingMs.rounded())))
+                } catch {
                     return
                 }
             }
         }
     }
+
+    private static let maxManualRecordingSeconds: Double = 60.0
 
     func stopRecordingTimer() {
         recordingTimerTask?.cancel()
