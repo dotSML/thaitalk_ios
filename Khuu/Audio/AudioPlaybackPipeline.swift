@@ -663,7 +663,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         }
     }
 
-    private func disarmPostPlaybackGateAndRefreshRespondingOnQueue(host: AudioPlaybackPipelineHost) {
+    private func disarmPostPlaybackGateAndRefreshRespondingOnQueue(host: LiveAudioEngine) {
         let nowMs = currentMonotonicNowMs()
         let modelRespondingTimeoutMs = host.modelRespondingTimeoutMs
         let playbackEndedAtMs = stateStore.withLockUnchecked { state -> Double in
