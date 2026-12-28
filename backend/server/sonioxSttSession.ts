@@ -37,7 +37,19 @@ export const SONIOX_STT_HARD_ROTATE_AFTER_MS = 10 * 60 * 1000;
 const SONIOX_STT_PERIODIC_ROTATE_QUIET_MS = 700;
 const SONIOX_STT_SOFT_ROTATE_QUIET_MS = 400;
 export const SONIOX_LOUD_SPEECH_RMS_THRESHOLD = 0.015;
+export const SONIOX_SPEECH_RMS_THRESHOLD = 0.003;
+export const SONIOX_STT_SPEECH_RMS_THRESHOLD = SONIOX_SPEECH_RMS_THRESHOLD;
 export const SONIOX_STT_ZERO_TOKEN_SPEECH_STALL_MS = 18_000;
+export const SONIOX_STT_NO_ACCEPTED_TOKEN_STALL_MS = 6_000;
+export const SONIOX_STT_NO_ACCEPTED_TOKEN_STALL_TIMEOUT_MS =
+  SONIOX_STT_NO_ACCEPTED_TOKEN_STALL_MS;
+export const SONIOX_STT_VOICE_QUIET_GAP_MS = 1_500;
+export const SONIOX_STT_DEFAULT_PLAYBACK_GRACE_MS = 1_500;
+export type SonioxSttReconnectCause =
+  | 'deaf_asr_no_accepted_tokens'
+  | 'deaf_asr_stray_noise_only'
+  | 'proc_lag_stall'
+  | 'socket_close';
 const SONIOX_STT_TEARDOWN_TIMEOUT_MS = 300;
 const SONIOX_STT_RECONNECT_TOKEN_MAX_CHARS = 4096;
 const SONIOX_STT_RECONNECT_URL_MAX_CHARS = 4096;
@@ -942,6 +954,13 @@ export interface SonioxSttSessionOptions {
   maxSessionMs?: number;
   hardRotateAfterMs?: number;
   zeroTokenSpeechStallTimeoutMs?: number;
+  /** Sustained voice without any accepted speech token before reconnecting (default 6s). */
+  noAcceptedTokenStallTimeoutMs?: number;
+  /** Backward-compatible aliases for `noAcceptedTokenStallTimeoutMs`. */
+  voiceWithoutAcceptedStallTimeoutMs?: number;
+  deafAsrStallTimeoutMs?: number;
+  /** Bounded grace to suppress voice-stall detection while playback/agent_text is active. */
+  noAcceptedTokenPlaybackGraceMs?: number;
   teardownTimeoutMs?: number;
   reconnectHandshakeTimeoutMs?: number;
   maxRecoveryBufferFrames?: number;
@@ -957,6 +976,8 @@ export interface SonioxSttSessionHandlers {
   onKeepaliveTick: () => void;
   isRouterIdle: () => boolean;
   isPlaybackOrAgentTextActive?: () => boolean;
+  /** True only when actual spoken audio playback is active (not merely a stuck agent_text map). */
+  isPlaybackAudioActive?: () => boolean;
   onBeforeAsrStallSwap: () => void;
   onBeforeSocketCommit: (
     reason:
@@ -1000,6 +1021,8 @@ export class SonioxSttSession implements LiveSttSession {
   private readonly maxSessionMs: number;
   private readonly hardRotateAfterMs: number;
   private readonly zeroTokenSpeechStallTimeoutMs: number;
+  private readonly noAcceptedTokenStallTimeoutMs: number;
+  private readonly noAcceptedTokenPlaybackGraceMs: number;
   private readonly teardownTimeoutMs: number;
   private readonly reconnectHandshakeTimeoutMs: number;
   private readonly maxRecoveryBufferFrames: number;
@@ -1034,9 +1057,16 @@ export class SonioxSttSession implements LiveSttSession {
   private lastFinalAudioProcMs = 0;
   private lastTotalAudioProcMs = 0;
   private lastMessageAt: number;
+  private lastAnyMessageAt: number;
   private lastSpeechOrProcAt: number;
+  private lastProcAdvanceAt: number;
+  private lastAcceptedSpeechTokenAt: number;
   private lastTokenAt: number;
   private activeAudioStreamStartedAt: number | null = null;
+  private activeVoiceWithoutAcceptedSince: number | null = null;
+  private lastVoiceActivityAt = 0;
+  private sawNonAcceptedSpeechTokensWithoutAccepted = false;
+  private lastSttReconnectCause: SonioxSttReconnectCause | null = null;
   private lastNonSilentAudioSentAt = 0;
   private loudSpeechStreamStartedAt: number | null = null;
   private lastLoudSpeechAudioSentAt = 0;
@@ -1110,6 +1140,23 @@ export class SonioxSttSession implements LiveSttSession {
               Math.round(options.zeroTokenSpeechStallTimeoutMs)
             )
         : SONIOX_STT_ZERO_TOKEN_SPEECH_STALL_MS;
+    const configuredNoAcceptedTimeout =
+      options.noAcceptedTokenStallTimeoutMs ??
+      options.voiceWithoutAcceptedStallTimeoutMs ??
+      options.deafAsrStallTimeoutMs;
+    this.noAcceptedTokenStallTimeoutMs =
+      typeof configuredNoAcceptedTimeout === 'number' &&
+      Number.isFinite(configuredNoAcceptedTimeout)
+        ? configuredNoAcceptedTimeout <= 0
+          ? 0
+          : Math.max(1, Math.round(configuredNoAcceptedTimeout))
+        : SONIOX_STT_NO_ACCEPTED_TOKEN_STALL_MS;
+    this.noAcceptedTokenPlaybackGraceMs =
+      typeof options.noAcceptedTokenPlaybackGraceMs === 'number' &&
+      Number.isFinite(options.noAcceptedTokenPlaybackGraceMs) &&
+      options.noAcceptedTokenPlaybackGraceMs >= 0
+        ? Math.round(options.noAcceptedTokenPlaybackGraceMs)
+        : SONIOX_STT_DEFAULT_PLAYBACK_GRACE_MS;
     this.teardownTimeoutMs =
       typeof options.teardownTimeoutMs === 'number' &&
       Number.isFinite(options.teardownTimeoutMs) &&
@@ -1144,9 +1191,16 @@ export class SonioxSttSession implements LiveSttSession {
     this.activeRegion = verified.region;
     const now = Date.now();
     this.lastMessageAt = now;
+    this.lastAnyMessageAt = now;
     this.lastSpeechOrProcAt = now;
+    this.lastProcAdvanceAt = now;
+    this.lastAcceptedSpeechTokenAt = now;
     this.lastTokenAt = now;
     this.streamOpenedAt = now;
+  }
+
+  getLastSttReconnectCause(): SonioxSttReconnectCause | null {
+    return this.lastSttReconnectCause;
   }
 
   static async connect(
@@ -1429,10 +1483,51 @@ export class SonioxSttSession implements LiveSttSession {
         ? SONIOX_AMBIENT_NOISY_RMS_THRESHOLD
         : SONIOX_QUIET_RMS_THRESHOLD;
       if (isNonSilentPcm16Buffer(payload, rmsThreshold)) {
+        const hadAudioQuietGap =
+          this.lastNonSilentAudioSentAt > 0 &&
+          now - this.lastNonSilentAudioSentAt >=
+            SONIOX_STT_VOICE_QUIET_GAP_MS;
+        if (hadAudioQuietGap) {
+          this.activeAudioStreamStartedAt = null;
+          this.loudSpeechStreamStartedAt = null;
+          this.lastLoudSpeechAudioSentAt = 0;
+        }
+        if (
+          this.activeVoiceWithoutAcceptedSince !== null &&
+          this.lastVoiceActivityAt > 0 &&
+          now - this.lastVoiceActivityAt >= SONIOX_STT_VOICE_QUIET_GAP_MS
+        ) {
+          this.resetVoiceWithoutAcceptedTracking();
+          this.loudSpeechStreamStartedAt = null;
+          this.lastLoudSpeechAudioSentAt = 0;
+        }
         this.lastNonSilentAudioSentAt = now;
         this.nonSilentAudioFrameSeq += 1;
         if (this.activeAudioStreamStartedAt === null) {
           this.activeAudioStreamStartedAt = now;
+        }
+        const speechRmsThreshold = Math.max(
+          SONIOX_SPEECH_RMS_THRESHOLD,
+          this.currentAmbientNoisy ? SONIOX_AMBIENT_NOISY_RMS_THRESHOLD : 0
+        );
+        if (isNonSilentPcm16Buffer(payload, speechRmsThreshold)) {
+          const hadVoiceQuietGap =
+            this.lastVoiceActivityAt > 0 &&
+            now - this.lastVoiceActivityAt >= SONIOX_STT_VOICE_QUIET_GAP_MS;
+          if (hadVoiceQuietGap) {
+            this.resetVoiceWithoutAcceptedTracking();
+          }
+          this.lastVoiceActivityAt = now;
+          if (this.activeVoiceWithoutAcceptedSince === null) {
+            this.activeVoiceWithoutAcceptedSince = now;
+            this.sawNonAcceptedSpeechTokensWithoutAccepted = false;
+          }
+        } else if (
+          this.activeVoiceWithoutAcceptedSince !== null &&
+          this.lastVoiceActivityAt > 0 &&
+          now - this.lastVoiceActivityAt >= SONIOX_STT_VOICE_QUIET_GAP_MS
+        ) {
+          this.resetVoiceWithoutAcceptedTracking();
         }
         if (
           !this.isPlaybackOrAgentTextActive() &&
@@ -1797,17 +1892,43 @@ export class SonioxSttSession implements LiveSttSession {
       typeof msg.total_audio_proc_ms === 'number' &&
       Number.isFinite(msg.total_audio_proc_ms) &&
       msg.total_audio_proc_ms > this.lastTotalAudioProcMs;
+    const now = Date.now();
+    this.lastAnyMessageAt = now;
     if (procAdvanced) {
       this.lastTotalAudioProcMs = msg.total_audio_proc_ms!;
+      this.lastProcAdvanceAt = now;
     }
-    const now = Date.now();
-    if (hasTokens || procAdvanced) {
+    if (hasAcceptedSpeechTokens) {
+      this.lastSpeechOrProcAt = now;
+      this.activeAudioStreamStartedAt = null;
+      this.lastAcceptedSpeechTokenAt = now;
+      this.lastTokenAt = now;
+      this.activeVoiceWithoutAcceptedSince = null;
+      this.lastVoiceActivityAt = 0;
+      this.sawNonAcceptedSpeechTokensWithoutAccepted = false;
+      this.loudSpeechStreamStartedAt = null;
+    } else if (procAdvanced) {
+      // Raw processing progress keeps the legacy 12s output-gap detector quiet,
+      // but NEVER resets the accepted-speech-only voice-without-token timer.
       this.lastSpeechOrProcAt = now;
       this.activeAudioStreamStartedAt = null;
     }
-    if (hasAcceptedSpeechTokens) {
-      this.lastTokenAt = now;
-      this.loudSpeechStreamStartedAt = null;
+    if (hasTokens && !hasAcceptedSpeechTokens) {
+      const hasSpeechLikeRejectedToken = msg.tokens!.some((token) => {
+        const text = typeof token.text === 'string' ? token.text : '';
+        return (
+          text.trim().length > 0 &&
+          text !== '<end>' &&
+          text !== '<fin>' &&
+          token.translation_status !== 'translation'
+        );
+      });
+      if (
+        hasSpeechLikeRejectedToken &&
+        this.activeVoiceWithoutAcceptedSince !== null
+      ) {
+        this.sawNonAcceptedSpeechTokensWithoutAccepted = true;
+      }
     }
     if (msg.finished === true) {
       this.receivedFinished = true;
@@ -1827,7 +1948,9 @@ export class SonioxSttSession implements LiveSttSession {
       try {
         const msg = JSON.parse(wsRawDataToUtf8(raw)) as SonioxStreamMessage;
         if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
-        this.lastMessageAt = Date.now();
+        const msgNow = Date.now();
+        this.lastMessageAt = msgNow;
+        this.lastAnyMessageAt = msgNow;
         // Application JSON pong MUST NOT refresh `lastSpeechOrProcAt` so deaf-ASR
         // output-gap stalls are still detected even while keepalive pongs answer.
         if (msg.type === 'pong') {
@@ -1882,6 +2005,35 @@ export class SonioxSttSession implements LiveSttSession {
 
   private isPlaybackOrAgentTextActive(): boolean {
     return this.handlers?.isPlaybackOrAgentTextActive?.() === true;
+  }
+
+  private isPlaybackAudioActive(): boolean {
+    if (this.handlers?.isPlaybackAudioActive) {
+      return this.handlers.isPlaybackAudioActive() === true;
+    }
+    return this.isPlaybackOrAgentTextActive();
+  }
+
+  private resetVoiceWithoutAcceptedTracking(): void {
+    this.activeVoiceWithoutAcceptedSince = null;
+    this.lastVoiceActivityAt = 0;
+    this.sawNonAcceptedSpeechTokensWithoutAccepted = false;
+  }
+
+  private notifySttReconnect(
+    cause: SonioxSttReconnectCause,
+    extra: Record<string, string | number | boolean> = {}
+  ): void {
+    this.lastSttReconnectCause = cause;
+    // Zero-PII structured stdout log: never include transcript/audio text.
+    console.info(
+      `${this.logPrefix} ${JSON.stringify({
+        event: 'stt_reconnect',
+        cause,
+        ...extra,
+      })}`
+    );
+    this.handlers?.onSttReconnect?.();
   }
 
   private getLastSilentGapMs(now: number): number {
@@ -1964,6 +2116,62 @@ export class SonioxSttSession implements LiveSttSession {
     ) {
       this.loudSpeechStreamStartedAt = null;
     }
+    if (
+      this.activeVoiceWithoutAcceptedSince !== null &&
+      this.lastVoiceActivityAt > 0 &&
+      now - this.lastVoiceActivityAt >= SONIOX_STT_VOICE_QUIET_GAP_MS
+    ) {
+      this.resetVoiceWithoutAcceptedTracking();
+    }
+    if (
+      this.activeAudioStreamStartedAt !== null &&
+      this.lastNonSilentAudioSentAt > 0 &&
+      now - this.lastNonSilentAudioSentAt >= SONIOX_STT_VOICE_QUIET_GAP_MS
+    ) {
+      this.activeAudioStreamStartedAt = null;
+      this.loudSpeechStreamStartedAt = null;
+      this.lastLoudSpeechAudioSentAt = 0;
+    }
+
+    // Sustained voice without any accepted speech token: raw proc progress and
+    // stray/noise-only token frames must not mask a deaf ASR stream.
+    const activeVoiceWithoutAcceptedSince = this.activeVoiceWithoutAcceptedSince;
+    const noAcceptedStallTimeoutMs = this.noAcceptedTokenStallTimeoutMs;
+    if (
+      noAcceptedStallTimeoutMs > 0 &&
+      activeVoiceWithoutAcceptedSince !== null &&
+      now - activeVoiceWithoutAcceptedSince >= noAcceptedStallTimeoutMs
+    ) {
+      const voiceElapsedMs = now - activeVoiceWithoutAcceptedSince;
+      const playbackActive = this.isPlaybackAudioActive();
+      const playbackGraceMs = Math.min(
+        Math.max(0, this.noAcceptedTokenPlaybackGraceMs),
+        noAcceptedStallTimeoutMs
+      );
+      const playbackSuppressesStall =
+        playbackActive &&
+        voiceElapsedMs < noAcceptedStallTimeoutMs + playbackGraceMs;
+      if (!playbackSuppressesStall) {
+        const cause: SonioxSttReconnectCause =
+          this.sawNonAcceptedSpeechTokensWithoutAccepted
+            ? 'deaf_asr_stray_noise_only'
+            : 'deaf_asr_no_accepted_tokens';
+        const sinceLastAcceptedTokenMs = now - this.lastAcceptedSpeechTokenAt;
+        console.warn(
+          `${this.logPrefix} Sustained voice produced zero accepted tokens (voiceWithoutAcceptedMs=${voiceElapsedMs} sinceLastAcceptedTokenMs=${sinceLastAcceptedTokenMs} cause=${cause}${playbackActive ? ' playbackActiveDuringGrace=true' : ''}); recycling Soniox WebSocket.`
+        );
+        this.handlers?.onHealthEvent({
+          code: 'asr_stall',
+          severity: 'warn',
+          message:
+            'Speech recognition stopped producing accepted text — reconnecting microphone stream.',
+          detail: `cause=${cause} voiceWithoutAcceptedMs=${voiceElapsedMs} sinceLastAcceptedTokenMs=${sinceLastAcceptedTokenMs}`,
+        });
+        this.resetVoiceWithoutAcceptedTracking();
+        void this.recycleSocket('asr_stall', { freshStream: true, cause });
+        return;
+      }
+    }
 
     // Deaf-ASR output-gap stall detection: active non-silent audio streaming > 12s with
     // zero token or `total_audio_proc_ms` progress (even if `pong` frames keep arriving).
@@ -1979,20 +2187,25 @@ export class SonioxSttSession implements LiveSttSession {
       now - activeAudioStreamStartedAt >= asrStallTimeoutMs &&
       now - this.lastSpeechOrProcAt >= asrStallTimeoutMs
     ) {
+      const cause: SonioxSttReconnectCause =
+        this.sawNonAcceptedSpeechTokensWithoutAccepted
+          ? 'deaf_asr_stray_noise_only'
+          : 'deaf_asr_no_accepted_tokens';
       console.warn(
         `${this.logPrefix} Deaf ASR stall detected: active audio streamed for ${
           now - activeAudioStreamStartedAt
         }ms with zero token/proc progress (silentProcGapMs=${
           now - this.lastSpeechOrProcAt
-        }); recycling Soniox WebSocket.`
+        } cause=${cause}); recycling Soniox WebSocket.`
       );
       this.handlers?.onHealthEvent({
         code: 'asr_stall',
         severity: 'warn',
         message: 'Speech recognition stalled — reconnecting microphone stream.',
-        detail: `silentProcGapMs=${now - this.lastSpeechOrProcAt}`,
+        detail: `silentProcGapMs=${now - this.lastSpeechOrProcAt} cause=${cause}`,
       });
-      void this.recycleSocket('asr_stall', { freshStream: true });
+      this.resetVoiceWithoutAcceptedTracking();
+      void this.recycleSocket('asr_stall', { freshStream: true, cause });
       return;
     }
 
@@ -2011,8 +2224,12 @@ export class SonioxSttSession implements LiveSttSession {
     ) {
       const loudSpeechRunMs = now - this.loudSpeechStreamStartedAt;
       const sinceLastAcceptedTokenMs = now - this.lastTokenAt;
+      const cause: SonioxSttReconnectCause =
+        this.sawNonAcceptedSpeechTokensWithoutAccepted
+          ? 'deaf_asr_stray_noise_only'
+          : 'deaf_asr_no_accepted_tokens';
       console.warn(
-        `${this.logPrefix} Sustained loud speech produced zero accepted tokens (loudSpeechRunMs=${loudSpeechRunMs} sinceLastAcceptedTokenMs=${sinceLastAcceptedTokenMs}); recycling Soniox WebSocket.`
+        `${this.logPrefix} Sustained loud speech produced zero accepted tokens (loudSpeechRunMs=${loudSpeechRunMs} sinceLastAcceptedTokenMs=${sinceLastAcceptedTokenMs} cause=${cause}); recycling Soniox WebSocket.`
       );
       this.handlers?.onHealthEvent({
         code: 'asr_stall',
@@ -2021,7 +2238,8 @@ export class SonioxSttSession implements LiveSttSession {
           'Speech recognition stopped producing text — reconnecting microphone stream.',
         detail: `loudSpeechRunMs=${loudSpeechRunMs} sinceLastAcceptedTokenMs=${sinceLastAcceptedTokenMs}`,
       });
-      void this.recycleSocket('asr_stall', { freshStream: true });
+      this.resetVoiceWithoutAcceptedTracking();
+      void this.recycleSocket('asr_stall', { freshStream: true, cause });
       return;
     }
 
@@ -2033,16 +2251,19 @@ export class SonioxSttSession implements LiveSttSession {
       this.highProcessingLagTicks += 1;
       if (this.highProcessingLagTicks >= SONIOX_STT_LAG_RECYCLE_TICKS) {
         console.warn(
-          `${this.logPrefix} STT processing lag reached ${Math.round(processingLagMs)}ms (limit=${this.maxProcessingLagMs}ms); recycling Soniox WebSocket.`
+          `${this.logPrefix} STT processing lag reached ${Math.round(processingLagMs)}ms (limit=${this.maxProcessingLagMs}ms cause=proc_lag_stall); recycling Soniox WebSocket.`
         );
         this.handlers?.onHealthEvent({
           code: 'asr_stall',
           severity: 'warn',
           message: 'Speech recognition fell behind — reconnecting microphone stream.',
-          detail: `sttLagMs=${Math.round(processingLagMs)}`,
+          detail: `sttLagMs=${Math.round(processingLagMs)} cause=proc_lag_stall`,
         });
         this.highProcessingLagTicks = 0;
-        void this.recycleSocket('asr_stall', { freshStream: true });
+        void this.recycleSocket('asr_stall', {
+          freshStream: true,
+          cause: 'proc_lag_stall',
+        });
         return;
       }
     } else {
@@ -2321,7 +2542,12 @@ export class SonioxSttSession implements LiveSttSession {
       );
       const now = Date.now();
       this.lastMessageAt = now;
+      this.lastAnyMessageAt = now;
       this.lastSpeechOrProcAt = Math.max(this.lastSpeechOrProcAt, now);
+      if (this.activeVoiceWithoutAcceptedSince !== null) {
+        this.activeVoiceWithoutAcceptedSince = now;
+      }
+      this.sawNonAcceptedSpeechTokensWithoutAccepted = false;
       this.pendingPingAcks = [];
       this.receivedFinished = false;
       this.nativeRecoveryInFlight = false;
@@ -2366,9 +2592,13 @@ export class SonioxSttSession implements LiveSttSession {
     this.lastFinalAudioProcMs = 0;
     this.lastTotalAudioProcMs = 0;
     this.lastMessageAt = now;
+    this.lastAnyMessageAt = now;
     this.lastSpeechOrProcAt = now;
+    this.lastProcAdvanceAt = now;
+    this.lastAcceptedSpeechTokenAt = now;
     this.lastTokenAt = now;
     this.activeAudioStreamStartedAt = null;
+    this.resetVoiceWithoutAcceptedTracking();
     this.loudSpeechStreamStartedAt = null;
     this.lastLoudSpeechAudioSentAt = 0;
     this.highProcessingLagTicks = 0;
@@ -2396,7 +2626,7 @@ export class SonioxSttSession implements LiveSttSession {
   }
 
   private async runDropRecovery(code: number, reason: string): Promise<void> {
-    this.handlers?.onSttReconnect?.();
+    this.notifySttReconnect('socket_close', { code });
     try {
       let recovered = false;
       if (this.reconnectToken && this.reconnectUrl) {
@@ -2506,10 +2736,17 @@ export class SonioxSttSession implements LiveSttSession {
       requestedAt?: number;
       freshStream?: boolean;
       hardAged?: boolean;
+      cause?: SonioxSttReconnectCause;
     }
   ): Promise<void> {
     if (this.closed || this.isAborted() || this.recycleInFlight) return;
     this.recycleInFlight = true;
+    if (reason === 'asr_stall') {
+      this.notifySttReconnect(
+        recycleOptions?.cause ?? 'deaf_asr_no_accepted_tokens',
+        { freshStream: Boolean(recycleOptions?.freshStream) }
+      );
+    }
     const freshRequested = Boolean(recycleOptions?.freshStream);
     const hardAged = Boolean(recycleOptions?.hardAged);
     const recoveryState = this.prepareRecycleRecoveryState(freshRequested);
@@ -2531,6 +2768,7 @@ export class SonioxSttSession implements LiveSttSession {
       if (reason === 'asr_stall') {
         this.activeAudioStreamStartedAt = null;
         this.loudSpeechStreamStartedAt = null;
+        this.resetVoiceWithoutAcceptedTracking();
         this.retireOldSocket(oldWs, false);
         // Queue microphone audio during the replacement handshake instead of
         // dropping it; `installFreshConnection` replays buffered frames.

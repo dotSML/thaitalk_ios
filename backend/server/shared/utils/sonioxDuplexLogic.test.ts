@@ -15,6 +15,7 @@ import {
   isStrayThirdLanguageNoiseToken,
   shouldUseLanguageLanes,
   type EchoGuard,
+  type SonioxLaneEmptyCompletionMeta,
   type SonioxLaneId,
 } from './sonioxDuplexLogic.ts';
 import type { CompletedSonioxTurn } from './sonioxLiveLogic.ts';
@@ -49,6 +50,11 @@ function createRouterHarness(opts?: {
   const transcripts: Array<{ turnId: number; text: string }> = [];
   const dispatched: Array<{ turnId: number; turn: CompletedSonioxTurn; lane: SonioxLaneId }> = [];
   const emptyCompleted: number[] = [];
+  const emptyMeta: Array<{
+    turnId: number;
+    lane?: SonioxLaneId;
+    meta?: SonioxLaneEmptyCompletionMeta;
+  }> = [];
   const echoDropped: number[] = [];
   const now = () => nowMs;
   const tracker = opts?.withEchoTracker
@@ -91,7 +97,10 @@ function createRouterHarness(opts?: {
         ? { onProvisionalTranscript: opts.onProvisionalTranscript }
         : {}),
       onDispatchTurn: (turn, turnId, lane) => dispatched.push({ turnId, turn, lane }),
-      onEmptyTurnComplete: (turnId) => emptyCompleted.push(turnId),
+      onEmptyTurnComplete: (turnId, lane, meta) => {
+        emptyCompleted.push(turnId);
+        emptyMeta.push({ turnId, lane, meta });
+      },
       onEchoDropped: (_turn, turnId) => echoDropped.push(turnId),
       ...(opts?.onTurnActivity
         ? { onTurnActivity: opts.onTurnActivity }
@@ -1717,6 +1726,11 @@ function createDuplexProbeRouter(opts?: {
   const provisionals: Array<{ text: string; turnId: number; lane?: SonioxLaneId }> = [];
   const dispatched: Array<{ turnId: number; text: string; lane: SonioxLaneId }> = [];
   const emptyCompleted: number[] = [];
+  const emptyMeta: Array<{
+    turnId: number;
+    lane?: SonioxLaneId;
+    meta?: SonioxLaneEmptyCompletionMeta;
+  }> = [];
   const echoDropped: number[] = [];
   const activities: SonioxLaneId[] = [];
   const strayNoiseCounts: number[] = [];
@@ -1745,7 +1759,10 @@ function createDuplexProbeRouter(opts?: {
         provisionals.push({ text, turnId, lane }),
       onDispatchTurn: (turn, turnId, lane) =>
         dispatched.push({ turnId, text: turn.text, lane }),
-      onEmptyTurnComplete: (turnId) => emptyCompleted.push(turnId),
+      onEmptyTurnComplete: (turnId, lane, meta) => {
+        emptyCompleted.push(turnId);
+        emptyMeta.push({ turnId, lane, meta });
+      },
       onEchoDropped: (_turn, turnId) => echoDropped.push(turnId),
       onTurnActivity: (lane) => activities.push(lane),
       onStrayNoiseTokens: (count) => strayNoiseCounts.push(count),
@@ -1777,6 +1794,7 @@ function createDuplexProbeRouter(opts?: {
     provisionals,
     dispatched,
     emptyCompleted,
+    emptyMeta,
     echoDropped,
     activities,
     strayNoiseCounts,
@@ -2049,15 +2067,15 @@ test('SpokenAudioTurnSequencer cancelAll/cancelTurn handle suppressed and comple
   assert.deepEqual(cancelled, [1, 2, 4, 5, 6, 7, 8]);
   assert.equal(seq.speakingTurnId, null);
   assert.equal(seq.hasQueuedAudio(), false);
-  // Completed queued Turn 4 settled once during cancelAll; late complete emits again.
+  // emitComplete is strictly idempotent per turnId: late complete for Turn 4 is ignored.
   assert.deepEqual(events, ['a1:one', 'c4:full']);
   seq.complete(4, false);
   seq.complete(2, false);
-  assert.deepEqual(events, ['a1:one', 'c4:full', 'c4:full', 'c2:full']);
-  // cancelAll cleared suppressedTurnIds, so late audio for Turn 2 now starts speaking.
+  assert.deepEqual(events, ['a1:one', 'c4:full', 'c2:full']);
+  // Turn 2 already completed, so late audio for it must not restart speaking.
   seq.pushAudio(2, 'late');
-  assert.equal(seq.speakingTurnId, 2);
-  assert.deepEqual(events, ['a1:one', 'c4:full', 'c4:full', 'c2:full', 'a2:late']);
+  assert.equal(seq.speakingTurnId, null);
+  assert.deepEqual(events, ['a1:one', 'c4:full', 'c2:full']);
 });
 
 test('SonioxLanguageLaneRouter updateDevConfig toggles laneIdleFlushMs reset and splitOnSpeakerChange per lane', () => {
@@ -2717,11 +2735,13 @@ test('SpokenAudioTurnSequencer evicts a stale current speaker on newer audio and
   seq.complete(3, false);
   assert.equal(events.at(-1), 'c3:full');
 
-  // Late audio for the evicted stale turn is suppressed; its late completion settles cleanly.
+  // Late audio for the evicted stale turn is suppressed; its late completion is
+  // idempotently ignored because eviction already emitted c1 once.
   seq.pushAudio(1, 'late');
   assert.equal(events.some((event) => event === 'a1:late'), false);
   seq.complete(1, false);
-  assert.equal(events.at(-1), 'c1:full');
+  assert.equal(events.filter((event) => event === 'c1:full').length, 1);
+  assert.equal(events.at(-1), 'c3:full');
 });
 
 test('SpokenAudioTurnSequencer counts current audio activity toward the default stale threshold and can disable eviction', () => {
@@ -2769,4 +2789,118 @@ test('SpokenAudioTurnSequencer counts current audio activity toward the default 
   assert.equal(disabled.speakingTurnId, 1);
   disabled.complete(1, false);
   assert.deepEqual(disabledEvents, ['a1:x', 'c1:full', 'a2:y']);
+});
+
+test('lane router stray-noise-only frames preserve active provisional captions in both lane and single-lane modes', () => {
+  const h = createDuplexProbeRouter();
+  h.router.pushMessage({
+    tokens: [
+      { text: 'Hello', is_final: false, language: 'en' },
+      { text: 'สวัสดี', is_final: false, language: 'th' },
+    ],
+  });
+  assert.equal(h.router.hasPendingText(), true);
+  h.activities.length = 0;
+  h.router.pushMessage({
+    tokens: [
+      { text: 'xin chào', is_final: true, language: 'vi' },
+      { text: 'Gracias', is_final: false, language: 'es' },
+    ],
+  });
+  assert.deepEqual(h.strayNoiseCounts, [2]);
+  assert.equal(
+    h.router.hasPendingText(),
+    true,
+    'stray third-language noise frame must not clear active provisional captions'
+  );
+  assert.deepEqual(h.inputs, []);
+  assert.deepEqual(h.dispatched, []);
+  assert.deepEqual(h.activities, []);
+  // Explicit empty retraction still clears provisional text.
+  h.router.pushMessage({ tokens: [] });
+  assert.equal(h.router.hasPendingText(), false);
+
+  const single = createDuplexProbeRouter({
+    direction: 'en-to-th',
+    turnMode: 'manual',
+  });
+  single.router.pushMessage({
+    tokens: [{ text: 'Hel', is_final: false, language: 'en' }],
+  });
+  const provisionalsBefore = single.provisionals.length;
+  single.router.pushMessage({
+    tokens: [{ text: 'xin chào', is_final: true, language: 'vi' }],
+  });
+  assert.equal(single.router.hasPendingText(), true);
+  assert.equal(single.provisionals.length, provisionalsBefore);
+  assert.deepEqual(single.strayNoiseCounts, [1]);
+  single.router.pushMessage({ tokens: [] });
+  assert.equal(single.router.hasPendingText(), false);
+});
+
+test('Auto Live idle-lane expiry preserves lane languages and attaches provisional_timeout meta', () => {
+  const partnerProbe = createDuplexProbeRouter();
+  partnerProbe.router.pushMessage({
+    tokens: [{ text: 'Hel', is_final: false, language: 'en' }],
+  });
+  partnerProbe.advance(LANE_IDLE_STALE_EXPIRY_MS);
+  assert.deepEqual(partnerProbe.emptyCompleted, [1]);
+  assert.deepEqual(partnerProbe.emptyMeta.at(-1), {
+    turnId: 1,
+    lane: 'partner',
+    meta: {
+      dropReason: 'provisional_timeout',
+      sourceLang: 'en',
+      targetLang: 'th',
+    },
+  });
+
+  const thProbe = createDuplexProbeRouter();
+  thProbe.router.pushMessage({
+    tokens: [{ text: 'สวัสดี', is_final: false, language: 'th' }],
+  });
+  thProbe.advance(LANE_IDLE_STALE_EXPIRY_MS);
+  assert.deepEqual(thProbe.emptyCompleted, [1]);
+  assert.deepEqual(thProbe.emptyMeta.at(-1), {
+    turnId: 1,
+    lane: 'th',
+    meta: {
+      dropReason: 'provisional_timeout',
+      sourceLang: 'th',
+      targetLang: 'en',
+    },
+  });
+});
+
+test('SpokenAudioTurnSequencer timer evicts a stale wedged current turn and emits complete idempotently', async () => {
+  const events: string[] = [];
+  const seq = new SpokenAudioTurnSequencer(
+    {
+      emitAudio: (turnId, chunk) => events.push(`a${turnId}:${chunk}`),
+      emitComplete: (turnId, empty) =>
+        events.push(
+          `c${turnId}${empty === undefined ? '' : empty ? ':empty' : ':full'}`
+        ),
+    },
+    { maxCurrentSilentMs: 40 }
+  );
+  seq.pushAudio(1, 'one');
+  seq.pushAudio(2, 'two');
+  assert.deepEqual(events, ['a1:one']);
+  const deadline = Date.now() + 1_000;
+  while (
+    Date.now() < deadline &&
+    !(events.includes('c1:full') && seq.speakingTurnId === 2)
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.ok(events.includes('c1:full'), 'wedged head turn evicted by bounded timer');
+  assert.equal(seq.speakingTurnId, 2);
+  assert.deepEqual(events, ['a1:one', 'c1:full', 'a2:two']);
+  seq.complete(2, false);
+  seq.complete(2, true);
+  seq.complete(1, false);
+  assert.deepEqual(events, ['a1:one', 'c1:full', 'a2:two', 'c2:full']);
+  seq.pushAudio(1, 'late');
+  assert.equal(events.some((event) => event === 'a1:late'), false);
 });

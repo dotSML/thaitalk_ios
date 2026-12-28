@@ -75,6 +75,7 @@ import {
   type SonioxStreamMessage,
 } from './shared/utils/sonioxLiveLogic.ts';
 import {
+  LANE_IDLE_STALE_EXPIRY_MS,
   SpokenAudioTurnSequencer,
   SpokenOutputEchoTracker,
 } from './shared/utils/sonioxDuplexLogic.ts';
@@ -20809,4 +20810,357 @@ test('attachBinaryAudioSupport validates KPA1 headers before burning rate-limit 
   if (limited.accepted) throw new Error('Expected rate_limited result');
   assert.equal(limited.reason, 'rate_limited');
   assert.equal(sent.length, MAX_LIVE_BINARY_AUDIO_FRAMES_PER_SECOND);
+});
+
+test('sttProcLagMsMax updates continuously from total_audio_proc_ms lag telemetry even with zero turns', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const originalConnect = Object.getOwnPropertyDescriptor(
+    SonioxSttSession,
+    'connect'
+  );
+  assert.ok(originalConnect, 'SonioxSttSession.connect must exist');
+  let startedHandlers: LiveSttSessionHandlers | null = null;
+  let currentProcLagMs = 0;
+  const fakeSession = {
+    ...createFakeLiveSttSession({
+      onStart: (handlers) => {
+        startedHandlers = handlers;
+      },
+    }),
+    getCurrentProcessingLagMs: () => currentProcLagMs,
+  } as unknown as SonioxSttSession;
+  SonioxSttSession.connect = async () => fakeSession;
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null =
+    null;
+  try {
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_proc_lag_max_zero_turns',
+      telemetrySid: 'proc-lag-sid',
+      params: makeBaseParams({
+        direction: 'en-to-th',
+        partnerLang: 'en',
+        turnMode: 'auto',
+        liveModel: 'gemini-4-helium',
+        liveTts: 'gemini-3.8-tts',
+        textOnly: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: () => {},
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+    });
+    assert.ok(startedHandlers, 'sttSession.start must register handlers');
+    const handlers: LiveSttSessionHandlers = startedHandlers;
+    currentProcLagMs = 777;
+    handlers.onMessage({ tokens: [], total_audio_proc_ms: 500 });
+    assert.equal(controller.getUsageStats?.()?.turns, 0);
+    assert.ok(
+      (controller.getUsageStats?.()?.sttProcLagMsMax ?? 0) >= 777,
+      'sttProcLagMsMax must track processing lag on inbound proc telemetry before any turn completes'
+    );
+    currentProcLagMs = 1234;
+    handlers.onKeepaliveTick();
+    assert.ok(
+      (controller.getUsageStats?.()?.sttProcLagMsMax ?? 0) >= 1234,
+      'sttProcLagMsMax must track processing lag on keepalive ticks'
+    );
+  } finally {
+    controller?.close();
+    Object.defineProperty(SonioxSttSession, 'connect', originalConnect);
+  }
+});
+
+test('turn-less playbackState ended does not close newer actively streaming agent_text and unknown playback_progress turnIds are ignored', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const originalConnect = Object.getOwnPropertyDescriptor(
+    SonioxSttSession,
+    'connect'
+  );
+  assert.ok(originalConnect, 'SonioxSttSession.connect must exist');
+  const agentTextFrames: Array<{ text: string; endOfSegment: boolean }> = [];
+  let startedHandlers: LiveSttSessionHandlers | null = null;
+  const fakeSession = createFakeLiveSttSession({
+    agentTextFrames,
+    onStart: (handlers) => {
+      startedHandlers = handlers;
+    },
+  });
+  SonioxSttSession.connect = async () => fakeSession as unknown as SonioxSttSession;
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null =
+    null;
+  const translationGate: { release?: () => void } = {};
+  let resolveTranslationStarted: (() => void) | null = null;
+  const translationStarted = new Promise<void>((resolve) => {
+    resolveTranslationStarted = resolve;
+  });
+  let streamingTurnId = 0;
+  try {
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_turnless_playback_state_guard',
+      telemetrySid: 'turnless-sid',
+      params: makeBaseParams({
+        direction: 'en-to-th',
+        partnerLang: 'en',
+        turnMode: 'auto',
+        liveModel: 'gemini-4-helium',
+        liveTts: 'gemini-3.8-tts',
+        textOnly: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: () => {},
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      streamTextTranslation: async (p) => {
+        streamingTurnId = p.turnId ?? 0;
+        p.onTextDelta('second translation');
+        resolveTranslationStarted?.();
+        await new Promise<void>((resolve) => {
+          translationGate.release = resolve;
+        });
+        return {
+          producedOutput: true,
+          fullText: 'second translation',
+          model: 'gemini-4-helium',
+          usedFallback: false,
+          ttftMs: 2,
+          durationMs: 4,
+        };
+      },
+    });
+    assert.ok(startedHandlers, 'sttSession.start must register handlers');
+    const handlers: LiveSttSessionHandlers = startedHandlers;
+    handlers.onMessage({
+      tokens: [
+        { text: 'Second streaming turn', is_final: true, language: 'en' },
+        { text: '<end>', is_final: true },
+      ],
+    });
+    await translationStarted;
+    assert.ok(streamingTurnId > 0, 'expected active streaming turn id');
+    controller.onPlaybackProgress?.({
+      turnId: streamingTurnId,
+      text: 'second translation',
+      playedMs: 0,
+      durationMs: 1000,
+      characterIndex: 0,
+      audioEnded: false,
+    });
+    assert.equal(agentTextFrames.length, 1);
+    assert.equal(agentTextFrames[0]?.endOfSegment, false);
+
+    const framesBeforeEnded = agentTextFrames.length;
+    controller.onPlaybackState?.({ state: 'ended' });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(
+      agentTextFrames.length,
+      framesBeforeEnded,
+      'turn-less ended must not settle/close newer actively streaming agent_text segments'
+    );
+    assert.equal(
+      agentTextFrames.some((frame) => frame.endOfSegment),
+      false
+    );
+
+    // Unknown/stale client turn IDs must be ignored without leaking agent_text.
+    controller.onPlaybackProgress?.({
+      turnId: 9999,
+      text: 'spoofed turn',
+      playedMs: 500,
+      durationMs: 1000,
+      characterIndex: 5,
+      audioEnded: false,
+    });
+    controller.onPlaybackProgress?.({ turnId: 9999, audioEnded: true });
+    for (let i = 0; i < 100; i += 1) {
+      controller.onPlaybackProgress?.({
+        turnId: 10_000 + i,
+        playedMs: 100,
+        durationMs: 1000,
+        characterIndex: 1,
+        audioEnded: false,
+      });
+    }
+    assert.equal(agentTextFrames.length, framesBeforeEnded);
+  } finally {
+    translationGate.release?.();
+    controller?.close();
+    Object.defineProperty(SonioxSttSession, 'connect', originalConnect);
+  }
+});
+
+test('provisional idle expiry telemetry preserves lane languages and dropReason=provisional_timeout', async (t) => {
+  resetSonioxSttRegionPreferenceForTests();
+  const originalConnect = Object.getOwnPropertyDescriptor(
+    SonioxSttSession,
+    'connect'
+  );
+  assert.ok(originalConnect, 'SonioxSttSession.connect must exist');
+  let startedHandlers: LiveSttSessionHandlers | null = null;
+  const fakeSession = createFakeLiveSttSession({
+    onStart: (handlers) => {
+      startedHandlers = handlers;
+    },
+  });
+  SonioxSttSession.connect = async () => fakeSession as unknown as SonioxSttSession;
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null =
+    null;
+  const telemetry = captureKhuuTelemetry();
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_800_000_000_000 });
+  try {
+    const completes: Array<{
+      turnId: number;
+      empty: boolean | undefined;
+      meta?: LiveTurnCompleteMeta;
+    }> = [];
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_provisional_timeout_telemetry',
+      telemetrySid: 'timeout-sid',
+      params: makeBaseParams({
+        direction: 'auto',
+        partnerLang: 'en',
+        turnMode: 'auto',
+        liveModel: 'gemini-4-helium',
+        liveTts: 'gemini-3.8-tts',
+        textOnly: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: (empty, turnId, meta) =>
+        completes.push({ turnId, empty, meta }),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+    });
+    assert.ok(startedHandlers, 'sttSession.start must register handlers');
+    const handlers: LiveSttSessionHandlers = startedHandlers;
+    handlers.onMessage({
+      tokens: [{ text: 'Hello', is_final: false, language: 'en' }],
+    });
+    t.mock.timers.tick(LANE_IDLE_STALE_EXPIRY_MS);
+    assert.equal(completes.length, 1);
+    assert.equal(completes[0]?.empty, true);
+    assert.equal(completes[0]?.meta?.sourceLang, 'en');
+    assert.equal(completes[0]?.meta?.targetLang, 'th');
+    assert.equal(
+      completes[0]?.meta?.telemetry?.dropReason,
+      'provisional_timeout'
+    );
+    const turnEvents = telemetryEvents(telemetry.lines, 'turn');
+    assert.equal(turnEvents.length, 1);
+    assert.equal(turnEvents[0]?.src, 'en');
+    assert.equal(turnEvents[0]?.tgt, 'th');
+    assert.equal(turnEvents[0]?.dropReason, 'provisional_timeout');
+    assert.equal(turnEvents[0]?.empty, true);
+    assert.equal(turnEvents[0]?.inChars, 0);
+  } finally {
+    t.mock.timers.reset();
+    telemetry.restore();
+    controller?.close();
+    Object.defineProperty(SonioxSttSession, 'connect', originalConnect);
+  }
+});
+
+test('Unified Live emits concise zero-PII rate-limited stdout logs for asr_stall and stt_reconnect with sid/cause', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const originalConnect = Object.getOwnPropertyDescriptor(
+    SonioxSttSession,
+    'connect'
+  );
+  assert.ok(originalConnect, 'SonioxSttSession.connect must exist');
+  const infoLogs: string[] = [];
+  const originalInfo = console.info;
+  console.info = (...args: unknown[]) => {
+    infoLogs.push(args.map(String).join(' '));
+  };
+  let startedHandlers: LiveSttSessionHandlers | null = null;
+  const fakeSession = {
+    ...createFakeLiveSttSession({
+      onStart: (handlers) => {
+        startedHandlers = handlers;
+      },
+    }),
+    getLastSttReconnectCause: () => 'deaf_asr_stray_noise_only',
+  } as unknown as SonioxSttSession;
+  SonioxSttSession.connect = async () => fakeSession;
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null =
+    null;
+  try {
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_actionable_stdout_logs',
+      telemetrySid: 'logsid01',
+      params: makeBaseParams({
+        direction: 'en-to-th',
+        partnerLang: 'en',
+        turnMode: 'auto',
+        liveModel: 'gemini-4-helium',
+        liveTts: 'gemini-3.8-tts',
+        textOnly: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: () => {},
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+    });
+    assert.ok(startedHandlers, 'sttSession.start must register handlers');
+    const handlers: LiveSttSessionHandlers = startedHandlers;
+    handlers.onHealthEvent({
+      code: 'asr_stall',
+      severity: 'warn',
+      message: 'stall',
+      detail: 'cause=deaf_asr_stray_noise_only voiceWithoutAcceptedMs=6000',
+    });
+    handlers.onHealthEvent({
+      code: 'asr_stall',
+      severity: 'warn',
+      message: 'stall',
+      detail: 'cause=deaf_asr_stray_noise_only voiceWithoutAcceptedMs=7000',
+    });
+    handlers.onSttReconnect?.();
+    handlers.onSttReconnect?.();
+    assert.ok(
+      infoLogs.some(
+        (line) =>
+          line.includes('asr_stall') &&
+          line.includes('sid=logsid01') &&
+          line.includes('cause=deaf_asr_stray_noise_only')
+      ),
+      `expected asr_stall log with sid/cause, got ${infoLogs.join(' | ')}`
+    );
+    assert.ok(
+      infoLogs.some(
+        (line) =>
+          line.includes('stt_reconnect') &&
+          line.includes('sid=logsid01') &&
+          line.includes('cause=deaf_asr_stray_noise_only')
+      ),
+      `expected stt_reconnect log with sid/cause, got ${infoLogs.join(' | ')}`
+    );
+    assert.equal(
+      infoLogs.filter((line) => line.includes('asr_stall sid=logsid01')).length,
+      1,
+      'repeated identical asr_stall events must be rate-limited'
+    );
+    assert.equal(
+      infoLogs.filter(
+        (line) => line.includes('stt_reconnect sid=logsid01')
+      ).length,
+      1,
+      'repeated identical stt_reconnect events must be rate-limited'
+    );
+    assert.equal(controller.getUsageStats?.()?.sttReconnects, 2);
+  } finally {
+    console.info = originalInfo;
+    controller?.close();
+    Object.defineProperty(SonioxSttSession, 'connect', originalConnect);
+  }
 });

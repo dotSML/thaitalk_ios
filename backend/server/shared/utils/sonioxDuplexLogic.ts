@@ -1067,6 +1067,7 @@ interface QueuedSpokenTurn {
 const MAX_QUEUED_CHUNKS_PER_TURN = 4000;
 const MAX_QUEUED_SPOKEN_TURNS = 6;
 const MAX_TOTAL_QUEUED_SPOKEN_CHUNKS = 400;
+const MAX_COMPLETED_TURN_IDS = 256;
 const DEFAULT_MAX_CURRENT_SILENT_MS = 15_000;
 
 /**
@@ -1084,6 +1085,8 @@ export class SpokenAudioTurnSequencer {
   private currentLastAudioAt = 0;
   private readonly queued = new Map<number, QueuedSpokenTurn>();
   private readonly suppressedTurnIds = new Set<number>();
+  private readonly completedTurnIds = new Set<number>();
+  private staleCurrentTimer: ReturnType<typeof setTimeout> | null = null;
   private queuedChunkCount = 0;
   private orderSeq = 0;
   private advancing = false;
@@ -1109,10 +1112,59 @@ export class SpokenAudioTurnSequencer {
     return this.queued.size > 0;
   }
 
+  private clearStaleCurrentTimer(): void {
+    if (this.staleCurrentTimer !== null) {
+      clearTimeout(this.staleCurrentTimer);
+      this.staleCurrentTimer = null;
+    }
+  }
+
+  private scheduleStaleCurrentTimer(): void {
+    this.clearStaleCurrentTimer();
+    if (this.current === null || this.maxCurrentSilentMs <= 0) return;
+    const elapsedMs = Math.max(0, this.now() - this.currentLastAudioAt);
+    const delayMs = Math.max(1, this.maxCurrentSilentMs - elapsedMs);
+    const timer = setTimeout(() => {
+      this.staleCurrentTimer = null;
+      if (this.current === null) return;
+      if (this.evictStaleCurrentIfNeeded()) return;
+      this.scheduleStaleCurrentTimer();
+    }, delayMs);
+    timer.unref?.();
+    this.staleCurrentTimer = timer;
+  }
+
+  private emitCompleteOnce(
+    turnId: number,
+    empty: boolean | undefined
+  ): void {
+    if (this.completedTurnIds.has(turnId)) return;
+    this.completedTurnIds.delete(turnId);
+    this.completedTurnIds.add(turnId);
+    while (this.completedTurnIds.size > MAX_COMPLETED_TURN_IDS) {
+      const oldest = this.completedTurnIds.values().next().value;
+      if (oldest === undefined) break;
+      this.completedTurnIds.delete(oldest);
+    }
+    this.callbacks.emitComplete(turnId, empty);
+  }
+
+  isTurnKnown(turnId: number): boolean {
+    return (
+      this.current === turnId ||
+      this.queued.has(turnId) ||
+      this.suppressedTurnIds.has(turnId) ||
+      this.completedTurnIds.has(turnId)
+    );
+  }
+
   private setCurrent(turnId: number | null): void {
     this.current = turnId;
     if (turnId !== null) {
       this.currentLastAudioAt = this.now();
+      this.scheduleStaleCurrentTimer();
+    } else {
+      this.clearStaleCurrentTimer();
     }
   }
 
@@ -1134,16 +1186,23 @@ export class SpokenAudioTurnSequencer {
     ) {
       return false;
     }
+    this.clearStaleCurrentTimer();
     const staleTurnId = this.current;
     this.current = null;
     this.trackSuppressedTurn(staleTurnId);
-    this.callbacks.emitComplete(staleTurnId, false);
+    this.emitCompleteOnce(staleTurnId, false);
     this.advance();
     return true;
   }
 
   pushAudio(turnId: number, chunk: string): void {
-    if (!chunk || this.suppressedTurnIds.has(turnId)) return;
+    if (
+      !chunk ||
+      this.suppressedTurnIds.has(turnId) ||
+      this.completedTurnIds.has(turnId)
+    ) {
+      return;
+    }
     if (this.current !== null && this.current !== turnId) {
       this.evictStaleCurrentIfNeeded();
     }
@@ -1189,28 +1248,23 @@ export class SpokenAudioTurnSequencer {
       );
       if (entry.completed) {
         // Turn already generated all audio; commit its caption without the stale audio.
-        this.callbacks.emitComplete(oldestId, entry.completed.empty);
+        this.emitCompleteOnce(oldestId, entry.completed.empty);
       } else {
         // Still generating: suppress its remaining audio and settle when it completes.
-        this.suppressedTurnIds.add(oldestId);
-      }
-      if (this.suppressedTurnIds.size > 64) {
-        const oldestSuppressed = this.suppressedTurnIds.values().next().value;
-        if (oldestSuppressed !== undefined) {
-          this.suppressedTurnIds.delete(oldestSuppressed);
-        }
+        this.trackSuppressedTurn(oldestId);
       }
     }
   }
 
   complete(turnId: number, empty: boolean | undefined): void {
     if (this.suppressedTurnIds.delete(turnId)) {
-      this.callbacks.emitComplete(turnId, empty);
+      this.emitCompleteOnce(turnId, empty);
       return;
     }
     if (this.current === turnId) {
+      this.clearStaleCurrentTimer();
       this.current = null;
-      this.callbacks.emitComplete(turnId, empty);
+      this.emitCompleteOnce(turnId, empty);
       this.advance();
       return;
     }
@@ -1219,7 +1273,7 @@ export class SpokenAudioTurnSequencer {
       entry.completed = { empty };
       return;
     }
-    this.callbacks.emitComplete(turnId, empty);
+    this.emitCompleteOnce(turnId, empty);
   }
 
   /**
@@ -1232,6 +1286,7 @@ export class SpokenAudioTurnSequencer {
    */
   cancelTurn(turnId: number): boolean {
     if (this.current === turnId) {
+      this.clearStaleCurrentTimer();
       this.current = null;
       this.advance();
       return true;
@@ -1275,8 +1330,9 @@ export class SpokenAudioTurnSequencer {
           this.callbacks.emitAudio(nextId, chunk);
         }
         if (entry.completed && this.current === nextId) {
+          this.clearStaleCurrentTimer();
           this.current = null;
-          this.callbacks.emitComplete(nextId, entry.completed.empty);
+          this.emitCompleteOnce(nextId, entry.completed.empty);
         }
       }
     } finally {
@@ -1292,6 +1348,7 @@ export class SpokenAudioTurnSequencer {
    */
   cancelAll(): number[] {
     const cancelled: number[] = [];
+    this.clearStaleCurrentTimer();
     if (this.current !== null) {
       cancelled.push(this.current);
       this.current = null;
@@ -1308,24 +1365,32 @@ export class SpokenAudioTurnSequencer {
     for (const [id, entry] of pendingQueued) {
       cancelled.push(id);
       if (entry.completed) {
-        this.callbacks.emitComplete(id, entry.completed.empty);
+        this.emitCompleteOnce(id, entry.completed.empty);
       }
     }
     return cancelled;
   }
 
   reset(): void {
+    this.clearStaleCurrentTimer();
     this.current = null;
     this.currentLastAudioAt = 0;
     this.queued.clear();
     this.queuedChunkCount = 0;
     this.suppressedTurnIds.clear();
+    this.completedTurnIds.clear();
   }
 }
 
 // ---------------------------------------------------------------------------
 // Language lane router
 // ---------------------------------------------------------------------------
+
+export interface SonioxLaneEmptyCompletionMeta {
+  dropReason?: string;
+  sourceLang?: LanguageCode;
+  targetLang?: LanguageCode;
+}
 
 export interface SonioxLaneRouterCallbacks {
   onInputTranscript: (
@@ -1344,7 +1409,21 @@ export interface SonioxLaneRouterCallbacks {
     turnId: number,
     lane: SonioxLaneId
   ) => void;
-  onEmptyTurnComplete: (turnId: number, lane?: SonioxLaneId) => void;
+  onEmptyTurnComplete: (
+    turnId: number,
+    lane?: SonioxLaneId,
+    meta?: SonioxLaneEmptyCompletionMeta
+  ) => void;
+  /** Optional notification when a stale provisional turn expires with metadata. */
+  onProvisionalTimeout?: (
+    turnId: number,
+    lane: SonioxLaneId,
+    meta: {
+      dropReason: 'provisional_timeout';
+      sourceLang?: LanguageCode;
+      targetLang?: LanguageCode;
+    }
+  ) => void;
   /** Called when a coalesced turn is discarded without dispatching or completing. */
   onTurnDiscarded?: (turnId: number, lane: SonioxLaneId) => void;
   /** Called (for logging) when a held turn is silently dropped as speaker echo. */
@@ -1406,6 +1485,7 @@ interface LaneState {
   idleTimerHandle: unknown;
   turnFirstActivityAt: number;
   turnSawProvisional: boolean;
+  pendingEmptyMeta?: SonioxLaneEmptyCompletionMeta;
 }
 
 interface CaptionState {
@@ -1431,6 +1511,7 @@ interface CaptionState {
  */
 export class SonioxLanguageLaneRouter {
   readonly laneMode: boolean;
+  private readonly direction: LiveDirection;
   private readonly partnerLang: PartnerLanguage;
   private readonly turnMode: 'manual' | 'auto';
   private readonly callbacks: SonioxLaneRouterCallbacks;
@@ -1456,6 +1537,7 @@ export class SonioxLanguageLaneRouter {
       direction: options.direction,
       turnMode: options.turnMode,
     });
+    this.direction = options.direction;
     this.partnerLang = options.partnerLang;
     this.turnMode = options.turnMode;
     this.callbacks = options.callbacks;
@@ -1759,11 +1841,37 @@ export class SonioxLanguageLaneRouter {
     }
   }
 
+  private resolveLaneLanguages(laneId: SonioxLaneId): {
+    sourceLang?: LanguageCode;
+    targetLang?: LanguageCode;
+  } {
+    if (laneId === 'th') {
+      return { sourceLang: 'th', targetLang: this.partnerLang };
+    }
+    if (laneId === 'partner') {
+      return { sourceLang: this.partnerLang, targetLang: 'th' };
+    }
+    if (this.direction === 'en-to-th') {
+      return { sourceLang: 'en', targetLang: 'th' };
+    }
+    if (this.direction === 'th-to-en') {
+      return { sourceLang: 'th', targetLang: 'en' };
+    }
+    if (this.direction === 'et-to-th') {
+      return { sourceLang: 'et', targetLang: 'th' };
+    }
+    if (this.direction === 'th-to-et') {
+      return { sourceLang: 'th', targetLang: 'et' };
+    }
+    return {};
+  }
+
   private handleLaneDispatch(
     lane: LaneState,
     turn: CompletedSonioxTurn,
     turnId: number
   ): void {
+    lane.pendingEmptyMeta = undefined;
     const now = this.now();
     const echoGuard = this.activeEchoGuard;
     const st = this.captions.get(turnId);
@@ -1832,6 +1940,8 @@ export class SonioxLanguageLaneRouter {
   private handleLaneEmpty(lane: LaneState, turnId: number): void {
     const st = this.captions.get(turnId);
     this.captions.delete(turnId);
+    const meta = lane.pendingEmptyMeta;
+    lane.pendingEmptyMeta = undefined;
     if (!lane.assembler.hasPendingText()) {
       lane.turnFirstActivityAt = 0;
       lane.turnSawProvisional = false;
@@ -1840,7 +1950,14 @@ export class SonioxLanguageLaneRouter {
     }
     // The client never saw held captions for this turn -> nothing to settle
     if (st?.held) return;
-    this.callbacks.onEmptyTurnComplete(turnId, lane.id);
+    this.callbacks.onEmptyTurnComplete(turnId, lane.id, meta);
+    if (meta?.dropReason === 'provisional_timeout') {
+      this.callbacks.onProvisionalTimeout?.(turnId, lane.id, {
+        dropReason: 'provisional_timeout',
+        ...(meta.sourceLang ? { sourceLang: meta.sourceLang } : {}),
+        ...(meta.targetLang ? { targetLang: meta.targetLang } : {}),
+      });
+    }
   }
 
   private notifyLaneIdleIfIdle(lane: LaneState): void {
@@ -1858,6 +1975,7 @@ export class SonioxLanguageLaneRouter {
 
   private handleLaneDiscarded(lane: LaneState, turnId: number): void {
     this.captions.delete(turnId);
+    lane.pendingEmptyMeta = undefined;
     if (!lane.assembler.hasPendingText()) {
       lane.turnFirstActivityAt = 0;
       lane.turnSawProvisional = false;
@@ -1915,7 +2033,11 @@ export class SonioxLanguageLaneRouter {
 
   private settleStaleLane(
     lane: LaneState,
-    options: { includeProvisional: boolean; emitEmptyIfMissing: boolean }
+    options: {
+      includeProvisional: boolean;
+      emitEmptyIfMissing: boolean;
+      dropReason?: string;
+    }
   ): void {
     this.clearLaneIdleTimer(lane);
     let completed: CompletedSonioxTurn | null = null;
@@ -1930,12 +2052,24 @@ export class SonioxLanguageLaneRouter {
       }
     }
     if (completed && completed.text.trim()) {
+      lane.pendingEmptyMeta = undefined;
       lane.coalescer.handleCompletedTurn(
         { ...completed, reason: 'endpoint' },
         false
       );
     } else if (lane.coalescer.hasActiveAsrTurn()) {
-      lane.coalescer.handleCompletedTurn(null, options.emitEmptyIfMissing);
+      const laneLangs = this.resolveLaneLanguages(lane.id);
+      lane.pendingEmptyMeta = options.dropReason
+        ? {
+            dropReason: options.dropReason,
+            ...laneLangs,
+          }
+        : undefined;
+      try {
+        lane.coalescer.handleCompletedTurn(null, options.emitEmptyIfMissing);
+      } finally {
+        lane.pendingEmptyMeta = undefined;
+      }
     }
     lane.turnFirstActivityAt = 0;
     lane.turnSawProvisional = false;
@@ -1947,6 +2081,7 @@ export class SonioxLanguageLaneRouter {
     this.settleStaleLane(lane, {
       includeProvisional: false,
       emitEmptyIfMissing: true,
+      dropReason: 'provisional_timeout',
     });
     if (lane.coalescer.hasPendingHold()) {
       lane.coalescer.flushPendingNow();
@@ -2411,6 +2546,8 @@ export class SonioxLanguageLaneRouter {
       if (strayNoiseCount > 0) {
         this.callbacks.onStrayNoiseTokens?.(strayNoiseCount);
       }
+      const allTokensStrippedAsStrayNoise =
+        rawTokens.length > 0 && filteredTokens.length === 0;
       const speechTokens = filteredTokens.filter(
         (t) =>
           (t.text ?? '').trim() &&
@@ -2423,9 +2560,14 @@ export class SonioxLanguageLaneRouter {
       }
       // Never synthesize `tokens: []` for metadata-only frames (`msg.tokens === undefined`):
       // the assembler would treat an explicit empty token array as a provisional retraction
-      // and wipe live captions. Explicit empty token arrays are forwarded as-is.
+      // and wipe live captions. Explicit empty token arrays are forwarded as-is, except
+      // frames whose every token was stripped as stray third-language noise.
       const assembled = lane.assembler.pushMessage(
-        hasTokensArray ? { ...msg, tokens: filteredTokens } : { ...msg }
+        hasTokensArray
+          ? allTokensStrippedAsStrayNoise
+            ? { ...msg, tokens: undefined }
+            : { ...msg, tokens: filteredTokens }
+          : { ...msg }
       );
       result.hadInputDelta = Boolean(assembled.inputDelta);
       result.completedTurn = Boolean(assembled.completedTurn);
@@ -2492,10 +2634,20 @@ export class SonioxLanguageLaneRouter {
         this.expireStaleLaneBeforeAppend(lane, now);
       }
     }
+    const allTokensStrippedAsStrayNoise = tokens.every((tok) =>
+      isStrayThirdLanguageNoiseToken(tok, this.partnerLang)
+    );
     const split = this.splitTokens(tokens);
     for (const lane of this.lanes) {
       const laneTokens = split.get(lane.id) ?? [];
       if (laneTokens.length === 0) {
+        if (allTokensStrippedAsStrayNoise) {
+          // A frame containing only stripped third-language noise must not wipe
+          // active provisional captions on either language lane.
+          this.syncLaneIdleTimer(lane, now);
+          this.notifyLaneIdleIfIdle(lane);
+          continue;
+        }
         lane.assembler.clearProvisional();
         lane.lastProvisionalTokenSignature = '';
         if (!lane.assembler.hasPendingText() && !lane.coalescer.hasActiveAsrTurn()) {
@@ -2547,7 +2699,9 @@ export class SonioxLanguageLaneRouter {
       this.notifyLaneIdleIfIdle(lane);
     }
 
-    this.flushIdleLanesDuringCrossTalk(now);
+    if (!allTokensStrippedAsStrayNoise) {
+      this.flushIdleLanesDuringCrossTalk(now);
+    }
     return result;
   }
 
@@ -2603,6 +2757,7 @@ export class SonioxLanguageLaneRouter {
       this.settleStaleLane(lane, {
         includeProvisional: true,
         emitEmptyIfMissing: true,
+        dropReason: 'provisional_timeout',
       });
     }
   }

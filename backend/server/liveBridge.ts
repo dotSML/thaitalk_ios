@@ -55,6 +55,7 @@ import {
   encodeLiveBinaryTtsFrame,
   getTrustedClientIpFromRequest,
   isServerProduction,
+  parseLiveBinaryAudioFrame,
   validateLiveWsUpgradeHeaders,
   validateLiveWsUpgradeOrigin,
   wsRawDataToUtf8,
@@ -99,6 +100,10 @@ const LIVE_UPGRADE_RATE_WINDOW_MS = 60_000;
 const MAX_PENDING_GATHERING_SPEAKER_UPDATES = 32;
 const MAX_PENDING_PRE_READY_CONTROL_FRAMES = 64;
 const LIVE_PARAM_WARNING_TRUNCATE_CHARS = 48;
+const SUPERSEDED_SOCKET_TERMINATE_GRACE_MS = 250;
+const LIVE_RX_SILENCE_RMS_THRESHOLD = 0.0012;
+const LIVE_ACTIONABLE_LOG_RATE_LIMIT_MS = 2_000;
+const CLIENT_INSTANCE_ID_RE = /^[a-zA-Z0-9._-]{8,64}$/;
 const WS_CLOSE_NORMAL = 1000;
 const WS_CLOSE_GOING_AWAY = 1001;
 const WS_CLOSE_POLICY_VIOLATION = 1008;
@@ -244,6 +249,67 @@ export function parsePausePacing(value: unknown): LivePausePacing {
     : 'normal';
 }
 
+type LiveSessionCloseOrigin =
+  | 'client'
+  | 'server_ping'
+  | 'superseded'
+  | 'idle_timeout'
+  | 'server_error'
+  | 'unknown';
+
+interface ActiveClientInstanceSession {
+  socket: WebSocket;
+  markSuperseded: () => void;
+}
+
+interface ClientInstanceRegistry {
+  sessions: Map<string, ActiveClientInstanceSession>;
+  supersedeSocket: (socket: WebSocket) => void;
+}
+
+export function parseClientInstanceId(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return CLIENT_INSTANCE_ID_RE.test(trimmed) ? trimmed : undefined;
+}
+
+function computePcm16Rms(pcm: Buffer): number {
+  const sampleCount = pcm.length >> 1;
+  if (sampleCount === 0) return 0;
+  const step = sampleCount > 64 ? 4 : 1;
+  let sumSq = 0;
+  let counted = 0;
+  for (let i = 0; i + 1 < pcm.length; i += step * 2) {
+    const sample = pcm.readInt16LE(i) / 32768;
+    sumSq += sample * sample;
+    counted += 1;
+  }
+  return counted > 0 ? Math.sqrt(sumSq / counted) : 0;
+}
+
+function isNonSilentPcm16Buffer(pcm: Buffer): boolean {
+  return (
+    pcm.length >= 2 && computePcm16Rms(pcm) >= LIVE_RX_SILENCE_RMS_THRESHOLD
+  );
+}
+
+function deriveStallCauseFromDetail(detail: string | undefined): string {
+  const rawDetail = typeof detail === 'string' ? detail : '';
+  const causeMatch = rawDetail.match(/cause=([a-z0-9_-]+)/i);
+  if (causeMatch?.[1]) return causeMatch[1];
+  if (/sttLagMs=/.test(rawDetail)) return 'proc_lag_stall';
+  return 'deaf_asr_no_accepted_tokens';
+}
+
+function sanitizeLogToken(value: string): string {
+  return (
+    value
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '_')
+      .replace(/^_+|_+$/g, '') || 'unknown'
+  );
+}
+
 interface ParsedLiveParams {
   liveModel: LiveModelId;
   liveTts: LiveTtsBackend;
@@ -275,6 +341,7 @@ interface ParsedLiveParams {
   awaitInit: boolean;
   binaryAudio: boolean;
   binaryTts: boolean;
+  clientInstanceId?: string;
   devConfig?: Partial<ServerDevConfig>;
 }
 
@@ -653,6 +720,9 @@ function parseLiveQueryFields(url: URL) {
   const thVoiceId = sanitizeClonedVoiceId(
     url.searchParams.get('thVoiceId')
   );
+  const clientInstanceId = parseClientInstanceId(
+    url.searchParams.get('clientInstanceId')
+  );
 
   return {
     inputSampleRate,
@@ -683,6 +753,7 @@ function parseLiveQueryFields(url: URL) {
       isWsBinaryAudioEnabled() && url.searchParams.get('binaryAudio') === '1',
     binaryTts:
       isWsBinaryAudioEnabled() && url.searchParams.get('binaryTts') === '1',
+    ...(clientInstanceId ? { clientInstanceId } : {}),
   };
 }
 
@@ -899,6 +970,42 @@ export function attachLiveTranslateWebSocket(
     upgradeRateLimitPerIp: LIVE_UPGRADE_RATE_LIMIT_PER_IP,
     upgradeRateWindowMs: LIVE_UPGRADE_RATE_WINDOW_MS,
   });
+  const activeClientInstanceSessions = new Map<
+    string,
+    ActiveClientInstanceSession
+  >();
+  const supersedeSocket = (previousSocket: WebSocket): void => {
+    try {
+      if (previousSocket.readyState === WebSocket.OPEN) {
+        previousSocket.close(1000, 'superseded_by_reconnect');
+      } else if (previousSocket.readyState !== WebSocket.CLOSED) {
+        previousSocket.terminate();
+      }
+    } catch {
+      try {
+        previousSocket.terminate();
+      } catch {
+        // Ignore close/terminate race
+      }
+    }
+    if (previousSocket.readyState !== WebSocket.CLOSED) {
+      const fallbackTimer = setTimeout(() => {
+        try {
+          if (previousSocket.readyState !== WebSocket.CLOSED) {
+            previousSocket.terminate();
+          }
+        } catch {
+          // Ignore terminate race
+        }
+      }, SUPERSEDED_SOCKET_TERMINATE_GRACE_MS);
+      fallbackTimer.unref?.();
+      previousSocket.once('close', () => clearTimeout(fallbackTimer));
+    }
+  };
+  const clientInstanceRegistry: ClientInstanceRegistry = {
+    sessions: activeClientInstanceSessions,
+    supersedeSocket,
+  };
   const isProduction = isServerProduction();
   const readSonioxKey =
     options?.getSonioxApiKey ?? (() => process.env.SONIOX_API_KEY);
@@ -1003,11 +1110,13 @@ export function attachLiveTranslateWebSocket(
         clientAudioDropHealthThrottleMs:
           options?.clientAudioDropHealthThrottleMs ??
           CLIENT_AUDIO_DROP_HEALTH_THROTTLE_MS,
-      }
+      },
+      clientInstanceRegistry
     );
   });
 
   return () => {
+    activeClientInstanceSessions.clear();
     for (const client of wss.clients) {
       try {
         if (client.readyState === WebSocket.OPEN) {
@@ -1035,7 +1144,8 @@ async function handleClientConnection(
   backpressureConfig: {
     maxClientAudioBufferedBytes: number;
     clientAudioDropHealthThrottleMs: number;
-  }
+  },
+  clientInstanceRegistry: ClientInstanceRegistry
 ): Promise<void> {
   const params = parseLiveSessionParams(req);
   const { direction, turnMode, tone } = params;
@@ -1044,6 +1154,49 @@ async function handleClientConnection(
   const connectionStartedAt = Date.now();
   let usageSessionEnded = false;
   let sessionCloseCode: number | undefined;
+  let closeOrigin: LiveSessionCloseOrigin = 'unknown';
+  let rxAudioFrames = 0;
+  let rxNonSilentFrames = 0;
+  let rxAudioBytes = 0;
+  const actionableLogLastAt = new Map<string, number>();
+  const emitActionableLog = (key: string, message: string): void => {
+    const now = Date.now();
+    const last = actionableLogLastAt.get(key);
+    if (last !== undefined && now - last < LIVE_ACTIONABLE_LOG_RATE_LIMIT_MS) {
+      return;
+    }
+    actionableLogLastAt.delete(key);
+    actionableLogLastAt.set(key, now);
+    while (actionableLogLastAt.size > 32) {
+      const oldest = actionableLogLastAt.keys().next().value;
+      if (oldest === undefined) break;
+      actionableLogLastAt.delete(oldest);
+    }
+    console.info(message);
+  };
+  const clientInstanceId = params.clientInstanceId;
+  if (clientInstanceId) {
+    const previous = clientInstanceRegistry.sessions.get(clientInstanceId);
+    if (previous && previous.socket !== clientWs) {
+      previous.markSuperseded();
+      clientInstanceRegistry.supersedeSocket(previous.socket);
+    }
+    const entry: ActiveClientInstanceSession = {
+      socket: clientWs,
+      markSuperseded: () => {
+        closeOrigin = 'superseded';
+      },
+    };
+    clientInstanceRegistry.sessions.set(clientInstanceId, entry);
+    const cleanupClientInstanceEntry = () => {
+      const current = clientInstanceRegistry.sessions.get(clientInstanceId);
+      if (current === entry) {
+        clientInstanceRegistry.sessions.delete(clientInstanceId);
+      }
+    };
+    clientWs.once('close', cleanupClientInstanceEntry);
+    clientWs.once('error', cleanupClientInstanceEntry);
+  }
   let lastBridgeUsageStats: UsageSessionStats | null = null;
   const localUsageStats: UsageSessionStats & {
     clientAudioDropChunks: number;
@@ -1319,6 +1472,10 @@ async function handleClientConnection(
       gathering: Boolean(params.gatheringMode),
       voiceToggles: stats.voiceOutputToggles,
       clientAudioDropChunks,
+      rxAudioFrames,
+      rxNonSilentFrames,
+      rxAudioBytes,
+      closeOrigin,
       ...(params.gatheringMode
         ? {
             gatheringSpeakers: stats.gatheringSpeakers,
@@ -1408,6 +1565,7 @@ async function handleClientConnection(
 
     if (now - lastActivityAt >= idleLimitMs) {
       clientClosed = true;
+      closeOrigin = 'idle_timeout';
       clearInterval(keepaliveInterval);
       sendJson({
         type: 'error',
@@ -1428,6 +1586,7 @@ async function handleClientConnection(
 
     if (maxAgeLimitMs > 0 && now - sessionStartedAt >= maxAgeLimitMs) {
       clientClosed = true;
+      closeOrigin = 'idle_timeout';
       clearInterval(keepaliveInterval);
       sendJson({
         type: 'error',
@@ -1449,6 +1608,7 @@ async function handleClientConnection(
     missedClientPongs += 1;
     if (missedClientPongs >= 2) {
       clientClosed = true;
+      closeOrigin = 'server_ping';
       clearInterval(keepaliveInterval);
       closeBridge();
       try {
@@ -1482,6 +1642,7 @@ async function handleClientConnection(
   };
 
   clientWs.on('error', (err) => {
+    if (closeOrigin === 'unknown') closeOrigin = 'client';
     console.warn(
       '[LiveBridge] Client WebSocket error:',
       err instanceof Error ? err.message : err
@@ -1491,6 +1652,7 @@ async function handleClientConnection(
 
   clientWs.on('close', (code) => {
     if (sessionCloseCode === undefined) sessionCloseCode = code;
+    if (closeOrigin === 'unknown') closeOrigin = 'client';
     teardownClient();
   });
 
@@ -1512,6 +1674,14 @@ async function handleClientConnection(
           : Array.isArray(raw)
             ? raw
             : Buffer.from(raw);
+        const parsedForMetrics = parseLiveBinaryAudioFrame(binaryFrame);
+        if (parsedForMetrics.ok) {
+          rxAudioFrames += 1;
+          rxAudioBytes += parsedForMetrics.payloadBytes;
+          if (isNonSilentPcm16Buffer(parsedForMetrics.pcm)) {
+            rxNonSilentFrames += 1;
+          }
+        }
         const result = activeBridge.sendBinaryAudioFrame(binaryFrame);
         if (!result.accepted) {
           logBinaryFrameRejected(result.reason);
@@ -1775,6 +1945,12 @@ async function handleClientConnection(
         if ('audio' in payload && payload.audio.data) {
           // Valid JSON audio keeps the session alive just like binary KPA1 frames.
           markActivity();
+          rxAudioFrames += 1;
+          const pcm = Buffer.from(payload.audio.data, 'base64');
+          rxAudioBytes += pcm.length;
+          if (isNonSilentPcm16Buffer(pcm)) {
+            rxNonSilentFrames += 1;
+          }
           activeBridge.sendAudioBase64(payload.audio.data);
         } else if ('activityEnd' in payload) {
           activeBridge.onActivityEnd();
@@ -1802,6 +1978,7 @@ async function handleClientConnection(
   const handleBridgeClose = (code: number, reason: string) => {
     if (closingDown) return;
     closingDown = true;
+    if (closeOrigin === 'unknown') closeOrigin = 'server_error';
     if (sessionCloseCode === undefined && code > 0) {
       sessionCloseCode = code;
     }
@@ -1920,6 +2097,7 @@ async function handleClientConnection(
 
     const keyValidation = validateEngineProviderKeys(params, keyReaders);
     if (!keyValidation.ok) {
+      closeOrigin = 'server_error';
       clearInterval(keepaliveInterval);
       sendJson({
         type: 'error',
@@ -2122,6 +2300,13 @@ async function handleClientConnection(
         if (event.code === 'tts_fallback') {
           localUsageStats.ttsFallbacks += 1;
         }
+        if (event.code === 'asr_stall') {
+          const cause = deriveStallCauseFromDetail(event.detail);
+          emitActionableLog(
+            `asr_stall:${cause}`,
+            `[LiveBridge] asr_stall sid=${usageSid} cause=${cause}`
+          );
+        }
         sendJson({
           type: 'health',
           code: event.code,
@@ -2131,6 +2316,14 @@ async function handleClientConnection(
         });
       },
       onGuardrailEvent: (event: LiveGuardrailEvent) => {
+        const safeReason = sanitizeLogToken(event.reason);
+        const safeAction = sanitizeLogToken(event.action);
+        emitActionableLog(
+          `guardrail:${safeReason}:${safeAction}`,
+          `[LiveBridge] guardrail_event sid=${usageSid} turnId=${
+            typeof event.turnId === 'number' ? event.turnId : 'none'
+          } reason=${safeReason} action=${safeAction}`
+        );
         sendJson({
           type: 'guardrail_event',
           reason: event.reason,
@@ -2249,6 +2442,7 @@ async function handleClientConnection(
     }
     flushPreReadyBuffers();
   } catch (err) {
+    closeOrigin = 'server_error';
     clearInterval(keepaliveInterval);
     closeBridge();
     const errMessage = err instanceof Error ? err.message : err;

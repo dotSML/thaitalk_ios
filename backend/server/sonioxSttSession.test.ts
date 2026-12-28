@@ -13,6 +13,7 @@ import { SonioxLanguageLaneRouter } from './shared/utils/sonioxDuplexLogic.ts';
 import {
   SONIOX_STT_HARD_ROTATE_AFTER_MS,
   SONIOX_STT_MAX_PROCESSING_LAG_MS,
+  SONIOX_STT_NO_ACCEPTED_TOKEN_STALL_MS,
   SONIOX_STT_ZERO_TOKEN_SPEECH_STALL_MS,
   SonioxSttSession,
   resetSonioxSttRegionPreferenceForTests,
@@ -6233,5 +6234,307 @@ test('SonioxSttSession finishRuntimeClose terminates the still-open previous act
   } finally {
     session?.close();
     await scenario.close();
+  }
+});
+
+test('SonioxSttSession reconnects sustained voice when only stray-noise tokens and advancing total_audio_proc_ms arrive', async () => {
+  assert.equal(SONIOX_STT_NO_ACCEPTED_TOKEN_STALL_MS, 6_000);
+  const startPayloads: Array<Record<string, unknown>> = [];
+  const healthEvents: Array<Record<string, unknown>> = [];
+  const infoLogs: string[] = [];
+  const origInfo = console.info;
+  console.info = (...args: unknown[]) => {
+    infoLogs.push(args.map(String).join(' '));
+  };
+  let latestWs: WebSocket | null = null;
+  const server = await startTestWebSocketServer((ws) => {
+    latestWs = ws;
+    ws.on('message', (raw, isBinary) => {
+      if (isBinary) return;
+      const text = wsRawDataToUtf8(raw);
+      if (!text.startsWith('{')) return;
+      const msg = JSON.parse(text) as Record<string, unknown>;
+      if (msg.model) {
+        startPayloads.push(msg);
+        ws.send(JSON.stringify({ type: 'pong' }));
+        return;
+      }
+      if (msg.type === 'ping') {
+        ws.send(JSON.stringify({ type: 'pong' }));
+      }
+    });
+  });
+  const { port, sockets } = server;
+  let session: SonioxSttSession | null = null;
+  let audioTimer: ReturnType<typeof setInterval> | null = null;
+  let procTimer: ReturnType<typeof setInterval> | null = null;
+  try {
+    session = await connectTestSttSession(port, {
+      apiKey: 'sk_test_stray_noise_stall',
+      pingIntervalMs: 15,
+      staleTimeoutMs: 10_000,
+      asrStallTimeoutMs: 10_000,
+      zeroTokenSpeechStallTimeoutMs: 10_000,
+      noAcceptedTokenStallTimeoutMs: 300,
+      maxSessionMs: 60_000,
+      refreshIdleDelayMs: 5,
+      maxBufferedBytes: 512_000,
+      isAcceptedSpeechToken: (token) =>
+        typeof token.text === 'string' &&
+        token.text.trim().length > 0 &&
+        token.text !== '<end>' &&
+        token.text !== '<fin>' &&
+        token.translation_status !== 'translation' &&
+        token.language !== 'vi',
+    });
+    let reconnects = 0;
+    session.start(
+      makeBasicSttHandlers({
+        onHealthEvent: (event) =>
+          healthEvents.push(event as Record<string, unknown>),
+        onSttReconnect: () => {
+          reconnects += 1;
+        },
+      })
+    );
+    await waitForCondition(
+      () => startPayloads.length >= 1 && latestWs !== null,
+      1_000,
+      'stray-noise stall initial start'
+    );
+    const loudPcm = Buffer.alloc(640, 0);
+    for (let i = 0; i + 1 < loudPcm.length; i += 2) {
+      loudPcm.writeInt16LE(12_000, i);
+    }
+    const acceptedAtBefore = session['lastAcceptedSpeechTokenAt'];
+    session.sendAudioPcm16(loudPcm);
+    const activeVoiceStartedAt = session['activeVoiceWithoutAcceptedSince'];
+    assert.notEqual(activeVoiceStartedAt, null);
+    audioTimer = setInterval(() => {
+      session?.sendAudioPcm16(loudPcm);
+    }, 15);
+    let procMs = 0;
+    let strayFramesSent = 0;
+    procTimer = setInterval(() => {
+      procMs += 20;
+      strayFramesSent += 1;
+      if (latestWs?.readyState === WebSocket.OPEN) {
+        latestWs.send(
+          JSON.stringify({
+            tokens: [
+              { text: 'xin chào', is_final: true, language: 'vi' },
+            ],
+            total_audio_proc_ms: procMs,
+          })
+        );
+      }
+    }, 15);
+    await waitForCondition(
+      () => strayFramesSent >= 5,
+      1_000,
+      'stray-only proc frames sent before stall timeout'
+    );
+    assert.equal(
+      session['activeVoiceWithoutAcceptedSince'],
+      activeVoiceStartedAt,
+      'stray-only tokens + proc advances must not reset the active-voice-without-accepted timer'
+    );
+    assert.equal(
+      session['lastAcceptedSpeechTokenAt'],
+      acceptedAtBefore,
+      'stray-only tokens must not update accepted speech token progress'
+    );
+    assert.ok(
+      Number(session['lastProcAdvanceAt']) > acceptedAtBefore,
+      'raw proc progress is still tracked separately'
+    );
+    await waitForCondition(
+      () =>
+        sockets.length >= 2 &&
+        startPayloads.length >= 2 &&
+        reconnects >= 1 &&
+        healthEvents.some(
+          (event) =>
+            event.code === 'asr_stall' &&
+            typeof event.detail === 'string' &&
+            event.detail.includes('deaf_asr_stray_noise_only')
+        ),
+      2_500,
+      'stray-only sustained voice STT reconnect'
+    );
+    assert.ok(strayFramesSent >= 5, 'stray-only frames advanced while audio streamed');
+    assert.equal(session.getLastSttReconnectCause(), 'deaf_asr_stray_noise_only');
+    assert.ok(
+      infoLogs.some(
+        (line) =>
+          line.includes('"event":"stt_reconnect"') &&
+          line.includes('"cause":"deaf_asr_stray_noise_only"')
+      ),
+      `expected structured zero-PII stt_reconnect log, got ${infoLogs.join(' | ')}`
+    );
+    assert.equal(startPayloads[1]?.reconnect_token, undefined);
+  } finally {
+    console.info = origInfo;
+    if (procTimer) clearInterval(procTimer);
+    if (audioTimer) clearInterval(audioTimer);
+    session?.close();
+    await server.close();
+  }
+});
+
+test('SonioxSttSession bounded playback/agent_text grace cannot permanently suppress sustained-voice recovery', async () => {
+  const healthEvents: Array<Record<string, unknown>> = [];
+  const server = await startTestWebSocketServer((ws) => {
+    ws.on('message', (raw, isBinary) => {
+      if (isBinary) return;
+      const text = wsRawDataToUtf8(raw);
+      if (!text.startsWith('{')) return;
+      const msg = JSON.parse(text) as Record<string, unknown>;
+      if (msg.model || msg.type === 'ping') {
+        ws.send(JSON.stringify({ type: 'pong' }));
+      }
+    });
+  });
+  const { port, sockets } = server;
+  let session: SonioxSttSession | null = null;
+  let audioTimer: ReturnType<typeof setInterval> | null = null;
+  try {
+    session = await connectTestSttSession(port, {
+      apiKey: 'sk_test_playback_grace_stall',
+      pingIntervalMs: 15,
+      staleTimeoutMs: 10_000,
+      asrStallTimeoutMs: 10_000,
+      zeroTokenSpeechStallTimeoutMs: 10_000,
+      noAcceptedTokenStallTimeoutMs: 150,
+      noAcceptedTokenPlaybackGraceMs: 60,
+      maxSessionMs: 60_000,
+      refreshIdleDelayMs: 5,
+      maxBufferedBytes: 512_000,
+    });
+    let reconnects = 0;
+    session.start(
+      makeBasicSttHandlers({
+        isPlaybackOrAgentTextActive: () => true,
+        onHealthEvent: (event) =>
+          healthEvents.push(event as Record<string, unknown>),
+        onSttReconnect: () => {
+          reconnects += 1;
+        },
+      })
+    );
+    await waitForCondition(() => sockets.length >= 1, 1_000, 'grace initial socket');
+    const loudPcm = Buffer.alloc(640, 0);
+    for (let i = 0; i + 1 < loudPcm.length; i += 2) {
+      loudPcm.writeInt16LE(12_000, i);
+    }
+    session.sendAudioPcm16(loudPcm);
+    audioTimer = setInterval(() => {
+      session?.sendAudioPcm16(loudPcm);
+    }, 15);
+    await waitForCondition(
+      () =>
+        sockets.length >= 2 &&
+        reconnects >= 1 &&
+        healthEvents.some(
+          (event) =>
+            event.code === 'asr_stall' &&
+            typeof event.detail === 'string' &&
+            event.detail.includes('deaf_asr_no_accepted_tokens')
+        ),
+      2_500,
+      'bounded playback grace voice-stall reconnect'
+    );
+  } finally {
+    if (audioTimer) clearInterval(audioTimer);
+    session?.close();
+    await server.close();
+  }
+});
+
+test('SonioxSttSession clears active voice/stall anchors across quiet gaps and on accepted speech tokens', async () => {
+  const healthEvents: Array<Record<string, unknown>> = [];
+  let latestWs: WebSocket | null = null;
+  const server = await startTestWebSocketServer((ws) => {
+    latestWs = ws;
+    ws.on('message', (raw, isBinary) => {
+      if (isBinary) return;
+      const text = wsRawDataToUtf8(raw);
+      if (!text.startsWith('{')) return;
+      const msg = JSON.parse(text) as Record<string, unknown>;
+      if (msg.model || msg.type === 'ping') {
+        ws.send(JSON.stringify({ type: 'pong' }));
+      }
+    });
+  });
+  const { port, sockets } = server;
+  let session: SonioxSttSession | null = null;
+  try {
+    session = await connectTestSttSession(port, {
+      apiKey: 'sk_test_quiet_gap_reset',
+      pingIntervalMs: 10_000,
+      staleTimeoutMs: 60_000,
+      asrStallTimeoutMs: 100,
+      zeroTokenSpeechStallTimeoutMs: 0,
+      noAcceptedTokenStallTimeoutMs: 100,
+      maxSessionMs: 60_000,
+      refreshIdleDelayMs: 5,
+      maxBufferedBytes: 512_000,
+    });
+    session.start(
+      makeBasicSttHandlers({
+        onHealthEvent: (event) =>
+          healthEvents.push(event as Record<string, unknown>),
+      })
+    );
+    await waitForCondition(
+      () => sockets.length >= 1 && latestWs !== null,
+      1_000,
+      'quiet-gap initial socket'
+    );
+    const loudPcm = Buffer.alloc(640, 0);
+    for (let i = 0; i + 1 < loudPcm.length; i += 2) {
+      loudPcm.writeInt16LE(12_000, i);
+    }
+    session.sendAudioPcm16(loudPcm);
+    assert.notEqual(session['activeVoiceWithoutAcceptedSince'], null);
+    assert.notEqual(session['activeAudioStreamStartedAt'], null);
+
+    const oldAt = Date.now() - 5_000;
+    session['lastNonSilentAudioSentAt'] = oldAt;
+    session['lastVoiceActivityAt'] = oldAt;
+    session['activeAudioStreamStartedAt'] = oldAt;
+    session['activeVoiceWithoutAcceptedSince'] = oldAt;
+    (
+      session as unknown as { runKeepaliveTick: () => void }
+    ).runKeepaliveTick();
+    assert.equal(session['activeAudioStreamStartedAt'], null);
+    assert.equal(session['activeVoiceWithoutAcceptedSince'], null);
+    assert.equal(
+      healthEvents.some((event) => event.code === 'asr_stall'),
+      false,
+      'quiet gap must clear stall anchors without false asr_stall'
+    );
+
+    const resumedAt = Date.now();
+    session.sendAudioPcm16(loudPcm);
+    assert.ok(Number(session['activeAudioStreamStartedAt']) >= resumedAt);
+    assert.ok(Number(session['activeVoiceWithoutAcceptedSince']) >= resumedAt);
+
+    latestWs!.send(
+      JSON.stringify({
+        tokens: [{ text: 'hello', is_final: true, language: 'en' }],
+      })
+    );
+    await waitForCondition(
+      () =>
+        Number(session?.['lastAcceptedSpeechTokenAt']) >= resumedAt &&
+        session?.['activeVoiceWithoutAcceptedSince'] === null &&
+        session?.['loudSpeechStreamStartedAt'] === null,
+      1_000,
+      'accepted speech token clears voice-without-accepted anchor'
+    );
+  } finally {
+    session?.close();
+    await server.close();
   }
 });
