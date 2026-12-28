@@ -988,7 +988,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
                    let nextTurn = lane.pendingChunkTurnIds.first,
                    nextTurn != headTurn {
                     lane.oddByteRemainder = nil
-                    lane.oddByteRemainderTurnId = nil
+                    lane.oddByteRemainderTurnId = -1
                 }
                 self.setLaneState(lane, in: &state, for: kind)
                 return nil
@@ -1620,7 +1620,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             var rescheduleKinds: [PlaybackLaneKind] = []
             for kind in [PlaybackLaneKind.speaker, .earbud, .both] {
                 var lane = self.laneState(in: &state, for: kind)
-                let removedPending = self.removePendingChunksLocked(turnId: turnId, lane: &lane)
+                let removedPending = self.removePendingChunksLocked(turnId: turnId, from: &lane)
                 let isCurrentPlayingTurn = lane.activeBuffers > 0
                     && lane.activeChunkTurnIds.first == turnId
                 if isCurrentPlayingTurn {

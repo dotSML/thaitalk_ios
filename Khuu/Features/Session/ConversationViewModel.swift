@@ -1974,12 +1974,9 @@ public final class ConversationViewModel {
     // MARK: - Internal Wiring & Event Handlers
 
     private func wireCallbacks(wireAudioRouteCallbacks: Bool) {
-        let gate = inboundAudioGate
-        let engine = audioEngine
         let epochLock = wsCallbackEpoch
         let readySeqLock = readyEventSeq
         let socket = ws
-        let continuation = inboundStreamContinuation
         let stream = inboundStream
         inboundConsumerTask?.cancel()
         inboundConsumerTask = Task { @MainActor [weak self] in
