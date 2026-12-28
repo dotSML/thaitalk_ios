@@ -286,13 +286,10 @@ final class AudioEngineOwnershipLifecycleTests: XCTestCase {
     @MainActor
     func testAudioRouteDeactivateResetsStateAfterApplySuccessOrFailure() {
         let route = AudioRouteController()
+        route.sessionActivationOverrideForTesting = { _, _ in true }
         route.apply(profile: .tabletopSpeakerphone)
-        if route.isSessionActive {
-            XCTAssertTrue(route.isSessionDesiredActive)
-        } else {
-            // A failed apply must not leave stale desired-active state behind.
-            XCTAssertFalse(route.isSessionDesiredActive)
-        }
+        XCTAssertTrue(route.isSessionActive)
+        XCTAssertTrue(route.isSessionDesiredActive)
 
         let token = route.beginAudioActivity()
         route.endAudioActivity(token)
@@ -302,6 +299,12 @@ final class AudioEngineOwnershipLifecycleTests: XCTestCase {
         XCTAssertFalse(route.isSessionActive)
         XCTAssertFalse(route.isSessionDesiredActive)
         XCTAssertFalse(route.hasActiveAudioActivity)
+
+        route.sessionActivationOverrideForTesting = { _, _ in false }
+        route.apply(profile: .tabletopSpeakerphone)
+        // A failed apply must not leave stale desired-active state behind.
+        XCTAssertFalse(route.isSessionActive)
+        XCTAssertFalse(route.isSessionDesiredActive)
     }
 
     func testAudioTelemetryPublisherThrottlesUIUpdatesAndResetsThrottle() {

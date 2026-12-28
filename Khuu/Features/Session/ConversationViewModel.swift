@@ -1315,23 +1315,45 @@ public final class ConversationViewModel {
     private func scheduleManualCaptureStartVerification(expectedGen: UInt64) {
         manualCaptureVerificationTask?.cancel()
         manualCaptureVerificationTask = Task { @MainActor [weak self] in
-            do {
-                try await Task.sleep(for: .milliseconds(350))
-            } catch {
+            // Allow already-active routes 350ms for audioQueue startCapture, while
+            // giving slow Bluetooth/AirPods AVAudioSession activations up to 1.5s
+            // so healthy slow starts are never aborted early.
+            let startedAt = ProcessInfo.processInfo.systemUptime
+            let activeRouteDeadline = startedAt + 0.35
+            let slowActivationDeadline = startedAt + 1.5
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .milliseconds(120))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, let self else { return }
+                guard self.sessionGeneration == expectedGen,
+                      self.liveMode == "manual",
+                      self.liveState == .speaking else {
+                    self.manualCaptureVerificationTask = nil
+                    return
+                }
+                if self.audioEngine.isCapturing {
+                    self.captureHealRetryCount = 0
+                    self.manualCaptureVerificationTask = nil
+                    return
+                }
+                let nowUptime = ProcessInfo.processInfo.systemUptime
+                let activationStillInFlight =
+                    !self.audioRoute.isSessionActive && self.audioRoute.isSessionDesiredActive
+                if activationStillInFlight && nowUptime < slowActivationDeadline {
+                    continue
+                }
+                if self.audioRoute.isSessionActive && nowUptime < activeRouteDeadline {
+                    continue
+                }
+                self.manualCaptureVerificationTask = nil
+                self.failManualCaptureStart(
+                    reason: self.errorMessage ?? "Microphone capture failed to start. Tap to try again."
+                )
                 return
             }
-            guard !Task.isCancelled, let self else { return }
-            self.manualCaptureVerificationTask = nil
-            guard self.sessionGeneration == expectedGen,
-                  self.liveMode == "manual",
-                  self.liveState == .speaking else { return }
-            guard !self.audioEngine.isCapturing else {
-                self.captureHealRetryCount = 0
-                return
-            }
-            self.failManualCaptureStart(
-                reason: self.errorMessage ?? "Microphone capture failed to start. Tap to try again."
-            )
         }
     }
 
@@ -1992,15 +2014,6 @@ public final class ConversationViewModel {
                 }
             }
         }
-        ws.onFrame = { frame in
-            let capturedEpoch = epochLock.withLock { $0 }
-            let audioFastEnqueued = InboundAudioFastPath.ingest(
-                frame: frame,
-                gate: gate,
-                engine: engine
-            )
-            continuation.yield(.frame(frame, audioFastEnqueued: audioFastEnqueued, epoch: capturedEpoch))
-        }
         installBinaryAudioCallback(expectedSessionGeneration: sessionGeneration)
         ws.onRttMeasured = { [weak self] rttMs in
             let capturedEpoch = epochLock.withLock { $0 }
@@ -2070,9 +2083,10 @@ public final class ConversationViewModel {
                 guard let self,
                       self.wsCallbackEpoch.withLock({ $0 }) == capturedEpoch,
                       self.readyEventSeq.withLock({ $0 }) == capturedReadySeq else { return }
-                if capturedAttemptID != 0,
-                   (self.ws.currentSocketAttemptID != capturedAttemptID
-                    || self.lastReadySocketAttemptID == capturedAttemptID) {
+                // Drop only if a newer socket attempt already superseded this one.
+                // Do NOT reject when lastReadySocketAttemptID == capturedAttemptID:
+                // a previously-ready socket can legitimately disconnect terminally.
+                if capturedAttemptID != 0, self.ws.currentSocketAttemptID != capturedAttemptID {
                     return
                 }
                 self.handleSocketDisconnected(reason: reason)
@@ -2086,9 +2100,10 @@ public final class ConversationViewModel {
                 guard let self,
                       self.wsCallbackEpoch.withLock({ $0 }) == capturedEpoch,
                       self.readyEventSeq.withLock({ $0 }) == capturedReadySeq else { return }
-                if capturedAttemptID != 0,
-                   (self.ws.currentSocketAttemptID != capturedAttemptID
-                    || self.lastReadySocketAttemptID == capturedAttemptID) {
+                // Drop only if a newer socket attempt already superseded this one.
+                // Terminal/offline recovery snapshots on a previously-ready attempt
+                // must still be delivered.
+                if capturedAttemptID != 0, self.ws.currentSocketAttemptID != capturedAttemptID {
                     return
                 }
                 let isSupervisedAutoRetry = self.liveMode == "auto" && (
@@ -2890,19 +2905,15 @@ public final class ConversationViewModel {
             diagnostics.guardrailRejectCount += 1
             diagnostics.lastGuardrailReason = reason
             if action == "fallback" {
-                // A rescue with polished/LLM audio for the same turnId. Unblock any
-                // client-side repetition-defense gate block so the rescued TTS can play.
+                // A rescue with polished/LLM audio for the same turnId. Pre-fallback
+                // audio was already turn-scoped-cancelled on the WS fast path BEFORE
+                // unblocking the gate so newly arriving rescue chunks cannot be wiped
+                // by a late MainActor cancel.
                 if let turnId {
                     InboundAudioFastPath.unblockTurns([turnId], gate: inboundAudioGate)
                     completedOrRejectedTurnIds.removeAll { $0 == turnId }
                     explicitlyBlockedTurnIds.removeAll { $0 == turnId }
                     guardrailRejectedReasonByTurnId.removeValue(forKey: turnId)
-                    let hadQueuedAudio = playbackProgressTracker.pendingTurnIds.contains(turnId)
-                        || turnTargetLangById[turnId] != nil
-                    if hadQueuedAudio {
-                        // Turn-scoped cancel only: never flush sibling turns' audio.
-                        audioEngine.cancelLivePlayback(turnId: turnId)
-                    }
                     if let targetLang {
                         turnTargetLangById[turnId] = targetLang
                     }
@@ -3951,13 +3962,23 @@ public final class ConversationViewModel {
 
     // MARK: - Inbound Audio Fast-Path Gate
 
-    /// Installs a binary TTS callback tagged with the current session generation so an
-    /// in-flight old-session callback captured before a reconnect/restart is discarded.
+    /// Installs JSON frame + binary TTS callbacks tagged with the current session generation
+    /// so any in-flight old-session callback captured before a reconnect/restart is discarded.
     private func installBinaryAudioCallback(expectedSessionGeneration: UInt64) {
         let gate = inboundAudioGate
         let engine = audioEngine
         let epochLock = wsCallbackEpoch
         let continuation = inboundStreamContinuation
+        ws.onFrame = { frame in
+            let capturedEpoch = epochLock.withLock { $0 }
+            let audioFastEnqueued = InboundAudioFastPath.ingest(
+                frame: frame,
+                gate: gate,
+                engine: engine,
+                expectedSessionGeneration: expectedSessionGeneration
+            )
+            continuation.yield(.frame(frame, audioFastEnqueued: audioFastEnqueued, epoch: capturedEpoch))
+        }
         ws.onBinaryAudio = { ttsFrame in
             let capturedEpoch = epochLock.withLock { $0 }
             let audioFastEnqueued = InboundAudioFastPath.ingestBinary(
@@ -4105,11 +4126,15 @@ private enum InboundAudioFastPath {
     static func ingest(
         frame: ServerLiveFrame,
         gate: KhuuStateLock<InboundAudioGateState>,
-        engine: any LiveAudioEngineProviding
+        engine: any LiveAudioEngineProviding,
+        expectedSessionGeneration: UInt64? = nil
     ) -> Bool {
         switch frame {
         case .ready:
             gate.withLock { state in
+                guard expectedSessionGeneration == nil || state.sessionGeneration == expectedSessionGeneration else {
+                    return
+                }
                 state.blockedTurnIds.removeAll(keepingCapacity: true)
                 state.turnTargetLang.removeAll(keepingCapacity: true)
                 state.turnTargetOrder.removeAll(keepingCapacity: true)
@@ -4119,21 +4144,53 @@ private enum InboundAudioFastPath {
         case .outputTranscript(_, let turnId, _, let targetLang, _, _, _):
             if let targetLang {
                 gate.withLock { state in
+                    guard expectedSessionGeneration == nil || state.sessionGeneration == expectedSessionGeneration else {
+                        return
+                    }
                     cacheTarget(&state, turnId: turnId, targetLang: targetLang)
                 }
             }
             return false
 
         case .bargeIn(let turnId, _, _):
-            closeGate(gate, turnId: turnId)
+            gate.withLock { state in
+                guard expectedSessionGeneration == nil || state.sessionGeneration == expectedSessionGeneration else {
+                    return
+                }
+                if let turnId {
+                    blockTurn(&state, turnId)
+                } else {
+                    for id in state.turnTargetLang.keys {
+                        blockTurn(&state, id)
+                    }
+                }
+            }
             return false
 
         case .guardrailEvent(let turnId, _, _, let action, _, _):
-            // "fallback" rescues the same turnId with polished/LLM audio: unblock any
-            // client-side repetition defense block so the rescued audio can play.
+            // "fallback" rescues the same turnId with polished/LLM audio: cancel any
+            // corrupted pre-fallback audio on audioQueue strictly BEFORE unblocking the
+            // gate so subsequent rescue chunks arriving on the WS receive thread are
+            // never cancelled by a late MainActor dispatch.
             if action == "rejected" {
-                closeGate(gate, turnId: turnId)
+                gate.withLock { state in
+                    guard expectedSessionGeneration == nil || state.sessionGeneration == expectedSessionGeneration else {
+                        return
+                    }
+                    if let turnId {
+                        blockTurn(&state, turnId)
+                    } else {
+                        for id in state.turnTargetLang.keys {
+                            blockTurn(&state, id)
+                        }
+                    }
+                }
             } else if action == "fallback", let turnId {
+                let matchesGen = gate.withLock { state in
+                    expectedSessionGeneration == nil || state.sessionGeneration == expectedSessionGeneration
+                }
+                guard matchesGen else { return false }
+                engine.cancelLivePlayback(turnId: turnId)
                 unblockTurns([turnId], gate: gate)
             }
             return false
@@ -4141,17 +4198,23 @@ private enum InboundAudioFastPath {
         case .turnComplete(
             _, let turnId, _, _, _, _, _, _, _, _, _, _, _, _, _
         ):
-            closeGate(gate, turnId: turnId)
+            gate.withLock { state in
+                guard expectedSessionGeneration == nil || state.sessionGeneration == expectedSessionGeneration else {
+                    return
+                }
+                blockTurn(&state, turnId)
+            }
             return false
 
         case .audio(let base64Pcm24k, let turnId, let targetLang):
-            if let targetLang {
-                gate.withLock { state in
+            let eligible = gate.withLock { state -> Bool in
+                guard expectedSessionGeneration == nil || state.sessionGeneration == expectedSessionGeneration else {
+                    return false
+                }
+                if let targetLang {
                     cacheTarget(&state, turnId: turnId, targetLang: targetLang)
                 }
-            }
-            let eligible = gate.withLock { state -> Bool in
-                state.liveModeActive
+                return state.liveModeActive
                     && state.autoPlayAudio
                     && !state.isInterrupted
                     && !state.blockedTurnIds.contains(turnId)
@@ -4161,7 +4224,8 @@ private enum InboundAudioFastPath {
                 return false
             }
             return gate.withLock { state in
-                guard state.liveModeActive,
+                guard expectedSessionGeneration == nil || state.sessionGeneration == expectedSessionGeneration,
+                      state.liveModeActive,
                       state.autoPlayAudio,
                       !state.isInterrupted,
                       !state.blockedTurnIds.contains(turnId),
@@ -4187,23 +4251,14 @@ private enum InboundAudioFastPath {
         expectedSessionGeneration: UInt64? = nil
     ) -> Bool {
         let turnId = frame.turnId
-        if let targetLang = frame.targetLang {
-            gate.withLock { state in
+        return gate.withLock { state in
+            guard expectedSessionGeneration == nil || state.sessionGeneration == expectedSessionGeneration else {
+                return false
+            }
+            if let targetLang = frame.targetLang {
                 cacheTarget(&state, turnId: turnId, targetLang: targetLang)
             }
-        }
-        let eligible = gate.withLock { state -> Bool in
-            (expectedSessionGeneration == nil || state.sessionGeneration == expectedSessionGeneration)
-                && state.liveModeActive
-                && state.autoPlayAudio
-                && !state.isInterrupted
-                && !state.blockedTurnIds.contains(turnId)
-                && (frame.targetLang != nil || state.turnTargetLang[turnId] != nil)
-        }
-        guard eligible else { return false }
-        return gate.withLock { state in
-            guard expectedSessionGeneration == nil || state.sessionGeneration == expectedSessionGeneration,
-                  state.liveModeActive,
+            guard state.liveModeActive,
                   state.autoPlayAudio,
                   !state.isInterrupted,
                   !state.blockedTurnIds.contains(turnId),
@@ -4214,21 +4269,6 @@ private enum InboundAudioFastPath {
             engine.setModelResponding(true, turnId: turnId)
             engine.enqueueLivePCM24k(pcm16LE: frame.pcm16LE, turnId: turnId, bus: bus)
             return true
-        }
-    }
-
-    private static func closeGate(
-        _ gate: KhuuStateLock<InboundAudioGateState>,
-        turnId: Int?
-    ) {
-        gate.withLock { state in
-            if let turnId {
-                blockTurn(&state, turnId)
-            } else {
-                for id in state.turnTargetLang.keys {
-                    blockTurn(&state, id)
-                }
-            }
         }
     }
 

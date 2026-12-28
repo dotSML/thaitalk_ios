@@ -465,15 +465,17 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
 
     private mutating func finalizeStalledCompletedStreams(nowMs: Double) -> [Update] {
         guard nowMs.isFinite, !entries.isEmpty else { return [] }
-        let stalledTurnIds = entries.compactMap { entry -> Int? in
-            guard !entry.finished,
-                  entry.streamCompleted,
-                  let completedAt = entry.completedAtMs,
+        // FIFO-aware: stop scanning at the first unfinished non-completed head turn so
+        // queued subsequent turns are never prematurely finalized ahead of an open head.
+        var stalledTurnIds: [Int] = []
+        for entry in entries where !entry.finished {
+            guard entry.streamCompleted else { break }
+            guard let completedAt = entry.completedAtMs,
                   completedAt.isFinite,
                   nowMs - completedAt >= Self.streamCompletedPlaybackGraceMs else {
-                return nil
+                break
             }
-            return entry.turnId
+            stalledTurnIds.append(entry.turnId)
         }
         var updates: [Update] = []
         for turnId in stalledTurnIds {

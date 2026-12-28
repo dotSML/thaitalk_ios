@@ -813,16 +813,24 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
     }
 
     private func scheduleDeferredReconnect(after seconds: Double, reason: LiveReconnectReason) {
+        let capturedGeneration = lock.withLock { $0.activeGeneration }
         let task = Task<Void, Never> { [weak self] in
             try? await Task.sleep(for: .seconds(max(0.01, seconds) + 0.02))
             guard !Task.isCancelled, let self else { return }
-            self.lock.withLock { state in
+            let shouldForce = self.lock.withLock { state -> Bool in
+                guard state.activeGeneration == capturedGeneration,
+                      !state.isExplicitlyClosed else {
+                    return false
+                }
                 state.deferredReconnectTask = nil
+                return true
             }
+            guard shouldForce else { return }
             self.forceReconnect(reason: reason)
         }
         let stored = lock.withLock { state -> Bool in
-            guard !state.isExplicitlyClosed else { return false }
+            guard state.activeGeneration == capturedGeneration,
+                  !state.isExplicitlyClosed else { return false }
             guard state.deferredReconnectTask == nil else { return false }
             state.deferredReconnectTask = task
             return true

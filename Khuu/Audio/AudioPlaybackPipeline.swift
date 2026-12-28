@@ -766,7 +766,15 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         }
         guard canScheduleNextTurn else { return }
 
-        guard let burst = extractPendingBurstOnQueue(kind: kind) else { return }
+        guard let burst = extractPendingBurstOnQueue(kind: kind) else {
+            let stillHasPending = stateStore.withLockUnchecked {
+                !self.laneState(in: &$0, for: kind).pendingChunks.isEmpty
+            }
+            if stillHasPending {
+                schedulePendingFlushRetryOnQueue(kind: kind)
+            }
+            return
+        }
         guard let rendered = renderExtractedBurstOnQueue(kind: kind, burst: burst, format: format) else {
             schedulePendingFlushRetryOnQueue(kind: kind)
             return
@@ -973,6 +981,15 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
 
             let sampleCount = evenBytes / 2
             guard sampleCount > 0 else {
+                // If an orphaned 1-byte head chunk was consumed while newer turns' chunks
+                // remain queued behind it, drop the stale 1-byte remainder so the retry
+                // immediately schedules the next turn instead of wedging the lane.
+                if !lane.pendingChunks.isEmpty,
+                   let nextTurn = lane.pendingChunkTurnIds.first,
+                   nextTurn != headTurn {
+                    lane.oddByteRemainder = nil
+                    lane.oddByteRemainderTurnId = nil
+                }
                 self.setLaneState(lane, in: &state, for: kind)
                 return nil
             }

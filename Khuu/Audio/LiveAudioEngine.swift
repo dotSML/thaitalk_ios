@@ -2105,6 +2105,16 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 let nextAttempt = snapshot.allZeroRecoveryAttempts + 1
                 let shouldRecover = stateStore.withLockUnchecked { state -> Bool in
                     guard state.isCapturing, !state.isMuted else { return false }
+                    // Never tear down an actively playing TTS graph for digital silence.
+                    let playbackActive =
+                        state.speakerLane.activeBuffers > 0
+                        || !state.speakerLane.pendingChunks.isEmpty
+                        || state.earbudLane.activeBuffers > 0
+                        || !state.earbudLane.pendingChunks.isEmpty
+                        || state.bothLane.activeBuffers > 0
+                        || !state.bothLane.pendingChunks.isEmpty
+                        || state.isExternalPlaying
+                    guard !playbackActive else { return false }
                     state.allZeroRecoveryAttempts = nextAttempt
                     state.consecutiveAllZeroCaptureMs = 0
                     return true

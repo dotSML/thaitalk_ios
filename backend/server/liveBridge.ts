@@ -1,5 +1,5 @@
 import type http from 'http';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { WebSocket, WebSocketServer } from 'ws';
 import type {
   ContextMessage,
@@ -1175,8 +1175,21 @@ async function handleClientConnection(
     console.info(message);
   };
   const clientInstanceId = params.clientInstanceId;
-  if (clientInstanceId) {
-    const previous = clientInstanceRegistry.sessions.get(clientInstanceId);
+  const authHeaderRaw =
+    typeof req.headers.authorization === 'string'
+      ? req.headers.authorization.trim()
+      : '';
+  const clientInstanceScope = authHeaderRaw
+    ? createHash('sha256').update(authHeaderRaw).digest('hex').slice(0, 16)
+    : 'default';
+  const clientInstanceKey = clientInstanceId
+    ? `${clientInstanceScope}:${clientInstanceId}`
+    : undefined;
+  let clientInstanceRegistered = false;
+  const registerClientInstanceTakeover = () => {
+    if (!clientInstanceKey || clientInstanceRegistered) return;
+    clientInstanceRegistered = true;
+    const previous = clientInstanceRegistry.sessions.get(clientInstanceKey);
     if (previous && previous.socket !== clientWs) {
       previous.markSuperseded();
       clientInstanceRegistry.supersedeSocket(previous.socket);
@@ -1187,16 +1200,16 @@ async function handleClientConnection(
         closeOrigin = 'superseded';
       },
     };
-    clientInstanceRegistry.sessions.set(clientInstanceId, entry);
+    clientInstanceRegistry.sessions.set(clientInstanceKey, entry);
     const cleanupClientInstanceEntry = () => {
-      const current = clientInstanceRegistry.sessions.get(clientInstanceId);
+      const current = clientInstanceRegistry.sessions.get(clientInstanceKey);
       if (current === entry) {
-        clientInstanceRegistry.sessions.delete(clientInstanceId);
+        clientInstanceRegistry.sessions.delete(clientInstanceKey);
       }
     };
     clientWs.once('close', cleanupClientInstanceEntry);
     clientWs.once('error', cleanupClientInstanceEntry);
-  }
+  };
   let lastBridgeUsageStats: UsageSessionStats | null = null;
   const localUsageStats: UsageSessionStats & {
     clientAudioDropChunks: number;
@@ -2109,6 +2122,10 @@ async function handleClientConnection(
       }
       return;
     }
+
+    // Register/supersede any older zombie session from the same client instance
+    // only after sessionInit + provider key validation succeeded.
+    registerClientInstanceTakeover();
 
     activeLiveModel = keyValidation.effectiveLiveModel;
     const effectiveLiveTts = keyValidation.effectiveLiveTts;

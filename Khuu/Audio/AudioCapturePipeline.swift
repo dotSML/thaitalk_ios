@@ -613,8 +613,9 @@ final class AudioCapturePipeline: @unchecked Sendable {
                 state.consecutiveAllZeroCaptureMs += frameDurationMs
             } else {
                 state.consecutiveAllZeroCaptureMs = 0
-                state.allZeroHardwareUnmuteAttempted = false
-                state.allZeroRecoveryAttempts = 0
+                // Do not reset session-bounded recovery attempts on a single non-zero
+                // sample (quiet-room VPIO digital silence alternating with stray ticks
+                // must never trigger unbounded hardware-unmute / graph-rebuild loops).
             }
             // Cap the FIFO at 1 second of samples so a transient DSP stall can never
             // introduce permanent capture latency; drop the oldest excess frames.

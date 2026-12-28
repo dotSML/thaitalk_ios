@@ -623,4 +623,25 @@ struct SimultaneousSpeechCoreTests {
         #expect(seq.speakingTurnId == nil)
         #expect(!seq.hasQueuedAudio)
     }
+
+    @Test("Paused tick stays FIFO-aware and never finalizes a completed queued turn behind an open head")
+    func pausedTickDoesNotFinalizeQueuedCompletedTurnBehindOpenHead() {
+        var tracker = LivePlaybackProgressTracker(openHeadStallFallbackMs: 2_500)
+        tracker.recordChunk(turnId: 1, chunkMs: 500, nowMs: 0, text: "open-head")
+        tracker.recordChunk(turnId: 2, chunkMs: 400, nowMs: 0, text: "queued-complete")
+        #expect(tracker.markStreamCompleted(turnId: 2, nowMs: 0) == nil)
+        _ = tracker.setPlaybackActive(false, nowMs: 0)
+
+        // After completion grace (1500ms), open unplayed turn 1 is still head, so turn 2 must NOT finalize out of FIFO order.
+        let updatesAt1600 = tracker.tick(nowMs: 1_600)
+        #expect(updatesAt1600.isEmpty)
+        #expect(tracker.pendingTurnIds == [1, 2])
+
+        // Once turn 1 completes and ages past grace, both finalize in strict FIFO order.
+        #expect(tracker.markStreamCompleted(turnId: 1, nowMs: 1_600) == nil)
+        let updatesAt3200 = tracker.tick(nowMs: 3_200)
+        #expect(updatesAt3200.map(\.turnId) == [1, 2])
+        #expect(updatesAt3200.map(\.audioEnded) == [true, true])
+        #expect(!tracker.hasPendingTurns)
+    }
 }

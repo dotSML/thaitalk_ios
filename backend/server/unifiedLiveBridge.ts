@@ -2240,7 +2240,7 @@ export async function connectUnifiedLiveBridge(
             logPrefix: '[UnifiedLiveBridge]',
             isAcceptedSpeechToken: (token) =>
               typeof token.text === 'string' &&
-              token.text.trim().length > 0 &&
+              /[\p{L}\p{N}]/u.test(token.text) &&
               token.text !== '<end>' &&
               token.text !== '<fin>' &&
               token.translation_status !== 'translation' &&

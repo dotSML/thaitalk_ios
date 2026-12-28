@@ -37,7 +37,8 @@ export const SONIOX_STT_HARD_ROTATE_AFTER_MS = 10 * 60 * 1000;
 const SONIOX_STT_PERIODIC_ROTATE_QUIET_MS = 700;
 const SONIOX_STT_SOFT_ROTATE_QUIET_MS = 400;
 export const SONIOX_LOUD_SPEECH_RMS_THRESHOLD = 0.015;
-export const SONIOX_SPEECH_RMS_THRESHOLD = 0.003;
+export const SONIOX_SPEECH_RMS_THRESHOLD = 0.008;
+const SONIOX_NOISY_SPEECH_RMS_THRESHOLD = 0.012;
 export const SONIOX_STT_SPEECH_RMS_THRESHOLD = SONIOX_SPEECH_RMS_THRESHOLD;
 export const SONIOX_STT_ZERO_TOKEN_SPEECH_STALL_MS = 18_000;
 export const SONIOX_STT_NO_ACCEPTED_TOKEN_STALL_MS = 6_000;
@@ -107,7 +108,7 @@ function hasSameWebSocketOrigin(allowedRaw: string, parsed: URL): boolean {
 function defaultIsAcceptedSpeechToken(token: SonioxStreamToken): boolean {
   return (
     typeof token.text === 'string' &&
-    token.text.trim().length > 0 &&
+    /[\p{L}\p{N}]/u.test(token.text) &&
     token.text !== '<end>' &&
     token.text !== '<fin>' &&
     token.translation_status !== 'translation'
@@ -1506,10 +1507,9 @@ export class SonioxSttSession implements LiveSttSession {
         if (this.activeAudioStreamStartedAt === null) {
           this.activeAudioStreamStartedAt = now;
         }
-        const speechRmsThreshold = Math.max(
-          SONIOX_SPEECH_RMS_THRESHOLD,
-          this.currentAmbientNoisy ? SONIOX_AMBIENT_NOISY_RMS_THRESHOLD : 0
-        );
+        const speechRmsThreshold = this.currentAmbientNoisy
+          ? SONIOX_NOISY_SPEECH_RMS_THRESHOLD
+          : SONIOX_SPEECH_RMS_THRESHOLD;
         if (isNonSilentPcm16Buffer(payload, speechRmsThreshold)) {
           const hadVoiceQuietGap =
             this.lastVoiceActivityAt > 0 &&
@@ -2007,13 +2007,6 @@ export class SonioxSttSession implements LiveSttSession {
     return this.handlers?.isPlaybackOrAgentTextActive?.() === true;
   }
 
-  private isPlaybackAudioActive(): boolean {
-    if (this.handlers?.isPlaybackAudioActive) {
-      return this.handlers.isPlaybackAudioActive() === true;
-    }
-    return this.isPlaybackOrAgentTextActive();
-  }
-
   private resetVoiceWithoutAcceptedTracking(): void {
     this.activeVoiceWithoutAcceptedSince = null;
     this.lastVoiceActivityAt = 0;
@@ -2137,19 +2130,27 @@ export class SonioxSttSession implements LiveSttSession {
     // stray/noise-only token frames must not mask a deaf ASR stream.
     const activeVoiceWithoutAcceptedSince = this.activeVoiceWithoutAcceptedSince;
     const noAcceptedStallTimeoutMs = this.noAcceptedTokenStallTimeoutMs;
-    if (
+    // When actual spoken TTS audio is actively playing (not merely a stuck
+    // agent_text echo segment), pause/reset the voice-without-token anchor so
+    // long TTS utterances (>7.5s) whose echo keeps mic RMS high never trigger
+    // spurious mid-playback STT reconnects.
+    if (this.handlers?.isPlaybackAudioActive?.() === true) {
+      if (this.activeVoiceWithoutAcceptedSince !== null) {
+        this.activeVoiceWithoutAcceptedSince = now;
+      }
+    } else if (
       noAcceptedStallTimeoutMs > 0 &&
       activeVoiceWithoutAcceptedSince !== null &&
       now - activeVoiceWithoutAcceptedSince >= noAcceptedStallTimeoutMs
     ) {
       const voiceElapsedMs = now - activeVoiceWithoutAcceptedSince;
-      const playbackActive = this.isPlaybackAudioActive();
+      const agentTextOrFallbackActive = this.isPlaybackOrAgentTextActive();
       const playbackGraceMs = Math.min(
         Math.max(0, this.noAcceptedTokenPlaybackGraceMs),
         noAcceptedStallTimeoutMs
       );
       const playbackSuppressesStall =
-        playbackActive &&
+        agentTextOrFallbackActive &&
         voiceElapsedMs < noAcceptedStallTimeoutMs + playbackGraceMs;
       if (!playbackSuppressesStall) {
         const cause: SonioxSttReconnectCause =
@@ -2158,7 +2159,7 @@ export class SonioxSttSession implements LiveSttSession {
             : 'deaf_asr_no_accepted_tokens';
         const sinceLastAcceptedTokenMs = now - this.lastAcceptedSpeechTokenAt;
         console.warn(
-          `${this.logPrefix} Sustained voice produced zero accepted tokens (voiceWithoutAcceptedMs=${voiceElapsedMs} sinceLastAcceptedTokenMs=${sinceLastAcceptedTokenMs} cause=${cause}${playbackActive ? ' playbackActiveDuringGrace=true' : ''}); recycling Soniox WebSocket.`
+          `${this.logPrefix} Sustained voice produced zero accepted tokens (voiceWithoutAcceptedMs=${voiceElapsedMs} sinceLastAcceptedTokenMs=${sinceLastAcceptedTokenMs} cause=${cause}${agentTextOrFallbackActive ? ' playbackActiveDuringGrace=true' : ''}); recycling Soniox WebSocket.`
         );
         this.handlers?.onHealthEvent({
           code: 'asr_stall',
