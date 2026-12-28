@@ -68,6 +68,7 @@ public final class ConversationViewModel {
     @ObservationIgnored private let pendingConfirmedSpeechFrames = KhuuStateLock(
         initialState: PendingConfirmedSpeechFrames()
     )
+    @ObservationIgnored private let neuralVadEnabledForWatchdog = KhuuStateLock(initialState: true)
     @ObservationIgnored private var lastUserToggleStopUptime: Double = 0
     @ObservationIgnored private let wsCallbackEpoch = KhuuStateLock<UInt64>(initialState: 0)
     /// Incremented atomically whenever a server `.ready` frame is processed so stale
@@ -448,6 +449,7 @@ public final class ConversationViewModel {
             isAutoLivePausedForOffline: { [weak self] in self?.isAutoLivePausedForOffline ?? false }
         )
         sessionConnection.onAudioConfigSyncedHook = { [weak self] in
+            self?.syncNeuralVadEnabledForWatchdog()
             self?.refreshInboundAudioGate()
         }
         transcriptStage.configure(
@@ -2149,6 +2151,24 @@ public final class ConversationViewModel {
         }
     }
 
+    internal nonisolated static func isWatchdogConfirmedSpeechFrame(
+        _ event: CaptureFrameEvent,
+        neuralVadEnabled: Bool
+    ) -> Bool {
+        guard event.isActiveSpeech && !event.shielded else { return false }
+        if neuralVadEnabled
+            && event.rejectedNoiseConfidence >= 0.55
+            && event.speechConfidence < 0.35 {
+            return false
+        }
+        // Cap the noise-floor-derived watchdog RMS threshold at LiveSpeechGate's
+        // non-whisper idle ceiling (0.026) so genuine speech in loud rooms still
+        // arms the deaf-ASR watchdog even when neural VAD is disabled or quiet.
+        let floorThreshold = max(0.008, min(event.noiseFloor * 2.2, 0.026))
+        return event.frameRms >= floorThreshold
+            || (neuralVadEnabled && event.speechConfidence >= 0.45 && event.frameRms >= 0.003)
+    }
+
     private nonisolated func handleCaptureFrameFromAudioThread(
         _ event: CaptureFrameEvent,
         callbackEpoch: UInt64
@@ -2167,7 +2187,8 @@ public final class ConversationViewModel {
         // Record every 20 ms capture frame off the MainActor so capture telemetry reflects
         // the true 50 fps stream rather than the ~10 fps UI-throttled subset.
         sessionConnection.recordCaptureFrameTelemetry(event)
-        if event.gateOpen && !event.shielded {
+        let neuralVadOn = neuralVadEnabledForWatchdog.withLock { $0 }
+        if Self.isWatchdogConfirmedSpeechFrame(event, neuralVadEnabled: neuralVadOn) {
             recordConfirmedSpeechFrameForWatchdog()
         }
         guard event.shouldUpdateUI else { return }
@@ -2209,44 +2230,69 @@ public final class ConversationViewModel {
     /// the Auto Live deaf-ASR watchdog on the MainActor without per-frame task churn.
     private nonisolated func recordConfirmedSpeechFrameForWatchdog() {
         let frameNowMs = ProcessInfo.processInfo.systemUptime * 1000.0
+        let callbackEpoch = audioCallbackEpoch.withLock { $0 }
         let shouldSchedule = pendingConfirmedSpeechFrames.withLock { state -> Bool in
+            if state.epoch != callbackEpoch {
+                state = PendingConfirmedSpeechFrames(epoch: callbackEpoch)
+            }
             if state.firstFrameAtMs == nil {
                 state.firstFrameAtMs = frameNowMs
             }
+            state.lastFrameAtMs = frameNowMs
             state.frames += 1
             if state.flushScheduled { return false }
             state.flushScheduled = true
             return true
         }
         guard shouldSchedule else { return }
-        let callbackEpoch = audioCallbackEpoch.withLock { $0 }
         Task { @MainActor [weak self] in
             guard let self else { return }
             let epochMatches = self.audioCallbackEpoch.withLock({ $0 }) == callbackEpoch
-            self.pendingConfirmedSpeechFrames.withLock { $0.flushScheduled = false }
             guard epochMatches else {
-                self.pendingConfirmedSpeechFrames.withLock { $0 = PendingConfirmedSpeechFrames() }
+                // Only clear pending state if it still belongs to the stale epoch so
+                // frames queued for a restarted session are never clobbered.
+                self.pendingConfirmedSpeechFrames.withLock { state in
+                    if state.epoch == callbackEpoch {
+                        state = PendingConfirmedSpeechFrames()
+                    }
+                }
                 return
+            }
+            self.pendingConfirmedSpeechFrames.withLock { state in
+                if state.epoch == callbackEpoch {
+                    state.flushScheduled = false
+                }
             }
             self.flushPendingConfirmedSpeechIfEligible()
         }
     }
 
     private func flushPendingConfirmedSpeechIfEligible() {
-        let pending = pendingConfirmedSpeechFrames.withLock { state -> (frames: Int, firstFrameAtMs: Double?) in
-            guard state.frames > 0 else { return (0, state.firstFrameAtMs) }
-            let snapshot = (state.frames, state.firstFrameAtMs)
+        let pending = pendingConfirmedSpeechFrames.withLock { state -> (frames: Int, firstFrameAtMs: Double?, lastFrameAtMs: Double?) in
+            guard state.frames > 0 else { return (0, state.firstFrameAtMs, state.lastFrameAtMs) }
+            let snapshot = (state.frames, state.firstFrameAtMs, state.lastFrameAtMs)
             state.frames = 0
             state.firstFrameAtMs = nil
+            state.lastFrameAtMs = nil
             return snapshot
         }
         guard pending.frames > 0,
               self.liveMode == "auto",
               !self.isMicMuted,
               self.handshakeBuffer.isReady() else { return }
-        let startedAtMs = pending.firstFrameAtMs ?? ProcessInfo.processInfo.systemUptime * 1000.0
-        for _ in 0..<pending.frames {
-            sessionConnection.noteConfirmedSpeechFrame(durationMs: 20, nowMs: startedAtMs)
+        let fallbackNowMs = ProcessInfo.processInfo.systemUptime * 1000.0
+        let startedAtMs = pending.firstFrameAtMs ?? fallbackNowMs
+        let endedAtMs = max(startedAtMs, pending.lastFrameAtMs ?? startedAtMs)
+        if pending.frames == 1 {
+            sessionConnection.noteConfirmedSpeechFrame(durationMs: 20, nowMs: endedAtMs)
+            return
+        }
+        let stepMs = (endedAtMs - startedAtMs) / Double(pending.frames - 1)
+        for index in 0..<pending.frames {
+            let frameMs = index == pending.frames - 1
+                ? endedAtMs
+                : (startedAtMs + Double(index) * stepMs)
+            sessionConnection.noteConfirmedSpeechFrame(durationMs: 20, nowMs: frameMs)
         }
     }
 
@@ -2356,6 +2402,7 @@ public final class ConversationViewModel {
         case .ready, .inputTranscript, .outputTranscript, .audio, .bargeIn:
             // Genuine speech/translation-progress frames reset the translation-stall clock.
             sessionConnection.noteServerFrameReceived()
+            pendingConfirmedSpeechFrames.withLock { $0 = PendingConfirmedSpeechFrames() }
         case .turnComplete(_, let turnId, _, _, _, _, _, _, _, _, _, _, _, _, _):
             if isTurnCompleteEmpty(turnId: turnId) {
                 // Empty turnComplete is control traffic only and must not reset the
@@ -2363,6 +2410,7 @@ public final class ConversationViewModel {
                 sessionConnection.noteControlFrameReceived()
             } else {
                 sessionConnection.noteServerFrameReceived()
+                pendingConfirmedSpeechFrames.withLock { $0 = PendingConfirmedSpeechFrames() }
             }
         case .guardrailEvent:
             // A guardrail verdict is control traffic; never mask a translation stall.
@@ -2914,6 +2962,18 @@ public final class ConversationViewModel {
                     if let targetLang {
                         turnTargetLangById[turnId] = targetLang
                     }
+                    if reason == "repetition_loop",
+                       let snapshot = turnBuffer.getTurn(turnId),
+                       !snapshot.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        let deloop = LiveTranscriptLogic.deloopTranscript(
+                            snapshot.output,
+                            sourceText: snapshot.input
+                        )
+                        let cleanedOutput = deloop.droppedEntirely ? "" : deloop.text
+                        turnBuffer.replaceOutput(text: cleanedOutput, turnId: turnId)
+                        playbackProgressTracker.updateText(turnId: turnId, text: cleanedOutput)
+                        activeTurns = turnBuffer.getActiveTurns()
+                    }
                 }
                 // Keep the buffered caption and playback progress so the replacement
                 // can land cleanly; do NOT send cancelPlayback or global flush.
@@ -3022,6 +3082,7 @@ public final class ConversationViewModel {
         audioFastEnqueued: Bool
     ) {
         sessionConnection.noteServerFrameReceived()
+        pendingConfirmedSpeechFrames.withLock { $0 = PendingConfirmedSpeechFrames() }
         guard !isTurnCompletedOrRejected(turnId) else { return }
         if pcmByteCount > 0 {
             noteTurnTelemetryAudio(turnId: turnId, atMs: telemetryNowMs())
@@ -3861,7 +3922,13 @@ public final class ConversationViewModel {
 
     public func syncAudioConfig() {
         sessionConnection.syncAudioConfig()
+        syncNeuralVadEnabledForWatchdog()
         refreshInboundAudioGate()
+    }
+
+    private func syncNeuralVadEnabledForWatchdog() {
+        let neuralVadEnabled = devSettings.enabled ? devSettings.client.neuralVadEnabled : true
+        neuralVadEnabledForWatchdog.withLock { $0 = neuralVadEnabled }
     }
 
     private func resolveDualRouteBus(for targetLang: LanguageCode?) -> AudioOutputBus {
@@ -4082,8 +4149,10 @@ private struct PendingManualFallback: Sendable {
 }
 
 private struct PendingConfirmedSpeechFrames: Sendable {
+    var epoch: UInt64 = 0
     var frames: Int = 0
     var firstFrameAtMs: Double? = nil
+    var lastFrameAtMs: Double? = nil
     var flushScheduled: Bool = false
 }
 

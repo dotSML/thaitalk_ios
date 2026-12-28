@@ -169,17 +169,22 @@ public struct SpeechGateFrameResult: Sendable, Equatable {
     public let framesPCM16: [Data]
     public let gateOpen: Bool
     public let hasSpeechInTurn: Bool
+    /// True only when active speech was detected on this frame, excluding the post-speech
+    /// hangover tail where `gateOpen` stays true while the gate drains.
+    public let isActiveSpeech: Bool
 
     public init(
         framesToSend: [String],
         framesPCM16: [Data] = [],
         gateOpen: Bool,
-        hasSpeechInTurn: Bool
+        hasSpeechInTurn: Bool,
+        isActiveSpeech: Bool = false
     ) {
         self.framesToSend = framesToSend
         self.framesPCM16 = framesPCM16
         self.gateOpen = gateOpen
         self.hasSpeechInTurn = hasSpeechInTurn
+        self.isActiveSpeech = isActiveSpeech
     }
 }
 
@@ -568,7 +573,7 @@ public final class LiveSpeechGate: Sendable {
     }
 
     private enum EvalAction {
-        case direct(frames: [FramePayload], gateOpen: Bool, hasSpeechInTurn: Bool)
+        case direct(frames: [FramePayload], gateOpen: Bool, hasSpeechInTurn: Bool, isActiveSpeech: Bool)
         case coalescePreRoll([FramePayload])
         case boundaryFade(payload: FramePayload, sampleRate: Double, hasSpeechInTurn: Bool)
     }
@@ -577,6 +582,7 @@ public final class LiveSpeechGate: Sendable {
         let frames: [FramePayload]
         let gateOpen: Bool
         let hasSpeechInTurn: Bool
+        let isActiveSpeech: Bool
     }
 
     private static func coalescePayloads(_ payloads: [FramePayload]) -> [FramePayload] {
@@ -638,7 +644,8 @@ public final class LiveSpeechGate: Sendable {
             framesToSend: outcome.frames.map(\.base64Representation),
             framesPCM16: [],
             gateOpen: outcome.gateOpen,
-            hasSpeechInTurn: outcome.hasSpeechInTurn
+            hasSpeechInTurn: outcome.hasSpeechInTurn,
+            isActiveSpeech: outcome.isActiveSpeech
         )
     }
 
@@ -653,7 +660,8 @@ public final class LiveSpeechGate: Sendable {
             framesToSend: [],
             framesPCM16: outcome.frames.map(\.pcm16),
             gateOpen: outcome.gateOpen,
-            hasSpeechInTurn: outcome.hasSpeechInTurn
+            hasSpeechInTurn: outcome.hasSpeechInTurn,
+            isActiveSpeech: outcome.isActiveSpeech
         )
     }
 
@@ -736,10 +744,16 @@ public final class LiveSpeechGate: Sendable {
             }
 
             let activeSpeechDetected: Bool
+            let frameIsActiveSpeech: Bool
             if params.fullDuplexAecPlaybackActive {
                 if wasOpenAtStart {
-                    // Never slam an open gate shut during acoustically-cancelled playback.
+                    // Never slam an open gate shut during acoustically-cancelled playback,
+                    // but report `isActiveSpeech` only when this frame actually contains
+                    // processor speech or meets the active RMS threshold so residual echo
+                    // or silence never arms the deaf-ASR watchdog.
                     activeSpeechDetected = true
+                    frameIsActiveSpeech = input.isProcessorSpeech
+                        || params.frameRms >= params.effectiveActiveThreshold
                 } else {
                     // Closed gate during full-duplex AEC playback: moderate 60 ms onset, but
                     // strong VPIO-confirmed partner replies above 1.6x threshold use a 40 ms
@@ -752,16 +766,19 @@ public final class LiveSpeechGate: Sendable {
                         ? Self.softOnsetMs
                         : playbackOnsetMs
                     activeSpeechDetected = state.consecutiveSoftMs >= effectiveOnsetMs
+                    frameIsActiveSpeech = activeSpeechDetected
                 }
             } else if params.effectivePlaybackActive {
                 let playbackOnsetMs = Self.playbackOnsetMs + rejectedNoiseOnsetPenaltyMs
                 activeSpeechDetected = state.phase.isOpen
                     ? (params.frameRms >= params.effectiveActiveThreshold)
                     : (state.consecutiveSoftMs >= playbackOnsetMs)
+                frameIsActiveSpeech = activeSpeechDetected
             } else {
                 let effectiveOnsetMs = params.effectiveMinOnsetMs + rejectedNoiseOnsetPenaltyMs
                 activeSpeechDetected = input.isProcessorSpeech
                     || state.consecutiveSoftMs >= effectiveOnsetMs
+                frameIsActiveSpeech = activeSpeechDetected
             }
 
             if activeSpeechDetected {
@@ -795,14 +812,16 @@ public final class LiveSpeechGate: Sendable {
                     return .direct(
                         frames: flushed,
                         gateOpen: true,
-                        hasSpeechInTurn: true
+                        hasSpeechInTurn: true,
+                        isActiveSpeech: frameIsActiveSpeech
                     )
                 }
 
                 return .direct(
                     frames: [pcmPayload],
                     gateOpen: true,
-                    hasSpeechInTurn: true
+                    hasSpeechInTurn: true,
+                    isActiveSpeech: frameIsActiveSpeech
                 )
             }
 
@@ -814,7 +833,8 @@ public final class LiveSpeechGate: Sendable {
                     return .direct(
                         frames: [pcmPayload],
                         gateOpen: true,
-                        hasSpeechInTurn: state.phase.hasSpeechInTurn
+                        hasSpeechInTurn: state.phase.hasSpeechInTurn,
+                        isActiveSpeech: false
                     )
                 }
             }
@@ -869,25 +889,33 @@ public final class LiveSpeechGate: Sendable {
                 return .direct(
                     frames: [],
                     gateOpen: false,
-                    hasSpeechInTurn: state.phase.hasSpeechInTurn
+                    hasSpeechInTurn: state.phase.hasSpeechInTurn,
+                    isActiveSpeech: false
                 )
             }
 
             return .direct(
                 frames: [silencePayload],
                 gateOpen: false,
-                hasSpeechInTurn: state.phase.hasSpeechInTurn
+                hasSpeechInTurn: state.phase.hasSpeechInTurn,
+                isActiveSpeech: false
             )
         }
 
         switch action {
-        case .direct(let frames, let gateOpen, let hasSpeechInTurn):
-            return RawGateOutcome(frames: frames, gateOpen: gateOpen, hasSpeechInTurn: hasSpeechInTurn)
+        case .direct(let frames, let gateOpen, let hasSpeechInTurn, let isActiveSpeech):
+            return RawGateOutcome(
+                frames: frames,
+                gateOpen: gateOpen,
+                hasSpeechInTurn: hasSpeechInTurn,
+                isActiveSpeech: isActiveSpeech
+            )
         case .coalescePreRoll(let flushed):
             return RawGateOutcome(
                 frames: Self.coalescePayloads(flushed),
                 gateOpen: true,
-                hasSpeechInTurn: true
+                hasSpeechInTurn: true,
+                isActiveSpeech: true
             )
         case .boundaryFade(let payload, let sampleRate, let hasSpeechInTurn):
             let faded: FramePayload
@@ -905,7 +933,8 @@ public final class LiveSpeechGate: Sendable {
             return RawGateOutcome(
                 frames: [faded],
                 gateOpen: false,
-                hasSpeechInTurn: hasSpeechInTurn
+                hasSpeechInTurn: hasSpeechInTurn,
+                isActiveSpeech: false
             )
         }
     }
