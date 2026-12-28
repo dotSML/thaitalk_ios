@@ -349,6 +349,75 @@ struct Wave2AStreamWatchdogTests {
         )
         #expect(forced.shouldForceReconnect)
     }
+
+    @Test("Sub-threshold speech blips split by burst gap reset while continuous speech still triggers at 12s")
+    func confirmedSpeechBurstGapResetsBlips() {
+        var blipWatchdog = LiveStreamWatchdog()
+        #expect(blipWatchdog.unansweredSpeechBurstGapMs == 1_500)
+        #expect(blipWatchdog.lastConfirmedSpeechAtMs == nil)
+
+        // Ten 200ms blips spaced 2s apart: each gap exceeds 1,500ms, so no burst
+        // ever accumulates past 200ms even though total wall time spans ~18s.
+        for burst in 0..<10 {
+            let burstStartMs = Double(burst) * 2_000
+            for frame in 0..<10 {
+                blipWatchdog.noteConfirmedSpeechFrame(
+                    durationMs: 20,
+                    nowMs: burstStartMs + Double(frame) * 20
+                )
+            }
+            #expect(blipWatchdog.unansweredSpeechStartedAtMs == burstStartMs)
+            #expect(blipWatchdog.unansweredSpeechAccumulatedMs == 200)
+            #expect(blipWatchdog.lastConfirmedSpeechAtMs == burstStartMs + 180)
+        }
+        let scattered = blipWatchdog.evaluate(
+            liveMode: "auto",
+            liveState: .listening,
+            activeTurnsCount: 0,
+            isVoiceDetected: false,
+            nowMs: 18_000 + 12_000
+        )
+        #expect(!scattered.stalled)
+        #expect(!scattered.shouldForceReconnect)
+
+        // A continuous >= 1,200ms speech episode is not cleared by later silence and
+        // still triggers the 12s deaf-ASR reconnect deadline.
+        var continuous = LiveStreamWatchdog()
+        for frame in 0..<60 {
+            continuous.noteConfirmedSpeechFrame(
+                durationMs: 20,
+                nowMs: Double(frame) * 20
+            )
+        }
+        #expect(continuous.unansweredSpeechStartedAtMs == 0)
+        #expect(continuous.unansweredSpeechAccumulatedMs == 1_200)
+        #expect(continuous.lastConfirmedSpeechAtMs == 1_180)
+
+        // A later note after >1,500ms gap must not reset an already-minimal episode.
+        continuous.noteConfirmedSpeechFrame(durationMs: 20, nowMs: 5_000)
+        #expect(continuous.unansweredSpeechStartedAtMs == 0)
+        #expect(continuous.unansweredSpeechAccumulatedMs == 1_220)
+        #expect(continuous.lastConfirmedSpeechAtMs == 5_000)
+
+        let before = continuous.evaluate(
+            liveMode: "auto",
+            liveState: .listening,
+            activeTurnsCount: 0,
+            isVoiceDetected: false,
+            nowMs: 11_999
+        )
+        #expect(!before.stalled)
+        #expect(!before.shouldForceReconnect)
+        let atDeadline = continuous.evaluate(
+            liveMode: "auto",
+            liveState: .listening,
+            activeTurnsCount: 0,
+            isVoiceDetected: false,
+            nowMs: 12_000
+        )
+        #expect(atDeadline.stalled)
+        #expect(atDeadline.shouldForceReconnect)
+    }
 }
 
 @Suite("Wave 2A WebSocket recovery snapshot")
@@ -760,6 +829,56 @@ struct Wave2ASpeechGateCeilingTests {
             config: config
         )
         #expect(plainCount == 1)
+    }
+
+    @Test("Speech gate reports active speech only on the detecting frame, not hangover tail")
+    func activeSpeechFlagExcludesHangoverTail() {
+        let config = LiveSpeechGateConfig(hangoverMs: 1_900, preRollMs: 0, minOnsetMs: 40)
+        let gate = LiveSpeechGate(initialConfig: config)
+
+        // First 20ms frame only accumulates half of the 40ms onset: closed, not active.
+        let onset = gate.evaluateRawFrame(
+            input(rms: 0.05, noiseFloor: 0.002, whisperSafe: false, nowMs: 0, config: config)
+        )
+        #expect(!onset.gateOpen)
+        #expect(!onset.isActiveSpeech)
+
+        // Second 20ms frame detects active speech on this frame.
+        let active = gate.evaluateRawFrame(
+            input(rms: 0.05, noiseFloor: 0.002, whisperSafe: false, nowMs: 20, config: config)
+        )
+        #expect(active.gateOpen)
+        #expect(active.isActiveSpeech)
+
+        // Silence during the 1,900ms hangover keeps gateOpen true but is not active speech.
+        let hangover = gate.evaluateRawFrame(
+            input(rms: 0.0005, noiseFloor: 0.002, whisperSafe: false, nowMs: 40, config: config)
+        )
+        #expect(hangover.gateOpen)
+        #expect(!hangover.isActiveSpeech)
+
+        let laterHangover = gate.evaluateRawFrame(
+            input(rms: 0.0005, noiseFloor: 0.002, whisperSafe: false, nowMs: 60, config: config)
+        )
+        #expect(laterHangover.gateOpen)
+        #expect(!laterHangover.isActiveSpeech)
+
+        // Full-duplex AEC playback keeps an already-open gate open, but silent/residual
+        // echo frames must NOT report isActiveSpeech == true.
+        let fullDuplexSilent = gate.evaluateRawFrame(
+            input(
+                rms: 0.0005,
+                noiseFloor: 0.002,
+                whisperSafe: false,
+                processorSpeech: false,
+                playbackActive: true,
+                fullDuplexAec: true,
+                nowMs: 80,
+                config: config
+            )
+        )
+        #expect(fullDuplexSilent.gateOpen)
+        #expect(!fullDuplexSilent.isActiveSpeech)
     }
 }
 

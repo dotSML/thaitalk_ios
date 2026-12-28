@@ -32,6 +32,8 @@ public struct CaptureFrameEvent: Sendable {
     public let frameRms: Double
     public let noiseFloor: Double
     public let gateOpen: Bool
+    /// True only when active speech was detected on this frame (excludes hangover tails).
+    public let isActiveSpeech: Bool
     public let shielded: Bool
     public let shieldReason: EchoShieldReason
     public let peak: Float
@@ -59,7 +61,8 @@ public struct CaptureFrameEvent: Sendable {
         rejectedNoiseConfidence: Double,
         isAmbientNoisy: Bool,
         shouldUpdateUI: Bool = true,
-        framesPCM16: [Data] = []
+        framesPCM16: [Data] = [],
+        isActiveSpeech: Bool? = nil
     ) {
         self.framesBase64 = framesBase64
         self.framesPCM16 = framesPCM16
@@ -67,6 +70,7 @@ public struct CaptureFrameEvent: Sendable {
         self.frameRms = frameRms
         self.noiseFloor = noiseFloor
         self.gateOpen = gateOpen
+        self.isActiveSpeech = isActiveSpeech ?? gateOpen
         self.shielded = shielded
         self.shieldReason = shieldReason
         self.peak = peak
@@ -3576,7 +3580,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     shieldReason: .open,
                     levelNormalized: LiveAudioLevel.gateLevel(rms: frameRms, gateOpen: gateResult.gateOpen),
                     shouldUpdateUI: updateUI,
-                    framesPCM16: framesToSendPCM16
+                    framesPCM16: framesToSendPCM16,
+                    isActiveSpeech: gateResult.isActiveSpeech
                 ),
                 generation: generation
             )
@@ -3642,7 +3647,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 shieldReason: .open,
                 levelNormalized: levelNormalized,
                 shouldUpdateUI: updateUI,
-                framesPCM16: [encoded.pcm16]
+                framesPCM16: [encoded.pcm16],
+                isActiveSpeech: true
             ),
             generation: generation
         )
@@ -3731,7 +3737,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 shieldReason: shieldReason,
                 levelNormalized: 0,
                 shouldUpdateUI: updateUI,
-                framesPCM16: skipShieldedSilence ? [] : [silence]
+                framesPCM16: skipShieldedSilence ? [] : [silence],
+                isActiveSpeech: false
             ),
             generation: generation
         )
@@ -3749,7 +3756,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         shieldReason: EchoShieldReason,
         levelNormalized: Double,
         shouldUpdateUI: Bool,
-        framesPCM16: [Data]
+        framesPCM16: [Data],
+        isActiveSpeech: Bool
     ) -> CaptureFrameEvent {
         CaptureFrameEvent(
             framesBase64: [],
@@ -3767,7 +3775,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             rejectedNoiseConfidence: ambientSnap.rejectedNoiseConfidence,
             isAmbientNoisy: ambientSnap.isAmbientNoisy,
             shouldUpdateUI: shouldUpdateUI,
-            framesPCM16: framesPCM16
+            framesPCM16: framesPCM16,
+            isActiveSpeech: isActiveSpeech
         )
     }
 }

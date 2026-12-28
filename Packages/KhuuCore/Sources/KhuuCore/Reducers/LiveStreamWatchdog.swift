@@ -43,8 +43,12 @@ public struct LiveStreamWatchdog: Sendable, Equatable {
     /// once per episode.
     public var unansweredSpeechThresholdMs: Double = 12_000
     public var unansweredSpeechMinDurationMs: Double = 1_200
+    /// Confirmed-speech accumulation older than this gap is treated as a new,
+    /// independent burst while still below `unansweredSpeechMinDurationMs`.
+    public var unansweredSpeechBurstGapMs: Double = 1_500
     public private(set) var unansweredSpeechStartedAtMs: Double? = nil
     public private(set) var unansweredSpeechAccumulatedMs: Double = 0
+    public private(set) var lastConfirmedSpeechAtMs: Double? = nil
 
     /// Timestamp of the latest genuine server translation/progress frame (updated by
     /// `noteServerFrame`, never by control-only frames). The deaf-ASR baseline uses this
@@ -74,6 +78,7 @@ public struct LiveStreamWatchdog: Sendable, Equatable {
         isStreamStalled = false
         unansweredSpeechStartedAtMs = nil
         unansweredSpeechAccumulatedMs = 0
+        lastConfirmedSpeechAtMs = nil
         lastProgressFrameAtMs = 0
         lastControlFrameAtMs = 0
         lastInboundAtMs = 0
@@ -86,6 +91,22 @@ public struct LiveStreamWatchdog: Sendable, Equatable {
     public mutating func noteConfirmedSpeechFrame(durationMs: Double = 20, nowMs: Double) {
         guard durationMs.isFinite, durationMs > 0 else { return }
         let safeNow = Self.resolvedNowMs(nowMs)
+        let effectiveBurstGapMs = unansweredSpeechBurstGapMs.isFinite
+            ? max(0, unansweredSpeechBurstGapMs)
+            : 1_500
+        if let lastAt = lastConfirmedSpeechAtMs {
+            if safeNow < lastAt {
+                // Monotonic clock discontinuity: rebase the episode cleanly rather
+                // than leaving a future start timestamp ahead of subsequent frames.
+                unansweredSpeechStartedAtMs = safeNow
+                unansweredSpeechAccumulatedMs = 0
+            } else if unansweredSpeechAccumulatedMs < unansweredSpeechMinDurationMs,
+                      (safeNow - lastAt) > effectiveBurstGapMs {
+                unansweredSpeechStartedAtMs = safeNow
+                unansweredSpeechAccumulatedMs = 0
+            }
+        }
+        lastConfirmedSpeechAtMs = safeNow
         if unansweredSpeechStartedAtMs == nil {
             unansweredSpeechStartedAtMs = safeNow
         }
@@ -103,6 +124,7 @@ public struct LiveStreamWatchdog: Sendable, Equatable {
         didForceReconnectForStall = false
         unansweredSpeechStartedAtMs = nil
         unansweredSpeechAccumulatedMs = 0
+        lastConfirmedSpeechAtMs = nil
         isSocketStale = false
         didForceReconnectForSocketStale = false
         if awaitingServerSinceMs != nil {
@@ -249,6 +271,7 @@ public struct LiveStreamWatchdog: Sendable, Equatable {
               liveState != .reconnecting else {
             unansweredSpeechStartedAtMs = nil
             unansweredSpeechAccumulatedMs = 0
+            lastConfirmedSpeechAtMs = nil
             return clearStall()
         }
 

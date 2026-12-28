@@ -1260,7 +1260,8 @@ final class ConversationViewModelTests: XCTestCase {
         rejectedNoiseConfidence: Double = 0.05,
         isAmbientNoisy: Bool = false,
         shouldUpdateUI: Bool = false,
-        framesPCM16: [Data] = []
+        framesPCM16: [Data] = [],
+        isActiveSpeech: Bool? = nil
     ) -> CaptureFrameEvent {
         CaptureFrameEvent(
             framesBase64: frames,
@@ -1278,7 +1279,8 @@ final class ConversationViewModelTests: XCTestCase {
             rejectedNoiseConfidence: rejectedNoiseConfidence,
             isAmbientNoisy: isAmbientNoisy,
             shouldUpdateUI: shouldUpdateUI,
-            framesPCM16: framesPCM16
+            framesPCM16: framesPCM16,
+            isActiveSpeech: isActiveSpeech
         )
     }
 
@@ -6046,6 +6048,260 @@ final class ConversationViewModelTests: XCTestCase {
                 return false
             },
             "Multiple pending turns must rely on per-turn playback_progress, never turn-less ended playbackState"
+        )
+    }
+
+    // MARK: - Watchdog false-positive and guardrail fallback caption repair
+
+    func testWatchdogConfirmedSpeechFrameRejectsHangoverHumAndNoiseButAcceptsSpeech() {
+        let hangoverNeuralOn = makeCaptureEvent(
+            frameRms: 0.05,
+            gateOpen: true,
+            isActiveSpeech: false
+        )
+        XCTAssertFalse(
+            ConversationViewModel.isWatchdogConfirmedSpeechFrame(
+                hangoverNeuralOn,
+                neuralVadEnabled: true
+            ),
+            "Gate hangover frames (gateOpen true, isActiveSpeech false) must not arm the watchdog"
+        )
+        let hangoverNeuralOff = makeCaptureEvent(
+            frameRms: 0.05,
+            gateOpen: true,
+            isActiveSpeech: false
+        )
+        XCTAssertFalse(
+            ConversationViewModel.isWatchdogConfirmedSpeechFrame(
+                hangoverNeuralOff,
+                neuralVadEnabled: false
+            )
+        )
+
+        let hum = makeCaptureEvent(
+            frameRms: 0.002,
+            noiseFloor: 0.003,
+            gateOpen: true,
+            speechConfidence: 0.1,
+            isActiveSpeech: true
+        )
+        XCTAssertFalse(
+            ConversationViewModel.isWatchdogConfirmedSpeechFrame(hum, neuralVadEnabled: true),
+            "0.002 room hum below the 0.008 RMS floor must not arm the watchdog"
+        )
+        XCTAssertFalse(
+            ConversationViewModel.isWatchdogConfirmedSpeechFrame(hum, neuralVadEnabled: false)
+        )
+
+        let rejectedNoise = makeCaptureEvent(
+            frameRms: 0.02,
+            noiseFloor: 0.003,
+            gateOpen: true,
+            speechConfidence: 0.2,
+            rejectedNoiseConfidence: 0.8,
+            isActiveSpeech: true
+        )
+        XCTAssertFalse(
+            ConversationViewModel.isWatchdogConfirmedSpeechFrame(rejectedNoise, neuralVadEnabled: true),
+            "SoundAnalysis-rejected noise must not arm the watchdog when neural VAD is enabled"
+        )
+
+        let realSpeech = makeCaptureEvent(
+            frameRms: 0.015,
+            noiseFloor: 0.003,
+            gateOpen: true,
+            speechConfidence: 0.2,
+            rejectedNoiseConfidence: 0.1,
+            isActiveSpeech: true
+        )
+        XCTAssertTrue(
+            ConversationViewModel.isWatchdogConfirmedSpeechFrame(realSpeech, neuralVadEnabled: true)
+        )
+        XCTAssertTrue(
+            ConversationViewModel.isWatchdogConfirmedSpeechFrame(realSpeech, neuralVadEnabled: false)
+        )
+
+        let softSpeech = makeCaptureEvent(
+            frameRms: 0.004,
+            noiseFloor: 0.003,
+            gateOpen: true,
+            speechConfidence: 0.6,
+            rejectedNoiseConfidence: 0.1,
+            isActiveSpeech: true
+        )
+        XCTAssertTrue(
+            ConversationViewModel.isWatchdogConfirmedSpeechFrame(softSpeech, neuralVadEnabled: true),
+            "Soft neural-VAD-confirmed speech must still arm the watchdog"
+        )
+        XCTAssertFalse(
+            ConversationViewModel.isWatchdogConfirmedSpeechFrame(softSpeech, neuralVadEnabled: false),
+            "Soft 0.004 RMS needs neural VAD confirmation to pass the watchdog RMS gate"
+        )
+
+        // Loud ambient room (noiseFloor 0.045): floor-derived threshold must be capped at 0.026
+        // so real 0.030 RMS speech still arms the watchdog even with low neural confidence.
+        let noisyRoomSpeech = makeCaptureEvent(
+            frameRms: 0.030,
+            noiseFloor: 0.045,
+            gateOpen: true,
+            speechConfidence: 0.2,
+            rejectedNoiseConfidence: 0.1,
+            isActiveSpeech: true
+        )
+        XCTAssertTrue(
+            ConversationViewModel.isWatchdogConfirmedSpeechFrame(noisyRoomSpeech, neuralVadEnabled: true)
+        )
+        XCTAssertTrue(
+            ConversationViewModel.isWatchdogConfirmedSpeechFrame(noisyRoomSpeech, neuralVadEnabled: false)
+        )
+    }
+
+    func testNonEmptyTurnCompleteClearsQueuedConfirmedSpeechFramesForPostTurnWatchdog() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.startAutoLive()
+        env.ws.setRecoverySnapshot(WebSocketRecoverySnapshot(phase: .connected))
+        env.ws.onFrame?(readyFrame())
+        _ = await assertWaitUntil { vm.liveState == .listening }
+
+        env.ws.onFrame?(outputTranscriptFrame(text: "Hello", turnId: 1, turnSeq: 1, segmentId: "seg-1"))
+        _ = await assertWaitUntil {
+            vm.activeTurns.contains { $0.turnId == 1 && $0.output == "Hello" }
+        }
+
+        // Queue a non-empty turnComplete, then synchronously enqueue 1,200ms of active
+        // speech frames behind it so the pending flush task is armed before turnComplete runs.
+        env.ws.onFrame?(turnCompleteFrame(empty: false, turnId: 1, turnSeq: 1, segmentId: "seg-1"))
+        for _ in 0..<60 {
+            env.engine.onCaptureFrame?(makeCaptureEvent(
+                frameRms: 0.02,
+                noiseFloor: 0.003,
+                gateOpen: true,
+                speechConfidence: 0.9,
+                rejectedNoiseConfidence: 0.05,
+                isActiveSpeech: true
+            ))
+        }
+        XCTAssertGreaterThan(
+            vm.transientSessionStateSnapshotForTesting.pendingConfirmedSpeechFrames,
+            0,
+            "Capture frames must be queued before the inbound turnComplete is processed"
+        )
+
+        let settled = await waitUntil {
+            vm.turns.count == 1
+                && vm.liveState == .listening
+                && vm.transientSessionStateSnapshotForTesting.pendingConfirmedSpeechFrames == 0
+        }
+        XCTAssertTrue(settled, "Non-empty turnComplete must clear queued confirmed-speech frames")
+        XCTAssertEqual(vm.transientSessionStateSnapshotForTesting.pendingConfirmedSpeechFrames, 0)
+        XCTAssertFalse(vm.transientSessionStateSnapshotForTesting.pendingConfirmedSpeechFlushScheduled)
+
+        // Post-turn hangover frames keep gateOpen true but are not active speech.
+        for _ in 0..<80 {
+            env.engine.onCaptureFrame?(makeCaptureEvent(
+                frameRms: 0.0008,
+                noiseFloor: 0.003,
+                gateOpen: true,
+                speechConfidence: 0.05,
+                rejectedNoiseConfidence: 0.05,
+                isActiveSpeech: false
+            ))
+        }
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(vm.transientSessionStateSnapshotForTesting.pendingConfirmedSpeechFrames, 0)
+
+        let baseMs = ProcessInfo.processInfo.systemUptime * 1000.0
+        vm.evaluateStreamWatchdog(nowMs: baseMs + 12_500)
+        XCTAssertFalse(vm.isStreamStalled, "Post-turn hangover must not arm a 12s deaf-ASR stall")
+        XCTAssertFalse(
+            env.ws.forceReconnectReasons.contains(.watchdog),
+            "Post-turn hangover must not trigger a false watchdog reconnect"
+        )
+    }
+
+    func testGuardrailFallbackRepetitionLoopClearsCaptionsAndKeepsTurnAliveForRescue() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.autoPlayAudio = true
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(readyFrame(
+            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
+            liveModel: .sonioxStsV6,
+            liveTts: .sonioxTtsRtV2,
+            engine: "soniox_sts_v6",
+            engineSubMode: "direct_s2s"
+        ))
+        _ = await assertWaitUntil { vm.liveState == .listening }
+
+        // Seed corrupted output directly in the live turn buffer so the fallback handler
+        // is tested independently of client-side outputTranscript repetition defense.
+        let buffer = vm.transcriptStage.turnBuffer
+        buffer.appendInput(text: "Hello", turnId: 1, sourceLang: .en, targetLang: .th)
+        buffer.replaceOutput(text: "Hello ขอบคุณขอบคุณขอบคุณ", turnId: 1)
+        vm.activeTurns = buffer.getActiveTurns()
+        XCTAssertEqual(vm.activeTurns.first { $0.turnId == 1 }?.output, "Hello ขอบคุณขอบคุณขอบคุณ")
+
+        env.ws.onFrame?(.guardrailEvent(
+            turnId: 1,
+            reason: "repetition_loop",
+            detail: nil,
+            action: "fallback",
+            targetLang: .th,
+            atMs: 100
+        ))
+        let cleaned = await waitUntil {
+            vm.diagnostics.guardrailRejectCount == 1
+                && vm.activeTurns.contains { $0.turnId == 1 && $0.output == "Hello" }
+        }
+        XCTAssertTrue(cleaned, "Fallback repetition_loop must immediately deloop the buffered caption")
+        XCTAssertEqual(
+            vm.activeTurns.first { $0.turnId == 1 }?.input,
+            "Hello",
+            "Delooping output must preserve the buffered source input"
+        )
+        XCTAssertFalse(
+            vm.transientSessionStateSnapshotForTesting.completedOrRejectedTurnIds.contains(1),
+            "Fallback must keep the turn slot open for the rescued replaceText"
+        )
+
+        // Whole-utterance repetition loop is cleared entirely while the turn stays alive.
+        buffer.appendInput(text: "Okay", turnId: 2, sourceLang: .en, targetLang: .th)
+        buffer.replaceOutput(text: "โอเค โอเค โอเค โอเค", turnId: 2)
+        vm.activeTurns = buffer.getActiveTurns()
+        env.ws.onFrame?(.guardrailEvent(
+            turnId: 2,
+            reason: "repetition_loop",
+            detail: nil,
+            action: "fallback",
+            targetLang: .th,
+            atMs: 120
+        ))
+        let dropped = await waitUntil {
+            vm.diagnostics.guardrailRejectCount == 2
+                && vm.activeTurns.contains { $0.turnId == 2 && $0.output.isEmpty && $0.input == "Okay" }
+        }
+        XCTAssertTrue(dropped, "Whole-utterance repetition loop must clear corrupted output")
+
+        env.ws.onFrame?(outputTranscriptFrame(
+            text: "",
+            turnId: 1,
+            sourceLang: .en,
+            targetLang: .th,
+            turnSeq: 1,
+            segmentId: "seg-1",
+            replaceText: "สวัสดี"
+        ))
+        let rescued = await waitUntil {
+            vm.activeTurns.contains { $0.turnId == 1 && $0.output == "สวัสดี" }
+        }
+        XCTAssertTrue(rescued, "Rescued replaceText must land on the kept-open turn")
+        XCTAssertFalse(
+            vm.transientSessionStateSnapshotForTesting.completedOrRejectedTurnIds.contains(1)
         )
     }
 
