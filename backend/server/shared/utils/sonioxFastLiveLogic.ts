@@ -70,9 +70,12 @@ const FAST_SPEECH_CHAR_RE = /[\p{L}\p{N}]/u;
  * Detects repetition loops using the unified source-aware guardrail helper
  * (unspaced Thai/Latin, 1..8-token n-gram spans, and tightened Thai chunk rules).
  */
-export function hasFastTranslationRepetitionLoop(text: string): boolean {
+export function hasFastTranslationRepetitionLoop(
+  text: string,
+  sourceText = ''
+): boolean {
   if (!text) return false;
-  return hasRepeatingNgramLoop(text);
+  return hasRepeatingNgramLoop(text, sourceText);
 }
 
 export interface SonioxTtsStreamConfigPayload {

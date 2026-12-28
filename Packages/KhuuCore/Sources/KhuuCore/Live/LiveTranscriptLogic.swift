@@ -92,11 +92,15 @@ public enum LiveTranscriptLogic {
 
     private static func processUnspacedLoops(
         _ input: String,
-        regex: NSRegularExpression
+        regex: NSRegularExpression,
+        acceptMatch: ((String) -> Bool)? = nil
     ) -> (text: String, hadLoop: Bool) {
         let ns = input as NSString
         let fullRange = NSRange(location: 0, length: ns.length)
-        let matches = regex.matches(in: input, options: [], range: fullRange)
+        let matches = regex.matches(in: input, options: [], range: fullRange).filter { match in
+            guard let acceptMatch else { return true }
+            return acceptMatch(ns.substring(with: match.range))
+        }
         guard !matches.isEmpty else { return (input, false) }
 
         if matches.count == 1 {
@@ -149,7 +153,11 @@ public enum LiveTranscriptLogic {
         var hadLoop = false
 
         // Step 1: unspaced/punctuated Thai and unspaced Latin repeating chunks.
-        let thaiLoops = processUnspacedLoops(current, regex: unspacedThaiLoop)
+        let thaiLoops = processUnspacedLoops(
+            current,
+            regex: unspacedThaiLoop,
+            acceptMatch: { TranslationGuardrail.hasUnspacedThaiLoop($0) }
+        )
         current = thaiLoops.text
         if thaiLoops.hadLoop { hadLoop = true }
         if current.isEmpty && hadLoop {

@@ -877,7 +877,7 @@ public enum TranslationGuardrail {
     /// rejects >=4 repeats of any 2..16-scalar chunk, >=3 repeats of a >=3-scalar
     /// chunk, or >=3 separated repeats of a 2-scalar chunk; an unspaced 2-scalar
     /// triple is treated as natural/accidental overlap.
-    private static func hasUnspacedThaiLoop(_ output: String) -> Bool {
+    internal static func hasUnspacedThaiLoop(_ output: String) -> Bool {
         let scalars = Array(output.unicodeScalars)
         guard scalars.count >= minimumRepeatedThaiScalars else { return false }
         for start in 0..<scalars.count {

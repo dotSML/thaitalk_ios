@@ -342,6 +342,7 @@ test('evaluateLiveOutputGate enforces strict faithful repeated-interjection exem
     ['No, no, no!', 'ไม่ ไม่ ไม่!'],
     ['No, no, no!', 'ไม่ ไม่ ไม่ ครับ'],
     ['No, no, no, no!', 'ไม่ ไม่ ไม่ ไม่!'],
+    ['No, no, no!', 'ไม่ไม่ไม่'],
   ] as const;
   for (const [sourceText, outputText] of faithfulPass) {
     const verdict = evaluateLiveOutputGate(
@@ -365,7 +366,7 @@ test('evaluateLiveOutputGate enforces strict faithful repeated-interjection exem
     ['No, no, no!', 'ไม่ ไม่ ไม่ ไม่ ไม่'],
     ['Okay', 'โอเค โอเค โอเค'],
     ['', 'okay okay okay'],
-    ['No, no, no!', 'ไม่ไม่ไม่'],
+    ['Okay', 'ไม่ไม่ไม่'],
   ] as const;
   for (const [sourceText, outputText] of faithfulReject) {
     const verdict = evaluateLiveOutputGate(

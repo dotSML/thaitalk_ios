@@ -571,15 +571,19 @@ export function createSonioxDirectTurnTranslator(
   ): void => {
     if (state.guardrailRejected) return;
     state.guardrailRejected = true;
+    const effectiveSource = state.sourceText || state.lastProvisionalSourceText;
     const guard = state.targetLang
       ? evaluateTranslationGuardrail({
-          sourceText: state.sourceText,
+          sourceText: effectiveSource,
           outputText,
           targetLang: state.targetLang,
           sourceLang: state.sourceLang,
         })
       : null;
-    const repetitionLoop = hasFastTranslationRepetitionLoop(outputText);
+    const repetitionLoop = hasFastTranslationRepetitionLoop(
+      outputText,
+      effectiveSource
+    );
     const reason = repetitionLoop
       ? 'repetition_loop'
       : guard && !guard.ok
@@ -741,7 +745,7 @@ export function createSonioxDirectTurnTranslator(
       state.targetLang &&
         isInvalidFastTranslationMidStream({
           outputText,
-          sourceText: state.sourceText,
+          sourceText: state.sourceText || state.lastProvisionalSourceText,
           targetLang: state.targetLang,
           partnerLang: host.params.partnerLang,
           knownTerms: host.getKnownCopyThroughTerms(),
@@ -1583,7 +1587,7 @@ export function createSonioxDirectTurnTranslator(
         targetLang === 'th' &&
         !forceSpeakerIsolationPolish &&
         directValid &&
-        !hasFastTranslationRepetitionLoop(directText) &&
+        !hasFastTranslationRepetitionLoop(directText, state.sourceText) &&
         isTrivialNonThaiBackchannel(state.sourceText) &&
         !sourceMatchesConfiguredTermsOrCorrections(state.sourceText) &&
         isDirectThaiRegisterCleanForSkip(directText, sourceLang);
@@ -2204,7 +2208,7 @@ export function createSonioxDirectTurnTranslator(
     if (
       isInvalidFastTranslationMidStream({
         outputText: cleanInitial,
-        sourceText: state.sourceText,
+        sourceText: state.sourceText || state.lastProvisionalSourceText,
         targetLang,
         partnerLang: host.params.partnerLang,
         knownTerms: host.getKnownCopyThroughTerms(),
@@ -2254,7 +2258,7 @@ export function createSonioxDirectTurnTranslator(
           candidate &&
           isInvalidFastTranslationMidStream({
             outputText: candidate,
-            sourceText: state.sourceText,
+            sourceText: state.sourceText || state.lastProvisionalSourceText,
             targetLang: state.targetLang,
             partnerLang: host.params.partnerLang,
             knownTerms: host.getKnownCopyThroughTerms(),
@@ -2289,7 +2293,7 @@ export function createSonioxDirectTurnTranslator(
       if (
         isInvalidFastTranslationMidStream({
           outputText: candidate,
-          sourceText: state.sourceText,
+          sourceText: state.sourceText || state.lastProvisionalSourceText,
           targetLang: state.targetLang,
           partnerLang: host.params.partnerLang,
           knownTerms: host.getKnownCopyThroughTerms(),
@@ -2389,7 +2393,10 @@ export function createSonioxDirectTurnTranslator(
       finalGuardrail !== null &&
       !finalGuardrail.ok &&
       finalGuardrail.reason === 'length_ratio' &&
-      !hasFastTranslationRepetitionLoop(cleanFull) &&
+      !hasFastTranslationRepetitionLoop(
+        cleanFull,
+        state.sourceText || state.lastProvisionalSourceText
+      ) &&
       canAttemptGeminiRegisterPolish();
     if (canTryPolishRescue && sourceLang && targetLang) {
       state.textFinished = true;
@@ -2401,7 +2408,10 @@ export function createSonioxDirectTurnTranslator(
       if (state.ttsStarted && !state.ttsSettled) {
         cancelInFlightSonioxTtsForTurn(state, turnId);
       }
-      const repetitionLoop = hasFastTranslationRepetitionLoop(cleanFull);
+      const repetitionLoop = hasFastTranslationRepetitionLoop(
+        cleanFull,
+        state.sourceText || state.lastProvisionalSourceText
+      );
       const reason =
         state.guardrailReason ??
         (repetitionLoop
@@ -2866,7 +2876,14 @@ export function createSonioxDirectTurnTranslator(
             if (activeTurnId === undefined) continue;
             const activeState = turnStates.get(activeTurnId);
             if (!activeState || activeState.completed) continue;
-            activeState.lastProvisionalSourceText += text;
+            const prevProv = activeState.lastProvisionalSourceText;
+            const needsSpace =
+              prevProv.length > 0 &&
+              /[A-Za-z0-9ÄÖÜÕäöüõŠŽšž]$/.test(prevProv) &&
+              /^[A-Za-z0-9ÄÖÜÕäöüõŠŽšž]/.test(text);
+            activeState.lastProvisionalSourceText += needsSpace
+              ? ` ${text}`
+              : text;
           }
         }
 
