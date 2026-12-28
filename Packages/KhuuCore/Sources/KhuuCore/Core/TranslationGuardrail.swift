@@ -804,6 +804,54 @@ public enum TranslationGuardrail {
         return tokens
     }
 
+    internal static let dominantLoopStopwords: Set<String> = [
+        "the", "a", "an", "to", "of", "in", "on", "at", "for", "and", "or",
+        "i", "you", "it", "is", "are", "be", "my", "me", "we", "he", "she",
+        "they", "that", "this", "ja", "et", "ma", "sa", "ta", "ei", "see",
+        "kui", "และ", "ที่", "ของ", "ใน", "ก็", "จะ", "ได้", "มี", "ไป", "มา",
+        "ไม่", "ผม", "ฉัน", "คุณ", "เขา", "มัน", "เรา",
+    ]
+
+    private static func isEligibleDominantLoopToken(_ token: String) -> Bool {
+        if dominantLoopStopwords.contains(token) { return false }
+        let scalars = token.unicodeScalars
+        if scalars.count >= 2 { return true }
+        return scalars.contains { isThaiScalar($0) }
+    }
+
+    /// Returns the dominant eligible non-consecutive token when an output is a
+    /// high-frequency token loop, or `nil` when no loop is present. Mirrors TS
+    /// `dominantLoopToken` / `hasDominantTokenLoop`.
+    internal static func dominantLoopToken(_ output: String) -> String? {
+        let tokens = normalizeGuardrailLoopTokens(output)
+        let total = tokens.count
+        guard total >= 5 else { return nil }
+        let eligible = tokens.filter(isEligibleDominantLoopToken)
+        guard !eligible.isEmpty else { return nil }
+        var counts: [String: Int] = [:]
+        for token in eligible {
+            counts[token, default: 0] += 1
+        }
+        var dominant: String?
+        var maxCount = 0
+        for token in eligible {
+            let count = counts[token] ?? 0
+            if count > maxCount {
+                maxCount = count
+                dominant = token
+            }
+        }
+        guard let dominant else { return nil }
+        let isDominantLoop =
+            (total >= 8 && maxCount >= 5 && Double(maxCount) / Double(total) >= 0.45)
+            || (total >= 5 && total <= 7 && maxCount >= 4)
+        return isDominantLoop ? dominant : nil
+    }
+
+    public static func hasDominantTokenLoop(_ output: String) -> Bool {
+        dominantLoopToken(output) != nil
+    }
+
     private struct ThaiRepeatMeasurement {
         let repeats: Int
         let hadSeparatorBetweenCopies: Bool
@@ -1100,6 +1148,9 @@ public enum TranslationGuardrail {
         ) != nil {
             return true
         }
+        if hasDominantTokenLoop(output) {
+            return true
+        }
         return hasRepeatingTokenSpanLoop(normalizeGuardrailLoopTokens(output))
     }
 
@@ -1139,12 +1190,19 @@ public enum TranslationGuardrail {
         if output.range(of: #"([A-Za-zÄÖÜÕäöüõŠŽšž]{3,16})\1{2,}"#, options: [.regularExpression, .caseInsensitive]) != nil {
             return true
         }
+        if !isFaithfulRepeatedInterjection(output: output, source: source),
+           hasDominantTokenLoop(output) {
+            return true
+        }
         return hasRepeatingNgramLoop(output, source: source)
     }
 
     private static func hasRepeatingNgramLoop(_ output: String, source: String) -> Bool {
         if isFaithfulRepeatedInterjection(output: output, source: source) {
             return false
+        }
+        if hasDominantTokenLoop(output) {
+            return true
         }
         return hasRepeatingTokenSpanLoop(normalizeGuardrailLoopTokens(output))
     }

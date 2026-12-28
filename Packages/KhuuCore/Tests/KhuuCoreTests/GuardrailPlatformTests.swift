@@ -220,4 +220,133 @@ struct GuardrailPlatformTests {
             #expect(result.reason == .repetitionLoop, "output=\(output) result=\(result)")
         }
     }
+
+    @Test("Non-consecutive dominant-token loops reject while natural speech and faithful repeats pass")
+    func dominantTokenLoopParity() {
+        let longSource = "Please tell me what happened at the meeting this afternoon because I was late."
+        let thaiSource = "กรุณาบอกฉันว่าเกิดอะไรขึ้นในการประชุมตอนบ่ายนี้เพราะฉันมาสาย"
+
+        for loop in [
+            "like, yeah, like, no, like, wait, like, like",
+            "like, yeah, like, like, like",
+            "แบบว่า นะ แบบว่า คือ แบบว่า ก็ แบบว่า แบบว่า",
+        ] {
+            #expect(TranslationGuardrail.hasDominantTokenLoop(loop), "loop=\(loop)")
+        }
+
+        for natural in [
+            "I like coffee and I like tea",
+            "I mean, like, I don't know, like, maybe",
+            "the cat and the dog and the bird and the fish and the mouse",
+        ] {
+            #expect(!TranslationGuardrail.hasDominantTokenLoop(natural), "natural=\(natural)")
+            let result = TranslationGuardrail.evaluate(
+                sourceText: longSource,
+                outputText: natural,
+                targetLang: "en"
+            )
+            #expect(result.ok, "natural=\(natural) result=\(result)")
+        }
+
+        for loop in [
+            "like, yeah, like, no, like, wait, like, like",
+            "like, yeah, like, like, like",
+        ] {
+            let result = TranslationGuardrail.evaluate(
+                sourceText: longSource,
+                outputText: loop,
+                targetLang: "en"
+            )
+            #expect(result.reason == .repetitionLoop, "loop=\(loop) result=\(result)")
+        }
+
+        let thaiLoop = TranslationGuardrail.evaluate(
+            sourceText: thaiSource,
+            outputText: "แบบว่า นะ แบบว่า คือ แบบว่า ก็ แบบว่า แบบว่า",
+            targetLang: .th
+        )
+        #expect(thaiLoop.reason == .repetitionLoop, "\(thaiLoop)")
+
+        let faithful = TranslationGuardrail.evaluate(
+            sourceText: "No, no, no!",
+            outputText: "ไม่ ไม่ ไม่!",
+            targetLang: .th
+        )
+        #expect(faithful.ok, "\(faithful)")
+    }
+
+    @Test("LiveTranscriptLogic delooping catches dominant-token loops with backend parity")
+    func liveTranscriptDominantTokenLoopParity() {
+        let interleaved = LiveTranscriptLogic.deloopTranscript(
+            "like, yeah, like, no, like, wait, like, like"
+        )
+        #expect(interleaved == TranscriptDeloopResult(
+            text: "like, yeah, no, wait",
+            hadLoop: true,
+            droppedEntirely: false
+        ))
+
+        let shortDense = LiveTranscriptLogic.deloopTranscript(
+            "like, yeah, like, like, like"
+        )
+        #expect(shortDense == TranscriptDeloopResult(
+            text: "",
+            hadLoop: true,
+            droppedEntirely: true
+        ))
+
+        let thaiLoop = LiveTranscriptLogic.deloopTranscript(
+            "แบบว่า นะ แบบว่า คือ แบบว่า ก็ แบบว่า แบบว่า"
+        )
+        #expect(thaiLoop == TranscriptDeloopResult(
+            text: "แบบว่า นะ คือ ก็",
+            hadLoop: true,
+            droppedEntirely: false
+        ))
+
+        for natural in [
+            "I like coffee and I like tea",
+            "I mean, like, I don't know, like, maybe",
+            "the cat and the dog and the bird and the fish and the mouse",
+        ] {
+            let result = LiveTranscriptLogic.deloopTranscript(natural)
+            #expect(result == TranscriptDeloopResult(
+                text: natural,
+                hadLoop: false,
+                droppedEntirely: false
+            ), "natural=\(natural)")
+        }
+
+        let faithful = LiveTranscriptLogic.deloopTranscript(
+            "ไม่ ไม่ ไม่!",
+            sourceText: "No, no, no!"
+        )
+        #expect(faithful == TranscriptDeloopResult(
+            text: "ไม่ ไม่ ไม่!",
+            hadLoop: false,
+            droppedEntirely: false
+        ))
+
+        // Wave 2 audit regressions: pure 2-gram loops, interleaved 2-word loops, and
+        // punctuation-glued dominant loops must drop/clean identically across TS & Swift.
+        #expect(LiveTranscriptLogic.deloopTranscript(
+            "hello world hello world hello world hello world hello world"
+        ) == TranscriptDeloopResult(text: "", hadLoop: true, droppedEntirely: true))
+        #expect(LiveTranscriptLogic.deloopTranscript(
+            "like, yeah, like, yeah, like, like, like"
+        ) == TranscriptDeloopResult(text: "", hadLoop: true, droppedEntirely: true))
+        #expect(LiveTranscriptLogic.deloopTranscript(
+            "like,like,like,like,like, yeah"
+        ) == TranscriptDeloopResult(text: "", hadLoop: true, droppedEntirely: true))
+        #expect(LiveTranscriptLogic.deloopTranscript(
+            "like—like—like—like—yeah"
+        ) == TranscriptDeloopResult(text: "", hadLoop: true, droppedEntirely: true))
+        #expect(LiveTranscriptLogic.deloopTranscript(
+            "like,yeah,like,no,like,wait,like,like"
+        ) == TranscriptDeloopResult(
+            text: "like, yeah, no, wait",
+            hadLoop: true,
+            droppedEntirely: false
+        ))
+    }
 }

@@ -555,9 +555,105 @@ function hasRepeatingTokenSpanLoop(tokens: readonly string[]): boolean {
   return false;
 }
 
+export const DOMINANT_LOOP_STOPWORDS: ReadonlySet<string> = new Set([
+  'the',
+  'a',
+  'an',
+  'to',
+  'of',
+  'in',
+  'on',
+  'at',
+  'for',
+  'and',
+  'or',
+  'i',
+  'you',
+  'it',
+  'is',
+  'are',
+  'be',
+  'my',
+  'me',
+  'we',
+  'he',
+  'she',
+  'they',
+  'that',
+  'this',
+  'ja',
+  'et',
+  'ma',
+  'sa',
+  'ta',
+  'ei',
+  'see',
+  'kui',
+  'และ',
+  'ที่',
+  'ของ',
+  'ใน',
+  'ก็',
+  'จะ',
+  'ได้',
+  'มี',
+  'ไป',
+  'มา',
+  'ไม่',
+  'ผม',
+  'ฉัน',
+  'คุณ',
+  'เขา',
+  'มัน',
+  'เรา',
+]);
+
+function isEligibleDominantLoopToken(token: string): boolean {
+  if (DOMINANT_LOOP_STOPWORDS.has(token)) return false;
+  if (scalarLength(token) >= 2) return true;
+  return /[\u0E00-\u0E7F]/u.test(token);
+}
+
+/**
+ * Returns the dominant eligible non-consecutive token when an output is a
+ * high-frequency token loop (e.g. interleaved "like" or "แบบว่า" decoder
+ * drift), or `null` when no loop is present. Structural stopwords are excluded
+ * from dominance counting because natural sentences repeat them.
+ */
+export function dominantLoopToken(output: string): string | null {
+  const tokens = normalizeGuardrailLoopTokens(output);
+  const total = tokens.length;
+  if (total < 5) return null;
+  const eligible = tokens.filter(isEligibleDominantLoopToken);
+  if (eligible.length === 0) return null;
+  const counts = new Map<string, number>();
+  for (const token of eligible) {
+    counts.set(token, (counts.get(token) ?? 0) + 1);
+  }
+  let dominant: string | null = null;
+  let maxCount = 0;
+  for (const token of eligible) {
+    const count = counts.get(token) ?? 0;
+    if (count > maxCount) {
+      maxCount = count;
+      dominant = token;
+    }
+  }
+  if (dominant === null) return null;
+  const isDominantLoop =
+    (total >= 8 && maxCount >= 5 && maxCount / total >= 0.45) ||
+    (total >= 5 && total <= 7 && maxCount >= 4);
+  return isDominantLoop ? dominant : null;
+}
+
+export function hasDominantTokenLoop(output: string): boolean {
+  return dominantLoopToken(output) !== null;
+}
+
 function hasRawRepetitionLoop(output: string): boolean {
   if (hasUnspacedThaiLoop(output)) return true;
   if (UNSPACED_LATIN_LOOP_RE.test(output)) return true;
+  if (hasDominantTokenLoop(output)) return true;
   return hasRepeatingTokenSpanLoop(normalizeGuardrailLoopTokens(output));
 }
 

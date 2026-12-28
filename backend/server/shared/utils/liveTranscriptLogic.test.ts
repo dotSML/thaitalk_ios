@@ -714,3 +714,79 @@ test('deloopTranscript and hasTranscriptRepetitionLoop respect strictly faithful
   });
   assert.equal(hasTranscriptRepetitionLoop('นะ นะ นะ'), true);
 });
+
+test('deloopTranscript and hasTranscriptRepetitionLoop catch non-consecutive dominant-token loops with backend parity', () => {
+  const interleaved = 'like, yeah, like, no, like, wait, like, like';
+  assert.deepEqual(deloopTranscript(interleaved), {
+    text: 'like, yeah, no, wait',
+    hadLoop: true,
+    droppedEntirely: false,
+  });
+  assert.equal(hasTranscriptRepetitionLoop(interleaved), true);
+
+  const shortDense = 'like, yeah, like, like, like';
+  assert.deepEqual(deloopTranscript(shortDense), {
+    text: '',
+    hadLoop: true,
+    droppedEntirely: true,
+  });
+  assert.equal(hasTranscriptRepetitionLoop(shortDense), true);
+
+  const thaiLoop = 'แบบว่า นะ แบบว่า คือ แบบว่า ก็ แบบว่า แบบว่า';
+  assert.deepEqual(deloopTranscript(thaiLoop), {
+    text: 'แบบว่า นะ คือ ก็',
+    hadLoop: true,
+    droppedEntirely: false,
+  });
+  assert.equal(hasTranscriptRepetitionLoop(thaiLoop), true);
+
+  for (const natural of [
+    'I like coffee and I like tea',
+    "I mean, like, I don't know, like, maybe",
+    'the cat and the dog and the bird and the fish and the mouse',
+  ]) {
+    assert.deepEqual(deloopTranscript(natural), {
+      text: natural,
+      hadLoop: false,
+      droppedEntirely: false,
+    });
+    assert.equal(hasTranscriptRepetitionLoop(natural), false, natural);
+  }
+
+  assert.deepEqual(deloopTranscript('ไม่ ไม่ ไม่!', 'No, no, no!'), {
+    text: 'ไม่ ไม่ ไม่!',
+    hadLoop: false,
+    droppedEntirely: false,
+  });
+  assert.equal(
+    hasTranscriptRepetitionLoop('ไม่ ไม่ ไม่!', 'No, no, no!'),
+    false
+  );
+
+  // Wave 2 audit regressions: pure 2-gram loops, interleaved 2-word loops, and
+  // punctuation-glued dominant loops must drop/clean identically across TS & Swift.
+  assert.deepEqual(
+    deloopTranscript(
+      'hello world hello world hello world hello world hello world'
+    ),
+    { text: '', hadLoop: true, droppedEntirely: true }
+  );
+  assert.deepEqual(
+    deloopTranscript('like, yeah, like, yeah, like, like, like'),
+    { text: '', hadLoop: true, droppedEntirely: true }
+  );
+  assert.deepEqual(deloopTranscript('like,like,like,like,like, yeah'), {
+    text: '',
+    hadLoop: true,
+    droppedEntirely: true,
+  });
+  assert.deepEqual(deloopTranscript('like—like—like—like—yeah'), {
+    text: '',
+    hadLoop: true,
+    droppedEntirely: true,
+  });
+  assert.deepEqual(
+    deloopTranscript('like,yeah,like,no,like,wait,like,like'),
+    { text: 'like, yeah, no, wait', hadLoop: true, droppedEntirely: false }
+  );
+});
