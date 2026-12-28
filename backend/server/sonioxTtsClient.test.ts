@@ -2165,12 +2165,120 @@ test('SonioxTtsWebSocketClient cancelAll and close cancel active streams with ca
       onAudio: () => {},
       onDone: (result) => results.push(result),
     });
+    assert.equal(results.length, 1, 'refusal onDone must be deferred past startStream');
+    assert.equal(closeClient['streamsById'].size, 0);
+    await new Promise((resolve) => setImmediate(resolve));
     assert.equal(results.length, 2);
     assert.equal(results[1]?.hadError, true);
     assert.equal(results[1]?.receivedAudio, false);
   } finally {
     closeClient.close();
     await closeServer.close();
+    clearWarmSonioxTtsPoolForTests();
+  }
+});
+
+test('SonioxTtsWebSocketClient request_timeout retry detaches the dirty socket even with another active stream', async () => {
+  clearWarmSonioxTtsPoolForTests();
+  const configs: Array<{ socketIndex: number; streamId: string }> = [];
+  const server = await startCapturingTtsServer({
+    onFrame: (ws, msg, socketIndex) => {
+      if (typeof msg.model === 'string') {
+        configs.push({
+          socketIndex,
+          streamId: String(msg.stream_id),
+        });
+        return;
+      }
+      if (msg.text === 'retry-me') {
+        if (socketIndex === 0) {
+          ws.send(
+            JSON.stringify({
+              stream_id: msg.stream_id,
+              error_code: 408,
+              error_type: 'request_timeout',
+              error_message: 'timeout',
+            })
+          );
+          return;
+        }
+        ws.send(
+          JSON.stringify({
+            stream_id: msg.stream_id,
+            audio: Buffer.alloc(4800, 0x31).toString('base64'),
+            audio_end: true,
+          })
+        );
+      }
+    },
+  });
+  let reconnects = 0;
+  const client = new SonioxTtsWebSocketClient({
+    apiKey: 'sk_test_tts_retry_fresh_socket',
+    isClosed: () => false,
+    candidateUrls: [`ws://127.0.0.1:${server.port}/tts`],
+    connectTimeoutMs: 400,
+    hedgeDelayMs: 10,
+    pingIntervalMs: 100_000,
+    streamIdleTimeoutMs: 5_000,
+    onReconnect: () => {
+      reconnects += 1;
+    },
+    logPrefix: '[TestTtsRetryFreshSocket]',
+  });
+  try {
+    const retryResults: SonioxTtsStreamResult[] = [];
+    client.startStream({
+      turnId: 1,
+      targetLang: 'th',
+      voice: 'Adrian',
+      initialText: 'retry-me',
+      textEnd: true,
+      onAudio: () => {},
+      onDone: (result) => retryResults.push(result),
+    });
+    client.startStream({
+      turnId: 2,
+      targetLang: 'en',
+      voice: 'Puck',
+      initialText: 'stay',
+      textEnd: false,
+      onAudio: () => {},
+      onDone: () => {},
+    });
+    await waitForCondition(
+      () =>
+        configs.filter((entry) => entry.socketIndex === 0).length === 2 &&
+        server.frames.some((msg) => msg.text === 'stay'),
+      1_000,
+      'both initial streams on socket 0'
+    );
+    await waitForCondition(
+      () => retryResults.length === 1,
+      2_000,
+      'retry stream completes on fresh socket'
+    );
+    assert.equal(retryResults[0]?.hadError, false);
+    assert.equal(retryResults[0]?.receivedAudio, true);
+    assert.equal(server.sockets.length, 2, 'retry must open a genuinely fresh socket');
+    assert.equal(reconnects, 1);
+    assert.equal(
+      configs.filter((entry) => entry.socketIndex === 0).length,
+      2,
+      'retry must not flush onto the same dirty socket'
+    );
+    assert.ok(
+      configs.some((entry) => entry.socketIndex === 1),
+      'retry config must be sent on the fresh socket'
+    );
+    await waitForCondition(
+      () => server.sockets[0]?.readyState !== WebSocket.OPEN,
+      1_000,
+      'old dirty socket closed'
+    );
+  } finally {
+    client.close();
+    await server.close();
     clearWarmSonioxTtsPoolForTests();
   }
 });
@@ -2237,10 +2345,13 @@ test('SonioxTtsWebSocketClient enforces max 5 streams, replaces duplicate turns,
       onAudio: () => {},
       onDone: pushDone(6),
     });
+    assert.equal(results.length, 0, 'busy refusal onDone must be deferred');
+    await new Promise((resolve) => setImmediate(resolve));
     assert.equal(results.length, 1);
     assert.equal(results[0]?.turn, 6);
     assert.equal(results[0]?.result.hadError, true);
     assert.equal(results[0]?.result.receivedAudio, false);
+    assert.equal(client['streamsById'].size, 5);
     assert.ok(
       warnings.some((line) => line.includes('TTS max concurrent streams (5) reached'))
     );
