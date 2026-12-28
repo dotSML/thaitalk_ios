@@ -187,6 +187,9 @@ public struct AudioEngineCallbacks: Sendable {
 
 /// Protocol seam allowing deterministic unit testing of ViewModels without booting CoreAudio.
 public protocol LiveAudioEngineProviding: AnyObject, Sendable {
+    func notifyTurnCompleted(turnId: Int)
+    func cancelLivePlayback(turnId: Int)
+    func setModelResponding(_ responding: Bool, turnId: Int)
     var onCaptureFrame: (@Sendable (CaptureFrameEvent) -> Void)? { get set }
     var onPlaybackStateChanged: (@Sendable (PlaybackStateEvent) -> Void)? { get set }
     var onEngineError: (@Sendable (String) -> Void)? { get set }
@@ -259,6 +262,10 @@ public extension LiveAudioEngineProviding {
 
     func setExternalSpeechActive(_ active: Bool) {}
 
+    func notifyTurnCompleted(turnId: Int) { notifyTurnCompleted() }
+    func cancelLivePlayback(turnId: Int) { flushLivePlayback() }
+    func setModelResponding(_ responding: Bool, turnId: Int) { setModelResponding(responding) }
+
     func noteModelProgress() {}
 
     func hasRecentSpeechActivity() -> Bool {
@@ -316,6 +323,13 @@ struct PlaybackLaneState {
     var pendingChunks: [Data] = []
     var pendingSamples: Int = 0
     var oddByteRemainder: UInt8? = nil
+    /// Parallel metadata for `pendingChunks`; missing entries are treated as untagged (`-1`).
+    var pendingChunkTurnIds: [Int] = []
+    /// FIFO metadata for scheduled buffers matching `activeBuffers`.
+    var activeChunkTurnIds: [Int] = []
+    var oddByteRemainderTurnId: Int = -1
+    /// Monotonic ms timestamp when pending chunks first awaited scheduling (stale-chunk guard).
+    var pendingChunksSinceMs: Double = 0
     var turnActive: Bool = false
     /// True while a drained lane is waiting for more streamed PCM during the same turn.
     var awaitingStreamContinuation: Bool = false
@@ -333,6 +347,10 @@ struct PlaybackLaneState {
         pendingChunks.removeAll(keepingCapacity: false)
         pendingSamples = 0
         oddByteRemainder = nil
+        pendingChunkTurnIds.removeAll(keepingCapacity: false)
+        activeChunkTurnIds.removeAll(keepingCapacity: false)
+        oddByteRemainderTurnId = -1
+        pendingChunksSinceMs = 0
         turnActive = false
         awaitingStreamContinuation = false
         rampSamplesApplied = 0
@@ -359,6 +377,10 @@ struct EngineState {
     var captureGeneration: UInt64 = 0
     var dspInFlight: Int = 0
     var modelResponding = false
+    /// Active turn-scoped responding turns for simultaneous streaming.
+    var respondingTurnIds: Set<Int> = []
+    /// True when the legacy untagged `setModelResponding(true)` path owns `modelResponding`.
+    var untaggedModelResponding = false
     var modelRespondingAtMs: Double = 0
     var modelRespondingFirstSetAtMs: Double? = nil
     var modelRespondingDeadlineMs: Double = 0
@@ -395,6 +417,10 @@ struct EngineState {
     var lastConvertedCaptureFrameAtMs: Double = 0
     var captureStallRecoveryAttempts: Int = 0
     var lastCaptureStallRecoveryConvertedFrameAtMs: Double = 0
+    /// Exact all-zero PCM duration (hardware-muted frames still advance `lastConvertedCaptureFrameAtMs`).
+    var consecutiveAllZeroCaptureMs: Double = 0
+    var allZeroHardwareUnmuteAttempted: Bool = false
+    var allZeroRecoveryAttempts: Int = 0
     var pendingCaptureSamples = AudioCaptureRingBuffer()
     var manualCapturePCM = Data()
     var ownershipLease: AudioEngineOwnershipLease? = nil
@@ -450,8 +476,13 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     private static let manualCaptureBufferSeconds = 60
     private static let defaultCaptureLivenessCheckIntervalMs: Double = 2_500
     private static let defaultCaptureLivenessStallThresholdMs: Double = 4_500
+    private static let defaultCaptureAllZeroUnmuteThresholdMs: Double = 2_800
+    private static let defaultCaptureAllZeroRecoveryThresholdMs: Double = 5_000
+    private static let maxCaptureAllZeroRecoveryAttempts = 2
+    private static let defaultStalePendingChunksMaxAgeMs: Double = 5_000
     private static let maxCaptureStallRecoveryAttempts = 3
     private static let maxCaptureRebuildRetryAttempts = 3
+    private static let resamplerInitErrorCode = 4
     private static let captureRebuildRetryDelaysMs: [Int] = [150, 300, 600]
     private static let defaultVpioRecoveryDelayMs: Double = 600
     private static let defaultVpioRecoveryDeferredRetryDelayMs: Double = 1_500
@@ -461,6 +492,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         let frameCount: Int
         let sampleRate: Int
         let config: AudioCaptureConfig
+        let isVoiceProcessingActive: Bool
         let modelResponding: Bool
         let modelRespondingAtMs: Double
         let speakerAudibleBuffers: Int
@@ -530,6 +562,11 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     /// Test-only overrides so capture liveness watchdog tests run quickly.
     internal var captureLivenessCheckIntervalMsForTesting: Double = 2_500
     internal var captureLivenessStallThresholdMsForTesting: Double = 4_500
+    internal var captureAllZeroUnmuteThresholdMsForTesting: Double = 2_800
+    internal var captureAllZeroRecoveryThresholdMsForTesting: Double = 5_000
+    internal var captureLivenessEngineRunningOverrideForTesting: Bool? = nil
+    /// Test-only override for ignoring stale unschedulable pending chunks.
+    internal var stalePendingChunksMaxAgeMsForTesting: Double?
     /// Test-only override for the route-not-ready capture retry ladder.
     internal var captureRouteNotReadyRetryDelaysMsForTesting: [Int]? = nil
 
@@ -726,6 +763,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             state.lastConvertedCaptureFrameAtMs = 0
             state.captureStallRecoveryAttempts = 0
             state.lastCaptureStallRecoveryConvertedFrameAtMs = 0
+            state.consecutiveAllZeroCaptureMs = 0
+            state.allZeroHardwareUnmuteAttempted = false
+            state.allZeroRecoveryAttempts = 0
         }
         return gen
     }
@@ -741,6 +781,45 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     internal func armCaptureLivenessWatchdogForTesting() {
         audioQueue.sync {
             armCaptureLivenessWatchdogOnQueue()
+        }
+    }
+
+    /// Test seam: seeds the all-zero capture-liveness counters on an active capture epoch.
+    internal func seedAllZeroCaptureStateForTesting(
+        consecutiveMs: Double,
+        recoveryAttempts: Int = 0,
+        hardwareUnmuteAttempted: Bool = false
+    ) {
+        let nowMs = currentMonotonicNowMs()
+        stateStore.withLockUnchecked { state in
+            state.isCapturing = true
+            state.isMuted = false
+            state.captureStartedAtMs = nowMs
+            state.lastConvertedCaptureFrameAtMs = nowMs
+            state.consecutiveAllZeroCaptureMs = consecutiveMs
+            state.allZeroRecoveryAttempts = recoveryAttempts
+            state.allZeroHardwareUnmuteAttempted = hardwareUnmuteAttempted
+        }
+    }
+
+    internal var captureAllZeroStateForTesting: (
+        consecutiveMs: Double,
+        hardwareUnmuteAttempted: Bool,
+        recoveryAttempts: Int
+    ) {
+        stateStore.withLockUnchecked { state in
+            (
+                state.consecutiveAllZeroCaptureMs,
+                state.allZeroHardwareUnmuteAttempted,
+                state.allZeroRecoveryAttempts
+            )
+        }
+    }
+
+    /// Test seam: drains queued capture frames synchronously on `dspQueue`.
+    internal func processQueuedCaptureFramesForTesting(generation: UInt64) {
+        dspQueue.sync {
+            processQueuedCaptureFramesOnDspQueue(generation: generation)
         }
     }
 
@@ -976,8 +1055,6 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         cancelCaptureLivenessWatchdogOnQueue()
         capture.clearTapBufferPool()
         telemetry.resetAmbientAnalyzer()
-        echoShield.reset()
-        speechGate.reset()
         playback.resetSimultaneousDuckingOnQueue()
         capture.removeTap(from: engine)
         playback.stopAllPlayersOnQueue()
@@ -987,6 +1064,11 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             state.isMicModeProbeActive = false
             state.captureStallRecoveryAttempts = 0
             state.lastCaptureStallRecoveryConvertedFrameAtMs = 0
+            state.consecutiveAllZeroCaptureMs = 0
+            state.allZeroHardwareUnmuteAttempted = false
+            state.allZeroRecoveryAttempts = 0
+            self.echoShield.reset()
+            self.speechGate.reset()
             state.captureGeneration &+= 1
             state.pendingCaptureSamples.removeAll(keepingCapacity: false)
             state.speakerLane.resetForFlush()
@@ -1170,9 +1252,15 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
 
     public func setMuted(_ muted: Bool) {
         stateStore.withLockUnchecked { state in
+            let wasMuted = state.isMuted
             state.isMuted = muted
             if muted {
                 state.pendingCaptureSamples.removeAll(keepingCapacity: false)
+            }
+            if wasMuted != muted {
+                state.consecutiveAllZeroCaptureMs = 0
+                state.allZeroHardwareUnmuteAttempted = false
+                state.allZeroRecoveryAttempts = 0
             }
         }
         if muted {
@@ -1203,6 +1291,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         var schedule: (generation: UInt64, delayMs: Double)?
         stateStore.withLockUnchecked { state in
             if responding {
+                state.untaggedModelResponding = true
                 if !state.modelResponding || state.modelRespondingFirstSetAtMs == nil {
                     state.modelRespondingFirstSetAtMs = nowMs
                 }
@@ -1216,6 +1305,57 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         }
         if let schedule {
             scheduleModelRespondingDeadlineCheck(generation: schedule.generation, delayMs: schedule.delayMs)
+        }
+    }
+
+    /// Turn-scoped responding tracking so completing/cancelling one simultaneous turn cannot
+    /// clear `modelResponding` while sibling turns are still streaming.
+    public func setModelResponding(_ responding: Bool, turnId: Int) {
+        let nowMs = currentMonotonicNowMs()
+        var schedule: (generation: UInt64, delayMs: Double)?
+        stateStore.withLockUnchecked { state in
+            if responding {
+                state.respondingTurnIds.insert(turnId)
+                if !state.modelResponding || state.modelRespondingFirstSetAtMs == nil {
+                    state.modelRespondingFirstSetAtMs = nowMs
+                }
+                state.modelResponding = true
+                state.modelRespondingAtMs = nowMs
+                state.modelRespondingDeadlineMs = nowMs + self.modelRespondingTimeoutMs
+                schedule = self.armModelRespondingDeadlineIfNeededLocked(&state, nowMs: nowMs)
+            } else {
+                state.respondingTurnIds.remove(turnId)
+                if state.respondingTurnIds.isEmpty, !state.untaggedModelResponding {
+                    _ = self.clearModelRespondingLocked(&state)
+                } else if state.modelResponding {
+                    state.modelRespondingAtMs = nowMs
+                    state.modelRespondingDeadlineMs = nowMs + self.modelRespondingTimeoutMs
+                    schedule = self.armModelRespondingDeadlineIfNeededLocked(&state, nowMs: nowMs)
+                }
+            }
+        }
+        if let schedule {
+            scheduleModelRespondingDeadlineCheck(generation: schedule.generation, delayMs: schedule.delayMs)
+        }
+    }
+
+    public func notifyTurnCompleted(turnId: Int) {
+        let stillResponding = stateStore.withLockUnchecked { state -> Bool in
+            state.respondingTurnIds.remove(turnId)
+            let remaining = !state.respondingTurnIds.isEmpty || state.untaggedModelResponding
+            guard !remaining else { return true }
+            _ = self.clearModelRespondingLocked(&state)
+            return false
+        }
+        if !stillResponding {
+            speechGate.onTurnCompleted()
+        }
+    }
+
+    public func cancelLivePlayback(turnId: Int) {
+        audioQueue.async { [weak self] in
+            guard let self else { return }
+            self.playback.cancelLivePlaybackOnQueue(turnId: turnId)
         }
     }
 
@@ -1280,6 +1420,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     func clearModelRespondingLocked(_ state: inout EngineState) -> Bool {
         let wasResponding = state.modelResponding
         state.modelResponding = false
+        state.respondingTurnIds.removeAll(keepingCapacity: false)
+        state.untaggedModelResponding = false
         state.modelRespondingAtMs = 0
         state.modelRespondingFirstSetAtMs = nil
         state.modelRespondingDeadlineMs = 0
@@ -1288,6 +1430,11 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         state.modelRespondingDeadlineWorkItem = nil
         state.modelRespondingDeadlineGeneration &+= 1
         return wasResponding
+    }
+
+    private static func modelRespondingAbsoluteCapElapsed(_ state: EngineState, nowMs: Double) -> Bool {
+        guard let firstSetAtMs = state.modelRespondingFirstSetAtMs else { return false }
+        return nowMs >= firstSetAtMs + Self.modelRespondingMaxLifetimeMs
     }
 
     /// Earlier of the sliding progress deadline and the absolute lifetime cap. Returns nil when
@@ -1335,8 +1482,13 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     ) -> Bool {
         guard state.modelResponding,
               let effectiveDeadlineMs = Self.effectiveModelRespondingDeadlineMs(state),
-              nowMs >= effectiveDeadlineMs,
-              !hasPendingPlaybackBuffers(state, ignoring: kind) else {
+              nowMs >= effectiveDeadlineMs else {
+            return false
+        }
+        // The absolute lifetime cap is a hard bound: even stale unschedulable pendingChunks
+        // must never keep `modelResponding` (and therefore echo shield/half-duplex) pinned.
+        if !Self.modelRespondingAbsoluteCapElapsed(state, nowMs: nowMs),
+           hasPendingPlaybackBuffers(state, ignoring: kind) {
             return false
         }
         return expireModelRespondingLocked(&state)
@@ -1376,7 +1528,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                nowMs < effectiveDeadlineMs {
                 return (false, effectiveDeadlineMs - nowMs)
             }
-            if self.hasPendingPlaybackBuffers(state) {
+            if self.hasPendingPlaybackBuffers(state),
+               !Self.modelRespondingAbsoluteCapElapsed(state, nowMs: nowMs) {
                 // Wait for buffered TTS to finish before clearing; lane completion also
                 // evaluates the elapsed deadline so a drained lane can end immediately.
                 return (false, Self.modelRespondingRecheckMs)
@@ -1506,12 +1659,15 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     /// Stops microphone capture tap while keeping playback capable.
     public func stopCapture() {
         captureRequested.withLock { $0 = false }
-        captureGeneration.withLock { $0 &+= 1 }
+        let expectedGeneration = captureGeneration.withLock { generation -> UInt64 in
+            generation &+= 1
+            return generation
+        }
         // Clear VPIO state synchronously so an immediate restart's session_start telemetry
         // never reports a stale vpio=true while the engine is stopping or not capturing yet.
         stateStore.withLockUnchecked { $0.isVoiceProcessingActive = false }
         audioQueue.async { [weak self] in
-            self?.stopCaptureOnQueue()
+            self?.stopLiveCaptureOnQueue(expectedGeneration: expectedGeneration)
         }
     }
 
@@ -1559,8 +1715,6 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     /// Drops cached captured TTS PCM keyed by server turnId (called on reconnect where
     /// the new server session reuses low turn ids).
     public func clearCapturedTurnAudio() {
-        speechGate.reset()
-        echoShield.reset()
         telemetry.resetMeterWindowForNewCapture()
         capture.scheduleIdlePauseResetOnDspQueue()
         playback.clearCapturedTurnPCM()
@@ -1569,6 +1723,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             state.externalPlaybackEndedAtMs = 0
             state.forcedHoldUntilMs = 0
             state.postPlaybackGateUntilMs = 0
+            self.speechGate.reset()
+            self.echoShield.reset()
             let wasResponding = self.clearModelRespondingLocked(&state)
             return wasResponding
         }
@@ -1871,14 +2027,27 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
               let currentItem = captureLivenessWatchdogWorkItem,
               !currentItem.isCancelled else { return }
         captureLivenessWatchdogWorkItem = nil
+        performCaptureLivenessWatchdogCheckOnQueue()
+    }
 
+    /// Test seam: runs the liveness check synchronously on `audioQueue`.
+    internal func evaluateCaptureLivenessWatchdogForTesting() {
+        audioQueue.sync {
+            performCaptureLivenessWatchdogCheckOnQueue()
+        }
+    }
+
+    private func performCaptureLivenessWatchdogCheckOnQueue() {
         let nowMs = currentMonotonicNowMs()
         let snapshot = stateStore.withLockUnchecked { state -> (
             isCapturing: Bool,
             isMuted: Bool,
             captureStartedAtMs: Double,
             lastConvertedCaptureFrameAtMs: Double,
-            recoveryAttempts: Int
+            recoveryAttempts: Int,
+            consecutiveAllZeroCaptureMs: Double,
+            allZeroHardwareUnmuteAttempted: Bool,
+            allZeroRecoveryAttempts: Int
         ) in
             let capturing = state.isCapturing
             let muted = state.isMuted
@@ -1892,7 +2061,10 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 muted,
                 state.captureStartedAtMs,
                 state.lastConvertedCaptureFrameAtMs,
-                state.captureStallRecoveryAttempts
+                state.captureStallRecoveryAttempts,
+                state.consecutiveAllZeroCaptureMs,
+                state.allZeroHardwareUnmuteAttempted,
+                state.allZeroRecoveryAttempts
             )
         }
         guard snapshot.isCapturing, !snapshot.isMuted else { return }
@@ -1901,12 +2073,62 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             return
         }
 
+        let rawUnmuteThreshold = captureAllZeroUnmuteThresholdMsForTesting
+        let unmuteThresholdMs = rawUnmuteThreshold.isFinite
+            ? max(0.0, rawUnmuteThreshold)
+            : Self.defaultCaptureAllZeroUnmuteThresholdMs
+        if snapshot.consecutiveAllZeroCaptureMs >= unmuteThresholdMs {
+            if !snapshot.allZeroHardwareUnmuteAttempted {
+                let didMark = stateStore.withLockUnchecked { state -> Bool in
+                    guard state.isCapturing, !state.isMuted, !state.allZeroHardwareUnmuteAttempted else {
+                        return false
+                    }
+                    state.allZeroHardwareUnmuteAttempted = true
+                    return true
+                }
+                if didMark {
+                    Self.logger.warning(
+                        "Capture liveness detected sustained exact all-zero frames; requesting hardware input unmute"
+                    )
+                    AudioSessionCoordinator.enqueueHardwareInputMute(false)
+                }
+            }
+
+            let rawRecoveryThreshold = captureAllZeroRecoveryThresholdMsForTesting
+            let recoveryThresholdMs = rawRecoveryThreshold.isFinite
+                ? max(0.0, rawRecoveryThreshold)
+                : Self.defaultCaptureAllZeroRecoveryThresholdMs
+            let backoffFactor = Double(1 + snapshot.allZeroRecoveryAttempts)
+            let effectiveRecoveryThresholdMs = recoveryThresholdMs * max(1.0, backoffFactor)
+            if snapshot.allZeroRecoveryAttempts < Self.maxCaptureAllZeroRecoveryAttempts,
+               snapshot.consecutiveAllZeroCaptureMs >= effectiveRecoveryThresholdMs {
+                let nextAttempt = snapshot.allZeroRecoveryAttempts + 1
+                let shouldRecover = stateStore.withLockUnchecked { state -> Bool in
+                    guard state.isCapturing, !state.isMuted else { return false }
+                    state.allZeroRecoveryAttempts = nextAttempt
+                    state.consecutiveAllZeroCaptureMs = 0
+                    return true
+                }
+                if shouldRecover {
+                    Self.logger.warning(
+                        "Capture liveness detected persistent all-zero frames; recovering capture graph (attempt \(nextAttempt, privacy: .public)/\(Self.maxCaptureAllZeroRecoveryAttempts, privacy: .public))"
+                    )
+                    rebuildEnginePreservingStateOnQueue()
+                    let shouldRearm = stateStore.withLockUnchecked { $0.isCapturing && !$0.isMuted }
+                    if shouldRearm, captureRebuildRetryWorkItem == nil {
+                        armCaptureLivenessWatchdogOnQueue()
+                    }
+                    return
+                }
+            }
+        }
+
         let rawThreshold = captureLivenessStallThresholdMsForTesting
         let stallThresholdMs = rawThreshold.isFinite
             ? max(0.0, rawThreshold)
             : Self.defaultCaptureLivenessStallThresholdMs
         let lastProgressMs = max(snapshot.captureStartedAtMs, snapshot.lastConvertedCaptureFrameAtMs)
-        let engineHealthy = engine?.isRunning ?? false
+        let engineHealthy = captureLivenessEngineRunningOverrideForTesting ?? (engine?.isRunning ?? false)
         let stalled = !engineHealthy || (nowMs - lastProgressMs) >= stallThresholdMs
         if !stalled {
             armCaptureLivenessWatchdogOnQueue()
@@ -1934,14 +2156,29 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         }
     }
 
+    /// Pure stale-pending-chunk activity check used by capture-frame gating and tests.
+    static func isPendingChunkActivityFresh(
+        pendingChunkCount: Int,
+        pendingChunksSinceMs: Double,
+        nowMs: Double,
+        maxAgeMs: Double
+    ) -> Bool {
+        guard pendingChunkCount > 0 else { return false }
+        guard pendingChunksSinceMs > 0, nowMs.isFinite else { return true }
+        return nowMs - pendingChunksSinceMs < maxAgeMs
+    }
+
 
     func ensureEnginePreparedOnQueue() throws -> AVAudioEngine {
-        // Drain any queued AVAudioSession configure/activate work before touching AVAudioEngine
-        // so the graph always observes the freshly configured session (never blocks main).
+        // Verify/re-activate the AVAudioSession profile state before touching AVAudioEngine, then
+        // drain any queued configure/activate work so the graph observes the freshly configured
+        // session (never blocks main).
+        AudioSessionCoordinator.scheduleEnsureActiveFromAudioEngine()
         AudioSessionCoordinator.waitForPendingSessionWorkOffMainThread()
         let (desiredAec, agcEnabled, isMuted) = stateStore.withLockUnchecked { state in
             (state.config.aecConfirmedOn, state.config.voiceProcessingAGC, state.isMuted)
         }
+        var pendingCaptureRestore: (sessionGeneration: UInt64, dspGeneration: UInt64)? = nil
 
         if let existing = engine {
             if configuredAecIntent != desiredAec {
@@ -1980,40 +2217,149 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     Self.logger.warning(
                         "Existing audio engine restart failed (\(error.localizedDescription, privacy: .public)); rebuilding fresh engine"
                     )
+                    let captureSnapshot = stateStore.withLockUnchecked { state -> (isCapturing: Bool, dspGeneration: UInt64) in
+                        (state.isCapturing, state.captureGeneration)
+                    }
+                    let sessionGeneration = captureGeneration.withLock { $0 }
+                    if captureSnapshot.isCapturing {
+                        if captureRequested.withLock({ $0 }) {
+                            pendingCaptureRestore = (
+                                sessionGeneration: sessionGeneration,
+                                dspGeneration: captureSnapshot.dspGeneration
+                            )
+                        } else {
+                            // A synchronous stop superseded this epoch while the graph was torn
+                            // down; clear capture state so a dead tap is never reported active.
+                            captureRequested.withLock { $0 = false }
+                            cancelCaptureLivenessWatchdogOnQueue()
+                            let nextGen = stateStore.withLockUnchecked { state -> UInt64 in
+                                state.isCapturing = false
+                                state.isMicModeProbeActive = false
+                                state.captureStallRecoveryAttempts = 0
+                                state.lastCaptureStallRecoveryConvertedFrameAtMs = 0
+                                state.consecutiveAllZeroCaptureMs = 0
+                                state.allZeroHardwareUnmuteAttempted = false
+                                state.allZeroRecoveryAttempts = 0
+                                self.speechGate.reset()
+                                self.echoShield.reset()
+                                state.captureGeneration &+= 1
+                                state.pendingCaptureSamples.removeAll(keepingCapacity: false)
+                                return state.captureGeneration
+                            }
+                            capture.scheduleDspResetAfterStop(nextGeneration: nextGen)
+                        }
+                    }
                     teardownEngineGraphOnQueue(preserveTurnAudio: true)
-                    // Fall through to build a fresh engine cleanly.
+                    // Fall through to build a fresh engine cleanly, restoring the capture tap below.
                 }
             }
         }
 
-        // Pre-flight hardware format validation before allocating or touching VPIO.
-        let formats = try makeValidatedCaptureFormatsOnQueue()
-        let gain = stateStore.withLockUnchecked { $0.config.outputBusGain }
-        let newEngine = try buildFreshEngineGraphOnQueue(
-            desiredAec: desiredAec,
-            agcEnabled: agcEnabled,
-            isMuted: isMuted,
-            liveMono24k: formats.liveMono24k,
-            stereo24k: formats.stereo24k,
-            gain: gain
-        )
+        do {
+            // Pre-flight hardware format validation before allocating or touching VPIO.
+            let formats = try makeValidatedCaptureFormatsOnQueue()
+            let gain = stateStore.withLockUnchecked { $0.config.outputBusGain }
+            let newEngine = try buildFreshEngineGraphOnQueue(
+                desiredAec: desiredAec,
+                agcEnabled: agcEnabled,
+                isMuted: isMuted,
+                liveMono24k: formats.liveMono24k,
+                stereo24k: formats.stereo24k,
+                gain: gain
+            )
 
-        configuredAecIntent = desiredAec
-        let vpioActiveNow = (try? KhuuObjCException.perform {
-            newEngine.inputNode.isVoiceProcessingEnabled
-        }) ?? false
-        stateStore.withLockUnchecked { state in
-            state.isRunning = true
-            state.isVoiceProcessingActive = vpioActiveNow
-        }
-        if desiredAec && !vpioActiveNow {
-            scheduleVpioSelfHealIfNeededOnQueue()
-        }
+            configuredAecIntent = desiredAec
+            let vpioActiveNow = (try? KhuuObjCException.perform {
+                newEngine.inputNode.isVoiceProcessingEnabled
+            }) ?? false
+            stateStore.withLockUnchecked { state in
+                state.isRunning = true
+                state.isVoiceProcessingActive = vpioActiveNow
+            }
+            if desiredAec && !vpioActiveNow {
+                scheduleVpioSelfHealIfNeededOnQueue()
+            }
 
-        // Apply CoreAudio output channel map AFTER prepare()/start() so the output AudioUnit is initialized.
-        playback.applyRoutingAndChannelMapOnQueue()
+            if let pendingCaptureRestore {
+                restoreCaptureTapAfterEngineRebuildOnQueue(
+                    engine: newEngine,
+                    expectedSessionGeneration: pendingCaptureRestore.sessionGeneration,
+                    expectedDspGeneration: pendingCaptureRestore.dspGeneration
+                )
+            }
+
+            // Apply CoreAudio output channel map AFTER prepare()/start() so the output AudioUnit is initialized.
+            playback.applyRoutingAndChannelMapOnQueue()
+            emitEngineStateChanged()
+            return newEngine
+        } catch {
+            if let pendingCaptureRestore,
+               captureGeneration.withLock({ $0 }) == pendingCaptureRestore.sessionGeneration {
+                // The old graph (and its capture tap) was torn down above and rebuilding failed:
+                // never leave `isCapturing == true` without an installed tap.
+                clearCaptureStateAfterFailedEngineRebuildOnQueue(reason: error)
+            }
+            throw error
+        }
+    }
+
+    /// Reinstalls the capture tap immediately after `ensureEnginePreparedOnQueue` rebuilt a fresh
+    /// engine while capture was active, and restarts the liveness watchdog. On failure capture
+    /// state is cleared and upper layers are notified so they can re-heal capture.
+    private func restoreCaptureTapAfterEngineRebuildOnQueue(
+        engine eng: AVAudioEngine,
+        expectedSessionGeneration: UInt64,
+        expectedDspGeneration: UInt64
+    ) {
+        guard captureRequested.withLock({ $0 }),
+              captureGeneration.withLock({ $0 }) == expectedSessionGeneration,
+              stateStore.withLockUnchecked({ $0.isCapturing && $0.captureGeneration == expectedDspGeneration }) else {
+            return
+        }
+        do {
+            try installCaptureTapCoreOnQueue(eng, clearManualBuffer: false)
+            Self.logger.notice("Capture tap restored after playback engine rebuild")
+        } catch {
+            guard captureGeneration.withLock({ $0 }) == expectedSessionGeneration else {
+                // A synchronous stopCapture()/stopAll() superseded this capture epoch; the queued
+                // stop will clear state, so do not invent an error or clobber a newer start.
+                return
+            }
+            Self.logger.warning(
+                "Capture tap restore after engine rebuild failed (\(error.localizedDescription, privacy: .public)); clearing capture state"
+            )
+            clearCaptureStateAfterFailedEngineRebuildOnQueue(reason: error)
+        }
+    }
+
+    private func clearCaptureStateAfterFailedEngineRebuildOnQueue(reason: Error) {
+        captureRebuildRetryWorkItem?.cancel()
+        captureRebuildRetryWorkItem = nil
+        captureRetryWorkItem?.cancel()
+        captureRetryWorkItem = nil
+        captureRouteNotReadyRetryAttempt = 0
+        cancelCaptureLivenessWatchdogOnQueue()
+        capture.removeTap(from: engine)
+        telemetry.resetAmbientAnalyzer()
+        capture.clearTapBufferPool()
+        playback.resetSimultaneousDuckingOnQueue()
+        let nextGen = stateStore.withLockUnchecked { state -> UInt64 in
+            state.isCapturing = false
+            state.isMicModeProbeActive = false
+            state.captureStallRecoveryAttempts = 0
+            state.lastCaptureStallRecoveryConvertedFrameAtMs = 0
+            state.consecutiveAllZeroCaptureMs = 0
+            state.allZeroHardwareUnmuteAttempted = false
+            state.allZeroRecoveryAttempts = 0
+            self.speechGate.reset()
+            self.echoShield.reset()
+            state.captureGeneration &+= 1
+            state.pendingCaptureSamples.removeAll(keepingCapacity: false)
+            return state.captureGeneration
+        }
+        capture.scheduleDspResetAfterStop(nextGeneration: nextGen)
         emitEngineStateChanged()
-        return newEngine
+        emitEngineError("Audio capture failed after engine rebuild: \(reason.localizedDescription)")
     }
 
     private func makeValidatedCaptureFormatsOnQueue() throws -> (
@@ -2407,7 +2753,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
 
         let resetOutcome = resetPlaybackStateOnQueue(clearEngineState: false)
         let captureRestartGen = resetOutcome.wasCapturing ? internalCaptureRestartGenerationOnQueue() : nil
-        // Drain queued AVAudioSession work before restarting so CoreAudio observes settled config.
+        // Verify/re-activate the AVAudioSession profile state, then drain queued session work
+        // before restarting so CoreAudio observes the settled configuration.
+        AudioSessionCoordinator.scheduleEnsureActiveFromAudioEngine()
         AudioSessionCoordinator.waitForPendingSessionWorkOffMainThread()
 
         do {
@@ -2476,13 +2824,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         do {
             let eng = try ensureEnginePreparedOnQueue()
             guard generationLock.withLock({ $0 }) == expectedGeneration else { return }
-            let inputNode = eng.inputNode
-            capture.removeTap(from: eng)
-
-            let hwFormat = try KhuuObjCException.perform {
-                inputNode.outputFormat(forBus: 0)
-            }
-            guard Self.isValidInputFormat(hwFormat) else {
+            try installCaptureTapCoreOnQueue(eng, clearManualBuffer: clearManualBuffer)
+        } catch {
+            if Self.isRouteNotReadyError(error) || Self.isInputFormatUnavailableError(error) {
                 if scheduleCaptureRetryOnQueue(
                     clearManualBuffer: clearManualBuffer,
                     expectedGeneration: expectedGeneration
@@ -2490,125 +2834,147 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     return
                 }
                 rollbackFailedCaptureStartOnQueue()
-                emitEngineError("Microphone input format unavailable")
+                if Self.isInputFormatUnavailableError(error) {
+                    emitEngineError("Microphone input format unavailable")
+                } else {
+                    emitEngineError("Audio capture failed: \(error.localizedDescription)")
+                }
                 return
             }
-
-            let targetRate: Double = stateStore.withLockUnchecked { $0.config.narrowbandMode ? 8_000.0 : 16_000.0 }
-            guard let targetFormat = AVAudioFormat(
-                commonFormat: .pcmFormatFloat32,
-                sampleRate: targetRate,
-                channels: 1,
-                interleaved: false
-            ), let converter = Self.makeAudioConverter(from: hwFormat, to: targetFormat) else {
+            if Self.isResamplerInitError(error) {
                 rollbackFailedCaptureStartOnQueue()
                 emitEngineError("Unable to initialize PCM resampler")
-                return
-            }
-
-            speechGate.reset()
-            echoShield.reset()
-            telemetry.resetAmbientAnalyzer()
-            telemetry.configureAmbientAnalyzer(format: targetFormat)
-
-            let (nextGeneration, cutoffHz) = stateStore.withLockUnchecked { state -> (UInt64, Double) in
-                let wasAlreadyCapturing = state.isCapturing
-                state.captureGeneration &+= 1
-                state.isCapturing = true
-                state.isMicModeProbeActive = false
-                state.captureSampleRate = Int(targetRate)
-                state.pendingCaptureSamples.removeAll(keepingCapacity: true)
-                state.playbackUnderrunCount = 0
-                state.playbackEndedAtMs = 0
-                state.externalPlaybackEndedAtMs = 0
-                state.forcedHoldUntilMs = 0
-                state.postPlaybackGateUntilMs = 0
-                if !wasAlreadyCapturing {
-                    state.captureStallRecoveryAttempts = 0
-                    state.lastCaptureStallRecoveryConvertedFrameAtMs = 0
-                }
-                if clearManualBuffer {
-                    state.manualCapturePCM.removeAll(keepingCapacity: false)
-                }
-                return (state.captureGeneration, state.config.highPassCutoffHz)
-            }
-            telemetry.resetMeterWindowForNewCapture()
-
-            // Enqueue converter handoff onto serial dspQueue BEFORE installing tap so it strictly precedes any tap buffer.
-            capture.scheduleCaptureDspConfiguration(
-                generation: nextGeneration,
-                converter: converter,
-                targetFormat: targetFormat,
-                cutoffHz: cutoffHz,
-                targetRate: targetRate
-            )
-
-            let tapFrames = AVAudioFrameCount(
-                max(
-                    Self.minCaptureTapFrames,
-                    min(
-                        Self.maxCaptureTapFrames,
-                        Int(hwFormat.sampleRate * Self.captureTapWindowSeconds)
-                    )
-                )
-            )
-            // Tap bufferSize is advisory; preallocate headroom so VPIO buffers sized by the
-            // hardware IO quantum never fall back to per-callback allocation.
-            let poolCapacity = max(tapFrames, AVAudioFrameCount(Self.maxCaptureTapFrames))
-            try capture.installCaptureTap(
-                on: inputNode,
-                hardwareFormat: hwFormat,
-                tapFrames: tapFrames,
-                poolCapacity: poolCapacity,
-                generation: nextGeneration
-            )
-            let captureStartedAtMs = currentMonotonicNowMs()
-            stateStore.withLockUnchecked { state in
-                state.captureStartedAtMs = captureStartedAtMs
-                state.lastCaptureTapAtMs = 0
-                state.lastConvertedCaptureFrameAtMs = 0
-            }
-            // Voice processing can reconfigure the I/O unit right after start and leave the engine
-            // stopped; make sure the engine is pulling audio once the tap is attached.
-            if !eng.isRunning {
-                do {
-                    try KhuuObjCException.perform {
-                        try eng.start()
-                    }
-                } catch {
-                    rollbackFailedCaptureStartOnQueue()
-                    emitEngineError("Audio capture failed: \(error.localizedDescription)")
-                    return
-                }
-            }
-            let vpioActiveNow = (try? KhuuObjCException.perform {
-                inputNode.isVoiceProcessingEnabled
-            }) ?? false
-            stateStore.withLockUnchecked { state in
-                state.isRunning = eng.isRunning
-                state.isVoiceProcessingActive = vpioActiveNow
-            }
-            let isMutedNow = stateStore.withLockUnchecked { $0.isMuted }
-            if !isMutedNow {
-                armCaptureLivenessWatchdogOnQueue()
-            }
-            // Clean start resets the route-not-ready retry ladder for the next capture epoch.
-            captureRouteNotReadyRetryAttempt = 0
-            Self.logger.notice("Capture tap installed: \(hwFormat.sampleRate, privacy: .public) Hz / \(hwFormat.channelCount, privacy: .public) ch, tap=\(tapFrames, privacy: .public) frames, running=\(eng.isRunning, privacy: .public), vpio=\(vpioActiveNow, privacy: .public)")
-            // Always publish the freshly observed VPIO state so ConversationViewModel can
-            // resync ambientUpdate(aecActive:) with the server after async tap installation.
-            emitEngineStateChanged()
-        } catch {
-            if Self.isRouteNotReadyError(error),
-               scheduleCaptureRetryOnQueue(
-                   clearManualBuffer: clearManualBuffer,
-                   expectedGeneration: expectedGeneration
-               ) {
                 return
             }
             rollbackFailedCaptureStartOnQueue()
             emitEngineError("Audio capture failed: \(error.localizedDescription)")
         }
+    }
+
+    /// Installs/restores the capture input tap + DSP configuration on an already prepared engine.
+    /// Gate and echo-shield state are reset atomically inside the capture generation lock so stale
+    /// tap/DSP callbacks from a previous epoch cannot re-poison the new session.
+    private func installCaptureTapCoreOnQueue(
+        _ eng: AVAudioEngine,
+        clearManualBuffer: Bool
+    ) throws {
+        let inputNode = eng.inputNode
+        capture.removeTap(from: eng)
+
+        let hwFormat = try KhuuObjCException.perform {
+            inputNode.outputFormat(forBus: 0)
+        }
+        guard Self.isValidInputFormat(hwFormat) else {
+            throw NSError(
+                domain: "KhuuAudio",
+                code: Self.inputFormatUnavailableErrorCode,
+                userInfo: [NSLocalizedDescriptionKey: "Microphone input format unavailable"]
+            )
+        }
+
+        let targetRate: Double = stateStore.withLockUnchecked { $0.config.narrowbandMode ? 8_000.0 : 16_000.0 }
+        guard let targetFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: targetRate,
+            channels: 1,
+            interleaved: false
+        ), let converter = Self.makeAudioConverter(from: hwFormat, to: targetFormat) else {
+            throw NSError(
+                domain: "KhuuAudio",
+                code: Self.resamplerInitErrorCode,
+                userInfo: [NSLocalizedDescriptionKey: "Unable to initialize PCM resampler"]
+            )
+        }
+
+        telemetry.resetAmbientAnalyzer()
+        telemetry.configureAmbientAnalyzer(format: targetFormat)
+
+        let (nextGeneration, cutoffHz) = stateStore.withLockUnchecked { state -> (UInt64, Double) in
+            let wasAlreadyCapturing = state.isCapturing
+            state.captureGeneration &+= 1
+            state.isCapturing = true
+            state.isMicModeProbeActive = false
+            state.captureSampleRate = Int(targetRate)
+            state.pendingCaptureSamples.removeAll(keepingCapacity: true)
+            state.playbackUnderrunCount = 0
+            state.playbackEndedAtMs = 0
+            state.externalPlaybackEndedAtMs = 0
+            state.forcedHoldUntilMs = 0
+            state.postPlaybackGateUntilMs = 0
+            state.consecutiveAllZeroCaptureMs = 0
+            if !wasAlreadyCapturing {
+                state.captureStallRecoveryAttempts = 0
+                state.lastCaptureStallRecoveryConvertedFrameAtMs = 0
+                state.allZeroHardwareUnmuteAttempted = false
+                state.allZeroRecoveryAttempts = 0
+            }
+            if clearManualBuffer {
+                state.manualCapturePCM.removeAll(keepingCapacity: false)
+            }
+            self.speechGate.reset()
+            self.echoShield.reset()
+            return (state.captureGeneration, state.config.highPassCutoffHz)
+        }
+        telemetry.resetMeterWindowForNewCapture()
+
+        // Enqueue converter handoff onto serial dspQueue BEFORE installing tap so it strictly precedes any tap buffer.
+        capture.scheduleCaptureDspConfiguration(
+            generation: nextGeneration,
+            converter: converter,
+            targetFormat: targetFormat,
+            cutoffHz: cutoffHz,
+            targetRate: targetRate
+        )
+
+        let tapFrames = AVAudioFrameCount(
+            max(
+                Self.minCaptureTapFrames,
+                min(
+                    Self.maxCaptureTapFrames,
+                    Int(hwFormat.sampleRate * Self.captureTapWindowSeconds)
+                )
+            )
+        )
+        // Tap bufferSize is advisory; preallocate headroom so VPIO buffers sized by the
+        // hardware IO quantum never fall back to per-callback allocation.
+        let poolCapacity = max(tapFrames, AVAudioFrameCount(Self.maxCaptureTapFrames))
+        try capture.installCaptureTap(
+            on: inputNode,
+            hardwareFormat: hwFormat,
+            tapFrames: tapFrames,
+            poolCapacity: poolCapacity,
+            generation: nextGeneration
+        )
+        let captureStartedAtMs = currentMonotonicNowMs()
+        stateStore.withLockUnchecked { state in
+            state.captureStartedAtMs = captureStartedAtMs
+            state.lastCaptureTapAtMs = 0
+            state.lastConvertedCaptureFrameAtMs = 0
+        }
+        // Voice processing can reconfigure the I/O unit right after start and leave the engine
+        // stopped; make sure the engine is pulling audio once the tap is attached.
+        if !eng.isRunning {
+            try KhuuObjCException.perform {
+                try eng.start()
+            }
+        }
+        let vpioActiveNow = (try? KhuuObjCException.perform {
+            inputNode.isVoiceProcessingEnabled
+        }) ?? false
+        stateStore.withLockUnchecked { state in
+            state.isRunning = eng.isRunning
+            state.isVoiceProcessingActive = vpioActiveNow
+        }
+        let isMutedNow = stateStore.withLockUnchecked { $0.isMuted }
+        if !isMutedNow {
+            armCaptureLivenessWatchdogOnQueue()
+        }
+        // Clean start resets the route-not-ready retry ladder for the next capture epoch.
+        captureRouteNotReadyRetryAttempt = 0
+        Self.logger.notice("Capture tap installed: \(hwFormat.sampleRate, privacy: .public) Hz / \(hwFormat.channelCount, privacy: .public) ch, tap=\(tapFrames, privacy: .public) frames, running=\(eng.isRunning, privacy: .public), vpio=\(vpioActiveNow, privacy: .public)")
+        // Always publish the freshly observed VPIO state so ConversationViewModel can
+        // resync ambientUpdate(aecActive:) with the server after async tap installation.
+        emitEngineStateChanged()
     }
 
     /// Rolls back a failed capture start so a dead mic never leaves `isCapturing == true`
@@ -2623,13 +2989,16 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         capture.removeTap(from: engine)
         telemetry.resetAmbientAnalyzer()
         capture.clearTapBufferPool()
-        speechGate.reset()
-        echoShield.reset()
         let nextGen = stateStore.withLockUnchecked { state -> UInt64 in
             state.isCapturing = false
             state.isMicModeProbeActive = false
             state.captureStallRecoveryAttempts = 0
             state.lastCaptureStallRecoveryConvertedFrameAtMs = 0
+            state.consecutiveAllZeroCaptureMs = 0
+            state.allZeroHardwareUnmuteAttempted = false
+            state.allZeroRecoveryAttempts = 0
+            self.speechGate.reset()
+            self.echoShield.reset()
             _ = self.clearModelRespondingLocked(&state)
             state.isExternalPlaying = false
             state.isStandaloneHistoryReplay = false
@@ -2666,6 +3035,16 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     private static func isRouteNotReadyError(_ error: Error) -> Bool {
         let nsError = error as NSError
         return nsError.domain == "KhuuAudio" && nsError.code == routeNotReadyErrorCode
+    }
+
+    private static func isInputFormatUnavailableError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        return nsError.domain == "KhuuAudio" && nsError.code == inputFormatUnavailableErrorCode
+    }
+
+    private static func isResamplerInitError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        return nsError.domain == "KhuuAudio" && nsError.code == resamplerInitErrorCode
     }
 
     private static func isValidInputFormat(_ format: AVAudioFormat) -> Bool {
@@ -2761,6 +3140,19 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     }
 
     private func stopCaptureOnQueue() {
+        stopLiveCaptureOnQueue(expectedGeneration: nil)
+    }
+
+    /// Generation-fenced capture stop: a stale stop queued during rapid off/on must never tear
+    /// down a newer capture session whose `captureGeneration` advanced past this request.
+    private func stopLiveCaptureOnQueue(expectedGeneration: UInt64?) {
+        if let expectedGeneration,
+           captureGeneration.withLock({ $0 }) != expectedGeneration {
+            Self.logger.debug(
+                "Skipping stale capture stop for generation \(expectedGeneration, privacy: .public); newer capture epoch is active"
+            )
+            return
+        }
         cancelVpioRecoveryOnQueue()
         cancelCaptureLivenessWatchdogOnQueue()
         captureRebuildRetryWorkItem?.cancel()
@@ -2777,6 +3169,11 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             state.isMicModeProbeActive = false
             state.captureStallRecoveryAttempts = 0
             state.lastCaptureStallRecoveryConvertedFrameAtMs = 0
+            state.consecutiveAllZeroCaptureMs = 0
+            state.allZeroHardwareUnmuteAttempted = false
+            state.allZeroRecoveryAttempts = 0
+            self.speechGate.reset()
+            self.echoShield.reset()
             state.captureGeneration &+= 1
             state.pendingCaptureSamples.removeAll(keepingCapacity: false)
             return state.captureGeneration
@@ -2802,10 +3199,15 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             state.isMicModeProbeActive = false
             state.captureStallRecoveryAttempts = 0
             state.lastCaptureStallRecoveryConvertedFrameAtMs = 0
+            state.consecutiveAllZeroCaptureMs = 0
+            state.allZeroHardwareUnmuteAttempted = false
+            state.allZeroRecoveryAttempts = 0
             state.playbackEndedAtMs = 0
             state.externalPlaybackEndedAtMs = 0
             state.forcedHoldUntilMs = 0
             state.postPlaybackGateUntilMs = 0
+            self.speechGate.reset()
+            self.echoShield.reset()
             _ = self.clearModelRespondingLocked(&state)
             state.captureGeneration &+= 1
             state.pendingCaptureSamples.removeAll(keepingCapacity: false)
@@ -2822,6 +3224,12 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     /// convert to silence without reporting an error.
     static func makeAudioConverter(from inputFormat: AVAudioFormat, to outputFormat: AVAudioFormat) -> AVAudioConverter? {
         AudioCapturePipeline.makeAudioConverter(from: inputFormat, to: outputFormat)
+    }
+
+    /// Combines config AEC intent with actual runtime VPIO state so half-duplex echo protection
+    /// engages automatically if VPIO failed to activate on the current route.
+    static func effectiveAecConfirmedOn(configIntent: Bool, runtimeVoiceProcessingActive: Bool) -> Bool {
+        configIntent && runtimeVoiceProcessingActive
     }
 
     /// True when playback cannot acoustically leak into the microphone on this route:
@@ -2854,6 +3262,43 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         return generated
     }
 
+    private var resolvedStalePendingChunksMaxAgeMs: Double {
+        if let override = stalePendingChunksMaxAgeMsForTesting,
+           override.isFinite {
+            return max(0.0, override)
+        }
+        return Self.defaultStalePendingChunksMaxAgeMs
+    }
+
+    private func pruneStalePendingChunksLocked(_ lane: inout PlaybackLaneState, nowMs: Double) {
+        guard !lane.pendingChunks.isEmpty else {
+            lane.pendingChunksSinceMs = 0
+            return
+        }
+        if lane.pendingChunksSinceMs <= 0 {
+            lane.pendingChunksSinceMs = nowMs.isFinite ? max(nowMs, 0.001) : Self.monotonicNowMs()
+            return
+        }
+        if lane.activeBuffers > 0 {
+            // Pending sibling chunks held behind live active audio are schedulable later;
+            // only chunks stranded with no active buffers are considered unschedulable.
+            lane.pendingChunksSinceMs = nowMs.isFinite ? max(nowMs, 0.001) : Self.monotonicNowMs()
+            return
+        }
+        let maxAgeMs = resolvedStalePendingChunksMaxAgeMs
+        guard nowMs - lane.pendingChunksSinceMs >= maxAgeMs else { return }
+        lane.resetForFlush()
+    }
+
+    private func hasFreshPendingChunks(_ lane: PlaybackLaneState, nowMs: Double) -> Bool {
+        Self.isPendingChunkActivityFresh(
+            pendingChunkCount: lane.pendingChunks.count,
+            pendingChunksSinceMs: lane.pendingChunksSinceMs,
+            nowMs: nowMs,
+            maxAgeMs: resolvedStalePendingChunksMaxAgeMs
+        )
+    }
+
     func processQueuedCaptureFramesOnDspQueue(generation: UInt64) {
         while true {
             let extracted: CaptureFrameExtraction? = stateStore.withLockUnchecked { state -> CaptureFrameExtraction? in
@@ -2862,16 +3307,22 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 guard state.pendingCaptureSamples.popFirst(frameSize, into: &self.captureFrameScratch) else {
                     return nil
                 }
-                // Real audible playback buffers / pending chunks only. Do NOT treat `turnActive`
+                let playbackNowMs = self.currentMonotonicNowMs()
+                self.pruneStalePendingChunksLocked(&state.speakerLane, nowMs: playbackNowMs)
+                self.pruneStalePendingChunksLocked(&state.bothLane, nowMs: playbackNowMs)
+                self.pruneStalePendingChunksLocked(&state.earbudLane, nowMs: playbackNowMs)
+                // Real audible playback buffers / fresh pending chunks only. Do NOT treat `turnActive`
                 // drain grace as audible here: echo shield and speech gate must release as soon
                 // as playback physically drains (not be held up to 2.5 s by modelResponding grace).
-                let speakerHasPendingChunks = !state.speakerLane.pendingChunks.isEmpty
-                    || !state.bothLane.pendingChunks.isEmpty
+                // Stale unschedulable pending chunks are ignored/pruned so they cannot pin
+                // playbackActiveNow true forever.
+                let speakerHasPendingChunks = self.hasFreshPendingChunks(state.speakerLane, nowMs: playbackNowMs)
+                    || self.hasFreshPendingChunks(state.bothLane, nowMs: playbackNowMs)
                 let speakerAudibleBuffers = max(
                     state.speakerLane.activeBuffers + state.bothLane.activeBuffers,
                     speakerHasPendingChunks ? 1 : 0
                 )
-                let earbudHasPendingChunks = !state.earbudLane.pendingChunks.isEmpty
+                let earbudHasPendingChunks = self.hasFreshPendingChunks(state.earbudLane, nowMs: playbackNowMs)
                 let earbudAudibleBuffers = max(
                     state.earbudLane.activeBuffers,
                     earbudHasPendingChunks ? 1 : 0
@@ -2891,6 +3342,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     frameCount: frameSize,
                     sampleRate: state.captureSampleRate,
                     config: state.config,
+                    isVoiceProcessingActive: state.isVoiceProcessingActive,
                     modelResponding: state.modelResponding,
                     modelRespondingAtMs: state.modelRespondingAtMs,
                     speakerAudibleBuffers: resolvedSpeakerBuffers,
@@ -2909,6 +3361,10 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             let frameCount = extracted.frameCount
             let sampleRate = extracted.sampleRate
             let config = extracted.config
+            let runtimeAecConfirmedOn = Self.effectiveAecConfirmedOn(
+                configIntent: config.aecConfirmedOn,
+                runtimeVoiceProcessingActive: extracted.isVoiceProcessingActive
+            )
             let modelResponding = extracted.modelResponding
             let modelRespondingAtMs = extracted.modelRespondingAtMs
             let activeSpeakerAudibleBuffers = extracted.speakerAudibleBuffers
@@ -2966,7 +3422,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             // Evaluate Echo Shield BEFORE adapting noiseFloor so speaker playback cannot poison noiseFloor upward.
             // Isolated earbud routes (Shared AirPods, Headset / AirPods, DualRoute earbuds-only) never leak
             // into the built-in mic even when simultaneous `outputTranscript` flips modelResponding first.
-            let shieldDecision = echoShield.evaluate(
+            guard let shieldDecision = evaluateEchoShieldForCurrentGeneration(
                 EchoShieldInput(
                     nowMs: nowMs,
                     turnMode: config.turnMode,
@@ -2983,9 +3439,12 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     fullDuplex: config.fullDuplex,
                     externalPlaybackEndedAtMs: externalPlaybackEndedAtMs,
                     outputIsolated: outputIsolated,
-                    aecConfirmedOn: config.aecConfirmedOn
-                )
-            )
+                    aecConfirmedOn: runtimeAecConfirmedOn
+                ),
+                generation: generation
+            ) else {
+                return
+            }
 
             let ambientSnap = telemetry.currentAmbientSnapshot(
                 nowMs: nowMs,
@@ -3034,7 +3493,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 config: config,
                 frameDurationMs: frameDurationMs
             )
-            let gateResult = speechGate.evaluateRawFrame(
+            guard let gateResult = evaluateSpeechGateForCurrentGeneration(
                 SpeechGateRawFrameInput(
                     pcm16: encoded.pcm16,
                     silencePCM16: silence,
@@ -3049,14 +3508,17 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     frameDurationMs: frameDurationMs,
                     sampleRate: Double(sampleRate),
                     whisperSafe: config.whisperSafe,
-                    aecConfirmedOn: config.aecConfirmedOn,
+                    aecConfirmedOn: runtimeAecConfirmedOn,
                     coalescePreRoll: true,
                     applyBoundaryFade: true,
                     config: config.speechGateConfig,
                     upstreamSilenceSuppressed: upstreamSilenceSuppressed,
-                    fullDuplexAec: config.fullDuplex && config.aecConfirmedOn
-                )
-            )
+                    fullDuplexAec: config.fullDuplex && runtimeAecConfirmedOn
+                ),
+                generation: generation
+            ) else {
+                return
+            }
             let shouldDuckSimultaneous = config.simultaneousSpeech
                 && speakerAudioPlaying
                 && gateResult.gateOpen
@@ -3176,6 +3638,42 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         )
     }
 
+    private func evaluateEchoShieldForCurrentGeneration(
+        _ input: EchoShieldInput,
+        generation: UInt64
+    ) -> EchoShieldDecision? {
+        stateStore.withLockUnchecked { state in
+            guard !state.isMuted, state.isCapturing, state.captureGeneration == generation else {
+                return nil
+            }
+            return self.echoShield.evaluate(input)
+        }
+    }
+
+    private func evaluateSpeechGateForCurrentGeneration(
+        _ input: SpeechGateRawFrameInput,
+        generation: UInt64
+    ) -> SpeechGateFrameResult? {
+        stateStore.withLockUnchecked { state in
+            guard !state.isMuted, state.isCapturing, state.captureGeneration == generation else {
+                return nil
+            }
+            return self.speechGate.evaluateRawFrame(input)
+        }
+    }
+
+    private func consumeShieldedFrameForCurrentGeneration(
+        samples: Int,
+        generation: UInt64
+    ) -> Bool? {
+        stateStore.withLockUnchecked { state in
+            guard !state.isMuted, state.isCapturing, state.captureGeneration == generation else {
+                return nil
+            }
+            return self.speechGate.consumeShieldedFrame(samples: samples)
+        }
+    }
+
     private func processShieldedCaptureFrameOnDspQueue(
         frameCount: Int,
         sampleRate: Int,
@@ -3190,7 +3688,10 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         nowMs: Double,
         generation: UInt64
     ) {
-        let skipShieldedSilence = speechGate.consumeShieldedFrame(samples: frameCount)
+        guard let skipShieldedSilence = consumeShieldedFrameForCurrentGeneration(
+            samples: frameCount,
+            generation: generation
+        ) else { return }
         playback.stepSimultaneousDuckingOnDspQueue(config: config, shouldDuck: false)
         capture.resetIdleSilencePauseOnDspQueue()
         telemetry.recordCaptureFrame(

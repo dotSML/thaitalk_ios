@@ -41,6 +41,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         let underruns: Int
         let expiredModelResponding: Bool
         let remainingActiveBuffers: Int
+        let hasPendingChunks: Bool
     }
 
     private struct FlushRetryExhaustedOutcome {
@@ -63,9 +64,21 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         let rampTotalSamples: Int
         let appliedRampBefore: Int
         let wasAlreadyActive: Bool
+        let turnId: Int
         let hwTailMs: Int
         let underruns: Int
         let expectedGeneration: UInt64
+    }
+
+    private struct PlaybackCancelOutcome {
+        let changedPlayback: Bool
+        let stoppedActiveKinds: [PlaybackLaneKind]
+        let rescheduleKinds: [PlaybackLaneKind]
+        let removedRespondingTurn: Bool
+        let clearedModelResponding: Bool
+        let anyPlaying: Bool
+        let tailMs: Int
+        let underruns: Int
     }
 
     private struct CapturedTurnState {
@@ -420,6 +433,27 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         }
     }
 
+    private func normalizePendingTurnIdsLocked(_ lane: inout PlaybackLaneState) {
+        if lane.pendingChunkTurnIds.count < lane.pendingChunks.count {
+            lane.pendingChunkTurnIds.append(
+                contentsOf: Array(repeating: -1, count: lane.pendingChunks.count - lane.pendingChunkTurnIds.count)
+            )
+        } else if lane.pendingChunkTurnIds.count > lane.pendingChunks.count {
+            lane.pendingChunkTurnIds = Array(lane.pendingChunkTurnIds.prefix(lane.pendingChunks.count))
+        }
+    }
+
+    private func normalizeActiveTurnIdsLocked(_ lane: inout PlaybackLaneState) {
+        if lane.activeChunkTurnIds.count < lane.activeBuffers {
+            lane.activeChunkTurnIds.insert(
+                contentsOf: Array(repeating: -1, count: lane.activeBuffers - lane.activeChunkTurnIds.count),
+                at: 0
+            )
+        } else if lane.activeChunkTurnIds.count > lane.activeBuffers {
+            lane.activeChunkTurnIds = Array(lane.activeChunkTurnIds.prefix(lane.activeBuffers))
+        }
+    }
+
     private func playerNode(for kind: PlaybackLaneKind) -> AVAudioPlayerNode? {
         switch kind {
         case .speaker: return speakerPlayerNode
@@ -507,10 +541,18 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             // Record 24 kHz PCM in-place (avoiding O(N^2) COW copies) for instant local replay / slow mode.
             recordCapturedTurnPCM(turnId: turnId, data: rawPCM16)
         }
+        let nowMs = currentMonotonicNowMs()
         return stateStore.withLockUnchecked { state -> (Bool, Int) in
             var lane = self.laneState(in: &state, for: kind)
+            let wasEmpty = lane.pendingChunks.isEmpty
+            self.normalizePendingTurnIdsLocked(&lane)
             lane.pendingChunks.append(rawPCM16)
+            lane.pendingChunkTurnIds.append(turnId)
             lane.pendingSamples += samplesAdded
+            if wasEmpty || lane.pendingChunksSinceMs <= 0 {
+                let anchorMs = nowMs.isFinite ? max(nowMs, 0.001) : Self.monotonicNowMs()
+                lane.pendingChunksSinceMs = anchorMs
+            }
             self.setLaneState(lane, in: &state, for: kind)
 
             let cushion = state.config.playbackFirstBurstCushionMs
@@ -646,19 +688,29 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         kind: PlaybackLaneKind,
         expectedGeneration: UInt64,
         wasAlreadyActive: Bool,
-        payload: Data
+        payload: Data,
+        turnId: Int = -1
     ) {
+        let nowMs = currentMonotonicNowMs()
         stateStore.withLockUnchecked { state in
             var lane = self.laneState(in: &state, for: kind)
             guard lane.generation == expectedGeneration else { return }
+            self.normalizePendingTurnIdsLocked(&lane)
             lane.turnActive = wasAlreadyActive
             var restoredPayload = payload
             if let remainder = lane.oddByteRemainder {
                 restoredPayload.append(remainder)
                 lane.oddByteRemainder = nil
+                lane.oddByteRemainderTurnId = -1
             }
+            let wasEmpty = lane.pendingChunks.isEmpty
             lane.pendingChunks.insert(restoredPayload, at: 0)
+            lane.pendingChunkTurnIds.insert(turnId, at: 0)
             lane.pendingSamples += restoredPayload.count / 2
+            if wasEmpty || lane.pendingChunksSinceMs <= 0 {
+                let anchorMs = nowMs.isFinite ? max(nowMs, 0.001) : Self.monotonicNowMs()
+                lane.pendingChunksSinceMs = anchorMs
+            }
             self.setLaneState(lane, in: &state, for: kind)
         }
     }
@@ -701,6 +753,19 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             return
         }
 
+        // Do not queue a different turn's buffer behind the currently playing turn on the same
+        // lane; keep it pending so turn-scoped cancellation can drop it without touching siblings.
+        let canScheduleNextTurn = stateStore.withLockUnchecked { state -> Bool in
+            let lane = self.laneState(in: &state, for: kind)
+            guard !lane.pendingChunks.isEmpty else { return false }
+            if lane.activeBuffers > 0, let activeTurn = lane.activeChunkTurnIds.first {
+                let headTurn = lane.pendingChunkTurnIds.first ?? -1
+                if activeTurn != headTurn { return false }
+            }
+            return true
+        }
+        guard canScheduleNextTurn else { return }
+
         guard let burst = extractPendingBurstOnQueue(kind: kind) else { return }
         guard let rendered = renderExtractedBurstOnQueue(kind: kind, burst: burst, format: format) else {
             schedulePendingFlushRetryOnQueue(kind: kind)
@@ -717,7 +782,8 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
                 kind: kind,
                 expectedGeneration: burst.expectedGeneration,
                 wasAlreadyActive: burst.wasAlreadyActive,
-                payload: burst.payload
+                payload: burst.payload,
+                turnId: burst.turnId
             )
             schedulePendingFlushRetryOnQueue(kind: kind)
             return
@@ -729,6 +795,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             expectedGeneration: burst.expectedGeneration,
             rampApplied: rampApplied,
             bufferDurationMs: bufferDurationMs,
+            turnId: burst.turnId,
             nowMs: currentMonotonicNowMs()
         )
         guard commit.committed else { return }
@@ -777,6 +844,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         expectedGeneration: UInt64,
         rampApplied: Int,
         bufferDurationMs: Double,
+        turnId: Int = -1,
         nowMs: Double
     ) -> (committed: Bool, speakerAudible: Bool, remainingScheduledAudioMs: Double) {
         let safeDurationMs = bufferDurationMs.isFinite ? max(0.0, bufferDurationMs) : 0.0
@@ -801,7 +869,9 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             lane.remainingScheduledAudioMs = remainingScheduledAudioMs
             lane.scheduledAudioUpdatedAtMs = nowAnchorMs
             lane.rampSamplesApplied = rampApplied
+            self.normalizeActiveTurnIdsLocked(&lane)
             lane.activeBuffers += 1
+            lane.activeChunkTurnIds.append(turnId)
             lane.awaitingStreamContinuation = false
             lane.flushRetryAttempts = 0
             self.setLaneState(lane, in: &state, for: kind)
@@ -824,6 +894,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         kind: PlaybackLaneKind,
         expectedGeneration: UInt64,
         bufferDurationMs: Double,
+        turnId: Int = -1,
         nowMs: Double
     ) -> Double? {
         let outcome = commitScheduledLaneBuffer(
@@ -831,6 +902,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             expectedGeneration: expectedGeneration,
             rampApplied: 0,
             bufferDurationMs: bufferDurationMs,
+            turnId: turnId,
             nowMs: nowMs
         )
         return outcome.committed ? outcome.remainingScheduledAudioMs : nil
@@ -840,33 +912,62 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         stateStore.withLockUnchecked { state -> ExtractedBurst? in
             var lane = self.laneState(in: &state, for: kind)
             guard !lane.pendingChunks.isEmpty else { return nil }
+            self.normalizePendingTurnIdsLocked(&lane)
+
+            let headTurn = lane.pendingChunkTurnIds.first ?? -1
+            if lane.oddByteRemainder != nil,
+               lane.oddByteRemainderTurnId != -1,
+               lane.oddByteRemainderTurnId != headTurn {
+                lane.oddByteRemainder = nil
+                lane.oddByteRemainderTurnId = -1
+            }
 
             let totalBytes = (lane.oddByteRemainder == nil ? 0 : 1) + lane.pendingChunks.reduce(0) { $0 + $1.count }
             guard totalBytes >= 2 else {
                 // Only 1 odd byte available so far; preserve remainder without latching turnActive = true.
                 if let chunk = lane.pendingChunks.first, let singleByte = chunk.first {
                     lane.oddByteRemainder = singleByte
+                    lane.oddByteRemainderTurnId = headTurn
                 }
                 lane.pendingChunks.removeAll(keepingCapacity: true)
+                lane.pendingChunkTurnIds.removeAll(keepingCapacity: true)
                 lane.pendingSamples = 0
+                lane.pendingChunksSinceMs = 0
                 self.setLaneState(lane, in: &state, for: kind)
                 return nil
             }
 
-            var combined = Data(capacity: totalBytes)
+            var takeCount = 0
+            while takeCount < lane.pendingChunks.count,
+                  lane.pendingChunkTurnIds[takeCount] == headTurn {
+                takeCount += 1
+            }
+            if takeCount == 0 { takeCount = 1 }
+            let prefixChunks = Array(lane.pendingChunks.prefix(takeCount))
+            let prefixBytes = prefixChunks.reduce(0) { $0 + $1.count }
+            let capacity = (lane.oddByteRemainder == nil ? 0 : 1) + prefixBytes
+
+            var combined = Data(capacity: capacity)
             if let rem = lane.oddByteRemainder {
                 combined.append(rem)
                 lane.oddByteRemainder = nil
+                lane.oddByteRemainderTurnId = -1
             }
-            for chunk in lane.pendingChunks {
+            for chunk in prefixChunks {
                 combined.append(chunk)
             }
-            lane.pendingChunks.removeAll(keepingCapacity: true)
-            lane.pendingSamples = 0
+            lane.pendingChunks.removeFirst(takeCount)
+            lane.pendingChunkTurnIds.removeFirst(takeCount)
+            lane.pendingSamples = max(0, lane.pendingSamples - prefixBytes / 2)
+            if lane.pendingChunks.isEmpty {
+                lane.pendingSamples = 0
+                lane.pendingChunksSinceMs = 0
+            }
 
             let evenBytes = combined.count - (combined.count % 2)
             if combined.count > evenBytes, let trailing = combined.last {
                 lane.oddByteRemainder = trailing
+                lane.oddByteRemainderTurnId = headTurn
                 combined = combined.prefix(evenBytes)
             }
 
@@ -891,6 +992,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
                 rampTotalSamples: max(0, rampTotal),
                 appliedRampBefore: applied,
                 wasAlreadyActive: wasActive,
+                turnId: headTurn,
                 hwTailMs: state.config.hardwareTailMs,
                 underruns: state.playbackUnderrunCount,
                 expectedGeneration: gen
@@ -913,7 +1015,8 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
                 kind: kind,
                 expectedGeneration: burst.expectedGeneration,
                 wasAlreadyActive: burst.wasAlreadyActive,
-                payload: burst.payload
+                payload: burst.payload,
+                turnId: burst.turnId
             )
             return nil
         }
@@ -947,8 +1050,12 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         let outcome: BufferCompletionOutcome? = stateStore.withLockUnchecked { state in
             var lane = self.laneState(in: &state, for: kind)
             guard lane.generation == expectedGeneration else { return nil }
+            if !lane.activeChunkTurnIds.isEmpty {
+                lane.activeChunkTurnIds.removeFirst()
+            }
             lane.activeBuffers = max(0, lane.activeBuffers - 1)
             if lane.activeBuffers == 0 {
+                lane.activeChunkTurnIds.removeAll(keepingCapacity: false)
                 lane.remainingScheduledAudioMs = 0
                 lane.scheduledAudioUpdatedAtMs = 0
             } else if lane.scheduledAudioUpdatedAtMs > 0 {
@@ -957,6 +1064,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
                 lane.scheduledAudioUpdatedAtMs = deadlineNowMs
             }
             let remainingActiveBuffers = lane.activeBuffers
+            let hasPendingChunks = !lane.pendingChunks.isEmpty
             let drained = lane.activeBuffers == 0 && lane.pendingChunks.isEmpty
             var laneEnded = false
             var deferredDrain = false
@@ -1002,7 +1110,8 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
                 tailMs: state.config.hardwareTailMs,
                 underruns: state.playbackUnderrunCount,
                 expiredModelResponding: expiredModelResponding,
-                remainingActiveBuffers: remainingActiveBuffers
+                remainingActiveBuffers: remainingActiveBuffers,
+                hasPendingChunks: hasPendingChunks
             )
         }
         guard let outcome else { return }
@@ -1011,6 +1120,10 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         }
         if outcome.expiredModelResponding {
             host?.emitEngineStateChanged()
+        }
+        if outcome.remainingActiveBuffers == 0, outcome.hasPendingChunks {
+            // Continue with the next queued turn group after the active turn's buffer drains.
+            schedulePendingLaneBuffersOnQueue(kind: kind)
         }
         if outcome.deferredDrain {
             scheduleLaneDrainGraceFinalize(
@@ -1217,7 +1330,24 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             )
         }
         guard outcome.finalized else { return }
+        if let flushItem = flushWorkItem(for: kind) {
+            flushItem.cancel()
+            setFlushWorkItem(nil, for: kind)
+        }
         cancelLaneCompletionWatchdogOnQueue(kind: kind)
+        // Actively stop and reset the wedged player node (not just zero lane counters) so a
+        // subsequent turn can schedule cleanly instead of inheriting a wedged node queue.
+        if let player = playerNode(for: kind) {
+            _ = try? KhuuObjCException.perform {
+                player.stop()
+                player.reset()
+            }
+        }
+        if let eng = engine {
+            _ = try? KhuuObjCException.perform {
+                eng.prepare()
+            }
+        }
         if outcome.expiredModelResponding {
             host?.emitEngineStateChanged()
         }
@@ -1424,6 +1554,160 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         pendingBargeFlushRestoreVolume = nil
         bargeFlushGeneration &+= 1
         performLivePlaybackFlushStopOnQueue(mixer: mixer, restoringVolume: originalVolume)
+    }
+
+    private func removePendingChunksLocked(
+        turnId: Int,
+        from lane: inout PlaybackLaneState
+    ) -> Bool {
+        normalizePendingTurnIdsLocked(&lane)
+        var removed = false
+        var remainingChunks: [Data] = []
+        var remainingTurnIds: [Int] = []
+        remainingChunks.reserveCapacity(lane.pendingChunks.count)
+        remainingTurnIds.reserveCapacity(lane.pendingChunkTurnIds.count)
+        for index in lane.pendingChunks.indices {
+            let chunkTurnId = index < lane.pendingChunkTurnIds.count ? lane.pendingChunkTurnIds[index] : -1
+            if chunkTurnId == turnId {
+                removed = true
+            } else {
+                remainingChunks.append(lane.pendingChunks[index])
+                remainingTurnIds.append(chunkTurnId)
+            }
+        }
+        if removed {
+            lane.pendingChunks = remainingChunks
+            lane.pendingChunkTurnIds = remainingTurnIds
+            lane.pendingSamples = remainingChunks.reduce(0) { $0 + $1.count / 2 }
+            if lane.oddByteRemainderTurnId == turnId {
+                lane.oddByteRemainder = nil
+                lane.oddByteRemainderTurnId = -1
+            }
+            if lane.pendingChunks.isEmpty {
+                lane.pendingSamples = 0
+                lane.pendingChunksSinceMs = 0
+            }
+        }
+        return removed
+    }
+
+    /// Cancels only `turnId`'s buffered/queued playback. Sibling simultaneous turns on other
+    /// lanes (or held pending on the same lane) are left untouched; active player audio is only
+    /// stopped when `turnId` is the currently playing turn on that lane.
+    @discardableResult
+    func cancelLivePlaybackOnQueue(turnId: Int) -> Bool {
+        let nowMs = Self.monotonicNowMs()
+        let outcome: PlaybackCancelOutcome = stateStore.withLockUnchecked { state in
+            var changedPlayback = false
+            var stoppedActiveKinds: [PlaybackLaneKind] = []
+            var rescheduleKinds: [PlaybackLaneKind] = []
+            for kind in [PlaybackLaneKind.speaker, .earbud, .both] {
+                var lane = self.laneState(in: &state, for: kind)
+                let removedPending = self.removePendingChunksLocked(turnId: turnId, lane: &lane)
+                let isCurrentPlayingTurn = lane.activeBuffers > 0
+                    && lane.activeChunkTurnIds.first == turnId
+                if isCurrentPlayingTurn {
+                    lane.generation &+= 1
+                    lane.activeBuffers = 0
+                    lane.activeChunkTurnIds.removeAll(keepingCapacity: false)
+                    lane.remainingScheduledAudioMs = 0
+                    lane.scheduledAudioUpdatedAtMs = 0
+                    lane.awaitingStreamContinuation = false
+                    lane.drainToken &+= 1
+                    lane.turnActive = false
+                    lane.rampSamplesApplied = 0
+                    lane.oddByteRemainder = nil
+                    lane.oddByteRemainderTurnId = -1
+                    if lane.pendingChunks.isEmpty {
+                        lane.pendingSamples = 0
+                        lane.pendingChunksSinceMs = 0
+                    }
+                    stoppedActiveKinds.append(kind)
+                    if kind != .earbud,
+                       !state.config.stereoEarbudSplitActive,
+                       !state.config.headsetOutputIsolated {
+                        state.playbackEndedAtMs = nowMs + Double(state.config.hardwareTailMs)
+                    }
+                    changedPlayback = true
+                } else if removedPending {
+                    changedPlayback = true
+                    if lane.activeBuffers == 0 {
+                        if lane.pendingChunks.isEmpty {
+                            lane.turnActive = false
+                            lane.awaitingStreamContinuation = false
+                            lane.rampSamplesApplied = 0
+                        }
+                        if kind != .earbud,
+                           !state.config.stereoEarbudSplitActive,
+                           !state.config.headsetOutputIsolated,
+                           lane.pendingChunks.isEmpty {
+                            state.playbackEndedAtMs = nowMs + Double(state.config.hardwareTailMs)
+                        }
+                    }
+                }
+                if (removedPending || isCurrentPlayingTurn),
+                   !lane.pendingChunks.isEmpty,
+                   lane.activeBuffers == 0 {
+                    rescheduleKinds.append(kind)
+                }
+                if removedPending || isCurrentPlayingTurn {
+                    self.setLaneState(lane, in: &state, for: kind)
+                }
+            }
+            var clearedModelResponding = false
+            let removedRespondingTurn = state.respondingTurnIds.remove(turnId) != nil
+            if removedRespondingTurn {
+                if state.respondingTurnIds.isEmpty, !state.untaggedModelResponding {
+                    clearedModelResponding = self.clearModelRespondingLocked(&state)
+                }
+            }
+            let activity = self.playbackActivitySnapshot(from: state)
+            let anyPlaying = activity.speakerAudibleActive || activity.earbudActive
+            return PlaybackCancelOutcome(
+                changedPlayback: changedPlayback,
+                stoppedActiveKinds: stoppedActiveKinds,
+                rescheduleKinds: rescheduleKinds,
+                removedRespondingTurn: removedRespondingTurn,
+                clearedModelResponding: clearedModelResponding,
+                anyPlaying: anyPlaying,
+                tailMs: state.config.hardwareTailMs,
+                underruns: state.playbackUnderrunCount
+            )
+        }
+
+        guard outcome.changedPlayback || outcome.clearedModelResponding || outcome.removedRespondingTurn else {
+            return false
+        }
+        for kind in outcome.stoppedActiveKinds {
+            if let flushItem = flushWorkItem(for: kind) {
+                flushItem.cancel()
+                setFlushWorkItem(nil, for: kind)
+            }
+            cancelLaneCompletionWatchdogOnQueue(kind: kind)
+            if let player = playerNode(for: kind) {
+                _ = try? KhuuObjCException.perform {
+                    player.stop()
+                }
+            }
+        }
+        for kind in outcome.rescheduleKinds {
+            schedulePendingLaneBuffersOnQueue(kind: kind)
+        }
+        if outcome.clearedModelResponding {
+            host?.emitEngineStateChanged()
+        }
+        if outcome.changedPlayback, !outcome.anyPlaying {
+            host?.emitPlaybackState(
+                PlaybackStateEvent(
+                    isPlaying: false,
+                    isSpeakerAudible: false,
+                    remainingMs: 0,
+                    hardwareTailMs: outcome.tailMs,
+                    underrunCount: outcome.underruns
+                )
+            )
+        }
+        return true
     }
 
     private func performLivePlaybackFlushStopOnQueue(
@@ -1980,8 +2264,14 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         }
         guard state.modelResponding,
               let effectiveDeadlineMs,
-              nowMs >= effectiveDeadlineMs,
-              !hasPendingPlaybackBuffers(state, ignoring: kind) else {
+              nowMs >= effectiveDeadlineMs else {
+            return false
+        }
+        let absoluteCapElapsed: Bool = {
+            guard let firstSetAtMs = state.modelRespondingFirstSetAtMs else { return false }
+            return nowMs >= firstSetAtMs + LiveAudioEngine.modelRespondingMaxLifetimeMs
+        }()
+        guard absoluteCapElapsed || !hasPendingPlaybackBuffers(state, ignoring: kind) else {
             return false
         }
         _ = clearModelRespondingLocked(&state)
