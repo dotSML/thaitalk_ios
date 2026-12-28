@@ -2374,6 +2374,356 @@ test('sonioxDirectTurnTranslator never unmarks or speaks rescued fallback TTS af
   }
 });
 
+test('sonioxDirectTurnTranslator simultaneous mid-stream repetition loop emits fallback, survives stale scoped cancel, and rescues from finalized sourceText', async () => {
+  const params = makeParams({
+    liveModel: 'soniox_sts_v6',
+    liveTts: 'soniox-tts-rt-v2',
+    simultaneousSpeech: true,
+  });
+  const harness = createHostHarness(params);
+  const fallbackSources: string[] = [];
+  let fallbackSignal: AbortSignal | undefined;
+  let resolveFallback: ((result: StreamLiveTextTranslationResult) => void) | null =
+    null;
+  const translator = createSonioxDirectTurnTranslator(
+    harness.host,
+    makeOptions(harness, {
+      canUseGeminiFallback: () => true,
+      simultaneousFirstAudioSealMs: 60_000,
+      streamTextTranslation: async (streamParams) => {
+        fallbackSources.push(streamParams.sourceText ?? '');
+        fallbackSignal = streamParams.signal;
+        return await new Promise<StreamLiveTextTranslationResult>((resolve) => {
+          resolveFallback = resolve;
+        });
+      },
+    })
+  );
+  try {
+    translator.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    feedTokens(translator, [
+      translationToken('สวัสดีครับ, ไปกินข้าวด้วยกันนะครับ', {
+        language: 'th',
+      }),
+    ]);
+    await waitForCondition(
+      () => harness.tts.starts.length === 1,
+      2_000,
+      'simultaneous direct TTS start'
+    );
+    assert.equal(harness.tts.starts[0]?.textEnd, false);
+
+    feedTokens(translator, [
+      translationToken(' โอเค โอเค โอเค', { language: 'th' }),
+    ]);
+    await waitForCondition(
+      () => harness.guardrail.length === 1,
+      2_000,
+      'mid-stream guardrail event'
+    );
+    assert.equal(harness.guardrail[0]?.reason, 'repetition_loop');
+    assert.equal(
+      harness.guardrail[0]?.action,
+      'fallback',
+      'config-backed mid-stream rescue must emit fallback, never rejected'
+    );
+    assert.ok(harness.tts.cancelTurns.includes(1));
+    assert.equal(harness.completes.length, 0);
+    assert.equal(
+      fallbackSources.length,
+      0,
+      'fallback must wait for onTurnDispatched finalized sourceText'
+    );
+    assert.deepEqual(
+      harness.polishOutcomes,
+      [],
+      'rescued_invalid must not be recorded before fallback commits'
+    );
+
+    translator.onCancelPlayback?.(1);
+    await flushMicrotasks();
+    assert.equal(
+      harness.completes.length,
+      0,
+      'stale scoped cancel during awaiting rescue must not finalize turn'
+    );
+
+    translator.onTurnDispatched(makeTask(1, 'Hello okay okay okay'));
+    await waitForCondition(
+      () => fallbackSources.length === 1,
+      2_000,
+      'fallback text translation starts after dispatch'
+    );
+    assert.deepEqual(fallbackSources, ['Hello okay okay okay']);
+    assert.equal(fallbackSignal?.aborted, false);
+
+    translator.onCancelPlayback?.(1);
+    assert.equal(
+      fallbackSignal?.aborted,
+      false,
+      'scoped cancel while fallback rescue is pending must not abort it'
+    );
+    assert.equal(harness.completes.length, 0);
+    assert.deepEqual(harness.polishOutcomes, []);
+
+    resolveFallback!(makeStreamResult('สวัสดีครับ', { model: 'claude-haiku-5-5' }));
+    await waitForCondition(
+      () => harness.tts.starts.length === 2,
+      3_000,
+      'clean fallback TTS start'
+    );
+    assert.equal(harness.tts.starts[1]?.turnId, 1);
+    assert.equal(harness.tts.starts[1]?.initialText, 'สวัสดีครับ');
+    assert.equal(harness.tts.starts[1]?.textEnd, true);
+    assert.deepEqual(harness.polishOutcomes, [
+      { turnId: 1, outcome: 'rescued_invalid' },
+    ]);
+
+    harness.tts.starts[1]?.onAudio(makePcmBase64());
+    harness.tts.starts[1]?.onDone({ hadError: false, receivedAudio: true });
+    await waitForCondition(
+      () => harness.completes.length === 1,
+      2_000,
+      'rescued turn completion'
+    );
+    assert.equal(harness.completes[0]?.empty, false);
+    assert.equal(harness.finals.at(-1)?.text, 'สวัสดีครับ');
+    assert.equal(harness.cancelledTurnIds.has(1), false);
+    assert.equal(
+      harness.outputs.some((entry) => entry.text.includes('โอเค โอเค')),
+      false
+    );
+  } finally {
+    translator.dispose();
+  }
+});
+
+test('sonioxDirectTurnTranslator mid-stream fallback failure completes empty without recording rescued_invalid', async () => {
+  const params = makeParams({
+    liveModel: 'soniox_sts_v6',
+    liveTts: 'soniox-tts-rt-v2',
+    simultaneousSpeech: true,
+    textOnly: true,
+  });
+  const harness = createHostHarness(params);
+  const originalWarn = console.warn;
+  console.warn = () => {};
+  const translator = createSonioxDirectTurnTranslator(
+    harness.host,
+    makeOptions(harness, {
+      canUseGeminiFallback: () => true,
+      simultaneousFirstAudioSealMs: 60_000,
+      streamTextTranslation: async () => {
+        throw new Error('fallback unavailable');
+      },
+    })
+  );
+  try {
+    translator.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    feedTokens(translator, [
+      translationToken('สวัสดีครับ, ไปกินข้าวด้วยกันนะครับ', {
+        language: 'th',
+      }),
+    ]);
+    feedTokens(translator, [
+      translationToken(' โอเค โอเค โอเค', { language: 'th' }),
+    ]);
+    await waitForCondition(
+      () => harness.guardrail.length === 1,
+      2_000,
+      'mid-stream fallback guardrail event'
+    );
+    assert.equal(harness.guardrail[0]?.action, 'fallback');
+    translator.onTurnDispatched(makeTask(1, 'Hello okay okay okay'));
+    await waitForCondition(
+      () => harness.completes.length === 1,
+      2_000,
+      'failed rescue completion'
+    );
+    assert.equal(harness.completes[0]?.empty, true);
+    assert.equal(harness.finals.length, 0);
+    assert.equal(
+      harness.polishOutcomes.some(
+        (entry) => entry.outcome === 'rescued_invalid'
+      ),
+      false,
+      'failed fallback must never be recorded as rescued_invalid'
+    );
+  } finally {
+    console.warn = originalWarn;
+    translator.dispose();
+  }
+});
+
+test('sonioxDirectTurnTranslator onSttStreamReset rescues mid-stream flagged simultaneous turn from provisional source text', async () => {
+  const params = makeParams({
+    liveModel: 'soniox_sts_v6',
+    liveTts: 'soniox-tts-rt-v2',
+    simultaneousSpeech: true,
+  });
+  const harness = createHostHarness(params);
+  const fallbackSources: string[] = [];
+  const translator = createSonioxDirectTurnTranslator(
+    harness.host,
+    makeOptions(harness, {
+      canUseGeminiFallback: () => true,
+      simultaneousFirstAudioSealMs: 60_000,
+      streamTextTranslation: async (streamParams) => {
+        fallbackSources.push(streamParams.sourceText ?? '');
+        return makeStreamResult('สวัสดีครับ', { model: 'claude-haiku-5-5' });
+      },
+    })
+  );
+  try {
+    translator.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    feedTokens(translator, [
+      originalToken('Hello okay okay okay'),
+      translationToken('สวัสดีครับ, ไปกินข้าวด้วยกันนะครับ', {
+        language: 'th',
+      }),
+    ]);
+    await waitForCondition(
+      () => harness.tts.starts.length === 1,
+      2_000,
+      'mid-stream TTS start before reset'
+    );
+    feedTokens(translator, [
+      translationToken(' โอเค โอเค โอเค', { language: 'th' }),
+    ]);
+    await waitForCondition(
+      () => harness.guardrail.length === 1,
+      2_000,
+      'mid-stream fallback flag before reset'
+    );
+    assert.equal(harness.guardrail[0]?.action, 'fallback');
+
+    translator.onSttStreamReset?.('asr_stall');
+    await waitForCondition(
+      () => fallbackSources.length === 1,
+      2_000,
+      'fallback starts with provisional source on reset'
+    );
+    assert.deepEqual(fallbackSources, ['Hello okay okay okay']);
+    await waitForCondition(
+      () => harness.tts.starts.length === 2,
+      2_000,
+      'clean fallback TTS starts after reset'
+    );
+    assert.equal(harness.tts.starts[1]?.initialText, 'สวัสดีครับ');
+    assert.equal(harness.tts.starts[1]?.textEnd, true);
+    assert.deepEqual(harness.polishOutcomes, [
+      { turnId: 1, outcome: 'rescued_invalid' },
+    ]);
+
+    harness.tts.starts[1]?.onAudio(makePcmBase64());
+    harness.tts.starts[1]?.onDone({ hadError: false, receivedAudio: true });
+    await waitForCondition(
+      () => harness.completes.length === 1,
+      2_000,
+      'reset-rescued turn completes'
+    );
+    assert.equal(harness.completes[0]?.empty, false);
+    assert.equal(harness.finals.at(-1)?.text, 'สวัสดีครับ');
+  } finally {
+    translator.dispose();
+  }
+});
+
+test('sonioxDirectTurnTranslator empty-turn polish fallback failure does not record rescued_invalid', async () => {
+  const params = makeParams({
+    liveModel: 'soniox_gemini_polish',
+    liveTts: 'soniox-tts-rt-v2',
+    textOnly: true,
+  });
+  const harness = createHostHarness(params);
+  const originalWarn = console.warn;
+  console.warn = () => {};
+  const translator = createSonioxDirectTurnTranslator(
+    harness.host,
+    makeOptions(harness, {
+      canUseGeminiFallback: () => true,
+      streamTextTranslation: async () => {
+        throw new Error('fallback unavailable');
+      },
+    })
+  );
+  try {
+    translator.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    translator.onTurnDispatched(makeTask(1, 'Hello there'));
+    await waitForCondition(
+      () => harness.completes.length === 1,
+      2_000,
+      'empty-turn fallback failure completion'
+    );
+    assert.equal(harness.completes[0]?.empty, true);
+    assert.equal(
+      harness.polishOutcomes.some(
+        (entry) => entry.outcome === 'rescued_invalid'
+      ),
+      false,
+      'empty-turn fallback failure must not record rescued_invalid'
+    );
+  } finally {
+    console.warn = originalWarn;
+    translator.dispose();
+  }
+});
+
+test('sonioxDirectTurnTranslator refused mid-stream TTS start never arms a clause seal timer', async () => {
+  const params = makeParams({
+    liveModel: 'soniox-direct',
+    liveTts: 'soniox-tts-rt-v2',
+    simultaneousSpeech: true,
+  });
+  const harness = createHostHarness(params);
+  const originalStart = harness.tts.client.startStream.bind(
+    harness.tts.client
+  );
+  harness.tts.client.startStream = (streamParams) => {
+    originalStart(streamParams);
+    queueMicrotask(() => {
+      streamParams.onDone({ hadError: true, receivedAudio: false });
+    });
+  };
+  const translator = createSonioxDirectTurnTranslator(
+    harness.host,
+    makeOptions(harness, { simultaneousFirstAudioSealMs: 20 })
+  );
+  try {
+    translator.onInputTranscriptEmitted?.('all', 1, {
+      sourceLang: 'en',
+      targetLang: 'th',
+    });
+    feedTokens(translator, [
+      translationToken('สวัสดีครับ, ไปกินข้าวด้วยกันนะครับ', {
+        language: 'th',
+      }),
+    ]);
+    await waitForCondition(
+      () => harness.tts.starts.length === 1,
+      2_000,
+      'refused stream start'
+    );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(harness.clauseSeals.length, 0);
+    assert.deepEqual(harness.tts.finishes, []);
+  } finally {
+    translator.dispose();
+  }
+});
+
 test('sonioxDirectTurnTranslator detects expanded Thai question endings and clause-final ครับผม for female speakers', async () => {
   const profile: PartnerProfile = {
     register: 'formal',
