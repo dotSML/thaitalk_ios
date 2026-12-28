@@ -1,5 +1,9 @@
 import type { LanguageCode, PartnerLanguage } from '../types/translator.ts';
-import { isFaithfulRepeatedInterjection } from './translationGuardrail.ts';
+import {
+  hasRepeatingNgramLoop,
+  hasUnspacedThaiLoop,
+  isFaithfulRepeatedInterjection,
+} from './translationGuardrail.ts';
 
 const THAI_CHAR_REGEX = /[\u0E00-\u0E7F]/g;
 const LATIN_CHAR_REGEX = /[A-Za-zÄÖÜÕäöüõŠŽšž]/g;
@@ -89,10 +93,13 @@ export interface DeloopResult {
  */
 function processUnspacedLoops(
   input: string,
-  regex: RegExp
+  regex: RegExp,
+  acceptMatch?: (matchText: string) => boolean
 ): { text: string; hadLoop: boolean } {
   regex.lastIndex = 0;
-  const matches = Array.from(input.matchAll(regex));
+  const matches = Array.from(input.matchAll(regex)).filter(
+    (match) => !acceptMatch || acceptMatch(match[0])
+  );
   if (matches.length === 0) return { text: input, hadLoop: false };
 
   // If a single unspaced loop spans the entire utterance (ignoring edge punctuation/whitespace)
@@ -155,7 +162,11 @@ export function deloopTranscript(
   let hadLoop = false;
 
   // Step 1: Check unspaced repeating Thai / Latin chunks (3+ consecutive copies)
-  const thaiLoops = processUnspacedLoops(current, UNSPACED_THAI_LOOP_RE);
+  const thaiLoops = processUnspacedLoops(
+    current,
+    UNSPACED_THAI_LOOP_RE,
+    (matchText) => hasUnspacedThaiLoop(matchText)
+  );
   current = thaiLoops.text;
   if (thaiLoops.hadLoop) hadLoop = true;
   if (!current && hadLoop) {
@@ -272,6 +283,7 @@ export function hasTranscriptRepetitionLoop(
   ) {
     return false;
   }
+  if (hasRepeatingNgramLoop(text, sourceText ?? '')) return true;
   return deloopTranscript(text).hadLoop;
 }
 

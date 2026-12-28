@@ -1661,7 +1661,12 @@ test('Fast Live validators exempt faithful source-driven repeated interjections 
   const faithfulRepeated: Array<[string, string]> = [
     ['No, no, no!', 'ไม่ ไม่ ไม่!'],
     ['No, no, no!', 'ไม่ ไม่ ไม่ ครับ'],
+    ['No, no, no!', 'ไม่ไม่ไม่'],
+    ['Yes, yes, yes!', 'ครับ ครับ ครับ'],
+    ['Yes, yes, yes!', 'ใช่ใช่ใช่'],
+    ['Yes, yes, yes!', 'ครับครับครับ'],
     ['No, no, no, no!', 'ไม่ ไม่ ไม่ ไม่!'],
+    ["Wait, wait, wait, I'm coming", 'รอเดี๋ยว รอเดี๋ยว รอเดี๋ยว ฉันกำลังไป'],
   ];
   for (const [sourceText, outputText] of faithfulRepeated) {
     assert.equal(
@@ -1685,6 +1690,16 @@ test('Fast Live validators exempt faithful source-driven repeated interjections 
       `final faithful repeated interjection must pass: ${sourceText} -> ${outputText}`
     );
   }
+  // Embedded repeated interjection translated to English passes final validation.
+  assert.equal(
+    isInvalidFastTranslationFinal({
+      outputText: "No, no, no, don't go",
+      sourceText: 'ไม่ ไม่ ไม่ อย่าไป',
+      targetLang: 'en',
+      partnerLang: 'en',
+    }),
+    false
+  );
   // More output repetitions than the source run, or a non-matching source span,
   // must still be rejected as decoder loops.
   assert.equal(
@@ -1705,6 +1720,55 @@ test('Fast Live validators exempt faithful source-driven repeated interjections 
     }),
     true
   );
+});
+
+test('Fast Live mid-stream detection ignores unspaced 2-scalar Thai overlaps but rejects real loops without source', () => {
+  for (const good of [
+    'วันนี้อากาศดีดีดีนะครับ',
+    'นะนะนะ',
+    'โอเค',
+    'สวัสดีครับ',
+  ]) {
+    assert.equal(
+      isInvalidFastTranslationMidStream({
+        outputText: good,
+        sourceText: '',
+        targetLang: 'th',
+        partnerLang: 'en',
+      }),
+      false,
+      `short normal Thai phrase must pass midstream: ${good}`
+    );
+  }
+  for (const bad of [
+    'ไม่ไม่ไม่',
+    'สวัสดีสวัสดีสวัสดี',
+    'ครับครับครับ',
+    'นะนะนะนะ',
+    'นะ นะ นะ',
+    'นะ, นะ, นะ',
+  ]) {
+    assert.equal(
+      isInvalidFastTranslationMidStream({
+        outputText: bad,
+        sourceText: '',
+        targetLang: 'th',
+        partnerLang: 'en',
+      }),
+      true,
+      `ungrounded loop must reject midstream: ${bad}`
+    );
+    assert.equal(
+      isInvalidFastTranslationFinal({
+        outputText: bad,
+        sourceText: '',
+        targetLang: 'th',
+        partnerLang: 'en',
+      }),
+      true,
+      `ungrounded loop must reject final: ${bad}`
+    );
+  }
 });
 
 test('FastLiveTranslationCoordinator scoped noteEchoDropped suppresses orphan deltas without blocking earlier valid turn deltas', () => {
