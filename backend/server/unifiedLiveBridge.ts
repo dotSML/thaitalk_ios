@@ -65,6 +65,7 @@ import {
   isForeignOrNoiseHallucination,
   isShortTurnRatePhantom,
 } from './shared/utils/liveTranscriptLogic.ts';
+import { hasDominantTokenLoop } from './shared/utils/translationGuardrail.ts';
 import {
   SonioxLanguageLaneRouter,
   SpokenAudioTurnSequencer,
@@ -2946,7 +2947,8 @@ export async function connectUnifiedLiveBridge(
         const isRunawayInputLoop =
           deloopedCommitted.droppedEntirely ||
           (deloopedCommitted.hadLoop &&
-            cleanCommitted.length - deloopedCommitted.text.length >= 24);
+            (hasDominantTokenLoop(cleanCommitted) ||
+              cleanCommitted.length - deloopedCommitted.text.length >= 24));
         if (isRunawayInputLoop) {
           inputLoopTriggeredTurnIds.add(turnId);
           clearProvisionalStateForTurn(turnId);
