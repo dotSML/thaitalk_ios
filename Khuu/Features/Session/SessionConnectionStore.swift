@@ -58,6 +58,10 @@ public final class SessionConnectionStore {
 
     @ObservationIgnored private let streamWatchdogLock = KhuuStateLock(initialState: LiveStreamWatchdog())
     @ObservationIgnored private var streamWatchdogTask: Task<Void, Never>?
+    @ObservationIgnored private var lastWatchdogCaptureHealAttemptMs: Double = 0
+    @ObservationIgnored private var lastNetworkReconnectSignalUptime: Double = 0
+    private static let watchdogCaptureHealCooldownMs: Double = 1_500
+    private static let networkReconnectCoalesceSeconds: Double = 0.5
     @ObservationIgnored private var lastFrameDiagnosticsSyncUptimeMs: Double = 0
     @ObservationIgnored private var pendingEchoGateSuppressedMs: Double = 0
     @ObservationIgnored private var lastSharedAirPodsNoticeShown: String?
@@ -275,6 +279,8 @@ public final class SessionConnectionStore {
     }
 
     func resetTransientDiagnostics() {
+        lastWatchdogCaptureHealAttemptMs = 0
+        lastNetworkReconnectSignalUptime = 0
         lastFrameDiagnosticsSyncUptimeMs = 0
         pendingEchoGateSuppressedMs = 0
         diagnostics.aecActive = true
@@ -547,6 +553,15 @@ public final class SessionConnectionStore {
         }
     }
 
+    /// Control-only frames (guardrail verdicts, empty turnComplete) refresh transport
+    /// liveness without clearing translation-stall or deaf-ASR unanswered-speech timers.
+    func noteControlFrameReceived(nowMs: Double = ProcessInfo.processInfo.systemUptime * 1000.0) {
+        let safeNowMs = Self.normalizedWatchdogNowMs(nowMs)
+        streamWatchdogLock.withLock { watchdog in
+            _ = watchdog.noteControlFrameReceived(nowMs: safeNowMs)
+        }
+    }
+
     /// Records local confirmed speech (e.g. gated/authenticated utterance audio) for the
     /// Auto-mode deaf-ASR watchdog. Safe to call from the capture audio thread.
     nonisolated func noteConfirmedSpeechFrame(
@@ -602,13 +617,37 @@ public final class SessionConnectionStore {
             isStreamStalled = decision.stalled
             diagnostics.isStreamStalled = decision.stalled
         }
+        // Proactively heal dead capture when the watchdog sees unanswered speech or a
+        // visibly listening/connecting Auto session whose microphone stopped running,
+        // instead of waiting for the full socket forced-reconnect deadline.
+        let isAutoReadyState = currentLiveState == .listening || currentLiveState == .connecting
+        if isAutoLiveActive, decision.stalled || (isAutoReadyState && !audioEngine.isCapturing) {
+            healAutoLiveCaptureFromWatchdogIfNeeded()
+        }
         if decision.shouldForceReconnect || socketDecision.shouldForceReconnect {
             ws.forceReconnect(reason: .watchdog)
         }
     }
 
+    private func healAutoLiveCaptureFromWatchdogIfNeeded() {
+        guard isAutoLiveActive,
+              !isAutoLivePausedForOfflineProvider(),
+              !isMicMuted,
+              !isInterrupted,
+              !capturePausedByInterruption,
+              !audioEngine.isCapturing else { return }
+        let nowMs = Self.monotonicNowMs()
+        if lastWatchdogCaptureHealAttemptMs > 0,
+           nowMs - lastWatchdogCaptureHealAttemptMs < Self.watchdogCaptureHealCooldownMs {
+            return
+        }
+        lastWatchdogCaptureHealAttemptMs = nowMs
+        healAutoLiveCaptureIfNeeded()
+    }
+
     func startStreamWatchdog() {
         streamWatchdogTask?.cancel()
+        lastWatchdogCaptureHealAttemptMs = 0
         let baselineMs = Self.monotonicNowMs()
         streamWatchdogLock.withLock { watchdog in
             watchdog.lastServerFrameAtMs = baselineMs
@@ -747,10 +786,16 @@ public final class SessionConnectionStore {
         } else if event.code == .rtfShedding {
             diagnostics.rtfShedding = true
         }
-        if event.code == .asrStall,
-           isAutoLiveActive,
-           Self.parseConsecutiveStalls(from: event.detail) >= 2 {
-            ws.forceReconnect(reason: .watchdog)
+        if event.code == .asrStall, isAutoLiveActive {
+            // Proactively check capture and socket liveness on the first asr_stall
+            // frame instead of waiting for repeated stalls before reacting.
+            healAutoLiveCaptureIfNeeded()
+            if ws.currentRecoverySnapshot().phase == .connected {
+                ws.probeLiveness()
+            }
+            if Self.parseConsecutiveStalls(from: event.detail) >= 2 {
+                ws.forceReconnect(reason: .watchdog)
+            }
         }
         if event.severity == "warn" || event.severity == "error" {
             activeHealthBanner = event
@@ -1082,11 +1127,32 @@ public final class SessionConnectionStore {
         }
     }
 
+    func resetNetworkHandoffCoalescing() {
+        lastNetworkReconnectSignalUptime = 0
+    }
+
+    /// Coalesces network path transitions (Wi-Fi <-> cellular / offline -> online /
+    /// foreground resume) so rapid NWPathMonitor bursts cannot trigger duplicate
+    /// reconnect storms, while still waking a socket waiting in reconnect backoff.
+    private func triggerAutoLiveNetworkReconnectIfNeeded() {
+        let now = ProcessInfo.processInfo.systemUptime
+        if lastNetworkReconnectSignalUptime > 0,
+           now - lastNetworkReconnectSignalUptime < Self.networkReconnectCoalesceSeconds {
+            return
+        }
+        lastNetworkReconnectSignalUptime = now
+        if ws.currentRecoverySnapshot().phase == .reconnecting {
+            ws.reconnectNowIfWaiting()
+        } else {
+            ws.forceReconnect(reason: .networkChanged)
+        }
+    }
+
     func handleNetworkBecameOnline() {
         if isAutoLiveActive {
             ws.updateOptions(buildSessionStartOptions(direction: .auto, turnMode: "auto"))
             // Covers both paused backoff retries and half-open sockets that survived an offline transition.
-            ws.forceReconnect(reason: .networkChanged)
+            triggerAutoLiveNetworkReconnectIfNeeded()
             syncCarPlaySurfacesHook(true)
         }
     }
@@ -1094,7 +1160,7 @@ public final class SessionConnectionStore {
     func handleNetworkInterfaceChanged() {
         if isAutoLiveActive {
             ws.updateOptions(buildSessionStartOptions(direction: .auto, turnMode: "auto"))
-            ws.forceReconnect(reason: .networkChanged)
+            triggerAutoLiveNetworkReconnectIfNeeded()
         }
     }
 
@@ -1104,7 +1170,7 @@ public final class SessionConnectionStore {
         if ws.currentRecoverySnapshot().phase == .connected {
             ws.probeLiveness()
         } else {
-            ws.forceReconnect(reason: .networkChanged)
+            triggerAutoLiveNetworkReconnectIfNeeded()
             syncCarPlaySurfacesHook(true)
         }
         healAutoLiveCaptureIfNeeded()

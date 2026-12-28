@@ -251,6 +251,14 @@ public struct PartnerBottomDockView: View {
         .onChange(of: scenePhase) { _, newPhase in
             guard newPhase != .active else { return }
             cancelActivePressOnResign()
+            if newPhase == .background,
+               isManualActiveForThisPane,
+               liveState == .speaking {
+                // Tap-latched manual recordings must cancel cleanly when the app
+                // backgrounds instead of ticking on for the 60 s cap.
+                resetHoldGesture()
+                onCancelManual()
+            }
         }
         .onDisappear {
             endedNormally = false

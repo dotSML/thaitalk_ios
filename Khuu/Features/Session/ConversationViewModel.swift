@@ -56,16 +56,24 @@ public final class ConversationViewModel {
     @ObservationIgnored private var lastPersistedSettings: UserSettings? = nil
     @ObservationIgnored private var stalePruneTask: Task<Void, Never>?
     @ObservationIgnored private var isStartingAutoLive = false
+    @ObservationIgnored private var autoLiveStartToken: UInt64 = 0
+    @ObservationIgnored private var autoLiveStartTask: Task<Void, Never>?
+    @ObservationIgnored private var autoLiveStartTaskSeq: UInt64 = 0
     @ObservationIgnored private var isAutoLivePausedForOffline = false
     @ObservationIgnored private nonisolated(unsafe) var offlineRetryTask: Task<Void, Never>?
     @ObservationIgnored private nonisolated(unsafe) var captureHealRetryTask: Task<Void, Never>?
     @ObservationIgnored private var captureHealRetryGeneration: UInt64 = 0
     @ObservationIgnored private var captureHealRetryCount: Int = 0
+    @ObservationIgnored private var manualCaptureVerificationTask: Task<Void, Never>?
     @ObservationIgnored private let pendingConfirmedSpeechFrames = KhuuStateLock(
         initialState: PendingConfirmedSpeechFrames()
     )
     @ObservationIgnored private var lastUserToggleStopUptime: Double = 0
     @ObservationIgnored private let wsCallbackEpoch = KhuuStateLock<UInt64>(initialState: 0)
+    /// Incremented atomically whenever a server `.ready` frame is processed so stale
+    /// async reconnect/disconnect callbacks captured before `.ready` can be dropped.
+    @ObservationIgnored private let readyEventSeq = KhuuStateLock<UInt64>(initialState: 0)
+    @ObservationIgnored private var lastReadySocketAttemptID: UInt64 = 0
     @ObservationIgnored private let audioCallbackEpoch = KhuuStateLock<UInt64>(initialState: 0)
     @ObservationIgnored private let inboundAudioGate = KhuuStateLock(initialState: InboundAudioGateState())
     @ObservationIgnored private var inboundConsumerTask: Task<Void, Never>?
@@ -155,6 +163,10 @@ public final class ConversationViewModel {
 
     internal var handshakeBufferHealthForTesting: ManualHandshakeHealth {
         handshakeBuffer.health()
+    }
+
+    internal var captureHealRetryCountForTesting: Int {
+        captureHealRetryCount
     }
 
     private static func makeLocalTelemetrySid() -> String {
@@ -901,6 +913,7 @@ public final class ConversationViewModel {
 
     public func handleAudioRouteDidChange() {
         sessionConnection.handleAudioRouteDidChange()
+        noteCaptureStartedIfNeeded()
     }
 
     public func handleAutoCarProfileChanged(connected: Bool, portName: String?) {
@@ -920,19 +933,52 @@ public final class ConversationViewModel {
 
     public func handleMediaServicesReset() {
         sessionConnection.handleMediaServicesReset()
+        noteCaptureStartedIfNeeded()
     }
 
     // MARK: - Live Audio Session Control
 
     public func toggleAutoLive() {
+        if isStartingAutoLive || autoLiveStartTask != nil {
+            // A second tap during an in-flight startup must cancel the pending start
+            // cleanly instead of being swallowed and leaving a surprise connect/ready
+            // -> 1000 disconnect cascade behind.
+            cancelInFlightAutoLiveStart()
+            return
+        }
         if isAutoLiveActive {
             lastUserToggleStopUptime = ProcessInfo.processInfo.systemUptime
             stopLiveSession()
         } else {
-            guard !isStartingAutoLive else { return }
+            // Short coalescing window only (not the old 0.6 s tap-eating cooldown):
+            // immediate same-tick double-fires are ignored, but an intentional restart
+            // right after a stop is allowed.
             let sinceStop = ProcessInfo.processInfo.systemUptime - lastUserToggleStopUptime
-            guard sinceStop >= 0.6 else { return }
-            Task { @MainActor [weak self] in await self?.startAutoLive() }
+            guard sinceStop >= 0.15 else { return }
+            autoLiveStartTaskSeq &+= 1
+            let taskSeq = autoLiveStartTaskSeq
+            autoLiveStartTask = Task { @MainActor [weak self] in
+                guard let self, !Task.isCancelled else { return }
+                await self.startAutoLive()
+                if self.autoLiveStartTaskSeq == taskSeq {
+                    self.autoLiveStartTask = nil
+                }
+            }
+        }
+    }
+
+    private func cancelInFlightAutoLiveStart() {
+        autoLiveStartToken &+= 1
+        autoLiveStartTaskSeq &+= 1
+        autoLiveStartTask?.cancel()
+        autoLiveStartTask = nil
+        isStartingAutoLive = false
+        if liveMode == "auto", liveState == .connecting {
+            stopLiveSession(flushPlayback: true, deactivateAudioSession: false, endReason: "cancelled")
+        } else if liveMode == nil {
+            updateLiveState(.idle)
+            handshakeBuffer.reset(mode: nil)
+            refreshInboundAudioGate(resetTurnState: true)
         }
     }
 
@@ -966,11 +1012,13 @@ public final class ConversationViewModel {
             cancelOfflineRetryTask()
         }
         sessionConnection.healAutoLiveCaptureIfNeeded()
+        noteCaptureStartedIfNeeded()
     }
 
     /// NWPathMonitor offline transition: pause Auto Live capture immediately instead of
     /// waiting for the socket watchdog/stale timeout to notice the dead network path.
     public func handleNetworkBecameOffline() {
+        sessionConnection.resetNetworkHandoffCoalescing()
         guard liveMode == "auto", !isAutoLivePausedForOffline else { return }
         pauseAutoLiveForOffline(reason: "You're offline. Waiting for network.")
     }
@@ -992,8 +1040,13 @@ public final class ConversationViewModel {
             guard liveState == .idle else { return }
             stopLiveSession(flushPlayback: true, deactivateAudioSession: false, endReason: "restart")
         }
+        let startToken = autoLiveStartToken
         isStartingAutoLive = true
-        defer { isStartingAutoLive = false }
+        defer {
+            if autoLiveStartToken == startToken {
+                isStartingAutoLive = false
+            }
+        }
         isAutoLivePausedForOffline = false
         cancelOfflineRetryTask()
         invalidatePendingManualStart()
@@ -1015,7 +1068,9 @@ public final class ConversationViewModel {
             if !monitor.hasReceivedInitialPath {
                 await monitor.waitForInitialPath()
             }
-            guard !Task.isCancelled, sessionGeneration == startGen else { return }
+            guard !Task.isCancelled,
+                  autoLiveStartToken == startToken,
+                  sessionGeneration == startGen else { return }
             if !monitor.isConnected {
                 let msg: String
                 if settings.offlineFallbackEnabled && settings.partnerLanguage == .et {
@@ -1031,16 +1086,20 @@ public final class ConversationViewModel {
             }
         }
 
+        guard !Task.isCancelled, autoLiveStartToken == startToken else { return }
         guard await ensureMicPermission() else {
             errorMessage = "Microphone access is required for live voice translation."
             return
         }
-        guard sessionGeneration == startGen else { return }
+        guard !Task.isCancelled,
+              autoLiveStartToken == startToken,
+              sessionGeneration == startGen else { return }
 
         stopLiveSession(flushPlayback: true, deactivateAudioSession: false, endReason: "restart")
         // Advance WS callback epoch after tearing down any prior socket so async `.idle`
         // recovery snapshots queued by `ws.disconnect()` cannot clobber `.connecting`.
         wsCallbackEpoch.withLock { $0 &+= 1 }
+        lastReadySocketAttemptID = 0
         resetTransientDiagnostics()
         bindAudioEngineCallbacks()
         viewingTurnIndexFromEnd = 0
@@ -1076,11 +1135,13 @@ public final class ConversationViewModel {
         activeSessionSampleRateHz = audioRoute.isNarrowbandHardware ? 8_000 : 16_000
         syncAudioConfig()
         beginSessionTelemetry(mode: "auto")
+        installBinaryAudioCallback(expectedSessionGeneration: sessionGeneration)
 
         let options = sessionConnection.buildSessionStartOptions(direction: .auto, turnMode: "auto")
         ws.connect(options: options)
         audioEngine.setMuted(false)
         audioEngine.startCapture(clearManualBuffer: true)
+        noteCaptureStartedIfNeeded()
         setIdleTimerDisabled(true)
         startStalePruneLoop()
         sessionConnection.startStreamWatchdog()
@@ -1170,7 +1231,11 @@ public final class ConversationViewModel {
             isPlayingLiveAudio = false
         }
         wsCallbackEpoch.withLock { $0 &+= 1 }
+        lastReadySocketAttemptID = 0
         sessionGeneration &+= 1
+        invalidateInboundAudioGateForNewSession()
+        manualCaptureVerificationTask?.cancel()
+        manualCaptureVerificationTask = nil
         resetTransientDiagnostics()
         bindAudioEngineCallbacks()
         viewingTurnIndexFromEnd = 0
@@ -1211,10 +1276,15 @@ public final class ConversationViewModel {
         }
         activeSessionSampleRateHz = audioRoute.isNarrowbandHardware ? 8_000 : 16_000
         syncAudioConfig()
+        audioRoute.setHardwareInputMuted(false)
+        let expectedManualGen = sessionGeneration
+        installBinaryAudioCallback(expectedSessionGeneration: expectedManualGen)
 
         if useLocalTurn {
             audioEngine.setMuted(false)
             audioEngine.startCapture(clearManualBuffer: true)
+            noteCaptureStartedIfNeeded()
+            scheduleManualCaptureStartVerification(expectedGen: expectedManualGen)
             setIdleTimerDisabled(true)
             transcriptStage.startRecordingTimer()
             haptics?.play(.walkiePTTDown)
@@ -1234,15 +1304,66 @@ public final class ConversationViewModel {
         ws.connect(options: options)
         audioEngine.setMuted(false)
         audioEngine.startCapture(clearManualBuffer: true)
+        noteCaptureStartedIfNeeded()
+        scheduleManualCaptureStartVerification(expectedGen: expectedManualGen)
         setIdleTimerDisabled(true)
         transcriptStage.startRecordingTimer()
         sessionConnection.startStreamWatchdog()
         haptics?.play(.walkiePTTDown)
     }
 
+    private func scheduleManualCaptureStartVerification(expectedGen: UInt64) {
+        manualCaptureVerificationTask?.cancel()
+        manualCaptureVerificationTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(350))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.manualCaptureVerificationTask = nil
+            guard self.sessionGeneration == expectedGen,
+                  self.liveMode == "manual",
+                  self.liveState == .speaking else { return }
+            guard !self.audioEngine.isCapturing else {
+                self.captureHealRetryCount = 0
+                return
+            }
+            self.failManualCaptureStart(
+                reason: self.errorMessage ?? "Microphone capture failed to start. Tap to try again."
+            )
+        }
+    }
+
+    private func failManualCaptureStart(reason: String) {
+        guard liveMode == "manual", liveState == .speaking else { return }
+        manualCaptureVerificationTask?.cancel()
+        manualCaptureVerificationTask = nil
+        let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        let message = trimmed.isEmpty
+            ? "Microphone capture failed to start. Tap to try again."
+            : reason
+        errorMessage = message
+        toastCenter?.show(.init(
+            id: "manual-capture-failed",
+            message: message,
+            tone: .warning,
+            placement: .top
+        ))
+        stopLiveSession(flushPlayback: true, deactivateAudioSession: true, endReason: "capture_failed")
+    }
+
+    private func noteCaptureStartedIfNeeded() {
+        if audioEngine.isCapturing {
+            captureHealRetryCount = 0
+        }
+    }
+
     public func finishManualTurn() {
         invalidatePendingManualStart()
         guard liveMode == "manual", liveState == .speaking, let speaker = activeManualSpeaker else { return }
+        manualCaptureVerificationTask?.cancel()
+        manualCaptureVerificationTask = nil
         let expectedGen = sessionGeneration
         transcriptStage.stopRecordingTimer()
         updateLiveState(.translating)
@@ -1333,6 +1454,16 @@ public final class ConversationViewModel {
         invalidatePendingManualStart()
         guard liveMode == "manual" else { return }
         stopLiveSession()
+    }
+
+    /// Scene lifecycle hook: a tap-latched manual PTT recording must never keep
+    /// ticking/capturing in the background for the full 60 s cap on a dead socket.
+    public func handleAppDidEnterBackground() {
+        if liveMode == "manual", liveState == .speaking {
+            cancelManualTurn()
+        } else if liveMode == nil {
+            invalidatePendingManualStart()
+        }
     }
 
     public func interruptLivePlayback() {
@@ -1451,11 +1582,14 @@ public final class ConversationViewModel {
             || audioEngine.hasPendingLivePlayback
             || replayingTurnId != nil
         sessionGeneration &+= 1
+        invalidateInboundAudioGateForNewSession()
         activeManualFallbackTask?.cancel()
         activeManualFallbackTask = nil
         pendingManualFallback = nil
         manualCompletionDeadlineTask?.cancel()
         manualCompletionDeadlineTask = nil
+        manualCaptureVerificationTask?.cancel()
+        manualCaptureVerificationTask = nil
         captureHealRetryTask?.cancel()
         captureHealRetryTask = nil
         captureHealRetryGeneration = 0
@@ -1483,6 +1617,8 @@ public final class ConversationViewModel {
 
         handshakeBuffer.reset(mode: nil)
         wsCallbackEpoch.withLock { $0 &+= 1 }
+        lastReadySocketAttemptID = 0
+        sessionConnection.resetNetworkHandoffCoalescing()
         // Preserve audio callback epoch while intentionally draining trailing buffered TTS
         // (`flushPlayback == false && hasPendingOrActiveLivePlayback`) so the final
         // `onPlaybackStateChanged(isPlaying: false)` still deactivates the audio session.
@@ -1679,7 +1815,14 @@ public final class ConversationViewModel {
                 }
                 if !isStandaloneReplayOnly && (self.isAutoLiveActive || self.liveMode == "manual") {
                     let shouldNotifyServer = event.isSpeakerAudible || !event.isPlaying
-                    if shouldNotifyServer {
+                    // With multiple simultaneous turns pending, a turn-less "ended"
+                    // playbackState would make the backend settle ALL agent_text turns
+                    // and prematurely close sibling echo suppression. Per-turn
+                    // playback_progress updates close each turn instead.
+                    let isTurnlessEndedWithSiblings = !event.isSpeakerAudible
+                        && singleTurnId == nil
+                        && pendingTurnIds.count > 1
+                    if shouldNotifyServer && !isTurnlessEndedWithSiblings {
                         self.ws.send(
                             .playbackState(
                                 state: event.isSpeakerAudible ? "started" : "ended",
@@ -1698,6 +1841,10 @@ public final class ConversationViewModel {
                     guard let self,
                           self.audioCallbackEpoch.withLock({ $0 }) == callbackEpoch else { return }
                     self.errorMessage = msg
+                    if self.liveMode == "manual", self.liveState == .speaking {
+                        self.failManualCaptureStart(reason: msg)
+                        return
+                    }
                     self.scheduleAutoLiveCaptureHealRetryIfNeeded()
                 }
             },
@@ -1745,6 +1892,15 @@ public final class ConversationViewModel {
                     guard let self,
                           self.audioCallbackEpoch.withLock({ $0 }) == callbackEpoch,
                           self.audioEngineLease != nil, self.liveMode != nil else { return }
+                    if self.audioEngine.isCapturing {
+                        // A successful capture start/heal resets the bounded retry budget
+                        // so future transient capture failures can be healed again.
+                        self.captureHealRetryCount = 0
+                        if self.liveMode == "manual", self.liveState == .speaking {
+                            self.manualCaptureVerificationTask?.cancel()
+                            self.manualCaptureVerificationTask = nil
+                        }
+                    }
                     self.noteVpioTelemetryIfNeeded()
                     let previousAec = self.diagnostics.aecActive
                     self.syncAudioConfig()
@@ -1799,6 +1955,8 @@ public final class ConversationViewModel {
         let gate = inboundAudioGate
         let engine = audioEngine
         let epochLock = wsCallbackEpoch
+        let readySeqLock = readyEventSeq
+        let socket = ws
         let continuation = inboundStreamContinuation
         let stream = inboundStream
         inboundConsumerTask?.cancel()
@@ -1816,9 +1974,11 @@ public final class ConversationViewModel {
                     let sampleRate,
                     let fallbackPCM,
                     let audioFastEnqueued,
-                    let epoch
+                    let epoch,
+                    let sessionGeneration
                 ):
                     guard self.wsCallbackEpoch.withLock({ $0 }) == epoch,
+                          self.sessionGeneration == sessionGeneration,
                           self.liveMode != nil,
                           self.liveState != .idle else { continue }
                     self.handleBinaryAudioFrame(
@@ -1841,25 +2001,7 @@ public final class ConversationViewModel {
             )
             continuation.yield(.frame(frame, audioFastEnqueued: audioFastEnqueued, epoch: capturedEpoch))
         }
-        ws.onBinaryAudio = { ttsFrame in
-            let capturedEpoch = epochLock.withLock { $0 }
-            let audioFastEnqueued = InboundAudioFastPath.ingestBinary(
-                frame: ttsFrame,
-                gate: gate,
-                engine: engine
-            )
-            continuation.yield(
-                .binaryAudio(
-                    turnId: ttsFrame.turnId,
-                    targetLang: ttsFrame.targetLang,
-                    pcmByteCount: ttsFrame.pcm16LE.count,
-                    sampleRate: ttsFrame.sampleRate,
-                    fallbackPCM: audioFastEnqueued ? nil : ttsFrame.pcm16LE,
-                    audioFastEnqueued: audioFastEnqueued,
-                    epoch: capturedEpoch
-                )
-            )
-        }
+        installBinaryAudioCallback(expectedSessionGeneration: sessionGeneration)
         ws.onRttMeasured = { [weak self] rttMs in
             let capturedEpoch = epochLock.withLock { $0 }
             Task { @MainActor [weak self] in
@@ -1871,10 +2013,18 @@ public final class ConversationViewModel {
         }
         ws.onReconnecting = { [weak self] attempt in
             let capturedEpoch = epochLock.withLock { $0 }
+            let capturedAttemptID = socket.currentSocketAttemptID
+            let capturedReadySeq = readySeqLock.withLock { $0 }
             Task { @MainActor [weak self] in
                 guard let self,
                       self.wsCallbackEpoch.withLock({ $0 }) == capturedEpoch,
-                      self.isAutoLiveActive else { return }
+                      self.readyEventSeq.withLock({ $0 }) == capturedReadySeq else { return }
+                if capturedAttemptID != 0,
+                   (self.ws.currentSocketAttemptID != capturedAttemptID
+                    || self.lastReadySocketAttemptID == capturedAttemptID) {
+                    return
+                }
+                guard self.isAutoLiveActive else { return }
                 updateLiveState(.reconnecting)
                 self.sessionConnection.resetStreamWatchdog()
                 self.isStreamStalled = false
@@ -1914,17 +2064,33 @@ public final class ConversationViewModel {
         }
         ws.onDisconnected = { [weak self] reason in
             let capturedEpoch = epochLock.withLock { $0 }
+            let capturedAttemptID = socket.currentSocketAttemptID
+            let capturedReadySeq = readySeqLock.withLock { $0 }
             Task { @MainActor [weak self] in
                 guard let self,
-                      self.wsCallbackEpoch.withLock({ $0 }) == capturedEpoch else { return }
+                      self.wsCallbackEpoch.withLock({ $0 }) == capturedEpoch,
+                      self.readyEventSeq.withLock({ $0 }) == capturedReadySeq else { return }
+                if capturedAttemptID != 0,
+                   (self.ws.currentSocketAttemptID != capturedAttemptID
+                    || self.lastReadySocketAttemptID == capturedAttemptID) {
+                    return
+                }
                 self.handleSocketDisconnected(reason: reason)
             }
         }
         ws.onRecoveryStateChange = { [weak self] snapshot in
             let capturedEpoch = epochLock.withLock { $0 }
+            let capturedAttemptID = socket.currentSocketAttemptID
+            let capturedReadySeq = readySeqLock.withLock { $0 }
             Task { @MainActor [weak self] in
                 guard let self,
-                      self.wsCallbackEpoch.withLock({ $0 }) == capturedEpoch else { return }
+                      self.wsCallbackEpoch.withLock({ $0 }) == capturedEpoch,
+                      self.readyEventSeq.withLock({ $0 }) == capturedReadySeq else { return }
+                if capturedAttemptID != 0,
+                   (self.ws.currentSocketAttemptID != capturedAttemptID
+                    || self.lastReadySocketAttemptID == capturedAttemptID) {
+                    return
+                }
                 let isSupervisedAutoRetry = self.liveMode == "auto" && (
                     snapshot.phase == .offline
                         || (snapshot.phase == .degraded && snapshot.isRetryableDegraded)
@@ -2128,10 +2294,30 @@ public final class ConversationViewModel {
                   !self.sessionConnection.isInterrupted,
                   !self.isMicMuted else { return }
             self.sessionConnection.healAutoLiveCaptureIfNeeded()
-            if !self.audioEngine.isCapturing {
+            if self.audioEngine.isCapturing {
+                // Capture started/healed: reset the bounded budget for future episodes.
+                self.captureHealRetryCount = 0
+            } else {
                 self.scheduleAutoLiveCaptureHealRetryIfNeeded()
             }
         }
+    }
+
+    private func isTurnCompleteEmpty(turnId: Int) -> Bool {
+        let snapshot: LiveTurnSnapshot?
+        if turnId > 0 {
+            snapshot = turnBuffer.getTurn(turnId)
+        } else if let defaultTurn = turnBuffer.getTurn(0) {
+            snapshot = defaultTurn
+        } else {
+            let active = turnBuffer.getActiveTurns()
+            snapshot = active.count == 1 ? active.first : nil
+        }
+        guard let snapshot else { return true }
+        let original = (snapshot.input + (snapshot.provisionalInput ?? ""))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let translated = snapshot.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        return original.isEmpty && translated.isEmpty
     }
 
     private func handleServerFrame(_ frame: ServerLiveFrame, audioFastEnqueued: Bool = false) {
@@ -2155,9 +2341,20 @@ public final class ConversationViewModel {
             return
         }
         switch frame {
-        case .ready, .inputTranscript, .outputTranscript, .audio, .turnComplete, .bargeIn, .guardrailEvent:
+        case .ready, .inputTranscript, .outputTranscript, .audio, .bargeIn:
             // Genuine speech/translation-progress frames reset the translation-stall clock.
             sessionConnection.noteServerFrameReceived()
+        case .turnComplete(_, let turnId, _, _, _, _, _, _, _, _, _, _, _, _, _):
+            if isTurnCompleteEmpty(turnId: turnId) {
+                // Empty turnComplete is control traffic only and must not reset the
+                // deaf-ASR/unanswered-speech watchdog clock.
+                sessionConnection.noteControlFrameReceived()
+            } else {
+                sessionConnection.noteServerFrameReceived()
+            }
+        case .guardrailEvent:
+            // A guardrail verdict is control traffic; never mask a translation stall.
+            sessionConnection.noteControlFrameReceived()
         case .pong, .health, .devTelemetry, .devConfigAck, .gatheringSpeaker, .turnProgress, .error, .unknown:
             // Socket/control traffic proves only socket liveness; never mask an upstream stall.
             sessionConnection.noteSocketInbound()
@@ -2165,6 +2362,10 @@ public final class ConversationViewModel {
 
         switch frame {
         case .ready(let model, let liveModel, _, let sttRegion, let engine, let engineSubMode, _, _, _, _, _, _, let liveStt):
+            // Record readiness immediately so any async reconnect/disconnect callback
+            // captured before this `.ready` is dropped when its MainActor task runs.
+            readyEventSeq.withLock { $0 &+= 1 }
+            lastReadySocketAttemptID = ws.currentSocketAttemptID
             diagnostics.sessionModel = model
             if let liveStt {
                 diagnostics.sttBackend = liveStt.rawValue
@@ -2208,6 +2409,7 @@ public final class ConversationViewModel {
                     isAutoLivePausedForOffline = false
                     audioEngine.setMuted(false)
                     audioEngine.startCapture(clearManualBuffer: false)
+                    noteCaptureStartedIfNeeded()
                 } else {
                     // Socket is `.ready` (no longer offline); clear the offline pause flag
                     // and schedule bounded capture healing so a transient audio-route busy
@@ -2226,6 +2428,7 @@ public final class ConversationViewModel {
                 _ = audioRoute.ensureActive(profile: desiredCaptureProfile, intent: .tabletopFarField)
                 if audioRoute.isSessionActive {
                     audioEngine.startCapture(clearManualBuffer: false)
+                    noteCaptureStartedIfNeeded()
                 }
             }
             refreshInboundAudioGate()
@@ -2397,7 +2600,7 @@ public final class ConversationViewModel {
             if settings.autoPlayAudio,
                !isInterrupted,
                !(diagnostics.aecActive || sessionConnection.isIsolatedEarbudRoute) {
-                audioEngine.setModelResponding(true)
+                audioEngine.setModelResponding(true, turnId: turnId)
             } else if settings.autoPlayAudio,
                       !isInterrupted,
                       (!text.isEmpty || replaceText?.isEmpty == false) {
@@ -2467,7 +2670,7 @@ public final class ConversationViewModel {
                 let blocked = inboundAudioGate.withLock { $0.blockedTurnIds.contains(turnId) }
                 if !blocked {
                     if !audioFastEnqueued {
-                        audioEngine.setModelResponding(true)
+                        audioEngine.setModelResponding(true, turnId: turnId)
                     }
                     let resolvedTarget = targetLang ?? turnBuffer.getTurn(turnId)?.targetLang
                     noteLivePlaybackChunk(turnId: turnId, base64Pcm24k: base64Pcm24k, targetLang: resolvedTarget)
@@ -2510,15 +2713,26 @@ public final class ConversationViewModel {
             // Populate final playback-progress text BEFORE completing the stream so the
             // terminal `audioEnded: true` update carries the full output caption.
             playbackProgressTracker.updateText(turnId: progressTurnId, text: completed.output)
-            if let terminalUpdate = playbackProgressTracker.markStreamCompleted(turnId: progressTurnId) {
+            let hadRecordedLiveAudio = progressTurnId > 0
+                && playbackProgressTracker.pendingTurnIds.contains(progressTurnId)
+            if let terminalUpdate = playbackProgressTracker.markStreamCompleted(
+                turnId: progressTurnId,
+                nowMs: ProcessInfo.processInfo.systemUptime * 1000.0
+            ) {
                 sendPlaybackProgressUpdates([terminalUpdate])
+            } else if hadRecordedLiveAudio {
+                // Audio chunks (JSON or binary TTS) were already recorded for this turn:
+                // the engine's audioQueue may still be scheduling them asynchronously.
+                // Never force-finalize with playedMs=0 ahead of playback; let the
+                // tracker's bounded streamCompletedPlaybackGraceMs finalize unplayed turns.
+                ensurePlaybackProgressLoopRunning(emitImmediateTick: false)
             } else if !isPlayingLiveAudio && !audioEngine.hasPendingLivePlayback,
                       let forcedUpdate = playbackProgressTracker.forceFinalize(turnId: progressTurnId) {
                 // No active/queued playback can ever drain this turn: always close the
                 // backend agent_text segment with a terminal audioEnded update.
                 sendPlaybackProgressUpdates([forcedUpdate])
             }
-            audioEngine.notifyTurnCompleted()
+            audioEngine.notifyTurnCompleted(turnId: progressTurnId)
             transcriptStage.cancelVolatileCaptionFlush()
             let capturedPcm = audioEngine.takeCapturedTurnPCM24k(turnId: progressTurnId)
             if let telemetry {
@@ -2675,7 +2889,27 @@ public final class ConversationViewModel {
         case .guardrailEvent(let turnId, let reason, _, let action, let targetLang, _):
             diagnostics.guardrailRejectCount += 1
             diagnostics.lastGuardrailReason = reason
-            if action == "rejected" {
+            if action == "fallback" {
+                // A rescue with polished/LLM audio for the same turnId. Unblock any
+                // client-side repetition-defense gate block so the rescued TTS can play.
+                if let turnId {
+                    InboundAudioFastPath.unblockTurns([turnId], gate: inboundAudioGate)
+                    completedOrRejectedTurnIds.removeAll { $0 == turnId }
+                    explicitlyBlockedTurnIds.removeAll { $0 == turnId }
+                    guardrailRejectedReasonByTurnId.removeValue(forKey: turnId)
+                    let hadQueuedAudio = playbackProgressTracker.pendingTurnIds.contains(turnId)
+                        || turnTargetLangById[turnId] != nil
+                    if hadQueuedAudio {
+                        // Turn-scoped cancel only: never flush sibling turns' audio.
+                        audioEngine.cancelLivePlayback(turnId: turnId)
+                    }
+                    if let targetLang {
+                        turnTargetLangById[turnId] = targetLang
+                    }
+                }
+                // Keep the buffered caption and playback progress so the replacement
+                // can land cleanly; do NOT send cancelPlayback or global flush.
+            } else if action == "rejected" {
                 if let turnId {
                     if guardrailRejectedReasonByTurnId[turnId] == nil,
                        guardrailRejectedReasonByTurnId.count >= Self.maxGuardrailRejectedReasonEntries,
@@ -2686,19 +2920,24 @@ public final class ConversationViewModel {
                     InboundAudioFastPath.blockTurns([turnId], gate: inboundAudioGate)
                     markTurnCompletedOrRejected(turnId, explicit: true)
                     turnTargetLangById.removeValue(forKey: turnId)
+                    // Turn-scoped cancellation keeps sibling simultaneous turns playing.
+                    audioEngine.cancelLivePlayback(turnId: turnId)
+                    // Always clear modelResponding / echo-shield state for the rejected
+                    // turn so half-duplex capture can never wedge.
+                    audioEngine.notifyTurnCompleted(turnId: turnId)
+                    ws.send(.cancelPlayback(turnId: turnId))
                 }
                 let resolvedTarget = targetLang ?? turnId.flatMap { turnBuffer.getTurn($0)?.targetLang }
-                let shouldFlushAndCancel: Bool
                 if turnId == nil {
                     // Broadcast guardrail rejection with no turn id must never wipe an
-                    // unrelated latest caption or cancel another turn's playback progress.
-                    shouldFlushAndCancel = resolvedTarget == nil || resolvedTarget == activePlaybackTargetLang
-                } else {
-                    shouldFlushAndCancel = true
-                }
-                if shouldFlushAndCancel {
-                    audioEngine.flushLivePlayback()
-                    ws.send(.cancelPlayback(turnId: turnId))
+                    // unrelated latest caption or cancel another turn's playback.
+                    let shouldFlushAndCancel = resolvedTarget == nil
+                        || resolvedTarget == activePlaybackTargetLang
+                    if shouldFlushAndCancel {
+                        audioEngine.flushLivePlayback()
+                        audioEngine.notifyTurnCompleted()
+                        ws.send(.cancelPlayback(turnId: nil))
+                    }
                 }
                 if let resolvedTarget {
                     if activePlaybackTargetLang == resolvedTarget {
@@ -2718,8 +2957,6 @@ public final class ConversationViewModel {
                     }
                 }
             }
-            // action == "fallback" is a rescue with polished/LLM audio for the same turnId:
-            // keep the buffered caption and playback progress so the replacement can land cleanly.
 
         case .health(let event):
             KhuuUsageTelemetry.logHealthEvent(
@@ -2728,6 +2965,7 @@ public final class ConversationViewModel {
                 sid: sessionTelemetrySid
             )
             sessionConnection.handleHealthEvent(event)
+            noteCaptureStartedIfNeeded()
 
         case .devTelemetry(let telemetry):
             diagnostics.latestTurnTelemetry = telemetry
@@ -2756,6 +2994,7 @@ public final class ConversationViewModel {
     internal func evaluateStreamWatchdog(nowMs: Double = ProcessInfo.processInfo.systemUptime * 1000.0) {
         flushPendingConfirmedSpeechIfEligible()
         sessionConnection.evaluateStreamWatchdog(nowMs: nowMs)
+        noteCaptureStartedIfNeeded()
     }
 
     private func scheduleVolatileCaptionFlush() {
@@ -2783,7 +3022,7 @@ public final class ConversationViewModel {
         let blocked = inboundAudioGate.withLock { $0.blockedTurnIds.contains(turnId) }
         guard !blocked else { return }
         if !audioFastEnqueued {
-            audioEngine.setModelResponding(true)
+            audioEngine.setModelResponding(true, turnId: turnId)
         }
         let resolvedTarget = targetLang ?? turnBuffer.getTurn(turnId)?.targetLang
         noteLivePlaybackByteCount(
@@ -2956,7 +3195,9 @@ public final class ConversationViewModel {
             markTurnCompletedOrRejected(turnId)
             turnTargetLangById.removeValue(forKey: turnId)
         }
-        audioEngine.flushLivePlayback()
+        // Turn-scoped cancel so a repetition loop in one simultaneous turn never
+        // flushes a healthy sibling turn's queued/playing audio.
+        audioEngine.cancelLivePlayback(turnId: turnId)
         ws.send(.cancelPlayback(turnId: turnId))
         let resolvedTarget = targetLang ?? snapshot.targetLang
         if let resolvedTarget {
@@ -3710,6 +3951,44 @@ public final class ConversationViewModel {
 
     // MARK: - Inbound Audio Fast-Path Gate
 
+    /// Installs a binary TTS callback tagged with the current session generation so an
+    /// in-flight old-session callback captured before a reconnect/restart is discarded.
+    private func installBinaryAudioCallback(expectedSessionGeneration: UInt64) {
+        let gate = inboundAudioGate
+        let engine = audioEngine
+        let epochLock = wsCallbackEpoch
+        let continuation = inboundStreamContinuation
+        ws.onBinaryAudio = { ttsFrame in
+            let capturedEpoch = epochLock.withLock { $0 }
+            let audioFastEnqueued = InboundAudioFastPath.ingestBinary(
+                frame: ttsFrame,
+                gate: gate,
+                engine: engine,
+                expectedSessionGeneration: expectedSessionGeneration
+            )
+            continuation.yield(
+                .binaryAudio(
+                    turnId: ttsFrame.turnId,
+                    targetLang: ttsFrame.targetLang,
+                    pcmByteCount: ttsFrame.pcm16LE.count,
+                    sampleRate: ttsFrame.sampleRate,
+                    fallbackPCM: audioFastEnqueued ? nil : ttsFrame.pcm16LE,
+                    audioFastEnqueued: audioFastEnqueued,
+                    epoch: capturedEpoch,
+                    sessionGeneration: expectedSessionGeneration
+                )
+            )
+        }
+    }
+
+    private func invalidateInboundAudioGateForNewSession() {
+        let gen = sessionGeneration
+        inboundAudioGate.withLock { state in
+            state.sessionGeneration = gen
+            state.liveModeActive = false
+        }
+    }
+
     private func refreshInboundAudioGate(resetTurnState: Bool = false) {
         let autoPlay = settings.autoPlayAudio
         let interrupted = isInterrupted
@@ -3799,7 +4078,8 @@ private enum InboundEvent: Sendable {
         sampleRate: Int,
         fallbackPCM: Data?,
         audioFastEnqueued: Bool,
-        epoch: UInt64
+        epoch: UInt64,
+        sessionGeneration: UInt64
     )
 }
 
@@ -3849,9 +4129,12 @@ private enum InboundAudioFastPath {
             return false
 
         case .guardrailEvent(let turnId, _, _, let action, _, _):
-            // "fallback" rescues the same turnId with polished/LLM audio: never block it.
+            // "fallback" rescues the same turnId with polished/LLM audio: unblock any
+            // client-side repetition defense block so the rescued audio can play.
             if action == "rejected" {
                 closeGate(gate, turnId: turnId)
+            } else if action == "fallback", let turnId {
+                unblockTurns([turnId], gate: gate)
             }
             return false
 
@@ -3886,7 +4169,7 @@ private enum InboundAudioFastPath {
                     return false
                 }
                 let bus = resolveBus(targetLang: resolvedTarget, state: state)
-                engine.setModelResponding(true)
+                engine.setModelResponding(true, turnId: turnId)
                 engine.enqueueLivePCM24k(pcm16LE: pcm, turnId: turnId, bus: bus)
                 return true
             }
@@ -3900,7 +4183,8 @@ private enum InboundAudioFastPath {
     static func ingestBinary(
         frame: LiveBinaryTtsFrame,
         gate: KhuuStateLock<InboundAudioGateState>,
-        engine: any LiveAudioEngineProviding
+        engine: any LiveAudioEngineProviding,
+        expectedSessionGeneration: UInt64? = nil
     ) -> Bool {
         let turnId = frame.turnId
         if let targetLang = frame.targetLang {
@@ -3909,7 +4193,8 @@ private enum InboundAudioFastPath {
             }
         }
         let eligible = gate.withLock { state -> Bool in
-            state.liveModeActive
+            (expectedSessionGeneration == nil || state.sessionGeneration == expectedSessionGeneration)
+                && state.liveModeActive
                 && state.autoPlayAudio
                 && !state.isInterrupted
                 && !state.blockedTurnIds.contains(turnId)
@@ -3917,7 +4202,8 @@ private enum InboundAudioFastPath {
         }
         guard eligible else { return false }
         return gate.withLock { state in
-            guard state.liveModeActive,
+            guard expectedSessionGeneration == nil || state.sessionGeneration == expectedSessionGeneration,
+                  state.liveModeActive,
                   state.autoPlayAudio,
                   !state.isInterrupted,
                   !state.blockedTurnIds.contains(turnId),
@@ -3925,7 +4211,7 @@ private enum InboundAudioFastPath {
                 return false
             }
             let bus = resolveBus(targetLang: resolvedTarget, state: state)
-            engine.setModelResponding(true)
+            engine.setModelResponding(true, turnId: turnId)
             engine.enqueueLivePCM24k(pcm16LE: frame.pcm16LE, turnId: turnId, bus: bus)
             return true
         }
@@ -3953,6 +4239,16 @@ private enum InboundAudioFastPath {
             for turnId in turnIds {
                 blockTurn(&state, turnId)
             }
+        }
+    }
+
+    /// Removes turn ids from the fast-path blocklist (used when a server fallback
+    /// guardrail rescue arrives for a turn previously blocked by client defense).
+    static func unblockTurns(_ turnIds: [Int], gate: KhuuStateLock<InboundAudioGateState>) {
+        guard !turnIds.isEmpty else { return }
+        let blocked = Set(turnIds)
+        gate.withLock { state in
+            state.blockedTurnIds.removeAll { blocked.contains($0) }
         }
     }
 
