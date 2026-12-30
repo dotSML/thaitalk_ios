@@ -231,6 +231,8 @@ final class AudioSessionCoordinator {
     var isDualRouteActive: Bool = false
     /// True while DualRoute `.multiRoute` session configuration is active or settling HFP output channels.
     var isDualRouteSessionConfigured: Bool = false
+    /// True while Shared AirPods session configuration is active or awaiting A2DP negotiation.
+    private(set) var isSharedAirPodsSessionConfigured: Bool = false
     var dualRouteTopology: DualRouteChannelTopology = DualRouteChannelTopology()
     /// Channel count of the active hardware output route (2 for stereo A2DP / headphones).
     var outputChannelCount: Int = 0
@@ -300,7 +302,6 @@ final class AudioSessionCoordinator {
     private var sharedAirPodsRecheckGeneration: UInt64 = 0
     private var dualRouteRecheckTask: Task<Void, Never>?
     private var dualRouteRecheckGeneration: UInt64 = 0
-    private var isSharedAirPodsSessionConfigured = false
     private var sharedAirPodsFallbackExhausted = false
     private var lastDualRouteEligibilitySnapshot: Bool?
     private var inputPortUIDs: [String] = []
