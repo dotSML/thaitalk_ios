@@ -226,8 +226,8 @@ public final class LiveSpeechGate: Sendable {
     public static let boundaryFadeMs: Double = 15
     public static let coalesceSingleMaxBytes: Int = 6400
     public static let defaultPostPlaybackOpenWindowMs: Double = 1_500
-    public static let defaultConversationalHoldMs: Double = 13_500
-    public static let defaultComfortFloorGain: Double = 0.10
+    public static let defaultConversationalHoldMs: Double = 0
+    public static let defaultComfortFloorGain: Double = 0.0
     public static let defaultComfortFloorCrossfadeMs: Double = 30
 
     private struct FramePayload: Sendable, Equatable {

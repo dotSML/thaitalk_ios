@@ -383,7 +383,7 @@ test('Live 1 Full bridge returns config restart acks and rotates session in plac
   assert.ok(profileAck && 'pendingRestartKeys' in profileAck);
   assert.ok(profileAck.pendingRestartKeys.includes('partnerProfile'));
   const memoryAck = controller.updateMemory?.({
-    speakerMemory: { vocabulary: ['Siam'], corrections: [] },
+    speakerMemory: { vocabulary: [], corrections: [] },
   });
   assert.ok(memoryAck && 'pendingRestartKeys' in memoryAck);
   assert.ok(memoryAck.pendingRestartKeys.includes('memory'));
@@ -479,6 +479,113 @@ test('Live 1 Full bridge drops audio after client cancel and emits an empty comp
   emitModelAudio(openedParams.callbacks, 'VFdP');
   assert.equal(captured.audio.length, 1);
   emit(openedParams.callbacks, { turnComplete: true });
+  controller.close();
+});
+
+test('Live 1 Full bridge keeps output suppression across digital-silence PCM frames and clears it on audible speech', async () => {
+  const session = makeFakeSession();
+  const opened: OpenGeminiLiveNativeSessionParams[] = [];
+  const { options, captured } = makeOptions(session, opened, {
+    direction: 'en-to-th',
+  });
+  const controller = await connectGeminiLiveNativeBridge(options);
+  const callbacks = opened[0]!.callbacks;
+
+  // Guardrail rejection sets suppressOutputUntilTurnComplete.
+  emitInputTranscript(callbacks, 'Hello');
+  emitOutputTranscript(
+    callbacks,
+    'Sure, I can help you translate that! This phrase carries a warm nuance.'
+  );
+  assert.equal(captured.guardrail.length, 1);
+  assert.equal(captured.guardrail[0]?.action, 'rejected');
+
+  const silence = Buffer.alloc(640).toString('base64');
+  controller.sendAudioBase64(silence);
+  emitOutputTranscript(callbacks, 'สวัสดีครับ');
+  assert.equal(
+    captured.output.length,
+    0,
+    'digital-silence PCM frame must not clear output suppression'
+  );
+
+  const audible = Buffer.alloc(640);
+  for (let i = 0; i + 1 < audible.length; i += 2) {
+    audible.writeInt16LE(4000, i);
+  }
+  controller.sendAudioBase64(audible.toString('base64'));
+  emitOutputTranscript(callbacks, 'สวัสดีครับ');
+  assert.ok(
+    captured.output.some((entry) => entry.text === 'สวัสดีครับ'),
+    'audible speech PCM frame must clear output suppression'
+  );
+  controller.close();
+});
+
+test('Live 1 Full bridge applies live updateMemory by rotating idle sessions and defers active turns', async () => {
+  const sessions = [makeFakeSession(), makeFakeSession(), makeFakeSession()];
+  const opened: OpenGeminiLiveNativeSessionParams[] = [];
+  let openIndex = 0;
+  const { options } = makeOptions(sessions[0]!, opened, {
+    direction: 'en-to-th',
+  });
+  options.openGeminiLiveNativeSession = async (params) => {
+    opened.push(params);
+    return sessions[openIndex++] ?? makeFakeSession();
+  };
+  const controller = await connectGeminiLiveNativeBridge(options);
+  assert.equal(opened.length, 1);
+  const initialInstruction = String(
+    (opened[0]!.config as Record<string, unknown>).systemInstruction
+  );
+  assert.doesNotMatch(initialInstruction, /Siam/);
+
+  const memoryAck = controller.updateMemory?.({
+    speakerMemory: { vocabulary: ['Siam'], corrections: [] },
+    sessionGlossary: 'GlossaryTerm',
+    scenePreset: 'travel',
+    pausePacing: 'relaxed',
+    simultaneousSpeech: true,
+  });
+  assert.ok(memoryAck && 'pendingRestartKeys' in memoryAck);
+  assert.ok(memoryAck.pendingRestartKeys.includes('memory'));
+  await waitForCondition(
+    () => opened.length === 2 && sessions[0]!.closed,
+    2_000,
+    'idle memory rotation'
+  );
+  const secondInstruction = String(
+    (opened[1]!.config as Record<string, unknown>).systemInstruction
+  );
+  assert.match(secondInstruction, /Siam/);
+  assert.match(secondInstruction, /GlossaryTerm/);
+  assert.match(secondInstruction, /Scene: travel/);
+  assert.deepEqual(options.params.speakerMemory.vocabulary, ['Siam']);
+  assert.equal(options.params.sessionGlossary, 'GlossaryTerm');
+  assert.equal(options.params.scenePreset, 'travel');
+  assert.equal(options.params.pausePacing, 'relaxed');
+  assert.equal(options.params.simultaneousSpeech, true);
+
+  // Active turn defers the next memory rotation until turn completion.
+  const callbacks = opened[1]!.callbacks;
+  emitInputTranscript(callbacks, 'Hello');
+  emitOutputTranscript(callbacks, 'สวัสดีครับ');
+  controller.updateMemory?.({
+    speakerMemory: { vocabulary: ['Beta'], corrections: [] },
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(opened.length, 2, 'active turn must defer memory rotation');
+  emit(callbacks, { turnComplete: true });
+  await waitForCondition(
+    () => opened.length === 3 && sessions[1]!.closed,
+    2_000,
+    'active-turn deferred memory rotation'
+  );
+  const thirdInstruction = String(
+    (opened[2]!.config as Record<string, unknown>).systemInstruction
+  );
+  assert.match(thirdInstruction, /Beta/);
+  assert.doesNotMatch(thirdInstruction, /Siam/);
   controller.close();
 });
 

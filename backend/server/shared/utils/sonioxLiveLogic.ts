@@ -572,6 +572,15 @@ function collectSonioxContextTerms(
   }
 
   if (params.speakerMemory) {
+    // Explicitly bias recognition toward every learned correction's intended
+    // spelling/name. extractLearnedVocabForAsr also considers corrections, but
+    // filters terms (e.g. long phrases/generic words) that corrections should
+    // still keep; dedupe + length/count caps apply through pushTerm.
+    for (const correction of params.speakerMemory.corrections ?? []) {
+      if (!correction || typeof correction.meant !== 'string') continue;
+      if (!correction.meant.trim()) continue;
+      pushTerm(correction.meant);
+    }
     const learnedTerms = extractLearnedVocabForAsr(
       params.speakerMemory,
       params.direction,
@@ -4421,6 +4430,36 @@ export class SonioxSessionContextTracker {
     return true;
   }
 
+  /**
+   * Mid-session replacement for explicit client `contextSeed` updates.
+   * Unlike `seed()`, this can replace live turns or clear them entirely.
+   * Returns true only when at least one valid turn was seeded.
+   */
+  replace(turns: ContextMessage[]): boolean {
+    if (!Array.isArray(turns)) return false;
+    if (turns.length === 0) {
+      this.entries = [];
+      this.hasLiveTurns = false;
+      return false;
+    }
+    const valid = turns
+      .filter(isUsableContextMessage)
+      .slice(-this.maxTurns)
+      .map((item) => {
+        const speakerLabel = sanitizeSpeakerLabelForPrompt(item.speakerLabel);
+        return {
+          speaker: item.speaker,
+          originalText: item.originalText.trim().slice(0, 200),
+          translatedText: item.translatedText.trim().slice(0, 200),
+          ...(speakerLabel ? { speakerLabel } : {}),
+        };
+      });
+    if (valid.length === 0) return false;
+    this.entries = valid;
+    this.hasLiveTurns = true;
+    return true;
+  }
+
   push(turn: ContextMessage, speakerLabel?: string): boolean {
     if (!isUsableContextMessage(turn)) return false;
     this.hasLiveTurns = true;
@@ -4444,6 +4483,128 @@ export class SonioxSessionContextTracker {
     if (safeLimit === 0) return [];
     return this.entries.slice(-safeLimit).map((entry) => ({ ...entry }));
   }
+}
+
+const LATIN_OR_ASCII_HEARD_RE =
+  /^[\p{Script=Latin}\p{M}\p{N}\p{P}\p{Z}\p{S}]+$/u;
+const THAI_POLITE_PARTICLE_SUFFIX = '(?:\\s*(?:ครับ|ค่ะ|คะ|นะ))?';
+
+/**
+ * Deterministically rewrites learned ASR mishearings in finalized source text
+ * before MT/polish/caption commit. Latin/ASCII corrections only match whole
+ * Unicode letter/number tokens (case-insensitive); Thai/non-Latin corrections
+ * only apply to the entire utterance (optionally plus a polite particle) or,
+ * once >= 3 chars, as a substring match.
+ */
+export function applySpeakerMemoryCorrectionsToTranscript(
+  text: string,
+  speakerMemory: SpeakerMemory | undefined,
+  sourceLang?: 'en' | 'th' | 'et'
+): string {
+  if (typeof text !== 'string' || text.length === 0) return text;
+  const corrections = speakerMemory?.corrections;
+  if (!Array.isArray(corrections) || corrections.length === 0) return text;
+
+  const applicable = corrections
+    .map((correction) => ({
+      heard:
+        typeof correction?.heard === 'string' ? correction.heard.trim() : '',
+      meant:
+        typeof correction?.meant === 'string' ? correction.meant.trim() : '',
+      lang: correction?.lang,
+    }))
+    .filter((correction) => {
+      if (!correction.heard || !correction.meant) return false;
+      if (correction.heard.length < 2) return false;
+      if (
+        correction.lang &&
+        sourceLang &&
+        correction.lang !== sourceLang
+      ) {
+        return false;
+      }
+      return true;
+    })
+    .sort((a, b) => b.heard.length - a.heard.length);
+
+  if (applicable.length === 0) return text;
+
+  let result = text;
+  for (const correction of applicable) {
+    const { heard, meant } = correction;
+    if (LATIN_OR_ASCII_HEARD_RE.test(heard)) {
+      const matcher = new RegExp(
+        `(?<![\\p{L}\\p{N}])${escapeRegexLiteral(heard)}(?![\\p{L}\\p{N}])`,
+        'giu'
+      );
+      result = result.replace(matcher, () => meant);
+      continue;
+    }
+    const escaped = escapeRegexLiteral(heard);
+    const entireUtteranceMatcher = new RegExp(
+      `^${escaped}${THAI_POLITE_PARTICLE_SUFFIX}$`,
+      'u'
+    );
+    if (entireUtteranceMatcher.test(result.trim())) {
+      const leadingWhitespace = result.match(/^\s*/u)?.[0] ?? '';
+      result = `${leadingWhitespace}${meant}${result.slice(
+        leadingWhitespace.length + heard.length
+      )}`;
+      continue;
+    }
+    if (heard.length >= 3 && result.includes(heard)) {
+      result = result.split(heard).join(meant);
+    }
+  }
+  return result;
+}
+
+/**
+ * Returns whether a finalized turn is reliable enough to anchor future
+ * translation context in `<readonly_context>`. Low-confidence or mostly
+ * uncertain turns are withheld so mishearings cannot poison later turns.
+ */
+export function shouldPushTurnToSessionContext(params: {
+  sourceText: string;
+  avgConfidence?: number;
+  uncertainSpans?: ReadonlyArray<{ start: number; end: number }>;
+}): boolean {
+  if (
+    params.avgConfidence !== undefined &&
+    Number.isFinite(params.avgConfidence) &&
+    params.avgConfidence < 0.62
+  ) {
+    return false;
+  }
+  const sourceText =
+    typeof params.sourceText === 'string' ? params.sourceText : '';
+  const trimmedLength = sourceText.trim().length;
+  if (
+    trimmedLength > 0 &&
+    Array.isArray(params.uncertainSpans) &&
+    params.uncertainSpans.length > 0
+  ) {
+    const maxLength = sourceText.length;
+    let coveredLength = 0;
+    for (const span of params.uncertainSpans) {
+      if (!span) continue;
+      const rawStart =
+        typeof span.start === 'number' && Number.isFinite(span.start)
+          ? span.start
+          : 0;
+      const rawEnd =
+        typeof span.end === 'number' && Number.isFinite(span.end)
+          ? span.end
+          : 0;
+      const start = Math.max(0, Math.min(maxLength, rawStart));
+      const end = Math.max(start, Math.min(maxLength, rawEnd));
+      coveredLength += end - start;
+    }
+    if (coveredLength >= trimmedLength * 0.45) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function sanitizePromptDelimitedTextLengthPreserving(text: string): string {

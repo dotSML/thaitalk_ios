@@ -1,5 +1,6 @@
 import { GoogleGenAI, Modality, type LiveConnectConfig } from '@google/genai';
 import type {
+  ContextMessage,
   LanguageCode,
   PartnerLanguage,
   ToneRegister,
@@ -17,7 +18,12 @@ import {
   resolveGeminiLiveTranslateVoiceName,
 } from './shared/utils/geminiLiveTranslateLogic.ts';
 import { resamplePcm16Base64ForDuplex } from './shared/utils/geminiLiveDuplexLogic.ts';
-import { detectPrimaryLanguage } from './shared/utils/liveTranscriptLogic.ts';
+import {
+  cleanLiveTranscript,
+  detectPrimaryLanguage,
+  HARD_NON_SPEECH_PHANTOM_RE,
+  isForeignOrNoiseHallucination,
+} from './shared/utils/liveTranscriptLogic.ts';
 import {
   evaluateLiveOutputGate,
   LIVE_AUDIO_HOLD_BUDGET_MS,
@@ -91,6 +97,7 @@ interface TranslateSlot {
   guardrailRejected: boolean;
   foreignLanguageRejected: boolean;
   suppressedOutputUntilInput: boolean;
+  pendingConfigRotate: boolean;
   heldAudioBase64: string[];
   heldAudioBytes: number;
   heldAudioTimer: ReturnType<typeof setTimeout> | null;
@@ -339,6 +346,7 @@ export async function connectGeminiLiveTranslateBridge(
     guardrailRejected: false,
     foreignLanguageRejected: false,
     suppressedOutputUntilInput: false,
+    pendingConfigRotate: false,
     heldAudioBase64: [],
     heldAudioBytes: 0,
     heldAudioTimer: null,
@@ -408,6 +416,7 @@ export async function connectGeminiLiveTranslateBridge(
     slot.guardrailRejected = false;
     slot.foreignLanguageRejected = false;
     slot.suppressedOutputUntilInput = false;
+    slot.pendingConfigRotate = false;
     if (session) closeQuietly(session);
   };
 
@@ -453,6 +462,23 @@ export async function connectGeminiLiveTranslateBridge(
         ? params.sessionGlossary.split(/[,;\n]/).map((term) => term.trim())
         : []),
     ].filter((term): term is string => typeof term === 'string' && term.trim().length >= 2);
+
+  const isPhantomInputForDirection = (cleanedInput: string): boolean => {
+    if (!cleanedInput || HARD_NON_SPEECH_PHANTOM_RE.test(cleanedInput)) {
+      return true;
+    }
+    const thaiCheckLang = 'th' as unknown as PartnerLanguage;
+    if (params.direction === 'auto') {
+      return (
+        isForeignOrNoiseHallucination(cleanedInput, thaiCheckLang) &&
+        isForeignOrNoiseHallucination(cleanedInput, params.partnerLang)
+      );
+    }
+    if (params.direction === 'en-to-th' || params.direction === 'et-to-th') {
+      return isForeignOrNoiseHallucination(cleanedInput, params.partnerLang);
+    }
+    return isForeignOrNoiseHallucination(cleanedInput, thaiCheckLang);
+  };
 
   const validateSlotTurn = (slot: TranslateSlot, isFinal: boolean) =>
     evaluateLiveOutputGate({
@@ -569,16 +595,26 @@ export async function connectGeminiLiveTranslateBridge(
     turnId: number,
     verdict: { reason?: string; detail?: string }
   ) => {
+    const shouldSettleActiveTurn =
+      slot.currentTurnId === turnId && !slot.openPending;
     slot.guardrailRejected = true;
     slot.outputValidated = false;
     slot.bufferedTranscriptChunks = [];
     clearHeldAudio(slot);
+    slot.suppressedOutputUntilInput = true;
     emitGuardrailReject(
       turnId,
       slot.targetLang,
       verdict.reason ?? 'meta_commentary',
       verdict.detail
     );
+    if (shouldSettleActiveTurn) {
+      resetSlotTurnState(slot);
+      options.onTurnComplete(true, turnId, slotLangs(slot));
+    }
+    if (!closed && !isAborted() && !slot.openPending) {
+      void rebindSlot(slot, 'rotate');
+    }
   };
 
   const rejectInvalidFinalTurn = (
@@ -658,81 +694,85 @@ export async function connectGeminiLiveTranslateBridge(
     const langs = slotLangs(slot);
 
     if (content.inputTranscription?.text) {
-      const text = content.inputTranscription.text;
-      const rawLanguageCode = content.inputTranscription.languageCode;
-      const allowedLanguage = isAllowedTranslateInputLanguage(
-        rawLanguageCode,
-        params.partnerLang
+      const cleanedInput = cleanLiveTranscript(
+        content.inputTranscription.text
       );
-      if (!allowedLanguage) {
-        // Reject/suppress foreign speech instead of translating a third language.
-        const detail = primaryLanguageTag(rawLanguageCode) || rawLanguageCode || 'unknown';
-        if (!slot.foreignLanguageRejected) {
-          const rejectedTurnId = slot.currentTurnId;
-          if (rejectedTurnId !== null) {
-            rejectSlotTurn(slot, rejectedTurnId, {
-              reason: 'foreign_language',
-              detail,
-            });
-          } else {
-            options.onGuardrailEvent?.({
-              targetLang: slot.targetLang,
-              reason: 'foreign_language',
-              detail,
-              action: 'rejected',
-              atMs: Date.now(),
-            });
-          }
-        }
-        slot.suppressedOutputUntilInput = true;
-        slot.outputValidated = false;
-        slot.bufferedTranscriptChunks = [];
-        clearHeldAudio(slot);
-        slot.guardrailRejected = true;
-        slot.foreignLanguageRejected = true;
-      } else {
-        // Only a fresh genuine input transcript clears post-cancel suppression;
-        // raw 20ms audio frames must never clear it.
-        slot.suppressedOutputUntilInput = false;
-        if (slot.foreignLanguageRejected) {
-          slot.guardrailRejected = false;
-          slot.foreignLanguageRejected = false;
-        }
-        slot.currentInputText = (slot.currentInputText + text).slice(0, MAX_TRANSLATE_INPUT_TEXT_CHARS);
-        const taggedPrimary = primaryLanguageTag(rawLanguageCode);
-        const detectedSourceLang = detectPrimaryLanguage(
-          text,
+      const rawLanguageCode = content.inputTranscription.languageCode;
+      if (!isPhantomInputForDirection(cleanedInput)) {
+        const allowedLanguage = isAllowedTranslateInputLanguage(
+          rawLanguageCode,
           params.partnerLang
         );
-        const sourceLang: LanguageCode =
-          detectedSourceLang === 'th' || taggedPrimary === 'th'
-            ? 'th'
-            : params.partnerLang;
-        // In Auto mode both direction-locked slots receive the same mic audio.
-        // Emit each input caption once, from the slot that owns the detected source language.
-        const ownerSlot =
-          slots.find(
-            (candidate) =>
-              candidate.active &&
-              slotLangs(candidate).sourceLang === sourceLang
-          ) ??
-          (slot === primarySlot ? slot : undefined);
-        if (ownerSlot === slot) {
-          const targetLang: LanguageCode =
-            sourceLang === 'th' ? params.partnerLang : 'th';
-          const turnId = ensureTurnId(slot);
-          const now = Date.now();
-          const duplicateFromOtherSlot =
-            lastInputCaption !== null &&
-            lastInputCaption.slot !== slot &&
-            lastInputCaption.text === text &&
-            now - lastInputCaption.at < TRANSLATE_CAPTION_DEDUPE_WINDOW_MS;
-          if (!duplicateFromOtherSlot) {
-            lastInputCaption = { slot, text, at: now };
-            options.onInputTranscript(text, turnId, {
-              sourceLang,
-              targetLang,
-            });
+        if (!allowedLanguage) {
+          // Reject/suppress foreign speech instead of translating a third language.
+          const detail = primaryLanguageTag(rawLanguageCode) || rawLanguageCode || 'unknown';
+          if (!slot.foreignLanguageRejected) {
+            const rejectedTurnId = slot.currentTurnId;
+            if (rejectedTurnId !== null) {
+              rejectSlotTurn(slot, rejectedTurnId, {
+                reason: 'foreign_language',
+                detail,
+              });
+            } else {
+              options.onGuardrailEvent?.({
+                targetLang: slot.targetLang,
+                reason: 'foreign_language',
+                detail,
+                action: 'rejected',
+                atMs: Date.now(),
+              });
+            }
+          }
+          slot.suppressedOutputUntilInput = true;
+          slot.outputValidated = false;
+          slot.bufferedTranscriptChunks = [];
+          clearHeldAudio(slot);
+          slot.guardrailRejected = true;
+          slot.foreignLanguageRejected = true;
+        } else {
+          // Only a fresh genuine input transcript clears post-cancel suppression;
+          // raw 20ms audio frames must never clear it.
+          slot.suppressedOutputUntilInput = false;
+          if (slot.foreignLanguageRejected) {
+            slot.guardrailRejected = false;
+            slot.foreignLanguageRejected = false;
+          }
+          slot.currentInputText = (slot.currentInputText + cleanedInput).slice(0, MAX_TRANSLATE_INPUT_TEXT_CHARS);
+          const taggedPrimary = primaryLanguageTag(rawLanguageCode);
+          const detectedSourceLang = detectPrimaryLanguage(
+            cleanedInput,
+            params.partnerLang
+          );
+          const sourceLang: LanguageCode =
+            detectedSourceLang === 'th' || taggedPrimary === 'th'
+              ? 'th'
+              : params.partnerLang;
+          // In Auto mode both direction-locked slots receive the same mic audio.
+          // Emit each input caption once, from the slot that owns the detected source language.
+          const ownerSlot =
+            slots.find(
+              (candidate) =>
+                candidate.active &&
+                slotLangs(candidate).sourceLang === sourceLang
+            ) ??
+            (slot === primarySlot ? slot : undefined);
+          if (ownerSlot === slot) {
+            const targetLang: LanguageCode =
+              sourceLang === 'th' ? params.partnerLang : 'th';
+            const turnId = ensureTurnId(slot);
+            const now = Date.now();
+            const duplicateFromOtherSlot =
+              lastInputCaption !== null &&
+              lastInputCaption.slot !== slot &&
+              lastInputCaption.text === cleanedInput &&
+              now - lastInputCaption.at < TRANSLATE_CAPTION_DEDUPE_WINDOW_MS;
+            if (!duplicateFromOtherSlot) {
+              lastInputCaption = { slot, text: cleanedInput, at: now };
+              options.onInputTranscript(cleanedInput, turnId, {
+                sourceLang,
+                targetLang,
+              });
+            }
           }
         }
       }
@@ -803,23 +843,32 @@ export async function connectGeminiLiveTranslateBridge(
       const turnId = slot.currentTurnId ?? nextTurnId++;
       const output = slot.currentOutputText;
       let rejected = slot.guardrailRejected;
+      const generationBefore = slot.generation;
+      let settledByRotate = false;
       if (hadTurn && !rejected && !slot.suppressedOutputUntilInput) {
         rejected = rejectInvalidFinalTurn(slot, turnId);
-        if (!rejected && slot.openingBufferOpen) {
-          flushBufferedTranscripts(slot);
-        }
-        if (!rejected) {
-          flushHeldAudio(slot);
+        if (slot.generation !== generationBefore) {
+          settledByRotate = true;
+        } else {
+          if (!rejected && slot.openingBufferOpen) {
+            flushBufferedTranscripts(slot);
+          }
+          if (!rejected) {
+            flushHeldAudio(slot);
+          }
         }
       }
-      const hadAudio = slot.emittedAudio;
-      resetSlotTurnState(slot);
-      if (hadTurn) {
-        options.onTurnComplete(rejected || (!output && !hadAudio), turnId, {
-          sourceLang: langs.sourceLang,
-          targetLang: langs.targetLang,
-        });
+      if (!settledByRotate) {
+        const hadAudio = slot.emittedAudio;
+        resetSlotTurnState(slot);
+        if (hadTurn) {
+          options.onTurnComplete(rejected || (!output && !hadAudio), turnId, {
+            sourceLang: langs.sourceLang,
+            targetLang: langs.targetLang,
+          });
+        }
       }
+      maybeRebindPendingConfigSlot(slot);
       maybeRunDeferredPeriodicRotate();
     }
   };
@@ -989,6 +1038,7 @@ export async function connectGeminiLiveTranslateBridge(
       }
       return;
     }
+    slot.pendingConfigRotate = false;
     slot.openPending = true;
     const myGeneration = ++slot.generation;
     const isInitialSetup = reason === 'initial';
@@ -1068,6 +1118,10 @@ export async function connectGeminiLiveTranslateBridge(
       flushSlotPendingAudio(slot, session);
       scheduleIdleTeardown(slot);
       armSlotRotateTimer(slot);
+      if (slot.pendingConfigRotate) {
+        slot.pendingConfigRotate = false;
+        void rebindSlot(slot, 'rotate');
+      }
     } catch (err) {
       if (slot.generation === myGeneration) slot.openPending = false;
       if (closed || isAborted() || !slot.active || slot.generation !== myGeneration) {
@@ -1100,8 +1154,30 @@ export async function connectGeminiLiveTranslateBridge(
     }
   };
 
-  const rebindAllSlots = async (_reason: 'rotate' | 'config'): Promise<void> => {
+  const rebindAllSlots = async (reason: 'rotate' | 'config'): Promise<void> => {
+    if (reason === 'config') {
+      await Promise.all(
+        slots.map(async (slot) => {
+          if (!slot.active) return;
+          if (slot.currentTurnId !== null || slot.openPending) {
+            slot.pendingConfigRotate = true;
+            return;
+          }
+          await rebindSlot(slot, 'rotate');
+        })
+      );
+      return;
+    }
     await Promise.all(slots.map((slot) => rebindSlot(slot, 'rotate')));
+  };
+
+  const maybeRebindPendingConfigSlot = (slot: TranslateSlot) => {
+    if (closed || isAborted() || !slot.active || !slot.pendingConfigRotate) {
+      return;
+    }
+    if (slot.currentTurnId !== null || slot.openPending) return;
+    slot.pendingConfigRotate = false;
+    void rebindSlot(slot, 'rotate');
   };
 
   const requestPeriodicRotate = () => {
@@ -1239,7 +1315,10 @@ export async function connectGeminiLiveTranslateBridge(
       if (closed || isAborted()) return;
       outputAudioMuted = muted;
     },
-    onContextSeed: () => {},
+    onContextSeed: (turns: ContextMessage[], _options?: unknown) => {
+      if (closed) return;
+      params.recentContext = Array.isArray(turns) ? [...turns] : [];
+    },
     onCancelPlayback: (turnId?: number) => {
       if (closed || isAborted()) return;
       for (const slot of slots) {
@@ -1257,6 +1336,7 @@ export async function connectGeminiLiveTranslateBridge(
         // Drop stale upstream output/audio for the cancelled turn until the next input.
         slot.suppressedOutputUntilInput = true;
         resetSlotTurnState(slot);
+        maybeRebindPendingConfigSlot(slot);
       }
       maybeRunDeferredPeriodicRotate();
     },
@@ -1285,7 +1365,12 @@ export async function connectGeminiLiveTranslateBridge(
           if (slot.currentTurnId === null) continue;
           const turnId = slot.currentTurnId;
           const output = slot.currentOutputText;
+          const generationBefore = slot.generation;
           const rejected = rejectInvalidFinalTurn(slot, turnId);
+          if (slot.generation !== generationBefore) {
+            maybeRebindPendingConfigSlot(slot);
+            continue;
+          }
           if (!rejected && slot.openingBufferOpen) {
             flushBufferedTranscripts(slot);
           }
@@ -1296,6 +1381,7 @@ export async function connectGeminiLiveTranslateBridge(
             sourceLang: slot.targetLang === 'th' ? slot.sourceLang : 'th',
             targetLang: slot.targetLang,
           });
+          maybeRebindPendingConfigSlot(slot);
         }
         maybeRunDeferredPeriodicRotate();
       }
@@ -1308,7 +1394,47 @@ export async function connectGeminiLiveTranslateBridge(
       params.partnerProfile = nextProfile;
       void rebindAllSlots('config');
     },
-    updateMemory: () => {},
+    updateMemory: (update) => {
+      if (closed || isAborted()) return;
+      let instructionsChanged = false;
+      if (
+        update.speakerMemory !== undefined &&
+        JSON.stringify(update.speakerMemory) !==
+          JSON.stringify(params.speakerMemory)
+      ) {
+        params.speakerMemory = update.speakerMemory;
+        instructionsChanged = true;
+      }
+      if (
+        update.sessionGlossary !== undefined &&
+        update.sessionGlossary !== params.sessionGlossary
+      ) {
+        params.sessionGlossary = update.sessionGlossary;
+        instructionsChanged = true;
+      }
+      if (
+        update.scenePreset !== undefined &&
+        update.scenePreset !== params.scenePreset
+      ) {
+        params.scenePreset = update.scenePreset;
+        instructionsChanged = true;
+      }
+      if (
+        update.pausePacing !== undefined &&
+        update.pausePacing !== params.pausePacing
+      ) {
+        params.pausePacing = update.pausePacing;
+      }
+      if (
+        typeof update.simultaneousSpeech === 'boolean' &&
+        update.simultaneousSpeech !== params.simultaneousSpeech
+      ) {
+        params.simultaneousSpeech = update.simultaneousSpeech;
+      }
+      if (instructionsChanged) {
+        void rebindAllSlots('config');
+      }
+    },
     updateAmbient: () => {},
     updateGatheringSpeaker: () => {},
     updateDevConfig: () => ({

@@ -212,6 +212,10 @@ final class AudioTelemetryPublisher: @unchecked Sendable {
         ambientAnalyzer.setEnabled(enabled)
     }
 
+    func setAmbientBackgroundSuspended(_ suspended: Bool) {
+        ambientAnalyzer.setBackgroundSuspended(suspended)
+    }
+
     func configureAmbientAnalyzer(format: AVAudioFormat) {
         ambientAnalyzer.configure(format: format)
     }

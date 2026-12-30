@@ -423,11 +423,13 @@ test('Duplex bridge drops trailing audio for a cancelled turn and starts fresh a
   controller.close();
 });
 
-test('Duplex bridge rejects meta-commentary, echo, and unvalidated audio with zero output/audio', async (t) => {
+test('Duplex bridge rejects meta-commentary, echo, and unvalidated audio with zero output/audio and rotates poisoned sessions', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const first = new FakeDuplexSession('int_guard');
+  const second = new FakeDuplexSession('int_guard_2');
+  const third = new FakeDuplexSession('int_guard_3');
   const opened: OpenGeminiLiveDuplexSessionParams[] = [];
-  const { options, captured } = makeOptions([first], opened, {
+  const { options, captured } = makeOptions([first, second, third], opened, {
     direction: 'en-to-th',
   });
   const controller = await connectGeminiLiveDuplexBridge(options);
@@ -441,24 +443,32 @@ test('Duplex bridge rejects meta-commentary, echo, and unvalidated audio with ze
   );
   pushAudioStream(first, 's1', 'QkFE');
   await flush();
+  await flush();
   assert.equal(captured.outputTranscripts.length, 0);
   assert.equal(captured.audioChunks.length, 0);
   assert.equal(captured.guardrail.length, 1);
   assert.equal(captured.guardrail[0]?.action, 'rejected');
+  assert.equal(opened.length, 2, 'guardrail rejection must rotate to a fresh session');
+  assert.equal(opened[1]?.interactionId, undefined);
+  assert.equal(first.detachCalled, true);
 
-  // Turn 2 (new user input clears rejection suppression): same-language echo rejected.
-  pushUserTranscript(first, 'u2', 'Good morning');
-  pushModelTranscript(first, 'm2', 'Good morning');
-  pushAudioStream(first, 's2', 'QkFE');
+  // Turn 2 on the fresh session (new user input clears rejection suppression): same-language echo rejected.
+  pushUserTranscript(second, 'u2', 'Good morning');
+  pushModelTranscript(second, 'm2', 'Good morning');
+  pushAudioStream(second, 's2', 'QkFE');
+  await flush();
   await flush();
   assert.equal(captured.outputTranscripts.length, 0);
   assert.equal(captured.audioChunks.length, 0);
   assert.equal(captured.guardrail.length, 2);
   assert.equal(captured.guardrail[1]?.reason, 'echo');
+  assert.equal(opened.length, 3, 'echo guardrail rejection must rotate again');
+  assert.equal(opened[2]?.interactionId, undefined);
+  assert.equal(second.detachCalled, true);
 
   // Turn 3: audio-only output without a transcript is dropped rather than spoken.
-  pushUserTranscript(first, 'u3', 'Thank you');
-  pushAudioStream(first, 's3', 'T1JQ');
+  pushUserTranscript(third, 'u3', 'Thank you');
+  pushAudioStream(third, 's3', 'T1JQ');
   t.mock.timers.tick(LIVE_AUDIO_HOLD_BUDGET_MS);
   assert.equal(captured.audioChunks.length, 0);
   controller.close();
@@ -485,7 +495,7 @@ test('Duplex bridge returns restart acks for config updates and reconnects on go
   assert.ok(profileAck && 'pendingRestartKeys' in profileAck);
   assert.ok(profileAck.pendingRestartKeys.includes('partnerProfile'));
   const memoryAck = controller.updateMemory?.({
-    speakerMemory: { vocabulary: ['Siam'], corrections: [] },
+    speakerMemory: { vocabulary: [], corrections: [] },
   });
   assert.ok(memoryAck && 'pendingRestartKeys' in memoryAck);
   assert.ok(memoryAck.pendingRestartKeys.includes('memory'));
@@ -500,6 +510,124 @@ test('Duplex bridge returns restart acks for config updates and reconnects on go
   assert.equal(opened.length, 2);
   assert.equal(opened[1]?.interactionId, 'int_cfg');
   assert.equal(captured.closes.length, 0);
+  controller.close();
+});
+
+test('Duplex bridge keeps output suppression across digital-silence PCM frames and clears it on audible speech', async () => {
+  const first = new FakeDuplexSession('int_silence_1');
+  const second = new FakeDuplexSession('int_silence_2');
+  const opened: OpenGeminiLiveDuplexSessionParams[] = [];
+  const { options, captured } = makeOptions([first, second], opened, {
+    direction: 'en-to-th',
+  });
+  const controller = await connectGeminiLiveDuplexBridge(options);
+
+  // Trigger guardrail rejection: sets post-rejection suppression and rotates to a fresh session.
+  pushUserTranscript(first, 'u1', 'Hello');
+  pushModelTranscript(
+    first,
+    'm1',
+    'Sure, I can help you translate that! This phrase carries a warm nuance.'
+  );
+  await flush();
+  await flush();
+  assert.equal(captured.guardrail.length, 1);
+  assert.equal(opened.length, 2);
+
+  const silence = Buffer.alloc(640).toString('base64');
+  controller.sendAudioBase64(silence);
+  await flush();
+  pushModelTranscript(second, 'm2', 'สวัสดีครับ');
+  await flush();
+  assert.equal(
+    captured.outputTranscripts.length,
+    0,
+    'digital-silence PCM frame must not clear output suppression'
+  );
+
+  const audible = Buffer.alloc(640);
+  for (let i = 0; i + 1 < audible.length; i += 2) {
+    audible.writeInt16LE(4000, i);
+  }
+  controller.sendAudioBase64(audible.toString('base64'));
+  await flush();
+  pushModelTranscript(second, 'm3', 'สวัสดีครับ');
+  await flush();
+  assert.ok(
+    captured.outputTranscripts.some((entry) => entry.text === 'สวัสดีครับ'),
+    'audible speech PCM frame must clear output suppression'
+  );
+  controller.close();
+});
+
+test('Duplex bridge applies live updateMemory, clears interactionId, and rotates with updated instruction', async () => {
+  const first = new FakeDuplexSession('int_memory_old');
+  const second = new FakeDuplexSession('int_memory_new');
+  const opened: OpenGeminiLiveDuplexSessionParams[] = [];
+  const { options } = makeOptions([first, second], opened, {
+    direction: 'en-to-th',
+  });
+  const controller = await connectGeminiLiveDuplexBridge(options);
+  assert.doesNotMatch(opened[0]?.instruction ?? '', /Siam/);
+
+  const memoryAck = controller.updateMemory?.({
+    speakerMemory: { vocabulary: ['Siam'], corrections: [] },
+    sessionGlossary: 'GlossaryTerm',
+    scenePreset: 'travel',
+  });
+  assert.ok(memoryAck && 'pendingRestartKeys' in memoryAck);
+  assert.ok(memoryAck.pendingRestartKeys.includes('memory'));
+  await waitForCondition(
+    () => opened.length === 2,
+    1_500,
+    'memory update session rotation'
+  );
+  await flush();
+  assert.equal(opened[1]?.interactionId, undefined, 'poisoned interaction must not be resumed');
+  assert.match(opened[1]?.instruction ?? '', /Siam/);
+  assert.match(opened[1]?.instruction ?? '', /GlossaryTerm/);
+  assert.match(opened[1]?.instruction ?? '', /Scene: travel/);
+  assert.equal(first.detachCalled, true);
+  assert.deepEqual(options.params.speakerMemory.vocabulary, ['Siam']);
+  assert.equal(options.params.sessionGlossary, 'GlossaryTerm');
+  assert.equal(options.params.scenePreset, 'travel');
+  controller.close();
+});
+
+test('Duplex bridge clears interactionId and rotates cleanly on guardrail rejection', async () => {
+  const first = new FakeDuplexSession('int_guard_rotate');
+  const second = new FakeDuplexSession('int_guard_rotate_fresh');
+  const opened: OpenGeminiLiveDuplexSessionParams[] = [];
+  const { options, captured } = makeOptions([first, second], opened, {
+    direction: 'en-to-th',
+  });
+  const controller = await connectGeminiLiveDuplexBridge(options);
+
+  pushUserTranscript(first, 'u1', 'Hello');
+  pushModelTranscript(
+    first,
+    'm1',
+    'Sure, I can help you translate that! This phrase carries a warm nuance.'
+  );
+  await flush();
+  await waitForCondition(
+    () => opened.length === 2,
+    1_500,
+    'guardrail rejection session rotation'
+  );
+  await flush();
+  assert.equal(captured.guardrail.length, 1);
+  assert.equal(captured.guardrail[0]?.action, 'rejected');
+  assert.equal(opened[1]?.interactionId, undefined, 'guardrail rotation must not resume poisoned interaction');
+  assert.equal(first.detachCalled, true);
+
+  // Fresh session recovers after genuine user input clears rejection suppression.
+  pushUserTranscript(second, 'u2', 'Hello again');
+  pushModelTranscript(second, 'm2', 'สวัสดีครับ');
+  await flush();
+  assert.ok(
+    captured.outputTranscripts.some((entry) => entry.text === 'สวัสดีครับ')
+  );
   controller.close();
 });
 

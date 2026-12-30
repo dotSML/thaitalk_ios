@@ -940,13 +940,13 @@ struct StageBDevSettingsModelTests {
     func clientDevConfigStageBFields() throws {
         let defaults = ClientDevConfig()
         #expect(defaults.outputBusGain == 0.88)
-        #expect(defaults.idleSilencePauseMs == 30_000)
+        #expect(defaults.idleSilencePauseMs == 8_000)
         #expect(defaults.playbackHighPassCutoffHz == 160)
         #expect(defaults.playbackPeakLimiterEnabled == true)
         #expect(defaults.vpioColdStartOnsetRampMs == 200)
-        #expect(defaults.openStreamDuringAecPlayback == true)
-        #expect(defaults.conversationalHoldMs == 13_500)
-        #expect(defaults.comfortFloorGain == 0.10)
+        #expect(defaults.openStreamDuringAecPlayback == false)
+        #expect(defaults.conversationalHoldMs == 0)
+        #expect(defaults.comfortFloorGain == 0.0)
 
         let legacy = try JSONDecoder().decode(ClientDevConfig.self, from: Data("{}".utf8))
         #expect(legacy == defaults)

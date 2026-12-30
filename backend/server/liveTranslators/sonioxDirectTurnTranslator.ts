@@ -2,6 +2,7 @@ import type {
   LanguageCode,
   SpeakerGender,
   ThaiSpeechRegister,
+  UncertainSpan,
 } from '../shared/types/translator.ts';
 import type { PolishOutcome } from '../shared/utils/usageTelemetry.ts';
 import { extractPcmChunksFromWavBase64 } from '../shared/utils/audioCodec.ts';
@@ -28,10 +29,12 @@ import {
   type FastTranslationCoordinatorCallbacks,
 } from '../shared/utils/sonioxFastLiveLogic.ts';
 import {
+  applySpeakerMemoryCorrectionsToTranscript,
   buildSonioxToGeminiLiveSystemInstruction,
   buildSonioxToGeminiLiveTurnPrompt,
   extractStreamingTtsChunk,
   extractStreamingTtsGraphemeSafePrefix,
+  shouldPushTurnToSessionContext,
   type SonioxStreamMessage,
 } from '../shared/utils/sonioxLiveLogic.ts';
 import { auditThaiRegister } from '../shared/utils/registerAudit.ts';
@@ -185,6 +188,8 @@ interface DirectTurnRuntimeState {
   sourceLang?: LanguageCode;
   targetLang?: LanguageCode;
   sourceText: string;
+  avgConfidence?: number;
+  uncertainSpans?: UncertainSpan[];
   rawSonioxOutput: string;
   heldOutputPrefix: string;
   outputReleased: boolean;
@@ -1953,6 +1958,7 @@ export function createSonioxDirectTurnTranslator(
             speakerGender,
             partnerLanguage: host.params.partnerLang,
             partnerProfile: host.getPartnerProfile(),
+            speakerMemory: host.getEffectiveSpeakerMemory(),
             verifiedContext: host.contextTracker.getRecent(3),
             maxLatencyMs: polishLatencyBudgetMs,
             singleAttempt: true,
@@ -2055,11 +2061,19 @@ export function createSonioxDirectTurnTranslator(
       state.fallbackModel = usedPolished
         ? polishedModel || POLISH_FALLBACK_MODEL
         : undefined;
-      host.contextTracker.push({
-        speaker: sourceLang,
-        originalText: state.sourceText,
-        translatedText: spokenText,
-      });
+      if (
+        shouldPushTurnToSessionContext({
+          sourceText: state.sourceText,
+          avgConfidence: state.avgConfidence,
+          uncertainSpans: state.uncertainSpans,
+        })
+      ) {
+        host.contextTracker.push({
+          speaker: sourceLang,
+          originalText: state.sourceText,
+          translatedText: spokenText,
+        });
+      }
 
       state.fallbackInFlight = false;
       if (
@@ -2307,11 +2321,19 @@ export function createSonioxDirectTurnTranslator(
       } else {
         emitValidatedOutput(state, cleanFallback);
       }
-      host.contextTracker.push({
-        speaker: sourceLang,
-        originalText: state.sourceText,
-        translatedText: cleanFallback,
-      });
+      if (
+        shouldPushTurnToSessionContext({
+          sourceText: state.sourceText,
+          avgConfidence: state.avgConfidence,
+          uncertainSpans: state.uncertainSpans,
+        })
+      ) {
+        host.contextTracker.push({
+          speaker: sourceLang,
+          originalText: state.sourceText,
+          translatedText: cleanFallback,
+        });
+      }
 
       if (
         !state.completed &&
@@ -2384,12 +2406,17 @@ export function createSonioxDirectTurnTranslator(
     if (state.sourceText.trim()) return state.sourceText;
     const provisional = state.lastProvisionalSourceText.trim();
     if (!provisional) return '';
-    state.sourceText = provisional;
-    turnSourceTextById.set(state.turnId, provisional);
     const langs = host.getTurnLanguages(state.turnId);
     state.sourceLang ??= langs?.sourceLang;
     state.targetLang ??= langs?.targetLang;
-    return provisional;
+    const corrected = applySpeakerMemoryCorrectionsToTranscript(
+      provisional,
+      host.getEffectiveSpeakerMemory(),
+      state.sourceLang
+    );
+    state.sourceText = corrected;
+    turnSourceTextById.set(state.turnId, corrected);
+    return corrected;
   };
 
   const handoffPendingGuardrailRescue = (
@@ -2804,7 +2831,15 @@ export function createSonioxDirectTurnTranslator(
       return;
     }
 
-    if (sourceLang && state.sourceText.trim()) {
+    if (
+      sourceLang &&
+      state.sourceText.trim() &&
+      shouldPushTurnToSessionContext({
+        sourceText: state.sourceText,
+        avgConfidence: state.avgConfidence,
+        uncertainSpans: state.uncertainSpans,
+      })
+    ) {
       host.contextTracker.push({
         speaker: sourceLang,
         originalText: state.sourceText,
@@ -3275,6 +3310,9 @@ export function createSonioxDirectTurnTranslator(
       state.sourceLang = sourceLang;
       state.targetLang = targetLang;
       state.sourceText = task.cleanedOriginal;
+      state.avgConfidence = task.turn.avgConfidence;
+      state.uncertainSpans =
+        task.alignedUncertainSpans ?? task.turn.uncertainSpans;
       state.enqueuedAt = task.enqueuedAt;
       state.wasSpeakerSplit = task.turn.reason === 'speaker_change';
       if (task.gatheringSpeakerId) {

@@ -368,6 +368,83 @@ final class AudioCapturePipeline: @unchecked Sendable {
         return converter
     }
 
+    /// Downmixes non-VPIO multichannel `AURemoteIO` input (DualRoute `.multiRoute` exposes the
+    /// built-in mic on channel 0 and the headset/AirPods mic on channels 1+). When the built-in
+    /// speaker is active (`mutePrimarySpeakerMic`), channel 0 is muted so TTS speaker bleed does
+    /// not echo into STT while the headset mic stays live; otherwise all channels are summed.
+    /// Non-dualRoute multichannel input is averaged to mono.
+    internal static func downmixNonVpioMultichannelBufferIfNeeded(
+        _ inputBuffer: AVAudioPCMBuffer,
+        dualRouteSplitActive: Bool,
+        mutePrimarySpeakerMic: Bool
+    ) -> AVAudioPCMBuffer {
+        let format = inputBuffer.format
+        let channelCount = Int(format.channelCount)
+        guard channelCount >= 2,
+              format.commonFormat == .pcmFormatFloat32 else {
+            return inputBuffer
+        }
+        let frameCount = Int(inputBuffer.frameLength)
+        guard format.sampleRate > 0,
+              let monoFormat = AVAudioFormat(
+                  commonFormat: .pcmFormatFloat32,
+                  sampleRate: format.sampleRate,
+                  channels: 1,
+                  interleaved: false
+              ),
+              let monoBuffer = AVAudioPCMBuffer(
+                  pcmFormat: monoFormat,
+                  frameCapacity: inputBuffer.frameLength
+              ),
+              let monoData = monoBuffer.floatChannelData?[0] else {
+            return inputBuffer
+        }
+        monoBuffer.frameLength = inputBuffer.frameLength
+        guard frameCount > 0 else { return monoBuffer }
+
+        let sumStartChannel = (dualRouteSplitActive && mutePrimarySpeakerMic) ? 1 : 0
+        let scale: Float = dualRouteSplitActive ? 1.0 : (1.0 / Float(channelCount))
+        if sumStartChannel >= channelCount {
+            // Only the muted primary channel exists; emit silence instead of leaking it.
+            for frame in 0..<frameCount {
+                monoData[frame] = 0
+            }
+            return monoBuffer
+        }
+
+        if format.isInterleaved {
+            let srcList = UnsafeMutableAudioBufferListPointer(
+                UnsafeMutablePointer(mutating: inputBuffer.audioBufferList)
+            )
+            guard let rawBase = srcList.first?.mData else { return inputBuffer }
+            let base = rawBase.assumingMemoryBound(to: Float.self)
+            for frame in 0..<frameCount {
+                var sum: Float = 0
+                let frameBase = frame * channelCount
+                for channel in sumStartChannel..<channelCount {
+                    sum += base[frameBase + channel]
+                }
+                let scaled = sum * scale
+                monoData[frame] = dualRouteSplitActive
+                    ? max(-1.0, min(1.0, scaled))
+                    : scaled
+            }
+        } else {
+            guard let channels = inputBuffer.floatChannelData else { return inputBuffer }
+            for frame in 0..<frameCount {
+                var sum: Float = 0
+                for channel in sumStartChannel..<channelCount {
+                    sum += channels[channel][frame]
+                }
+                let scaled = sum * scale
+                monoData[frame] = dualRouteSplitActive
+                    ? max(-1.0, min(1.0, scaled))
+                    : scaled
+            }
+        }
+        return monoBuffer
+    }
+
     // MARK: - DSP Queue Configuration
 
     func scheduleCaptureDspConfiguration(
@@ -717,17 +794,52 @@ final class AudioCapturePipeline: @unchecked Sendable {
               let targetFormat = captureTargetFormat else {
             return
         }
-        guard let converter = resolveCaptureConverter(for: inputBuffer, targetFormat: targetFormat) else {
+
+        let snapshot = stateStore.withLockUnchecked { state -> (
+            isActive: Bool,
+            isVoiceProcessingActive: Bool,
+            dualRouteSplitActive: Bool,
+            mutePrimarySpeakerMic: Bool
+        ) in
+            let isActive = !state.isMuted && state.isCapturing && state.captureGeneration == generation
+            let mutePrimarySpeakerMic = !state.config.stereoEarbudSplitActive
+                && !state.config.headsetOutputIsolated
+                && (state.speakerLane.activeBuffers > 0
+                    || !state.speakerLane.pendingChunks.isEmpty
+                    || state.bothLane.activeBuffers > 0
+                    || !state.bothLane.pendingChunks.isEmpty
+                    || state.isExternalPlaying)
+            return (
+                isActive,
+                state.isVoiceProcessingActive,
+                state.config.dualRouteSplitActive,
+                mutePrimarySpeakerMic
+            )
+        }
+        guard snapshot.isActive else { return }
+
+        let captureInputBuffer: AVAudioPCMBuffer
+        if inputBuffer.format.channelCount >= 2,
+           !snapshot.isVoiceProcessingActive,
+           inputBuffer.format.commonFormat == .pcmFormatFloat32 {
+            captureInputBuffer = Self.downmixNonVpioMultichannelBufferIfNeeded(
+                inputBuffer,
+                dualRouteSplitActive: snapshot.dualRouteSplitActive,
+                mutePrimarySpeakerMic: snapshot.mutePrimarySpeakerMic
+            )
+        } else {
+            captureInputBuffer = inputBuffer
+        }
+
+        guard let converter = resolveCaptureConverter(
+            for: captureInputBuffer,
+            targetFormat: targetFormat
+        ) else {
             return
         }
 
-        let stillActive = stateStore.withLockUnchecked { state in
-            !state.isMuted && state.isCapturing && state.captureGeneration == generation
-        }
-        guard stillActive else { return }
-
         guard let converted = convertCaptureBuffer(
-            inputBuffer,
+            captureInputBuffer,
             targetFormat: targetFormat,
             converter: converter
         ) else {

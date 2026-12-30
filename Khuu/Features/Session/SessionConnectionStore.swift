@@ -2,12 +2,14 @@ import KhuuCore
 import AVFoundation
 import Foundation
 import Observation
+import os
 
 /// Connection, live-session state, capabilities, diagnostics, health banners, and
 /// audio-route/echo configuration for the Face-to-Face / Gathering coordinator.
 @MainActor
 @Observable
 public final class SessionConnectionStore {
+    private static let logger = Logger(subsystem: "ee.personal.khuu", category: "SessionConnectionStore")
     public internal(set) var capabilities: LiveCapabilities?
     public internal(set) var devSettings: DevSettingsState
     public internal(set) var liveState: LiveStreamState = .idle
@@ -65,6 +67,7 @@ public final class SessionConnectionStore {
     @ObservationIgnored private var lastFrameDiagnosticsSyncUptimeMs: Double = 0
     @ObservationIgnored private var pendingEchoGateSuppressedMs: Double = 0
     @ObservationIgnored private var lastSharedAirPodsNoticeShown: String?
+    @ObservationIgnored private var lastDualRouteNoticeShown: String?
     @ObservationIgnored private var runtimeEchoLeakUntilUptimeMs: Double = 0
     @ObservationIgnored private var runtimeEchoLeakTriggerCount: Int = 0
     @ObservationIgnored private var lastEchoLeakTriggerUptimeMs: Double = 0
@@ -621,10 +624,21 @@ public final class SessionConnectionStore {
         // visibly listening/connecting Auto session whose microphone stopped running,
         // instead of waiting for the full socket forced-reconnect deadline.
         let isAutoReadyState = currentLiveState == .listening || currentLiveState == .connecting
-        if isAutoLiveActive, decision.stalled || (isAutoReadyState && !audioEngine.isCapturing) {
+        if isAutoLiveActive, decision.stalled || (isAutoReadyState && !audioEngine.isCaptureRequestedOrActive) {
             healAutoLiveCaptureFromWatchdogIfNeeded()
         }
         if decision.shouldForceReconnect || socketDecision.shouldForceReconnect {
+            let reasonTag: String
+            if socketDecision.shouldForceReconnect {
+                reasonTag = "socket_stale"
+            } else if currentLiveState == .translating || activeTurns > 0 {
+                reasonTag = "translation_stall"
+            } else {
+                reasonTag = "unanswered_speech"
+            }
+            Self.logger.notice(
+                "Stream watchdog forcing live WS reconnect (trigger=\(reasonTag, privacy: .public), liveState=\(currentLiveState.rawValue, privacy: .public), activeTurns=\(activeTurns, privacy: .public))"
+            )
             ws.forceReconnect(reason: .watchdog)
         }
     }
@@ -635,7 +649,7 @@ public final class SessionConnectionStore {
               !isMicMuted,
               !isInterrupted,
               !capturePausedByInterruption,
-              !audioEngine.isCapturing else { return }
+              !audioEngine.isCaptureRequestedOrActive else { return }
         let nowMs = Self.monotonicNowMs()
         if lastWatchdogCaptureHealAttemptMs > 0,
            nowMs - lastWatchdogCaptureHealAttemptMs < Self.watchdogCaptureHealCooldownMs {
@@ -794,6 +808,9 @@ public final class SessionConnectionStore {
                 ws.probeLiveness()
             }
             if Self.parseConsecutiveStalls(from: event.detail) >= 2 {
+                Self.logger.notice(
+                    "Consecutive backend asr_stall escalation forcing live WS reconnect (trigger=asr_stall_escalation)"
+                )
                 ws.forceReconnect(reason: .watchdog)
             }
         }
@@ -853,6 +870,31 @@ public final class SessionConnectionStore {
             resetSimultaneousEchoHold()
         }
         syncAudioConfig()
+    }
+
+    /// Pure policy deciding whether VPIO (`AUVoiceIO`) should be bypassed for the active/effective
+    /// route profile:
+    /// - Shared AirPods requires plain stereo A2DP `AURemoteIO` (and must stay bypassed while
+    ///   activating or awaiting HFP→A2DP negotiation to prevent VPIO flip-flopping).
+    /// - DualRoute Whisper uses `.multiRoute` + `kAudioOutputUnitProperty_ChannelMap`, which
+    ///   `AUVoiceIO` rejects (`'dfcm'` -50 / `kAudioUnitErr_PropertyNotInUse` -10850).
+    public nonisolated static func shouldBypassVoiceProcessing(
+        activeProfile: KhuuAudioProfile,
+        effectiveProfile: KhuuAudioProfile,
+        isSessionActivating: Bool,
+        isSharedAirPodsSessionConfigured: Bool,
+        isDualRouteSessionConfigured: Bool = false
+    ) -> Bool {
+        if effectiveProfile == .sharedAirPods || effectiveProfile == .dualRouteWhisper {
+            return true
+        }
+        if activeProfile == .sharedAirPods && (isSessionActivating || isSharedAirPodsSessionConfigured) {
+            return true
+        }
+        if activeProfile == .dualRouteWhisper && (isSessionActivating || isDualRouteSessionConfigured) {
+            return true
+        }
+        return false
     }
 
     /// Default VPIO uplink AGC setting by route/mode: disabled for tabletop speakerphone,
@@ -947,7 +989,7 @@ public final class SessionConnectionStore {
         cfg.speechGateConfig = LiveSpeechGateConfig(
             preRollMs: LiveSpeechGate.preRollMs,
             minOnsetMs: LiveSpeechGate.softOnsetMs,
-            openStreamDuringAecPlayback: sonioxEligible ? true : nil,
+            openStreamDuringAecPlayback: sonioxEligible ? false : nil,
             postPlaybackOpenWindowMs: sonioxEligible ? LiveSpeechGate.defaultPostPlaybackOpenWindowMs : nil,
             conversationalHoldMs: sonioxEligible ? LiveSpeechGate.defaultConversationalHoldMs : nil,
             comfortFloorGain: sonioxEligible ? LiveSpeechGate.defaultComfortFloorGain : nil,
@@ -1009,7 +1051,7 @@ public final class SessionConnectionStore {
         cfg.isSonioxIdlePauseEligible = liveMode == "auto" && sonioxEligible
         cfg.idleSilencePauseMs = devSettings.enabled
             ? max(0, devSettings.client.idleSilencePauseMs)
-            : 30_000
+            : 8_000
 
         if devSettings.enabled {
             applyDevAudioConfig(to: &cfg, sonioxEligible: sonioxEligible)
@@ -1017,9 +1059,16 @@ public final class SessionConnectionStore {
             applyDefaultAudioConfig(to: &cfg, sonioxEligible: sonioxEligible)
         }
 
-        if audioRoute.effectiveProfile == .sharedAirPods {
-            // VoiceProcessingIO runs the I/O in voice-chat mode and can collapse output to mono.
-            // The earbuds are in-ear so AEC isn't needed; use plain stereo I/O for the L/R pan.
+        if Self.shouldBypassVoiceProcessing(
+            activeProfile: audioRoute.activeProfile,
+            effectiveProfile: audioRoute.effectiveProfile,
+            isSessionActivating: audioRoute.isSessionActivating,
+            isSharedAirPodsSessionConfigured: audioRoute.isSharedAirPodsSessionConfigured,
+            isDualRouteSessionConfigured: audioRoute.isDualRouteSessionConfigured
+        ) {
+            // VoiceProcessingIO collapses Shared AirPods A2DP to mono and rejects DualRoute
+            // `.multiRoute` properties (`'dfcm'` -50 / ChannelMap -10850). Use plain AURemoteIO
+            // and keep it stable while those profiles activate or negotiate stereo.
             cfg.aecConfirmedOn = false
             cfg.voiceProcessingAGC = false
         }
@@ -1116,6 +1165,15 @@ public final class SessionConnectionStore {
         } else {
             lastSharedAirPodsNoticeShown = nil
         }
+        if audioRoute.activeProfile == .dualRouteWhisper,
+           let notice = audioRoute.fallbackNotice {
+            if notice != lastDualRouteNoticeShown {
+                lastDualRouteNoticeShown = notice
+                toastCenter?.show(.init(id: "dual-route-whisper-route", message: notice, tone: .warning, placement: .top))
+            }
+        } else {
+            lastDualRouteNoticeShown = nil
+        }
         let desiredRate = audioRoute.isNarrowbandHardware ? 8_000 : 16_000
         if handleAudioRouteRateChangeIfNeeded(desiredRate: desiredRate) {
             return
@@ -1143,7 +1201,7 @@ public final class SessionConnectionStore {
               !isMicMuted,
               !isInterrupted,
               !capturePausedByInterruption,
-              !audioEngine.isCapturing else { return }
+              !audioEngine.isCaptureRequestedOrActive else { return }
         _ = audioRoute.ensureActive(profile: desiredCaptureProfile, intent: .tabletopFarField)
         if audioRoute.isSessionActive {
             audioEngine.startCapture(clearManualBuffer: false)

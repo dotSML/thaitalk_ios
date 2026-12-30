@@ -11,7 +11,9 @@ import {
 import { SONIOX_TTS_EU_WS_URL, SONIOX_TTS_GLOBAL_WS_URL } from './shared/utils/sonioxFastLiveLogic.ts';
 import { SonioxLanguageLaneRouter } from './shared/utils/sonioxDuplexLogic.ts';
 import {
+  SONIOX_STT_FORCED_FRESH_ROTATION_MAX_WAIT_MS,
   SONIOX_STT_HARD_ROTATE_AFTER_MS,
+  SONIOX_STT_IDLE_DECODER_RESET_MS,
   SONIOX_STT_KEEPALIVE_INTERVAL_MS,
   SONIOX_STT_MAX_PROCESSING_LAG_MS,
   SONIOX_STT_NO_ACCEPTED_TOKEN_STALL_MS,
@@ -5618,7 +5620,7 @@ test('SonioxSttSession preserves native recovery metadata when config-change mem
 });
 
 test('SonioxSttSession hard-rotates a busy stream after hardRotateAfterMs despite continuous loud speech', async () => {
-  assert.equal(SONIOX_STT_HARD_ROTATE_AFTER_MS, 10 * 60 * 1000);
+  assert.equal(SONIOX_STT_HARD_ROTATE_AFTER_MS, 5 * 60 * 1000);
   let delayedPongWs: WebSocket | null = null;
   const scenario = await createSttScenarioServer({
     onFirstStart: (ws) => ws.send(JSON.stringify({ type: 'pong' })),
@@ -6747,5 +6749,521 @@ test('SonioxSttSession requestFreshRotation defers while router busy or playback
     assert.equal(session.getLastSttReconnectCause(), 'loop_recovery');
   } finally {
     await teardownTestSttServer(session, server);
+  }
+});
+
+test('SonioxSttSession adapts ambient floor on steady Tier 1.5 room ambience to avoid false asr_stall while catching louder deaf speech', async () => {
+  const healthEvents: Array<Record<string, unknown>> = [];
+  let latestWs: WebSocket | null = null;
+  const server = await startTestWebSocketServer((ws) => {
+    latestWs = ws;
+    ws.on('message', (raw, isBinary) => {
+      if (isBinary) return;
+      const text = wsRawDataToUtf8(raw);
+      if (!text.startsWith('{')) return;
+      const msg = JSON.parse(text) as Record<string, unknown>;
+      if (msg.model || msg.type === 'ping') {
+        ws.send(JSON.stringify({ type: 'pong' }));
+      }
+    });
+  });
+  let session: SonioxSttSession | null = null;
+  try {
+    session = await connectTestSttSession(server.port, {
+      apiKey: 'sk_test_tier15_ambient_floor',
+      pingIntervalMs: 10_000,
+      staleTimeoutMs: 60_000,
+      asrStallTimeoutMs: 12_000,
+      zeroTokenSpeechStallTimeoutMs: 0,
+      noAcceptedTokenStallTimeoutMs: 250,
+      maxSessionMs: 60_000,
+      refreshIdleDelayMs: 5,
+      maxBufferedBytes: 512_000,
+    });
+    session.start(
+      makeBasicSttHandlers({
+        onHealthEvent: (event) =>
+          healthEvents.push(event as Record<string, unknown>),
+      })
+    );
+    await waitForCondition(
+      () => server.sockets.length >= 1 && latestWs !== null,
+      1_000,
+      'ambient floor test initial socket'
+    );
+
+    // Steady 0.010 RMS room hum (above static 0.008 speech threshold, below 0.018 ambient cap).
+    const roomHumPcm = Buffer.alloc(640);
+    for (let i = 0; i < 320; i++) {
+      roomHumPcm.writeInt16LE(i % 2 === 0 ? 330 : -330, i * 2);
+    }
+    session.sendAudioPcm16(roomHumPcm);
+    assert.notEqual(session['activeVoiceWithoutAcceptedSince'], null);
+
+    // Simulate >1.5s steady ambient warmup + >1.5s quiet voice gap while room hum continues.
+    const pastWarmup = Date.now() - 2_000;
+    session['steadyAmbientSinceAt'] = pastWarmup;
+    session['ambientFloorRms'] = 0.01;
+    session['lastAmbientFloorSampleAt'] = Date.now() - 20;
+    session['lastVoiceActivityAt'] = pastWarmup;
+    session['activeVoiceWithoutAcceptedSince'] = pastWarmup;
+
+    session.sendAudioPcm16(roomHumPcm);
+    assert.equal(
+      session['activeVoiceWithoutAcceptedSince'],
+      null,
+      'adapted ambient floor must clear voice-without-token tracking on steady room hum'
+    );
+
+    (
+      session as unknown as { runKeepaliveTick: () => void }
+    ).runKeepaliveTick();
+    assert.equal(
+      healthEvents.some((event) => event.code === 'asr_stall'),
+      false,
+      'steady Tier 1.5 room ambience must not trigger false asr_stall'
+    );
+
+    // Genuine louder human speech (~0.061 RMS, well above adaptive ceiling) must still arm and trip asr_stall.
+    const speechPcm = Buffer.alloc(640);
+    for (let i = 0; i < 320; i++) {
+      speechPcm.writeInt16LE(i % 2 === 0 ? 2_000 : -2_000, i * 2);
+    }
+    session.sendAudioPcm16(speechPcm);
+    assert.notEqual(
+      session['activeVoiceWithoutAcceptedSince'],
+      null,
+      'real speech above ambient floor must still arm deaf-ASR stall tracking'
+    );
+    session['activeVoiceWithoutAcceptedSince'] = Date.now() - 500;
+    (
+      session as unknown as { runKeepaliveTick: () => void }
+    ).runKeepaliveTick();
+    await waitForCondition(
+      () =>
+        healthEvents.some((event) => event.code === 'asr_stall') &&
+        server.sockets.length >= 2,
+      2_000,
+      'louder deaf speech still trips asr_stall recycle'
+    );
+  } finally {
+    await teardownTestSttServer(session, server);
+  }
+});
+
+test('SonioxSttSession soft-aged periodic refresh rotates cleanly during Tier 1.5 comfort-floor ambience without starving to hardRotateAfterMs', async () => {
+  const startPayloads: Array<Record<string, unknown>> = [];
+  const server = await startTestWebSocketServer((ws) => {
+    ws.on('message', (raw, isBinary) => {
+      if (isBinary) return;
+      const text = wsRawDataToUtf8(raw);
+      if (!text.startsWith('{')) return;
+      const msg = JSON.parse(text) as Record<string, unknown>;
+      if (msg.model) {
+        startPayloads.push(msg);
+        ws.send(JSON.stringify({ type: 'pong' }));
+        return;
+      }
+      if (msg.type === 'ping') {
+        ws.send(JSON.stringify({ type: 'pong' }));
+      }
+    });
+  });
+  let session: SonioxSttSession | null = null;
+  let comfortTimer: ReturnType<typeof setInterval> | null = null;
+  try {
+    session = await connectTestSttSession(server.port, {
+      apiKey: 'sk_test_soft_aged_comfort_floor_rotate',
+      pingIntervalMs: 30,
+      staleTimeoutMs: 60_000,
+      asrStallTimeoutMs: 60_000,
+      maxSessionMs: 60_000,
+      hardRotateAfterMs: 10 * 60 * 1000,
+      refreshIdleDelayMs: 5,
+      maxBufferedBytes: 512_000,
+    });
+    const commits: string[] = [];
+    let rotatedCount = 0;
+    session.start(
+      makeBasicSttHandlers({
+        isRouterIdle: () => true,
+        isPlaybackOrAgentTextActive: () => false,
+        onBeforeSocketCommit: (reason) => commits.push(reason),
+        onSessionRotated: () => {
+          rotatedCount += 1;
+        },
+      })
+    );
+    await waitForCondition(
+      () => startPayloads.length >= 1,
+      1_000,
+      'soft-aged comfort-floor initial socket'
+    );
+
+    // Continuous -20 dB comfort-floor ambience (RMS ~0.0020: above 0.0012 quiet floor, below 0.008 speech).
+    const comfortPcm = Buffer.alloc(640);
+    for (let i = 0; i < 320; i++) {
+      comfortPcm.writeInt16LE(i % 2 === 0 ? 66 : -66, i * 2);
+    }
+    session['streamOpenedAt'] = Date.now() - 6.5 * 60 * 1000;
+    session['lastVoiceActivityAt'] = Date.now() - 3_000;
+    session.sendAudioPcm16(comfortPcm);
+    comfortTimer = setInterval(() => {
+      session?.sendAudioPcm16(comfortPcm);
+    }, 20);
+
+    await waitForCondition(
+      () =>
+        server.sockets.length >= 2 &&
+        startPayloads.length >= 2 &&
+        rotatedCount >= 1,
+      2_500,
+      'soft-aged periodic refresh rotates during comfort floor'
+    );
+    assert.deepEqual(commits, ['periodic-session-refresh']);
+  } finally {
+    if (comfortTimer) clearInterval(comfortTimer);
+    await teardownTestSttServer(session, server);
+  }
+});
+
+test('SonioxSttSession scheduleMemoryRefresh({ forceFresh: true }) forces a fresh stream even when start config is unchanged and reconnect metadata exists', async () => {
+  const scenario = await createSttScenarioServer();
+  let session: SonioxSttSession | null = null;
+  try {
+    const commits: string[] = [];
+    session = await SonioxSttSession.connect({
+      apiKey: 'sk_test_memory_force_fresh',
+      inputSampleRate: 16000,
+      ambientNoisy: false,
+      isAborted: () => false,
+      buildStartConfig: makeSttStartConfig,
+      candidateUrls: [`ws://127.0.0.1:${scenario.port}/transcribe-websocket`],
+      connectTimeoutMs: 400,
+      verifyTimeoutMs: 20,
+      hedgeDelayMs: 10,
+      pingIntervalMs: 100_000,
+      staleTimeoutMs: 10_000,
+      refreshIdleDelayMs: 5,
+    });
+    session.start(
+      makeBasicSttHandlers({
+        onBeforeSocketCommit: (reason) => commits.push(reason),
+      })
+    );
+    await waitForCondition(
+      () =>
+        scenario.startPayloads.length === 1 &&
+        session?.['reconnectToken'] === 'tok-1',
+      1_000,
+      'forceFresh initial reconnect metadata'
+    );
+    session.scheduleMemoryRefresh({ forceFresh: true });
+    await waitForCondition(
+      () => scenario.startPayloads.length >= 2 && commits.length === 1,
+      2_000,
+      'forceFresh replacement stream'
+    );
+    assert.deepEqual(commits, ['memory_refresh']);
+    assert.equal(
+      scenario.reconnectCommands.length,
+      0,
+      'forceFresh must not use native recovery even when start config is unchanged'
+    );
+    assert.equal(scenario.startPayloads[1]?.reconnect_token, undefined);
+    assert.equal(scenario.startPayloads[1]?.last_request, undefined);
+  } finally {
+    session?.close();
+    await scenario.close();
+  }
+});
+
+test('SonioxSttSession scheduleMemoryRefresh completes promptly under continuous low-RMS comfort-floor ambience', async () => {
+  let delayedPongWs: WebSocket | null = null;
+  const scenario = await createSttScenarioServer({
+    onFirstStart: (ws) => ws.send(JSON.stringify({ type: 'pong' })),
+    onPing: (ws) => {
+      if (ws === delayedPongWs) return;
+      ws.send(JSON.stringify({ type: 'pong' }));
+    },
+    onFreshStart: (ws) => {
+      delayedPongWs = ws;
+      setTimeout(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'pong' }));
+        }
+      }, 80);
+    },
+  });
+  let session: SonioxSttSession | null = null;
+  let comfortTimer: ReturnType<typeof setInterval> | null = null;
+  try {
+    const commits: string[] = [];
+    session = await SonioxSttSession.connect({
+      apiKey: 'sk_test_memory_comfort_floor',
+      inputSampleRate: 16000,
+      ambientNoisy: false,
+      isAborted: () => false,
+      buildStartConfig: makeSttStartConfig,
+      candidateUrls: [`ws://127.0.0.1:${scenario.port}/transcribe-websocket`],
+      connectTimeoutMs: 400,
+      verifyTimeoutMs: 300,
+      hedgeDelayMs: 10,
+      pingIntervalMs: 100_000,
+      staleTimeoutMs: 10_000,
+      refreshIdleDelayMs: 20,
+      maxRecoveryBufferFrames: 64,
+    });
+    session.start(
+      makeBasicSttHandlers({
+        onBeforeSocketCommit: (reason) => commits.push(reason),
+      })
+    );
+    await waitForCondition(
+      () => scenario.startPayloads.length === 1,
+      1_000,
+      'comfort-floor initial start'
+    );
+    const comfortPcm = Buffer.alloc(640);
+    for (let i = 0; i < 320; i++) {
+      comfortPcm.writeInt16LE(i % 2 === 0 ? 66 : -66, i * 2);
+    }
+    session.sendAudioPcm16(comfortPcm);
+    session['lastVoiceActivityAt'] = Date.now() - 3_000;
+    comfortTimer = setInterval(() => {
+      session?.sendAudioPcm16(comfortPcm);
+    }, 10);
+    const startedAt = Date.now();
+    session.scheduleMemoryRefresh();
+    await waitForCondition(
+      () => scenario.startPayloads.length >= 2 && commits.length === 1,
+      2_000,
+      'comfort-floor memory refresh completion'
+    );
+    assert.ok(
+      Date.now() - startedAt < 3_500,
+      'memory refresh must not stall to STT_REFRESH_MAX_WAIT_MS under comfort-floor ambience'
+    );
+    assert.deepEqual(commits, ['memory_refresh']);
+    assert.equal(scenario.startPayloads[1]?.reconnect_token, undefined);
+  } finally {
+    if (comfortTimer) clearInterval(comfortTimer);
+    session?.close();
+    await scenario.close();
+  }
+});
+
+test('SonioxSttSession rotates a dirty decoder stream after idle decoder reset while an unused clean stream does not prematurely rotate', async () => {
+  const startPayloads: Array<Record<string, unknown>> = [];
+  let latestWs: WebSocket | null = null;
+  const server = await startTestWebSocketServer((ws) => {
+    latestWs = ws;
+    ws.on('message', (raw, isBinary) => {
+      if (isBinary) return;
+      const text = wsRawDataToUtf8(raw);
+      if (!text.startsWith('{')) return;
+      const msg = JSON.parse(text) as Record<string, unknown>;
+      if (msg.model) {
+        startPayloads.push(msg);
+        ws.send(JSON.stringify({ type: 'pong' }));
+        return;
+      }
+      if (msg.type === 'ping') {
+        ws.send(JSON.stringify({ type: 'pong' }));
+      }
+    });
+  });
+  let session: SonioxSttSession | null = null;
+  try {
+    const commits: string[] = [];
+    session = await connectTestSttSession(server.port, {
+      apiKey: 'sk_test_idle_decoder_reset',
+      pingIntervalMs: 100_000,
+      staleTimeoutMs: 60_000,
+      asrStallTimeoutMs: 60_000,
+      maxSessionMs: 60_000,
+      refreshIdleDelayMs: 20,
+      maxBufferedBytes: 512_000,
+    });
+    session.start(
+      makeBasicSttHandlers({
+        onBeforeSocketCommit: (reason) => commits.push(reason),
+      })
+    );
+    await waitForCondition(
+      () => startPayloads.length >= 1 && latestWs !== null,
+      1_000,
+      'decoder reset initial stream'
+    );
+
+    // Unused clean stream: even past the idle-reset window with low-RMS
+    // comfort-floor ambience, it must not rotate before maxSessionMs.
+    const cleanNow = Date.now();
+    session['streamOpenedAt'] =
+      cleanNow - SONIOX_STT_IDLE_DECODER_RESET_MS - 500;
+    session['lastAcceptedSpeechTokenAt'] =
+      cleanNow - SONIOX_STT_IDLE_DECODER_RESET_MS - 500;
+    session['lastVoiceActivityAt'] =
+      cleanNow - SONIOX_STT_IDLE_DECODER_RESET_MS - 500;
+    session['lastNonSilentAudioSentAt'] = cleanNow - 50;
+    assert.equal(session['streamHasDecoderHistory'], false);
+    (
+      session as unknown as { runKeepaliveTick: () => void }
+    ).runKeepaliveTick();
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    assert.equal(
+      startPayloads.length,
+      1,
+      'clean unused stream must not rotate at the idle decoder reset window'
+    );
+    assert.equal(commits.length, 0);
+
+    // Mark the stream dirty with genuine accepted speech, then let it go idle.
+    latestWs!.send(
+      JSON.stringify({
+        tokens: [{ text: 'hello', is_final: true, language: 'en' }],
+      })
+    );
+    await waitForCondition(
+      () => session?.['streamHasDecoderHistory'] === true,
+      1_000,
+      'accepted token marks decoder history'
+    );
+    const idleNow = Date.now();
+    session['streamOpenedAt'] =
+      idleNow - SONIOX_STT_IDLE_DECODER_RESET_MS - 500;
+    session['lastAcceptedSpeechTokenAt'] =
+      idleNow - SONIOX_STT_IDLE_DECODER_RESET_MS - 500;
+    session['lastVoiceActivityAt'] =
+      idleNow - SONIOX_STT_IDLE_DECODER_RESET_MS - 500;
+    session['lastNonSilentAudioSentAt'] = idleNow - 50;
+    const comfortPcm = Buffer.alloc(640);
+    for (let i = 0; i < 320; i++) {
+      comfortPcm.writeInt16LE(i % 2 === 0 ? 66 : -66, i * 2);
+    }
+    session.sendAudioPcm16(comfortPcm);
+    session['lastVoiceActivityAt'] =
+      idleNow - SONIOX_STT_IDLE_DECODER_RESET_MS - 500;
+    (
+      session as unknown as { runKeepaliveTick: () => void }
+    ).runKeepaliveTick();
+    await waitForCondition(
+      () => startPayloads.length >= 2 && commits.length === 1,
+      2_000,
+      'dirty decoder idle reset rotation'
+    );
+    assert.deepEqual(commits, ['periodic-session-refresh']);
+    assert.equal(startPayloads[1]?.reconnect_token, undefined);
+    assert.equal(session['streamHasDecoderHistory'], false);
+    (
+      session as unknown as { runKeepaliveTick: () => void }
+    ).runKeepaliveTick();
+    assert.equal(startPayloads.length, 2);
+  } finally {
+    session?.close();
+    await server.close();
+  }
+});
+
+test('SonioxSttSession requestFreshRotation forces a fresh stream after bounded max wait despite busy router and playback', async () => {
+  let delayedPongWs: WebSocket | null = null;
+  const scenario = await createSttScenarioServer({
+    onFirstStart: (ws) => ws.send(JSON.stringify({ type: 'pong' })),
+    onPing: (ws) => {
+      if (ws === delayedPongWs) return;
+      ws.send(JSON.stringify({ type: 'pong' }));
+    },
+    onFreshStart: (ws) => {
+      delayedPongWs = ws;
+      setTimeout(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'pong' }));
+        }
+      }, 40);
+    },
+  });
+  let session: SonioxSttSession | null = null;
+  try {
+    const commits: string[] = [];
+    let swaps = 0;
+    session = await SonioxSttSession.connect({
+      apiKey: 'sk_test_forced_busy_fresh_rotation',
+      inputSampleRate: 16000,
+      ambientNoisy: false,
+      isAborted: () => false,
+      buildStartConfig: makeSttStartConfig,
+      candidateUrls: [`ws://127.0.0.1:${scenario.port}/transcribe-websocket`],
+      connectTimeoutMs: 400,
+      verifyTimeoutMs: 300,
+      hedgeDelayMs: 10,
+      pingIntervalMs: 20,
+      staleTimeoutMs: 10_000,
+      refreshIdleDelayMs: 5,
+      maxSessionMs: 60_000,
+    });
+    session.start(
+      makeBasicSttHandlers({
+        isRouterIdle: () => false,
+        isPlaybackOrAgentTextActive: () => true,
+        onBeforeAsrStallSwap: () => {
+          swaps += 1;
+        },
+        onBeforeSocketCommit: (reason) => commits.push(reason),
+      })
+    );
+    await waitForCondition(
+      () => scenario.startPayloads.length >= 1,
+      1_000,
+      'forced busy rotation initial stream'
+    );
+    session.requestFreshRotation('loop_recovery');
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    assert.equal(
+      scenario.startPayloads.length,
+      1,
+      'short busy deferral must be preserved'
+    );
+    assert.equal(session['pendingLoopFreshRotation'], true);
+    session['pendingLoopFreshRotationSinceAt'] =
+      Date.now() - SONIOX_STT_FORCED_FRESH_ROTATION_MAX_WAIT_MS - 10;
+    await waitForCondition(
+      () =>
+        scenario.startPayloads.length >= 2 &&
+        commits.includes('periodic-session-refresh') &&
+        swaps >= 1,
+      2_000,
+      'forced busy fresh rotation after max wait'
+    );
+    assert.deepEqual(commits, ['periodic-session-refresh']);
+    assert.equal(scenario.startPayloads[1]?.reconnect_token, undefined);
+    assert.equal(session.getLastSttReconnectCause(), 'loop_recovery');
+    await waitForCondition(
+      () => session?.['recycleInFlight'] === false,
+      1_000,
+      'forced rotation recycle settled'
+    );
+
+    // Absolute hard-age ceiling also forces the busy swap without another wait.
+    session['streamOpenedAt'] =
+      Date.now() -
+      (Math.max(60_000, SONIOX_STT_HARD_ROTATE_AFTER_MS) + 30_000 + 100);
+    const swapsBefore = swaps;
+    session.requestFreshRotation('loop_recovery');
+    await waitForCondition(
+      () =>
+        scenario.startPayloads.length >= 3 &&
+        commits.length >= 2 &&
+        swaps > swapsBefore,
+      2_000,
+      'absolute hard-age ceiling forced busy rotation'
+    );
+    assert.deepEqual(commits, [
+      'periodic-session-refresh',
+      'periodic-session-refresh',
+    ]);
+    assert.equal(scenario.startPayloads[2]?.reconnect_token, undefined);
+  } finally {
+    session?.close();
+    await scenario.close();
   }
 });

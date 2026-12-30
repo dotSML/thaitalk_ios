@@ -309,6 +309,7 @@ private final class StubWalkieAudioEngine: LiveAudioEngineProviding, @unchecked 
         var lastPlayWavCompletion: (@Sendable () -> Void)? = nil
         var manualWavBase64: String? = nil
         var stopExportCount: Int = 0
+        var lastConfig: AudioCaptureConfig? = nil
     }
 
     private let lock = OSAllocatedUnfairLock(uncheckedState: State())
@@ -327,6 +328,7 @@ private final class StubWalkieAudioEngine: LiveAudioEngineProviding, @unchecked 
     var lastPlaybackBus: AudioOutputBus? { lock.withLockUnchecked { $0.lastPlaybackBus } }
     var lastPlayWavCompletion: (@Sendable () -> Void)? { lock.withLockUnchecked { $0.lastPlayWavCompletion } }
     var stopExportCount: Int { lock.withLockUnchecked { $0.stopExportCount } }
+    var lastConfig: AudioCaptureConfig? { lock.withLockUnchecked { $0.lastConfig } }
 
     func setAutoCompletePlayback(_ enabled: Bool) {
         lock.withLockUnchecked { $0.autoCompletePlayback = enabled }
@@ -336,7 +338,9 @@ private final class StubWalkieAudioEngine: LiveAudioEngineProviding, @unchecked 
         lock.withLockUnchecked { $0.manualWavBase64 = value }
     }
 
-    func updateConfig(_ config: AudioCaptureConfig) {}
+    func updateConfig(_ config: AudioCaptureConfig) {
+        lock.withLockUnchecked { $0.lastConfig = config }
+    }
     func setMuted(_ muted: Bool) {}
     func setModelResponding(_ responding: Bool) {}
     func setForcedHold(ms: Double) {}
@@ -385,6 +389,7 @@ final class WalkieViewModelTests: XCTestCase {
         let api: FakeWalkieAPI
         let ws: FakeWalkieWS
         let engine: StubWalkieAudioEngine
+        let route: AudioRouteController
         let persistence: LocalPersistence
         let keychain: KeychainStore
         let defaults: UserDefaults
@@ -425,7 +430,7 @@ final class WalkieViewModelTests: XCTestCase {
             keychain: keychain,
             micPermissionProvider: micPermissionProvider ?? { true }
         )
-        return Env(vm: vm, api: api, ws: ws, engine: engine, persistence: persistence, keychain: keychain, defaults: defaults, suiteName: suiteName, storageDirectory: storageDirectory)
+        return Env(vm: vm, api: api, ws: ws, engine: engine, route: route, persistence: persistence, keychain: keychain, defaults: defaults, suiteName: suiteName, storageDirectory: storageDirectory)
     }
 
     private func makeActiveRoomEnv() async -> Env {
@@ -1572,6 +1577,52 @@ final class WalkieViewModelTests: XCTestCase {
         XCTAssertTrue(cleared, "active replay completion must clear replay state")
         XCTAssertNil(vm.replayingMessageId)
         XCTAssertFalse(vm.replayingSlow)
+    }
+
+    func testWalkieReloadsAudioProfileAndConfiguresSharedAirPodsAndDualRouteBypass() async {
+        let env = await makeActiveRoomEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        var settings = UserSettings()
+        settings.dualRouteOutputPolicy = .splitByLanguage
+        let splitTopology = DualRouteChannelTopology(
+            primarySpeakerChannels: [0],
+            secondaryEarbudChannels: [1],
+            totalOutputChannels: 2
+        )
+        // Untagged targetLang under DualRoute splitByLanguage must fall back to defaultBus (both), never earbudsOnly.
+        assertDualRouteBus(
+            targetLang: nil,
+            effectiveProfile: .dualRouteWhisper,
+            topology: splitTopology,
+            settings: settings,
+            partnerLanguage: .en,
+            expected: .defaultBus
+        )
+
+        // Saving Shared AirPods after WalkieViewModel init must be picked up live on replay/capture
+        // and bypass VPIO (`aecConfirmedOn == false`) with isolated earbud output.
+        env.persistence.saveAudioProfileRaw(KhuuAudioProfile.sharedAirPods.rawValue)
+        let msg = makeWalkieMessage(
+            id: "m-shared-airpods",
+            targetLang: .th,
+            originalText: "Hello",
+            translatedText: "สวัสดี"
+        )
+        await vm.replayMessage(msg, slow: false)
+        XCTAssertEqual(env.route.effectiveProfile, .sharedAirPods)
+        XCTAssertEqual(env.engine.lastConfig?.aecConfirmedOn, false)
+        XCTAssertEqual(env.engine.lastConfig?.voiceProcessingAGC, false)
+        XCTAssertEqual(env.engine.lastConfig?.headsetOutputIsolated, true)
+        XCTAssertEqual(env.engine.lastPlaybackBus, .speakerOnly)
+
+        // DualRoute Whisper likewise bypasses VPIO on manual capture config.
+        env.persistence.saveAudioProfileRaw(KhuuAudioProfile.dualRouteWhisper.rawValue)
+        _ = env.route.ensureActive(profile: .dualRouteWhisper, intent: .handheldDirectional)
+        let dualCfg = vm.voiceStore.makeManualCaptureConfigForTesting()
+        XCTAssertFalse(dualCfg.aecConfirmedOn)
+        XCTAssertFalse(dualCfg.voiceProcessingAGC)
     }
 
 }

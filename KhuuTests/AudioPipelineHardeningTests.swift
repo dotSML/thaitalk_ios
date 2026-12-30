@@ -54,6 +54,19 @@ private final class AudioHardeningDoubleBox: @unchecked Sendable {
     }
 }
 
+private final class AudioHardeningIntBox: @unchecked Sendable {
+    private let lock: OSAllocatedUnfairLock<Int>
+
+    init(_ value: Int) {
+        lock = OSAllocatedUnfairLock(uncheckedState: value)
+    }
+
+    var value: Int {
+        get { lock.withLockUnchecked { $0 } }
+        set { lock.withLockUnchecked { $0 = newValue } }
+    }
+}
+
 private final class AudioHardeningCallsBox: @unchecked Sendable {
     private let lock = OSAllocatedUnfairLock(
         uncheckedState: [(KhuuAudioProfile, AudioCaptureIntent)]()
@@ -1522,7 +1535,7 @@ final class AudioPipelineHardeningTests: XCTestCase {
         XCTAssertEqual(config.outputBusGain, 0.88, accuracy: 0.0001)
         XCTAssertEqual(config.playbackHighPassCutoffHz, 160.0, accuracy: 0.0001)
         XCTAssertTrue(config.playbackPeakLimiterEnabled)
-        XCTAssertEqual(config.idleSilencePauseMs, 30_000.0, accuracy: 0.0001)
+        XCTAssertEqual(config.idleSilencePauseMs, 8_000.0, accuracy: 0.0001)
 
         // Stage B cold-start 200 ms onset ramp applies ONLY on unconverged speaker lanes.
         XCTAssertEqual(
@@ -3003,6 +3016,231 @@ final class AudioPipelineHardeningTests: XCTestCase {
         XCTAssertTrue(lane.pendingChunks.isEmpty)
         XCTAssertFalse(lane.turnActive)
         XCTAssertFalse(env.store.withLockUnchecked { $0.modelResponding })
+    }
+
+    func testCaptureLivenessWatchdogDefersDuringPendingConfigRecovery() {
+        let fixture = makeEngineFixture(queueLabel: "ee.personal.khuu.tests.capture.config.defer")
+        let engine = fixture.engine
+        let audioQueue = fixture.audioQueue
+        let rebuildAttempts = AudioHardeningIntBox(0)
+        engine.sessionFormatValidatorForTesting = { false }
+        engine.buildGraphAttemptObserverForTesting = { _ in
+            rebuildAttempts.value += 1
+        }
+        engine.captureLivenessEngineRunningOverrideForTesting = false
+        engine.seedActiveCaptureStateForTesting()
+        engine.setPendingConfigReconfigureForTesting(true)
+
+        engine.evaluateCaptureLivenessWatchdogForTesting()
+        XCTAssertEqual(
+            rebuildAttempts.value,
+            0,
+            "Liveness watchdog must defer instead of rebuilding while configuration recovery is pending"
+        )
+        XCTAssertTrue(engine.isCapturingForTesting)
+
+        engine.setPendingConfigReconfigureForTesting(false)
+        engine.stopCapture()
+        audioQueue.sync {}
+    }
+
+    func testCaptureRequestedOrActiveTracksInFlightStartAndClearsOnRollback() {
+        let fixture = makeEngineFixture(queueLabel: "ee.personal.khuu.tests.capture.requested")
+        let engine = fixture.engine
+        let audioQueue = fixture.audioQueue
+        engine.sessionFormatValidatorForTesting = { false }
+
+        XCTAssertFalse(engine.isCaptureRequestedOrActive)
+        engine.startCapture(clearManualBuffer: false)
+        XCTAssertTrue(
+            engine.isCaptureRequestedOrActive,
+            "in-flight startCapture must mark capture requested synchronously to prevent duplicate tap installs"
+        )
+
+        let rollback = engine.simulateCaptureStartFailureForTesting()
+        XCTAssertFalse(rollback.isCapturing)
+        XCTAssertTrue(rollback.generationAdvanced)
+        XCTAssertFalse(
+            engine.isCaptureRequestedOrActive,
+            "failed capture rollback must clear captureRequested so route healing can retry"
+        )
+
+        engine.stopCapture()
+        audioQueue.sync {}
+    }
+
+    func testNonVpioEnginePrimingAccessesInputNodeBeforeStart() {
+        let fixture = makeEngineFixture(queueLabel: "ee.personal.khuu.tests.engine.nonvpio.prime")
+        let engine = fixture.engine
+        let audioQueue = fixture.audioQueue
+        var cfg = AudioCaptureConfig()
+        cfg.aecConfirmedOn = false
+        engine.updateConfig(cfg)
+        engine.sessionFormatValidatorForTesting = { true }
+
+        _ = try? engine.prepareEngineForTesting()
+
+        XCTAssertTrue(engine.didPrimeInputNodeBeforeStartForTesting)
+        XCTAssertFalse(engine.isVoiceProcessingActive)
+        engine.stopAll()
+        audioQueue.sync {}
+    }
+
+    @MainActor
+    func testDualRouteSettleRecheckIsIdempotentAndFallsBackToTabletop() async {
+        let coordinator = AudioSessionCoordinator()
+        coordinator.eligibleSecondaryDeviceOverrideForTesting = { true }
+        coordinator.dualRouteRecheckDelaysMsForTesting = [10, 10]
+        coordinator.sessionDeactivateDelayMsForTesting = 0
+        let applyCalls = AudioHardeningCallsBox()
+        coordinator.hardwareApplyOverrideForTesting = { profile, intent in
+            applyCalls.append(profile, intent)
+            switch profile {
+            case .dualRouteWhisper:
+                return HardwareApplyOutcome(
+                    effectiveProfile: .dualRouteWhisper,
+                    isDualRouteActive: false,
+                    isDualRouteSessionConfigured: true,
+                    isSharedAirPodsSessionConfigured: false,
+                    isSharedAirPodsStereoReady: nil,
+                    fallbackNotice: "Connecting earbuds for DualRoute Whisper…",
+                    errorMessage: nil,
+                    cancelSharedAirPodsRechecks: false,
+                    scheduleSharedAirPodsRecheck: false,
+                    cancelDualRouteRechecks: false,
+                    scheduleDualRouteRecheck: true
+                )
+            case .tabletopSpeakerphone, .headsetEarbuds, .carAudio, .sharedAirPods:
+                return HardwareApplyOutcome(
+                    effectiveProfile: profile,
+                    isDualRouteActive: false,
+                    isDualRouteSessionConfigured: false,
+                    isSharedAirPodsSessionConfigured: false,
+                    isSharedAirPodsStereoReady: nil,
+                    fallbackNotice: nil,
+                    errorMessage: nil,
+                    cancelSharedAirPodsRechecks: false,
+                    scheduleSharedAirPodsRecheck: false,
+                    cancelDualRouteRechecks: false,
+                    scheduleDualRouteRecheck: false
+                )
+            }
+        }
+        coordinator.hardwareDeactivateOverrideForTesting = {}
+
+        XCTAssertTrue(coordinator.ensureActive(
+            profile: .dualRouteWhisper,
+            intent: .tabletopFarField
+        ))
+
+        var waited = 0
+        while (coordinator.sessionStateForTesting != .active
+                || coordinator.effectiveProfile != .dualRouteWhisper
+                || !coordinator.isDualRouteSessionConfigured)
+            && waited < 200 {
+            try? await Task.sleep(for: .milliseconds(5))
+            waited += 1
+        }
+        XCTAssertEqual(coordinator.sessionStateForTesting, .active)
+        XCTAssertEqual(coordinator.effectiveProfile, .dualRouteWhisper)
+        XCTAssertTrue(coordinator.isDualRouteSessionConfigured)
+        XCTAssertFalse(coordinator.isDualRouteActive)
+        XCTAssertNotNil(coordinator.dualRouteRecheckTaskForTesting)
+        XCTAssertEqual(applyCalls.count, 1)
+
+        // While settling, ensureActive must be idempotent and must not re-run hardware apply.
+        XCTAssertTrue(coordinator.ensureActive(
+            profile: .dualRouteWhisper,
+            intent: .tabletopFarField
+        ))
+        XCTAssertEqual(applyCalls.count, 1)
+
+        // Short recheck ladder exhausts without split channels and falls back cleanly to tabletop.
+        waited = 0
+        while (applyCalls.count < 2 || coordinator.sessionStateForTesting != .active)
+            && waited < 400 {
+            try? await Task.sleep(for: .milliseconds(5))
+            waited += 1
+        }
+        XCTAssertEqual(coordinator.sessionStateForTesting, .active)
+        XCTAssertEqual(coordinator.effectiveProfile, .tabletopSpeakerphone)
+        XCTAssertFalse(coordinator.isDualRouteSessionConfigured)
+        XCTAssertFalse(coordinator.isDualRouteActive)
+        XCTAssertNil(coordinator.dualRouteRecheckTaskForTesting)
+        XCTAssertEqual(
+            coordinator.fallbackNotice,
+            "DualRoute split unavailable; using Tabletop Speakerphone."
+        )
+        XCTAssertEqual(applyCalls.count, 2)
+        XCTAssertEqual(applyCalls.values.first?.0, .dualRouteWhisper)
+        XCTAssertEqual(applyCalls.values.last?.0, .tabletopSpeakerphone)
+        XCTAssertEqual(coordinator.activeProfile, .dualRouteWhisper)
+
+        coordinator.deactivate()
+        AudioSessionCoordinator.sessionIOQueue.sync {}
+    }
+
+    func testResolveTargetLaneKindHonorsStereoAndDualRouteSplitReadiness() {
+        let laneCases: [(bus: AudioOutputBus, expected: PlaybackLaneKind)] = [
+            (.earbudsOnly, .earbud),
+            (.speakerOnly, .speaker),
+            (.defaultBus, .both),
+        ]
+        for laneCase in laneCases {
+            // Stereo earbud split alone is sufficient.
+            XCTAssertEqual(
+                AudioPlaybackPipeline.resolveTargetLaneKind(
+                    bus: laneCase.bus,
+                    stereoEarbudSplitActive: true,
+                    dualRouteSplitActive: false,
+                    supportsIndependentSplit: false,
+                    dualRouteChannelMapApplied: false
+                ),
+                laneCase.expected
+            )
+            // DualRoute requires split active + independent-capable topology + applied channel map.
+            XCTAssertEqual(
+                AudioPlaybackPipeline.resolveTargetLaneKind(
+                    bus: laneCase.bus,
+                    stereoEarbudSplitActive: false,
+                    dualRouteSplitActive: true,
+                    supportsIndependentSplit: true,
+                    dualRouteChannelMapApplied: true
+                ),
+                laneCase.expected
+            )
+            // Neither split path ready falls back to the speaker lane.
+            XCTAssertEqual(
+                AudioPlaybackPipeline.resolveTargetLaneKind(
+                    bus: laneCase.bus,
+                    stereoEarbudSplitActive: false,
+                    dualRouteSplitActive: false,
+                    supportsIndependentSplit: true,
+                    dualRouteChannelMapApplied: true
+                ),
+                .speaker
+            )
+            XCTAssertEqual(
+                AudioPlaybackPipeline.resolveTargetLaneKind(
+                    bus: laneCase.bus,
+                    stereoEarbudSplitActive: false,
+                    dualRouteSplitActive: true,
+                    supportsIndependentSplit: false,
+                    dualRouteChannelMapApplied: true
+                ),
+                .speaker
+            )
+            XCTAssertEqual(
+                AudioPlaybackPipeline.resolveTargetLaneKind(
+                    bus: laneCase.bus,
+                    stereoEarbudSplitActive: false,
+                    dualRouteSplitActive: true,
+                    supportsIndependentSplit: true,
+                    dualRouteChannelMapApplied: false
+                ),
+                .speaker
+            )
+        }
     }
 
 }

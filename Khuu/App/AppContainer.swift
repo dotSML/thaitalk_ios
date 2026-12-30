@@ -275,6 +275,7 @@ public final class AppContainer {
     }
 
     public func handleSceneDidBecomeActive() {
+        sharedAudioEngine.setBackgroundSuspended(false)
         audioRoute.refreshRouteSnapshot()
         audioRoute.syncAutoCarAudioProfileIfNeeded()
         surfaceSync.retryLiveActivityStartIfNeeded()
@@ -298,7 +299,8 @@ public final class AppContainer {
     }
 
     public func handleSceneDidEnterBackground() {
-        // Keep active background audio running, but allow display sleep while screen is off/backgrounded
+        // Keep active background audio running, pause GPU-backed SoundAnalysis, and allow display sleep.
+        sharedAudioEngine.setBackgroundSuspended(true)
         idleTimer.setSceneActive(false)
         conversationVM.handleAppDidEnterBackground()
         walkieRoom.isWalkieVisible = false
@@ -440,6 +442,30 @@ public final class AppContainer {
     }
 
     private func wireLifecycleObservers() {
+        lifecycleTokens.add(
+            NotificationCenter.default.addObserver(
+                forName: UIApplication.didEnterBackgroundNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.sharedAudioEngine.setBackgroundSuspended(true)
+                }
+            }
+        )
+
+        lifecycleTokens.add(
+            NotificationCenter.default.addObserver(
+                forName: UIApplication.willEnterForegroundNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.sharedAudioEngine.setBackgroundSuspended(false)
+                }
+            }
+        )
+
         lifecycleTokens.add(
             NotificationCenter.default.addObserver(
                 forName: UIApplication.willTerminateNotification,

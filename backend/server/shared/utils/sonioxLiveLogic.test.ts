@@ -27,6 +27,7 @@ import {
   SonioxAutoTurnCoalescer,
   SonioxLiveTurnAssembler,
   SonioxSessionContextTracker,
+  applySpeakerMemoryCorrectionsToTranscript,
   buildSonioxLiveStartConfig,
   buildSonioxToGeminiLiveSystemInstruction,
   buildSonioxToGeminiLiveTurnPrompt,
@@ -51,6 +52,7 @@ import {
   restoreMissingQuestionMark,
   shouldAwaitGeminiPrewarmBeforeReady,
   shouldBufferShortTurnOutput,
+  shouldPushTurnToSessionContext,
   shouldReleaseLiveOpeningBuffer,
   type CompletedSonioxTurn,
   type SonioxStreamMessage,
@@ -1226,6 +1228,228 @@ test('SonioxSessionContextTracker seeds pre-session turns for Text-Only/fallback
   assert.equal(tracker.getRecent(10).length, 4);
   assert.equal(tracker.getRecent(4)[0]?.originalText, 'Turn 1');
   assert.equal(tracker.getRecent(4)[3]?.originalText, 'Turn 4');
+});
+
+test('SonioxSessionContextTracker.replace updates/clears live turns and rejects invalid replacement without wiping context', () => {
+  const tracker = new SonioxSessionContextTracker(undefined, 4);
+  tracker.push({
+    speaker: 'en',
+    originalText: 'Old live turn',
+    translatedText: 'เทิร์นเก่า',
+  });
+
+  // Valid replacement overwrites live turns even after hasLiveTurns is set.
+  assert.equal(
+    tracker.replace([
+      {
+        speaker: 'en',
+        originalText: '  Replaced turn  ',
+        translatedText: '  เทิร์นใหม่  ',
+      },
+    ]),
+    true
+  );
+  assert.deepEqual(tracker.getRecent(4), [
+    {
+      speaker: 'en',
+      originalText: 'Replaced turn',
+      translatedText: 'เทิร์นใหม่',
+    },
+  ]);
+  // Seed remains locked after a successful replace.
+  assert.equal(
+    tracker.seed([{ speaker: 'th', originalText: 'Stale', translatedText: 'เก่า' }]),
+    false
+  );
+
+  // Non-empty array of unusable entries must not wipe existing context.
+  assert.equal(
+    tracker.replace([
+      { speaker: 'en', originalText: '   ', translatedText: '' },
+    ]),
+    false
+  );
+  assert.equal(tracker.getRecent(4)[0]?.originalText, 'Replaced turn');
+
+  // Explicit empty array clears all context and resets seed availability.
+  assert.equal(tracker.replace([]), false);
+  assert.deepEqual(tracker.getRecent(4), []);
+  assert.equal(
+    tracker.seed([
+      { speaker: 'th', originalText: 'Fresh seed', translatedText: 'ใหม่' },
+    ]),
+    true
+  );
+  assert.equal(tracker.getRecent(4)[0]?.originalText, 'Fresh seed');
+});
+
+test('shouldPushTurnToSessionContext gates low-confidence and high-uncertainty turns', () => {
+  assert.equal(
+    shouldPushTurnToSessionContext({ sourceText: 'Hello there' }),
+    true
+  );
+  assert.equal(
+    shouldPushTurnToSessionContext({
+      sourceText: 'Hello there',
+      avgConfidence: 0.619,
+    }),
+    false
+  );
+  assert.equal(
+    shouldPushTurnToSessionContext({
+      sourceText: 'Hello there',
+      avgConfidence: 0.62,
+    }),
+    true
+  );
+
+  // 5/11 chars >= 45% -> reject; 4/11 < 45% -> keep.
+  assert.equal(
+    shouldPushTurnToSessionContext({
+      sourceText: 'hello world',
+      uncertainSpans: [{ start: 0, end: 5 }],
+    }),
+    false
+  );
+  assert.equal(
+    shouldPushTurnToSessionContext({
+      sourceText: 'hello world',
+      uncertainSpans: [{ start: 0, end: 4 }],
+    }),
+    true
+  );
+  // Out-of-bounds spans are clamped to the source text length.
+  assert.equal(
+    shouldPushTurnToSessionContext({
+      sourceText: 'hello',
+      uncertainSpans: [{ start: -10, end: 99 }],
+    }),
+    false
+  );
+  assert.equal(
+    shouldPushTurnToSessionContext({
+      sourceText: '   ',
+      uncertainSpans: [{ start: 0, end: 10 }],
+    }),
+    true
+  );
+});
+
+test('applySpeakerMemoryCorrectionsToTranscript rewrites learned mishearings safely with boundaries, lang, Thai, and longest-first rules', () => {
+  const memory = {
+    vocabulary: [],
+    corrections: [
+      { id: 'c1', heard: 'larm', meant: 'Laur', lang: 'en' as const },
+      { id: 'c2', heard: 'ari', meant: 'Ari', lang: 'en' as const },
+      { id: 'c3', heard: 'chai', meant: 'Shy', lang: 'en' as const },
+      {
+        id: 'c4',
+        heard: 'chai yen',
+        meant: 'Iced tea',
+        lang: 'en' as const,
+      },
+      { id: 'c5', heard: 'a', meant: 'Z', lang: 'en' as const },
+      { id: 'c6', heard: 'ข้าว', meant: 'ขาว', lang: 'th' as const },
+      {
+        id: 'c7',
+        heard: 'สวัสดี',
+        meant: 'หวัดดี',
+        lang: 'th' as const,
+      },
+      { id: 'c8', heard: 'ก', meant: 'ข', lang: 'th' as const },
+    ],
+  };
+
+  assert.equal(
+    applySpeakerMemoryCorrectionsToTranscript(
+      'Larm, meet clarm and LARM!',
+      memory,
+      'en'
+    ),
+    'Laur, meet clarm and Laur!'
+  );
+  assert.equal(
+    applySpeakerMemoryCorrectionsToTranscript(
+      'paris and ari',
+      memory,
+      'en'
+    ),
+    'paris and Ari'
+  );
+  assert.equal(
+    applySpeakerMemoryCorrectionsToTranscript(
+      'chai yen please, not chai',
+      memory,
+      'en'
+    ),
+    'Iced tea please, not Shy'
+  );
+  // Single-character heard is ignored.
+  assert.equal(
+    applySpeakerMemoryCorrectionsToTranscript('a cat', memory, 'en'),
+    'a cat'
+  );
+  // Mismatched lang is skipped when sourceLang is provided.
+  assert.equal(
+    applySpeakerMemoryCorrectionsToTranscript('ข้าวครับ', memory, 'en'),
+    'ข้าวครับ'
+  );
+  // Thai full-utterance (with optional polite particle) and >=3-char substring.
+  assert.equal(
+    applySpeakerMemoryCorrectionsToTranscript('ข้าวครับ', memory, 'th'),
+    'ขาวครับ'
+  );
+  assert.equal(
+    applySpeakerMemoryCorrectionsToTranscript('ข้าว', memory, 'th'),
+    'ขาว'
+  );
+  assert.equal(
+    applySpeakerMemoryCorrectionsToTranscript('ฉันสวัสดี', memory, 'th'),
+    'ฉันหวัดดี'
+  );
+  assert.equal(
+    applySpeakerMemoryCorrectionsToTranscript('ก', memory, 'th'),
+    'ก'
+  );
+  // Empty memory is a no-op.
+  assert.equal(
+    applySpeakerMemoryCorrectionsToTranscript('Larm', undefined, 'en'),
+    'Larm'
+  );
+});
+
+test('buildSonioxLiveStartConfig includes speakerMemory.corrections.meant terms deduped and changes JSON when corrections change', () => {
+  const base = buildSonioxLiveStartConfig({
+    direction: 'en-to-th',
+    partnerLang: 'en',
+    turnMode: 'auto',
+    tone: 'casual',
+    speakerMemory: {
+      vocabulary: ['Ari', 'Thonglor'],
+      corrections: [
+        { id: 'c1', heard: 'Archip', meant: 'Ari', lang: 'en' },
+        { id: 'c2', heard: 'thong law', meant: 'Thonglor', lang: 'en' },
+      ],
+    },
+  });
+  const terms = base.context?.terms ?? [];
+  assert.equal(terms.filter((term) => term === 'Ari').length, 1);
+  assert.equal(terms.filter((term) => term === 'Thonglor').length, 1);
+
+  const updated = buildSonioxLiveStartConfig({
+    direction: 'en-to-th',
+    partnerLang: 'en',
+    turnMode: 'auto',
+    tone: 'casual',
+    speakerMemory: {
+      vocabulary: ['Ari', 'Thonglor'],
+      corrections: [
+        { id: 'c1', heard: 'Archip', meant: 'Aree', lang: 'en' },
+      ],
+    },
+  });
+  assert.notEqual(JSON.stringify(updated), JSON.stringify(base));
+  assert.ok(updated.context?.terms?.includes('Aree'));
 });
 
 test('SonioxLiveTurnAssembler preserves post-<end> tokens for the next turn instead of merging or wiping them', () => {

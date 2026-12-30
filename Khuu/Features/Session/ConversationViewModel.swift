@@ -464,7 +464,8 @@ public final class ConversationViewModel {
             markStandalonePlayback: { [weak self] in self?.sessionConnection.markStandalonePlaybackIfNeeded() },
             maybeDeactivateAfterTrailingPlayback: { [weak self] in self?.sessionConnection.maybeDeactivateAfterTrailingPlayback() },
             resolveDualRouteBus: { [weak self] lang in self?.resolveDualRouteBus(for: lang) ?? .defaultBus },
-            finishManualTurn: { [weak self] in self?.finishManualTurn() }
+            finishManualTurn: { [weak self] in self?.finishManualTurn() },
+            syncAudioConfig: { [weak self] in self?.syncAudioConfig() }
         )
         transcriptStage.onDidClearTranscriptHook = { [weak self] in
             self?.handleTranscriptCleared()
@@ -2482,7 +2483,7 @@ public final class ConversationViewModel {
                       !isMicMuted,
                       !isInterrupted,
                       !capturePausedByInterruption,
-                      !audioEngine.isCapturing {
+                      !audioEngine.isCaptureRequestedOrActive {
                 // Capture stopped silently (async activation failure or route/VPIO rollback)
                 // while Auto Live stayed active. Heal it so "Listening" is never dead capture.
                 _ = audioRoute.ensureActive(profile: desiredCaptureProfile, intent: .tabletopFarField)
@@ -3949,7 +3950,7 @@ public final class ConversationViewModel {
         case .earbudsOnly:
             return .earbudsOnly
         case .splitByLanguage:
-            guard let targetLang else { return .earbudsOnly }
+            guard let targetLang else { return .defaultBus }
             let wearerLang: LanguageCode = settings.dualRouteWearer == .thai ? .th : partnerLangCode
             return targetLang == wearerLang ? .earbudsOnly : .speakerOnly
         }
@@ -4218,6 +4219,17 @@ private enum InboundAudioFastPath {
             }
             return false
 
+        case .inputTranscript(_, let turnId, _, let targetLang, _, _, _, _, _, _, _, _, _, _, _):
+            if let targetLang {
+                gate.withLock { state in
+                    guard expectedSessionGeneration == nil || state.sessionGeneration == expectedSessionGeneration else {
+                        return
+                    }
+                    cacheTarget(&state, turnId: turnId, targetLang: targetLang)
+                }
+            }
+            return false
+
         case .bargeIn(let turnId, _, _):
             gate.withLock { state in
                 guard expectedSessionGeneration == nil || state.sessionGeneration == expectedSessionGeneration else {
@@ -4402,7 +4414,7 @@ private enum InboundAudioFastPath {
         case .earbudsOnly:
             return .earbudsOnly
         case .splitByLanguage:
-            guard let targetLang else { return .earbudsOnly }
+            guard let targetLang else { return .defaultBus }
             let wearerLang: LanguageCode = state.dualRouteWearer == .thai ? .th : state.partnerLangCode
             return targetLang == wearerLang ? .earbudsOnly : .speakerOnly
         }

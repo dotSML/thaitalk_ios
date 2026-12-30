@@ -105,6 +105,30 @@ function maskLoopbackEphemeralPorts(message: string): string {
   return message.replace(/127\.0\.0\.1:\d+/g, '127.0.0.1:PORT');
 }
 
+async function waitForSettledSttSocket(
+  sockets: WebSocket[],
+  minSocketCount: number,
+  label: string
+): Promise<WebSocket> {
+  await waitForCondition(
+    () => sockets.length > minSocketCount,
+    2_000,
+    `${label} fresh STT socket attempt`
+  );
+  await waitForCondition(
+    () =>
+      sockets.filter((ws) => ws.readyState === WebSocket.OPEN).length === 1,
+    2_000,
+    `${label} stable active STT socket`
+  );
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const openSockets = sockets.filter((ws) => ws.readyState === WebSocket.OPEN);
+  return requireWs(
+    openSockets[openSockets.length - 1] ?? null,
+    `${label} active STT socket`
+  );
+}
+
 function makeBaseParams(
   overrides: Partial<SonioxLiveSessionParams> = {}
 ): SonioxLiveSessionParams {
@@ -1145,6 +1169,7 @@ test('Pro Live drops Auto Live speaker echo before Helium, isolates targeted onC
   const server = http.createServer();
   const wss = new WebSocketServer({ noServer: true });
   let sttWs: WebSocket | null = null;
+  const sttSockets: WebSocket[] = [];
   let sonioxTtsConnections = 0;
 
   server.on('upgrade', (req, socket, head) => {
@@ -1153,6 +1178,7 @@ test('Pro Live drops Auto Live speaker echo before Helium, isolates targeted onC
         sonioxTtsConnections += 1;
       } else {
         sttWs = ws;
+        sttSockets.push(ws);
         ws.on('message', (raw) => {
           const text = wsRawDataToUtf8(raw);
           if (!text.startsWith('{')) return;
@@ -1286,6 +1312,7 @@ test('Pro Live drops Auto Live speaker echo before Helium, isolates targeted onC
     const turnAId = inputTurnIds.get('turnA');
     const turnBId = inputTurnIds.get('turnB');
     assert.ok(turnAId && turnBId && turnAId !== turnBId);
+    const sttSocketCountBeforeCancel = sttSockets.length;
     controller.onCancelPlayback(turnAId);
     releaseTurnA!();
     releaseTurnB!();
@@ -1297,7 +1324,12 @@ test('Pro Live drops Auto Live speaker echo before Helium, isolates targeted onC
     );
 
     // Next turn muted mid-Helium-stream via onVoiceOutputUpdate(true)
-    requireWs(sttWs, 'STT').send(
+    const activeSttSocket = await waitForSettledSttSocket(
+      sttSockets,
+      sttSocketCountBeforeCancel,
+      'targeted cancel'
+    );
+    activeSttSocket.send(
       JSON.stringify({
         tokens: [
           { text: 'Let us go home now', is_final: true, language: 'en' },
@@ -2353,6 +2385,7 @@ test('Pro Live with proTts=soniox-tts-rt-v2 prewarms on unmute from textOnly and
   const server = http.createServer();
   const wss = new WebSocketServer({ noServer: true });
   let sttWs: WebSocket | null = null;
+  const sttSockets: WebSocket[] = [];
   let sonioxTtsConnections = 0;
   const startedStreams: Array<{ streamId: string; text: string }> = [];
   const cancelledStreamIds: string[] = [];
@@ -2402,6 +2435,7 @@ test('Pro Live with proTts=soniox-tts-rt-v2 prewarms on unmute from textOnly and
         });
       } else {
         sttWs = ws;
+        sttSockets.push(ws);
         ws.on('message', (raw) => {
           const text = wsRawDataToUtf8(raw);
           if (!text.startsWith('{')) return;
@@ -2522,6 +2556,7 @@ test('Pro Live with proTts=soniox-tts-rt-v2 prewarms on unmute from textOnly and
     );
     const targetId = inputTurnIds.get('target')!;
     const survivorId = inputTurnIds.get('survivor')!;
+    const sttSocketsBeforeTargetCancel = sttSockets.length;
     controller.onCancelPlayback(targetId);
     releaseSurvivor!();
 
@@ -2535,7 +2570,12 @@ test('Pro Live with proTts=soniox-tts-rt-v2 prewarms on unmute from textOnly and
     assert.equal(geminiFallbackCalls, 0);
 
     // 2. Global onCancelPlayback() cancels active Soniox primary stream without Gemini fallback
-    requireWs(sttWs, 'STT').send(
+    const activeSocketAfterTargetCancel = await waitForSettledSttSocket(
+      sttSockets,
+      sttSocketsBeforeTargetCancel,
+      'targeted cancel'
+    );
+    activeSocketAfterTargetCancel.send(
       JSON.stringify({
         tokens: [
           { text: 'Cancel global stream now', is_final: true, language: 'en' },
@@ -2548,6 +2588,7 @@ test('Pro Live with proTts=soniox-tts-rt-v2 prewarms on unmute from textOnly and
       2_000,
       'global cancel turn held'
     );
+    const sttSocketsBeforeGlobalCancel = sttSockets.length;
     controller.onCancelPlayback();
     await waitForCondition(
       () => completes.length === 3 && cancelledStreamIds.length === 2,
@@ -2559,7 +2600,12 @@ test('Pro Live with proTts=soniox-tts-rt-v2 prewarms on unmute from textOnly and
     assert.equal(geminiFallbackCalls, 0);
 
     // 3. Mid-stream onVoiceOutputUpdate(true) cancels active Soniox primary stream without deadlock
-    requireWs(sttWs, 'STT').send(
+    const activeSocketAfterGlobalCancel = await waitForSettledSttSocket(
+      sttSockets,
+      sttSocketsBeforeGlobalCancel,
+      'global cancel'
+    );
+    activeSocketAfterGlobalCancel.send(
       JSON.stringify({
         tokens: [
           { text: 'Mute active stream now', is_final: true, language: 'en' },
@@ -3223,10 +3269,12 @@ test('Pro Live enforces confirmed-ASR barge-in, echo-oscillation circuit breaker
   const server = http.createServer();
   const wss = new WebSocketServer({ noServer: true });
   let sttWs: WebSocket | null = null;
+  const sttSockets: WebSocket[] = [];
 
   server.on('upgrade', (_req, socket, head) => {
     wss.handleUpgrade(_req, socket, head, (ws) => {
       sttWs = ws;
+      sttSockets.push(ws);
       ws.on('message', (raw) => {
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
@@ -3381,10 +3429,16 @@ test('Pro Live enforces confirmed-ASR barge-in, echo-oscillation circuit breaker
     // 3) Cancel playback and wait past echoTracker's 350ms cancelled tail (420ms),
     // then feed Turn 1's spoken output back into STT (still well inside 10s oscillation window) ->
     // echo-oscillation circuit breaker MUST catch it before MT and emit echo_leak!
+    const sttSocketsBeforeCancel = sttSockets.length;
     controllerAuto.onCancelPlayback();
     await new Promise((r) => setTimeout(r, 420));
     const mtBeforeLoop = mtCalls;
-    wsAuto.send(
+    const activeSocketAfterCancel = await waitForSettledSttSocket(
+      sttSockets,
+      sttSocketsBeforeCancel,
+      'auto playback cancel'
+    );
+    activeSocketAfterCancel.send(
       JSON.stringify({
         tokens: [
           { text: 'ไปกินข้าวเย็นด้วยกันนะ', is_final: true, language: 'th' },
@@ -3989,6 +4043,259 @@ test('onContextSeed forwards hadContext/seeded to gemini-live-native rotation on
   } finally {
     controller?.close();
     await sttServer.close();
+  }
+});
+
+test('controller.onContextSeed replaceLiveTurns replaces live context and clears on []', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const originalConnect = Object.getOwnPropertyDescriptor(
+    SonioxSttSession,
+    'connect'
+  );
+  assert.ok(originalConnect, 'SonioxSttSession.connect must exist');
+  let handlers: LiveSttSessionHandlers | null = null;
+  const freshRotations: Array<string | undefined> = [];
+  const fakeSession = {
+    ...createFakeLiveSttSession({
+      onStart: (nextHandlers) => {
+        handlers = nextHandlers;
+      },
+    }),
+    requestFreshRotation: (cause?: 'loop_recovery') => {
+      freshRotations.push(cause);
+    },
+  };
+  SonioxSttSession.connect = async () =>
+    fakeSession as unknown as SonioxSttSession;
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null =
+    null;
+  try {
+    const prompts: string[] = [];
+    const completes: Array<{ turnId: number; empty: boolean | undefined }> = [];
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_context_replace',
+      params: makeBaseParams({
+        liveModel: 'gemini-4-helium',
+        direction: 'en-to-th',
+        partnerLang: 'en',
+        turnMode: 'auto',
+        textOnly: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: (empty, turnId) => completes.push({ empty, turnId }),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      streamTextTranslation: async (p) => {
+        prompts.push(p.turnPrompt);
+        p.onTextDelta('ตอบ');
+        return {
+          producedOutput: true,
+          fullText: 'ตอบ',
+          model: 'gemini-4-helium',
+          usedFallback: false,
+          ttftMs: 1,
+          durationMs: 2,
+        };
+      },
+    });
+    assert.ok(handlers, 'fake STT session must provide handlers');
+    const sendTurn = async (text: string) => {
+      const before = completes.length;
+      handlers!.onMessage({
+        tokens: [
+          { text, is_final: true, language: 'en' },
+          { text: '<end>', is_final: true },
+        ],
+      });
+      await waitForCondition(
+        () => completes.length > before,
+        2_000,
+        `turn complete for "${text}"`
+      );
+    };
+
+    await sendTurn('First live turn');
+    await sendTurn('Second live turn');
+    assert.match(prompts[1] ?? '', /First live turn/);
+
+    controller.onContextSeed(
+      [
+        {
+          speaker: 'en',
+          originalText: 'Seeded fact here',
+          translatedText: 'ข้อเท็จจริง',
+        },
+      ],
+      { replaceLiveTurns: true }
+    );
+    assert.deepEqual(freshRotations, ['loop_recovery']);
+    await sendTurn('Third live turn');
+    assert.match(prompts[2] ?? '', /Seeded fact here/);
+    assert.doesNotMatch(prompts[2] ?? '', /First live turn/);
+    assert.doesNotMatch(prompts[2] ?? '', /Second live turn/);
+
+    controller.onContextSeed([], { replaceLiveTurns: true });
+    assert.deepEqual(freshRotations, ['loop_recovery', 'loop_recovery']);
+    await sendTurn('Fourth live turn');
+    assert.doesNotMatch(prompts[3] ?? '', /<readonly_context>/);
+    assert.doesNotMatch(prompts[3] ?? '', /Seeded fact here/);
+
+    // Default seed path still only seeds when there is no live context yet.
+    controller.onContextSeed([
+      { speaker: 'en', originalText: 'Seed again', translatedText: 'อีกครั้ง' },
+    ]);
+    assert.equal(freshRotations.length, 2);
+  } finally {
+    controller?.close();
+    Object.defineProperty(SonioxSttSession, 'connect', originalConnect);
+  }
+});
+
+test('onPlaybackState ended after partial playback_progress flushes only played agent_text and never leaks unplayed future text', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const originalConnect = Object.getOwnPropertyDescriptor(
+    SonioxSttSession,
+    'connect'
+  );
+  assert.ok(originalConnect, 'SonioxSttSession.connect must exist');
+  const agentTextFrames: Array<{ text: string; endOfSegment: boolean }> = [];
+  const fakeSession = createFakeLiveSttSession({ agentTextFrames });
+  SonioxSttSession.connect = async () =>
+    fakeSession as unknown as SonioxSttSession;
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null =
+    null;
+  try {
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_playback_state_ended_flush',
+      params: makeBaseParams({
+        liveModel: 'soniox_gemini_polish',
+        liveTts: 'soniox-tts-rt-v2',
+        direction: 'en-to-th',
+        turnMode: 'auto',
+        textOnly: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: () => {},
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+    });
+
+    controller.onPlaybackProgress?.({
+      turnId: 1,
+      text: 'one two three four',
+      playedMs: 0,
+      durationMs: 4000,
+      characterIndex: 0,
+      audioEnded: false,
+    });
+    assert.deepEqual(agentTextFrames, [
+      { text: 'one', endOfSegment: false },
+    ]);
+
+    controller.onPlaybackState?.({ state: 'ended', turnId: 1 });
+    assert.deepEqual(agentTextFrames, [
+      { text: 'one', endOfSegment: false },
+      { text: '', endOfSegment: true },
+    ]);
+
+    // Duplicate ended must not emit another trailer.
+    controller.onPlaybackState?.({ state: 'ended', turnId: 1 });
+    assert.equal(agentTextFrames.length, 2);
+  } finally {
+    controller?.close();
+    Object.defineProperty(SonioxSttSession, 'connect', originalConnect);
+  }
+});
+
+test('outputIsolated suppresses new agent_text segments but still closes a pre-existing open turn', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const originalConnect = Object.getOwnPropertyDescriptor(
+    SonioxSttSession,
+    'connect'
+  );
+  assert.ok(originalConnect, 'SonioxSttSession.connect must exist');
+  const agentTextFrames: Array<{ text: string; endOfSegment: boolean }> = [];
+  const fakeSession = createFakeLiveSttSession({ agentTextFrames });
+  SonioxSttSession.connect = async () =>
+    fakeSession as unknown as SonioxSttSession;
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null =
+    null;
+  try {
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_output_isolated_agent_text',
+      params: makeBaseParams({
+        liveModel: 'soniox_gemini_polish',
+        liveTts: 'soniox-tts-rt-v2',
+        direction: 'en-to-th',
+        turnMode: 'auto',
+        textOnly: true,
+        outputIsolated: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: () => {},
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+    });
+
+    // Never start a new agent_text segment while outputIsolated is already true.
+    controller.onPlaybackProgress?.({
+      turnId: 1,
+      text: 'hello world',
+      playedMs: 300,
+      durationMs: 1000,
+      characterIndex: 3,
+      audioEnded: false,
+    });
+    controller.onPlaybackProgress?.({
+      turnId: 1,
+      text: 'hello world',
+      playedMs: 1000,
+      durationMs: 1000,
+      characterIndex: 11,
+      audioEnded: true,
+    });
+    assert.equal(agentTextFrames.length, 0);
+
+    // Flip outputIsolated off, open a segment, then flip it back on: the open
+    // turn must still be closable with end_of_segment=true.
+    controller.updateAmbient?.({ outputIsolated: false });
+    controller.onPlaybackProgress?.({
+      turnId: 2,
+      text: 'one two three',
+      playedMs: 0,
+      durationMs: 3000,
+      characterIndex: 0,
+      audioEnded: false,
+    });
+    assert.deepEqual(agentTextFrames, [
+      { text: 'one', endOfSegment: false },
+    ]);
+    controller.updateAmbient?.({ outputIsolated: true });
+    controller.onPlaybackProgress?.({
+      turnId: 2,
+      text: 'one two three',
+      playedMs: 1000,
+      durationMs: 3000,
+      characterIndex: 13,
+      audioEnded: false,
+    });
+    controller.onPlaybackState?.({ state: 'ended', turnId: 2 });
+    assert.deepEqual(agentTextFrames, [
+      { text: 'one', endOfSegment: false },
+      { text: ' two three', endOfSegment: true },
+    ]);
+  } finally {
+    controller?.close();
+    Object.defineProperty(SonioxSttSession, 'connect', originalConnect);
   }
 });
 
@@ -13182,6 +13489,7 @@ test('Simultaneous Speech echo_leak steps down to turn-end TTS for 20 s and reco
   const server = http.createServer();
   const wss = new WebSocketServer({ noServer: true });
   let sttWs: WebSocket | null = null;
+  const sttSockets: WebSocket[] = [];
   const ttsTextFrames: Array<{ streamId: string; text: string; textEnd: boolean }> =
     [];
 
@@ -13222,6 +13530,7 @@ test('Simultaneous Speech echo_leak steps down to turn-end TTS for 20 s and reco
         });
       } else {
         sttWs = ws;
+        sttSockets.push(ws);
         ws.on('message', (raw) => {
           const text = wsRawDataToUtf8(raw);
           if (!text.startsWith('{')) return;
@@ -13299,11 +13608,17 @@ test('Simultaneous Speech echo_leak steps down to turn-end TTS for 20 s and reco
       2_500,
       'Turn 1 spoken and complete'
     );
+    const sttSocketsBeforeCancel = sttSockets.length;
     controller.onCancelPlayback();
     await new Promise((r) => setTimeout(r, 420));
+    const activeSocketAfterCancel = await waitForSettledSttSocket(
+      sttSockets,
+      sttSocketsBeforeCancel,
+      'simultaneous echo cancel'
+    );
 
     // Feed Turn 1's spoken output back as input -> echo_leak circuit breaker trips
-    ws.send(
+    activeSocketAfterCancel.send(
       JSON.stringify({
         tokens: [
           {
@@ -13330,7 +13645,7 @@ test('Simultaneous Speech echo_leak steps down to turn-end TTS for 20 s and reco
     const ttsTextCountBeforeTurn3 = ttsTextFrames.filter(
       (frame) => frame.text.length > 0
     ).length;
-    ws.send(
+    activeSocketAfterCancel.send(
       JSON.stringify({
         tokens: [
           {
@@ -13369,7 +13684,9 @@ test('Simultaneous Speech echo_leak steps down to turn-end TTS for 20 s and reco
       )?.[0] ?? -1;
     assert.ok(turn3Id > 0);
 
-    ws.send(JSON.stringify({ tokens: [{ text: '<end>', is_final: true }] }));
+    activeSocketAfterCancel.send(
+      JSON.stringify({ tokens: [{ text: '<end>', is_final: true }] })
+    );
     await waitForCondition(
       () =>
         ttsTextFrames.filter(
@@ -13395,7 +13712,7 @@ test('Simultaneous Speech echo_leak steps down to turn-end TTS for 20 s and reco
     const ttsTextCountBeforeTurn4 = ttsTextFrames.filter(
       (frame) => frame.text.length > 0
     ).length;
-    ws.send(
+    activeSocketAfterCancel.send(
       JSON.stringify({
         tokens: [
           {
@@ -13427,7 +13744,9 @@ test('Simultaneous Speech echo_leak steps down to turn-end TTS for 20 s and reco
       'Turn 4 inputTranscript emitted'
     );
     assert.equal(completes.length, 3, 'Turn 4 must still be open before <end>');
-    ws.send(JSON.stringify({ tokens: [{ text: '<end>', is_final: true }] }));
+    activeSocketAfterCancel.send(
+      JSON.stringify({ tokens: [{ text: '<end>', is_final: true }] })
+    );
     await waitForCondition(
       () => completes.length === 4,
       2_500,
@@ -14947,6 +15266,7 @@ test('Repeated echo-oscillation trips inside an active cooldown do not slide the
   const server = http.createServer();
   const wss = new WebSocketServer({ noServer: true });
   let sttWs: WebSocket | null = null;
+  const sttSockets: WebSocket[] = [];
   const ttsTextFrames: Array<{ streamId: string; text: string; textEnd: boolean }> =
     [];
 
@@ -14981,6 +15301,7 @@ test('Repeated echo-oscillation trips inside an active cooldown do not slide the
         });
       } else {
         sttWs = ws;
+        sttSockets.push(ws);
         ws.on('message', (raw) => {
           const text = wsRawDataToUtf8(raw);
           if (!text.startsWith('{')) return;
@@ -15054,12 +15375,18 @@ test('Repeated echo-oscillation trips inside an active cooldown do not slide the
       })
     );
     await waitForCondition(() => completes.length === 1, 2_500, 'Turn 1 complete');
+    const sttSocketsBeforeCancel = sttSockets.length;
     controller.onCancelPlayback();
     await new Promise((resolve) => setTimeout(resolve, 420));
+    const activeSocketAfterCancel = await waitForSettledSttSocket(
+      sttSockets,
+      sttSocketsBeforeCancel,
+      'cooldown echo cancel'
+    );
 
     // First echo trip engages the cooldown. Feed Turn 1's spoken output back twice
     // within the window to provoke a repeated oscillation trip.
-    ws.send(
+    activeSocketAfterCancel.send(
       JSON.stringify({
         tokens: [
           { text: spokenThai, is_final: true, language: 'th' },
@@ -15077,7 +15404,7 @@ test('Repeated echo-oscillation trips inside an active cooldown do not slide the
     assert.ok(firstEchoTripAt > 0);
 
     await new Promise((resolve) => setTimeout(resolve, 120));
-    ws.send(
+    activeSocketAfterCancel.send(
       JSON.stringify({
         tokens: [
           { text: spokenThai, is_final: true, language: 'th' },
@@ -15094,7 +15421,7 @@ test('Repeated echo-oscillation trips inside an active cooldown do not slide the
     );
 
     // Start a new simultaneous turn while cooldown is active.
-    ws.send(
+    activeSocketAfterCancel.send(
       JSON.stringify({
         tokens: [
           {
@@ -15135,7 +15462,7 @@ test('Repeated echo-oscillation trips inside an active cooldown do not slide the
         setTimeout(resolve, remainingToOriginalWindowEnd)
       );
     }
-    ws.send(
+    activeSocketAfterCancel.send(
       JSON.stringify({
         tokens: [
           {
@@ -15511,18 +15838,26 @@ test('Auto Live echo_leak oscillation ignores isolated earbuds and post-playback
         `${scenario.name} turn 1 complete`
       );
       const turn1Id = completes[0]!.turnId;
+      let activeSocket = ws;
       if (scenario.confirmPlaybackEnded) {
         controller.onPlaybackState({
           state: 'ended',
           turnId: turn1Id,
           hardwareTailMs: 150,
         });
+        await new Promise((r) => setTimeout(r, scenario.waitMs));
       } else {
+        const sttSocketsBeforeCancel = sttSockets.length;
         controller.onCancelPlayback();
+        await new Promise((r) => setTimeout(r, scenario.waitMs));
+        activeSocket = await waitForSettledSttSocket(
+          sttSockets,
+          sttSocketsBeforeCancel,
+          scenario.name
+        );
       }
-      await new Promise((r) => setTimeout(r, scenario.waitMs));
       const mtBeforeRepeat = mtCalls;
-      ws.send(
+      activeSocket.send(
         JSON.stringify({
           tokens: [
             { text: spokenThai, is_final: true, language: 'th' },

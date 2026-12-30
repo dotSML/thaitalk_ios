@@ -269,7 +269,7 @@ test('sanitizeServerDevConfig validates allowlists, clamps hard caps, supports n
 test('default dev config values match tuned runtime defaults and updated setting descriptions', () => {
   assert.equal(DEFAULT_CLIENT_DEV_CONFIG.speechGateIdleRmsMin, 0.001);
   assert.equal(DEFAULT_CLIENT_DEV_CONFIG.speechGatePlaybackRmsMin, 0.003);
-  assert.equal(DEFAULT_CLIENT_DEV_CONFIG.idleSilencePauseMs, 30_000);
+  assert.equal(DEFAULT_CLIENT_DEV_CONFIG.idleSilencePauseMs, 8_000);
   assert.equal(DEFAULT_CLIENT_DEV_CONFIG.outputBusGain, 0.88);
   assert.equal(DEFAULT_CLIENT_DEV_CONFIG.ttsOnsetRampMs, 20);
   assert.equal(DEFAULT_CLIENT_DEV_CONFIG.playbackFirstBurstCushionMs, 55);

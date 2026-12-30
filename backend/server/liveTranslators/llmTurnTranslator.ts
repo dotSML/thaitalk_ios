@@ -24,6 +24,7 @@ import {
   checkEntitySurvival,
   extractStreamingTtsChunk,
   shouldBufferShortTurnOutput,
+  shouldPushTurnToSessionContext,
 } from '../shared/utils/sonioxLiveLogic.ts';
 import {
   evaluateLiveOutputGate,
@@ -940,15 +941,23 @@ export function createLlmTurnTranslator(
 
       host.setFinalOutputText(turnId, finalText, hadAudibleAudio);
 
-      host.contextTracker.push(
-        {
-          speaker: sourceLang,
-          originalText: mtInputText,
-          translatedText: finalText,
-          ...(turnSpeakerLabel ? { speakerLabel: turnSpeakerLabel } : {}),
-        },
-        turnSpeakerLabel
-      );
+      if (
+        shouldPushTurnToSessionContext({
+          sourceText: mtInputText,
+          avgConfidence: turn.avgConfidence,
+          uncertainSpans: alignedUncertainSpans ?? turn.uncertainSpans,
+        })
+      ) {
+        host.contextTracker.push(
+          {
+            speaker: sourceLang,
+            originalText: mtInputText,
+            translatedText: finalText,
+            ...(turnSpeakerLabel ? { speakerLabel: turnSpeakerLabel } : {}),
+          },
+          turnSpeakerLabel
+        );
+      }
 
       const mtElapsedMs = Math.max(
         Date.now() - enqueuedAt,

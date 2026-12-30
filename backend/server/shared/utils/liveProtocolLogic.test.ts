@@ -266,7 +266,7 @@ test('supports contextSeed frame only after setupComplete and sanitizes turns cl
     { speaker: 'et', originalText: 'Tere', translatedText: 'สวัสดี' },
   ]);
 
-  // Empty or placeholder-only contextSeed returns undefined
+  // Non-empty placeholder-only contextSeed returns undefined
   const emptyRes = guard.handleClientFrame({
     type: 'contextSeed',
     turns: [
@@ -275,6 +275,13 @@ test('supports contextSeed frame only after setupComplete and sanitizes turns cl
     ],
   });
   assert.equal(emptyRes.contextSeed, undefined);
+
+  // Explicit empty array clears active session context (e.g., Clear Conversation)
+  const explicitClearRes = guard.handleClientFrame({
+    type: 'contextSeed',
+    turns: [],
+  });
+  assert.deepEqual(explicitClearRes.contextSeed, []);
   assert.deepEqual(sanitizeContextSeedTurns(null), []);
 });
 

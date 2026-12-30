@@ -2381,6 +2381,48 @@ test('polishRegisterTranslation uses schema-locked gemini-3.5-flash-lite with bo
   );
 });
 
+test('polishRegisterTranslation forwards speakerMemory vocabulary and learned corrections into the prompt', async () => {
+  const calls: Array<{ config?: Record<string, unknown> }> = [];
+  const mockClient = {
+    models: {
+      generateContent: async (req: unknown) => {
+        calls.push(req as { config?: Record<string, unknown> });
+        return {
+          text: JSON.stringify({
+            status: 'translated',
+            source_lang: 'en',
+            target_lang: 'th',
+            translation: 'ไม่เป็นไรนะครับ ไม่มีปัญหาเลย',
+          }),
+        };
+      },
+    },
+  };
+
+  const result = await polishRegisterTranslation({
+    sourceText: "Never mind, it's totally fine",
+    sourceLang: 'en',
+    targetLang: 'th',
+    tone: 'couple',
+    speakerGender: 'male',
+    speakerMemory: {
+      vocabulary: ['Thonglor', 'Som Tam'],
+      corrections: [
+        { id: 'c1', heard: 'Archip', meant: 'Ari', lang: 'en' },
+      ],
+    },
+    singleAttempt: true,
+    aiClient: mockClient,
+  });
+
+  assert.equal(result.translation, 'ไม่เป็นไรนะครับ ไม่มีปัญหาเลย');
+  assert.equal(calls.length, 1);
+  const system = asString(calls[0]?.config?.systemInstruction);
+  assert.match(system, /Thonglor/);
+  assert.match(system, /Som Tam/);
+  assert.match(system, /"Archip" → "Ari"/);
+});
+
 test('polishRegisterTranslation rejects guardrail-violating polish and empty polish responses', async () => {
   let calls = 0;
   const metaClient = {

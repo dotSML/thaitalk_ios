@@ -517,10 +517,12 @@ public final class WalkieVoiceStore {
         bus: AudioOutputBus
     ) {
         activateWalkieAudioSession(intent: .tabletopFarField)
+        audioEngine.updateConfig(makeWalkieEngineConfig(turnMode: "manual"))
+        let effectiveBus = resolveDualRouteBus(for: message.targetLang)
         audioEngine.playWavData(
             wav,
             playbackRate: slow ? Self.slowPlaybackRate : Self.normalPlaybackRate,
-            bus: bus
+            bus: effectiveBus
         ) { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -642,9 +644,15 @@ public final class WalkieVoiceStore {
 
     // MARK: - Audio Route Ownership
 
+    private func resolvedPreferredAudioProfile() -> KhuuAudioProfile {
+        let resolved = persistence.loadAudioProfileRaw().flatMap(KhuuAudioProfile.init(rawValue:)) ?? preferredAudioProfile
+        preferredAudioProfile = resolved
+        return resolved
+    }
+
     @discardableResult
     private func activateWalkieAudioSession(intent: AudioCaptureIntent) -> Bool {
-        let profile = audioRoute.isCarAudioRoute ? audioRoute.activeProfile : preferredAudioProfile
+        let profile = audioRoute.isCarAudioRoute ? audioRoute.activeProfile : resolvedPreferredAudioProfile()
         let active = audioRoute.ensureActive(profile: profile, intent: intent)
         if active {
             didActivateAudioRouteForWalkie = true
@@ -671,21 +679,50 @@ public final class WalkieVoiceStore {
     }
 
     private func makeManualCaptureConfig() -> AudioCaptureConfig {
+        makeWalkieEngineConfig(turnMode: "manual")
+    }
+
+    internal func makeManualCaptureConfigForTesting() -> AudioCaptureConfig {
+        makeManualCaptureConfig()
+    }
+
+    private func makeWalkieEngineConfig(turnMode: String) -> AudioCaptureConfig {
+        let settings = persistence.loadSettings()
         var cfg = AudioCaptureConfig()
-        cfg.turnMode = "manual"
-        cfg.voiceProcessingAGC = SessionConnectionStore.defaultVoiceProcessingAGC(
-            for: audioRoute.effectiveProfile,
-            gatheringMode: false
-        )
+        cfg.turnMode = turnMode
+        cfg.dualRouteTopology = audioRoute.dualRouteTopology
+        cfg.dualRouteSplitActive = audioRoute.effectiveProfile == .dualRouteWhisper
+            && audioRoute.dualRouteTopology.supportsIndependentSplit
+        cfg.stereoEarbudSplitActive = audioRoute.effectiveProfile == .sharedAirPods
+            && audioRoute.isSharedAirPodsStereoReady
+        cfg.headsetOutputIsolated = audioRoute.effectiveProfile == .sharedAirPods
+            || audioRoute.effectiveProfile == .headsetEarbuds
+            || (audioRoute.effectiveProfile == .dualRouteWhisper && settings.dualRouteOutputPolicy == .earbudsOnly)
+        if SessionConnectionStore.shouldBypassVoiceProcessing(
+            activeProfile: audioRoute.activeProfile,
+            effectiveProfile: audioRoute.effectiveProfile,
+            isSessionActivating: audioRoute.isSessionActivating,
+            isSharedAirPodsSessionConfigured: audioRoute.isSharedAirPodsSessionConfigured,
+            isDualRouteSessionConfigured: audioRoute.isDualRouteSessionConfigured
+        ) {
+            cfg.aecConfirmedOn = false
+            cfg.voiceProcessingAGC = false
+        } else {
+            cfg.aecConfirmedOn = true
+            cfg.voiceProcessingAGC = SessionConnectionStore.defaultVoiceProcessingAGC(
+                for: audioRoute.effectiveProfile,
+                gatheringMode: false
+            )
+        }
         cfg.hardwareTailMs = audioRoute.outputLatencyMs
         cfg.narrowbandMode = audioRoute.isNarrowbandHardware
         return cfg
     }
 
     public func handleAudioRouteDidChange() {
-        // Keep Walkie capture config intact during PTT; never let Face-to-Face reset turnMode to "auto".
-        if isRecordingVoice {
-            audioEngine.updateConfig(makeManualCaptureConfig())
+        // Keep Walkie capture/replay config intact during PTT; never let Face-to-Face reset turnMode to "auto".
+        if isRecordingVoice || replayingMessageId != nil {
+            audioEngine.updateConfig(makeWalkieEngineConfig(turnMode: "manual"))
         }
     }
 
@@ -728,7 +765,7 @@ public final class WalkieVoiceStore {
         case .earbudsOnly:
             return .earbudsOnly
         case .splitByLanguage:
-            guard let targetLang else { return .earbudsOnly }
+            guard let targetLang else { return .defaultBus }
             let wearerLang: LanguageCode = settings.dualRouteWearer == .thai ? .th : (partnerLanguage == .et ? .et : .en)
             return targetLang == wearerLang ? .earbudsOnly : .speakerOnly
         }

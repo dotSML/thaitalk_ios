@@ -1302,7 +1302,7 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
     private static let defaultSpeechGatePlaybackHangoverMs = 700.0
     private static let defaultSpeechGatePreRollMs = 400.0
     private static let defaultSpeechGateMinOnsetMs = 40.0
-    private static let defaultIdleSilencePauseMs = 30_000.0
+    private static let defaultIdleSilencePauseMs = 8_000.0
     private static let defaultDuplexMode = "auto"
     private static let defaultEchoDecayMinMs = 360.0
     private static let defaultEchoDecayMaxMs = 920.0
@@ -1321,10 +1321,10 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
     private static let defaultPlaybackPeakLimiterEnabled = true
     private static let defaultVpioColdStartOnsetRampMs = 200.0
     private static let maximumVpioColdStartOnsetRampMs = 500.0
-    private static let defaultOpenStreamDuringAecPlayback = true
-    private static let defaultConversationalHoldMs = 13_500.0
+    private static let defaultOpenStreamDuringAecPlayback = false
+    private static let defaultConversationalHoldMs = 0.0
     private static let maximumConversationalHoldMs = 30_000.0
-    private static let defaultComfortFloorGain = 0.10
+    private static let defaultComfortFloorGain = 0.0
     private static let minimumComfortFloorGain = 0.0
     private static let maximumComfortFloorGain = 0.5
 
@@ -1343,7 +1343,7 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
     public var speechGatePlaybackHangoverMs: Double = 700
     public var speechGatePreRollMs: Double = 400
     public var speechGateMinOnsetMs: Double = 40
-    public var idleSilencePauseMs: Double = 30_000
+    public var idleSilencePauseMs: Double = 8_000
     public var duplexMode: String = "auto"
     public var echoDecayMinMs: Double = 360
     public var echoDecayMaxMs: Double = 920
@@ -1358,9 +1358,9 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
     public var playbackHighPassCutoffHz: Double = 160
     public var playbackPeakLimiterEnabled: Bool = true
     public var vpioColdStartOnsetRampMs: Double = 200
-    public var openStreamDuringAecPlayback: Bool = true
-    public var conversationalHoldMs: Double = 13_500
-    public var comfortFloorGain: Double = 0.10
+    public var openStreamDuringAecPlayback: Bool = false
+    public var conversationalHoldMs: Double = 0
+    public var comfortFloorGain: Double = 0.0
 
     public init() {}
 

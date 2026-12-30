@@ -93,6 +93,24 @@ function closeQuietly(
   }
 }
 
+function hasAudiblePcm16Base64(base64: string, minRms = 0.003): boolean {
+  const pcm = Buffer.from(base64, 'base64');
+  // Preserve behavior for short synthetic fixtures / truncated frames; only
+  // full PCM16 frames (>= 64 bytes) can be classified as digital near-silence.
+  if (pcm.length < 64) return true;
+  const sampleCount = pcm.length >> 1;
+  if (sampleCount === 0) return false;
+  const step = sampleCount > 64 ? 4 : 1;
+  let sumSq = 0;
+  let counted = 0;
+  for (let i = 0; i + 1 < pcm.length; i += step * 2) {
+    const sample = pcm.readInt16LE(i) / 32768;
+    sumSq += sample * sample;
+    counted += 1;
+  }
+  return counted > 0 && Math.sqrt(sumSq / counted) >= minRms;
+}
+
 async function defaultOpenGeminiLiveNativeSession(
   params: OpenGeminiLiveNativeSessionParams
 ): Promise<GeminiLiveNativeSessionLike> {
@@ -221,47 +239,50 @@ export async function connectGeminiLiveNativeBridge(
   const openSessionFn =
     options.openGeminiLiveNativeSession ?? defaultOpenGeminiLiveNativeSession;
   const inputSampleRate = params.inputSampleRate === 8000 ? 8000 : 16000;
-  const instruction = buildGeminiLiveNativeS2SInstruction({
-    direction: params.direction,
-    partnerLang: params.partnerLang,
-    tone: params.tone,
-    enSpeakerName: params.enSpeakerName,
-    thSpeakerName: params.thSpeakerName,
-    scenePreset: params.scenePreset,
-    sessionGlossary: params.sessionGlossary,
-    speakerMemory: params.speakerMemory,
-    partnerProfile: params.partnerProfile,
+  const buildNativeInstruction = () =>
+    buildGeminiLiveNativeS2SInstruction({
+      direction: params.direction,
+      partnerLang: params.partnerLang,
+      tone: params.tone,
+      enSpeakerName: params.enSpeakerName,
+      thSpeakerName: params.thSpeakerName,
+      scenePreset: params.scenePreset,
+      sessionGlossary: params.sessionGlossary,
+      speakerMemory: params.speakerMemory,
+      partnerProfile: params.partnerProfile,
+    });
+  const buildNativeConfig = (instruction: string): LiveConnectConfig => ({
+      responseModalities: [Modality.AUDIO],
+      speechConfig: {
+        voiceConfig: {
+          prebuiltVoiceConfig: { voiceName: GEMINI_LIVE_NATIVE_S2S_VOICE },
+        },
+      },
+      systemInstruction: instruction,
+      inputAudioTranscription: {
+        languageCodes: resolveGeminiLiveNativeLanguageCodes(
+          params.direction,
+          params.partnerLang
+        ),
+      },
+      outputAudioTranscription: {},
+      contextWindowCompression: {
+        triggerTokens: LIVE_CONTEXT_WINDOW_COMPRESSION.triggerTokens,
+        slidingWindow: {
+          targetTokens:
+            LIVE_CONTEXT_WINDOW_COMPRESSION.slidingWindow.targetTokens,
+        },
+      },
+      ...(params.turnMode === 'manual'
+        ? {
+            realtimeInputConfig: {
+              automaticActivityDetection: { disabled: true },
+            },
+          }
+        : {}),
   });
-  const config = {
-    responseModalities: [Modality.AUDIO],
-    speechConfig: {
-      voiceConfig: {
-        prebuiltVoiceConfig: { voiceName: GEMINI_LIVE_NATIVE_S2S_VOICE },
-      },
-    },
-    systemInstruction: instruction,
-    inputAudioTranscription: {
-      languageCodes: resolveGeminiLiveNativeLanguageCodes(
-        params.direction,
-        params.partnerLang
-      ),
-    },
-    outputAudioTranscription: {},
-    contextWindowCompression: {
-      triggerTokens: LIVE_CONTEXT_WINDOW_COMPRESSION.triggerTokens,
-      slidingWindow: {
-        targetTokens:
-          LIVE_CONTEXT_WINDOW_COMPRESSION.slidingWindow.targetTokens,
-      },
-    },
-    ...(params.turnMode === 'manual'
-      ? {
-          realtimeInputConfig: {
-            automaticActivityDetection: { disabled: true },
-          },
-        }
-      : {}),
-  } as LiveConnectConfig;
+  let currentInstruction = buildNativeInstruction();
+  let config = buildNativeConfig(currentInstruction);
 
   let closed = false;
   let outputMuted = Boolean(params.textOnly);
@@ -275,6 +296,7 @@ export async function connectGeminiLiveNativeBridge(
   let activeSessionGeneration = 0;
   let isPlaybackActive = false;
   let sessionRotationInFlight = false;
+  let pendingConfigRotate = false;
   let idleRotationTimer: ReturnType<typeof setTimeout> | null = null;
   const initialDevConfig = { ...(params.devConfig ?? {}) };
   const pendingRestartKeys = new Set<string>();
@@ -825,11 +847,17 @@ export async function connectGeminiLiveNativeBridge(
   };
 
   const rotateNativeSession = async (
-    reason: 'idle' | 'go_away'
+    reason: 'idle' | 'go_away' | 'config'
   ): Promise<void> => {
     if (closed || isAborted() || sessionRotationInFlight) return;
     if (!session) return;
-    if (reason === 'idle' && (currentTurn !== null || isPlaybackActive)) return;
+    if (
+      (reason === 'idle' || reason === 'config') &&
+      (currentTurn !== null || isPlaybackActive)
+    ) {
+      if (reason === 'config') pendingConfigRotate = true;
+      return;
+    }
     sessionRotationInFlight = true;
     const previousSession = session;
     const previousGeneration = activeSessionGeneration;
@@ -850,6 +878,7 @@ export async function connectGeminiLiveNativeBridge(
       session = nextSession;
       sessionOpenedAt = Date.now();
       completedTurnsSinceRotate = 0;
+      pendingConfigRotate = false;
       manualActivityOpen = false;
       suppressOutputUntilTurnComplete = false;
       if (previousSession && previousSession !== nextSession) {
@@ -879,10 +908,11 @@ export async function connectGeminiLiveNativeBridge(
     if (closed || isAborted() || sessionRotationInFlight) return;
     if (currentTurn !== null || isPlaybackActive) return;
     const shouldRotate =
+      pendingConfigRotate ||
       completedTurnsSinceRotate >= GEMINI_LIVE_NATIVE_IDLE_ROTATION_MAX_TURNS ||
       Date.now() - sessionOpenedAt >= GEMINI_LIVE_NATIVE_IDLE_ROTATION_AGE_MS;
     if (!shouldRotate) return;
-    void rotateNativeSession('idle');
+    void rotateNativeSession(pendingConfigRotate ? 'config' : 'idle');
   };
 
   const initialSession = await openNativeSession();
@@ -908,9 +938,11 @@ export async function connectGeminiLiveNativeBridge(
     model: GEMINI_LIVE_NATIVE_FULL_MODEL_ID,
     sendAudioBase64: (base64Pcm: string) => {
       if (closed || isAborted() || !session || !base64Pcm) return;
-      suppressOutputUntilTurnComplete = false;
       const data = resamplePcm16Base64ForDuplex(base64Pcm, inputSampleRate);
       if (!data) return;
+      if (hasAudiblePcm16Base64(data)) {
+        suppressOutputUntilTurnComplete = false;
+      }
       try {
         if (params.turnMode === 'manual' && !manualActivityOpen) {
           session.sendRealtimeInput({ activityStart: {} });
@@ -951,8 +983,9 @@ export async function connectGeminiLiveNativeBridge(
       outputMuted = Boolean(muted);
       if (outputMuted && currentTurn) clearPendingAudio(currentTurn);
     },
-    onContextSeed: (_turns: ContextMessage[]) => {
-      // System instruction is setup-only for Bidi Live 1 sessions.
+    onContextSeed: (turns: ContextMessage[]) => {
+      if (closed || isAborted()) return;
+      params.recentContext = Array.isArray(turns) ? [...turns] : [];
     },
     onCancelPlayback: (turnId?: number) => {
       if (closed) return;
@@ -973,8 +1006,59 @@ export async function connectGeminiLiveNativeBridge(
       pendingRestartKeys.add('partnerProfile');
       return restartAck();
     },
-    updateMemory: (_update: SanitizedMemoryUpdate) => {
+    updateMemory: (update: SanitizedMemoryUpdate) => {
       pendingRestartKeys.add('memory');
+      if (!closed && !isAborted()) {
+        let instructionChanged = false;
+        if (
+          update.speakerMemory !== undefined &&
+          JSON.stringify(update.speakerMemory) !==
+            JSON.stringify(params.speakerMemory)
+        ) {
+          params.speakerMemory = update.speakerMemory;
+          instructionChanged = true;
+        }
+        if (
+          update.sessionGlossary !== undefined &&
+          update.sessionGlossary !== params.sessionGlossary
+        ) {
+          params.sessionGlossary = update.sessionGlossary;
+          instructionChanged = true;
+        }
+        if (
+          update.scenePreset !== undefined &&
+          update.scenePreset !== params.scenePreset
+        ) {
+          params.scenePreset = update.scenePreset;
+          instructionChanged = true;
+        }
+        if (
+          update.pausePacing !== undefined &&
+          update.pausePacing !== params.pausePacing
+        ) {
+          params.pausePacing = update.pausePacing;
+        }
+        if (
+          typeof update.simultaneousSpeech === 'boolean' &&
+          update.simultaneousSpeech !== params.simultaneousSpeech
+        ) {
+          params.simultaneousSpeech = update.simultaneousSpeech;
+        }
+        if (instructionChanged) {
+          currentInstruction = buildNativeInstruction();
+          config = buildNativeConfig(currentInstruction);
+          if (
+            currentTurn === null &&
+            !isPlaybackActive &&
+            !sessionRotationInFlight
+          ) {
+            pendingConfigRotate = false;
+            void rotateNativeSession('config');
+          } else {
+            pendingConfigRotate = true;
+          }
+        }
+      }
       return restartAck();
     },
     updateAmbient: (_update: SanitizedAmbientUpdate) => {

@@ -65,6 +65,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         let appliedRampBefore: Int
         let wasAlreadyActive: Bool
         let turnId: Int
+        let bus: AudioOutputBus
         let hwTailMs: Int
         let underruns: Int
         let expectedGeneration: UInt64
@@ -118,6 +119,8 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
     private var lastAppliedPlayerDuck: Float = 1.0
     private var laneConditioners: [PlaybackLaneKind: PlaybackAudioConditioner] = [:]
     private var renderScratch: [Float] = []
+    private var lastAppliedDualRouteTopology: DualRouteChannelTopology?
+    private var lastLoggedChannelMapUnavailableEngineId: ObjectIdentifier?
     // Owned exclusively by dspQueue
     private var duckEnvelope = SimultaneousDuckingEnvelope()
 
@@ -156,6 +159,8 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         self.replayPlayerNode = replay
         self.replayTimePitchNode = pitch
         self.livePlaybackFormat = format
+        self.lastAppliedDualRouteTopology = nil
+        self.lastLoggedChannelMapUnavailableEngineId = nil
     }
 
     func playerNodesOnQueue() -> [AVAudioPlayerNode?] {
@@ -180,6 +185,8 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         replayPlayerNode = nil
         replayTimePitchNode = nil
         livePlaybackFormat = nil
+        lastAppliedDualRouteTopology = nil
+        lastLoggedChannelMapUnavailableEngineId = nil
         laneConditioners.removeAll(keepingCapacity: true)
     }
 
@@ -229,6 +236,115 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
                 stereoEarbudSplit: stereoEarbudSplit
             )
         }
+
+        migratePendingSpeakerChunksIfSplitReadyOnQueue()
+    }
+
+    /// When split routing becomes ready after an engine build/route change, chunks that were
+    /// parked in the speaker lane with `.earbudsOnly` / `.defaultBus` requested buses must move
+    /// into their real destination lanes and flush there.
+    private func migratePendingSpeakerChunksIfSplitReadyOnQueue() {
+        var migratedKinds: [PlaybackLaneKind] = []
+        stateStore.withLockUnchecked { state in
+            let splitReady = state.config.stereoEarbudSplitActive
+                || (state.config.dualRouteSplitActive
+                    && state.config.dualRouteTopology.supportsIndependentSplit
+                    && state.dualRouteChannelMapApplied)
+            guard splitReady,
+                  state.speakerLane.activeBuffers == 0,
+                  !state.speakerLane.pendingChunks.isEmpty else { return }
+
+            var speaker = state.speakerLane
+            var earbud = state.earbudLane
+            var both = state.bothLane
+            self.normalizePendingTurnIdsLocked(&speaker)
+            self.normalizePendingTurnIdsLocked(&earbud)
+            self.normalizePendingTurnIdsLocked(&both)
+            let earbudHadPending = !earbud.pendingChunks.isEmpty
+            let bothHadPending = !both.pendingChunks.isEmpty
+
+            let sourceAnchorRaw = speaker.pendingChunksSinceMs
+            let fallbackAnchorRaw = Self.monotonicNowMs()
+            let fallbackAnchor = fallbackAnchorRaw.isFinite
+                ? max(fallbackAnchorRaw, 0.001)
+                : 0.001
+            let anchorMs = sourceAnchorRaw > 0 ? sourceAnchorRaw : fallbackAnchor
+
+            var keptChunks: [Data] = []
+            var keptTurnIds: [Int] = []
+            var keptBuses: [AudioOutputBus] = []
+            var movedToEarbud = false
+            var movedToBoth = false
+            for index in speaker.pendingChunks.indices {
+                let chunk = speaker.pendingChunks[index]
+                let turnId = index < speaker.pendingChunkTurnIds.count
+                    ? speaker.pendingChunkTurnIds[index]
+                    : -1
+                let bus = index < speaker.pendingChunkBuses.count
+                    ? speaker.pendingChunkBuses[index]
+                    : .defaultBus
+                switch bus {
+                case .earbudsOnly:
+                    earbud.pendingChunks.append(chunk)
+                    earbud.pendingChunkTurnIds.append(turnId)
+                    earbud.pendingChunkBuses.append(bus)
+                    movedToEarbud = true
+                case .defaultBus:
+                    both.pendingChunks.append(chunk)
+                    both.pendingChunkTurnIds.append(turnId)
+                    both.pendingChunkBuses.append(bus)
+                    movedToBoth = true
+                case .speakerOnly:
+                    keptChunks.append(chunk)
+                    keptTurnIds.append(turnId)
+                    keptBuses.append(bus)
+                }
+            }
+            guard movedToEarbud || movedToBoth else { return }
+
+            if movedToEarbud {
+                if !earbudHadPending || earbud.pendingChunksSinceMs <= 0
+                    || earbud.pendingChunksSinceMs > anchorMs {
+                    earbud.pendingChunksSinceMs = anchorMs
+                }
+                earbud.pendingSamples = earbud.pendingChunks.reduce(0) { $0 + $1.count / 2 }
+                state.earbudLane = earbud
+                migratedKinds.append(.earbud)
+            }
+            if movedToBoth {
+                if !bothHadPending || both.pendingChunksSinceMs <= 0
+                    || both.pendingChunksSinceMs > anchorMs {
+                    both.pendingChunksSinceMs = anchorMs
+                }
+                both.pendingSamples = both.pendingChunks.reduce(0) { $0 + $1.count / 2 }
+                state.bothLane = both
+                migratedKinds.append(.both)
+            }
+            speaker.pendingChunks = keptChunks
+            speaker.pendingChunkTurnIds = keptTurnIds
+            speaker.pendingChunkBuses = keptBuses
+            speaker.pendingSamples = keptChunks.reduce(0) { $0 + $1.count / 2 }
+            if keptChunks.isEmpty {
+                speaker.pendingSamples = 0
+                speaker.pendingChunksSinceMs = 0
+            }
+            state.speakerLane = speaker
+        }
+        guard !migratedKinds.isEmpty else { return }
+        let speakerStillHasPending = stateStore.withLockUnchecked { !$0.speakerLane.pendingChunks.isEmpty }
+        if !speakerStillHasPending {
+            if let item = flushWorkItem(for: .speaker) {
+                item.cancel()
+                setFlushWorkItem(nil, for: .speaker)
+            }
+        }
+        for kind in migratedKinds {
+            if let item = flushWorkItem(for: kind) {
+                item.cancel()
+                setFlushWorkItem(nil, for: kind)
+            }
+            schedulePendingLaneBuffersOnQueue(kind: kind)
+        }
     }
 
     private func applyDualRouteChannelMapOnQueue(
@@ -237,11 +353,55 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         speakerNode: AVAudioPlayerNode,
         earbudNode: AVAudioPlayerNode
     ) {
+        let engineId = ObjectIdentifier(engine)
+        // Source channel 1 (earbud lane) only exists when the outputNode client input stream
+        // is stereo. A mono client input stream cannot express the DualRoute split.
+        let clientInputChannels = Int((try? KhuuObjCException.perform {
+            engine.outputNode.inputFormat(forBus: 0).channelCount
+        }) ?? 0)
+        if clientInputChannels > 0, clientInputChannels < 2 {
+            if lastLoggedChannelMapUnavailableEngineId != engineId {
+                lastLoggedChannelMapUnavailableEngineId = engineId
+                Self.logger.warning(
+                    "Skipping DualRoute ChannelMap: output client input has only \(clientInputChannels, privacy: .public) channel(s)"
+                )
+            }
+            lastAppliedDualRouteTopology = nil
+            speakerNode.pan = 0.0
+            earbudNode.pan = 0.0
+            stateStore.withLockUnchecked { $0.dualRouteChannelMapApplied = false }
+            return
+        }
+
+        let alreadyApplied = stateStore.withLockUnchecked { $0.dualRouteChannelMapApplied }
+        if alreadyApplied, lastAppliedDualRouteTopology == topology {
+            speakerNode.pan = -1.0 // Ch 0 -> built-in speaker
+            earbudNode.pan = 1.0  // Ch 1 -> earbuds
+            return
+        }
+
+        // AUVoiceIO (VPIO) does not support kAudioOutputUnitProperty_ChannelMap and fails
+        // with kAudioUnitErr_PropertyNotInUse (-10850). Skip probing when VPIO is active so
+        // DualRoute gracefully centers instead of spamming AudioUnit property errors.
+        let vpioActive = (try? KhuuObjCException.perform {
+            engine.inputNode.isVoiceProcessingEnabled
+        }) ?? false
+        if vpioActive {
+            if lastLoggedChannelMapUnavailableEngineId != engineId {
+                lastLoggedChannelMapUnavailableEngineId = engineId
+                Self.logger.notice("Skipping DualRoute ChannelMap while VPIO is active on output AudioUnit")
+            }
+            lastAppliedDualRouteTopology = nil
+            speakerNode.pan = 0.0
+            earbudNode.pan = 0.0
+            stateStore.withLockUnchecked { $0.dualRouteChannelMapApplied = false }
+            return
+        }
+
         var mapApplied = false
         if let audioUnit = engine.outputNode.audioUnit {
             var channelMap = DualRouteChannelTopology.buildSplitChannelMap(for: topology)
             if !channelMap.isEmpty {
-                let mapSize = UInt32(channelMap.count * MemoryLayout<Int32>.size)
                 var propertySize: UInt32 = 0
                 var writable: DarwinBoolean = false
                 let infoStatus = AudioUnitGetPropertyInfo(
@@ -252,29 +412,89 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
                     &propertySize,
                     &writable
                 )
-                if infoStatus == noErr, propertySize >= mapSize {
-                    let status = AudioUnitSetProperty(
-                        audioUnit,
-                        kAudioOutputUnitProperty_ChannelMap,
-                        kAudioUnitScope_Output,
-                        0,
-                        &channelMap,
-                        mapSize
-                    )
-                    if status == noErr {
-                        mapApplied = true
-                    } else {
-                        Self.logger.warning("DualRoute ChannelMap rejected by output AudioUnit (OSStatus=\(status))")
+                if infoStatus == noErr, propertySize >= UInt32(MemoryLayout<Int32>.size) {
+                    let hwChannels = Int(propertySize) / MemoryLayout<Int32>.size
+                    var rejectedByReconciliation = false
+                    if channelMap.count != hwChannels {
+                        if channelMap.count < hwChannels {
+                            channelMap.append(
+                                contentsOf: Array(repeating: Int32(-1), count: hwChannels - channelMap.count)
+                            )
+                        } else if hwChannels >= 2 {
+                            let candidate = Array(channelMap.prefix(hwChannels))
+                            if candidate.contains(0), candidate.contains(1) {
+                                channelMap = candidate
+                            } else {
+                                rejectedByReconciliation = true
+                            }
+                        } else {
+                            rejectedByReconciliation = true
+                        }
                     }
-                } else {
+                    if rejectedByReconciliation {
+                        if lastLoggedChannelMapUnavailableEngineId != engineId {
+                            lastLoggedChannelMapUnavailableEngineId = engineId
+                            Self.logger.warning(
+                                "DualRoute ChannelMap rejected: hardware has \(hwChannels, privacy: .public) channel(s), prefix lacks source channels 0 and 1"
+                            )
+                        }
+                    } else {
+                        let mapSize = UInt32(channelMap.count * MemoryLayout<Int32>.size)
+                        var propertyStatus: OSStatus = noErr
+                        if writable.boolValue {
+                            propertyStatus = AudioUnitSetProperty(
+                                audioUnit,
+                                kAudioOutputUnitProperty_ChannelMap,
+                                kAudioUnitScope_Output,
+                                0,
+                                &channelMap,
+                                mapSize
+                            )
+                            if propertyStatus == noErr {
+                                mapApplied = true
+                            }
+                        }
+                        if !mapApplied {
+                            // Newer AUs can reject the raw property or report it read-only;
+                            // try the AUAudioUnit channelMap bridge and verify it took effect.
+                            var fallbackApplied = false
+                            _ = try? KhuuObjCException.perform {
+                                engine.outputNode.auAudioUnit.channelMap = channelMap.map {
+                                    NSNumber(value: $0)
+                                }
+                                fallbackApplied = engine.outputNode.auAudioUnit.channelMap?.count == channelMap.count
+                            }
+                            if fallbackApplied {
+                                mapApplied = true
+                            } else if lastLoggedChannelMapUnavailableEngineId != engineId {
+                                lastLoggedChannelMapUnavailableEngineId = engineId
+                                if !writable.boolValue {
+                                    Self.logger.warning(
+                                        "DualRoute ChannelMap property not writable and AUAudioUnit fallback rejected"
+                                    )
+                                } else if propertyStatus != noErr {
+                                    Self.logger.warning(
+                                        "DualRoute ChannelMap rejected by output AudioUnit (OSStatus=\(propertyStatus)) and AUAudioUnit fallback rejected"
+                                    )
+                                } else {
+                                    Self.logger.warning("DualRoute ChannelMap AUAudioUnit fallback rejected")
+                                }
+                            }
+                        }
+                    }
+                } else if lastLoggedChannelMapUnavailableEngineId != engineId {
+                    lastLoggedChannelMapUnavailableEngineId = engineId
                     Self.logger.warning("DualRoute ChannelMap property unavailable (OSStatus=\(infoStatus), size=\(propertySize))")
                 }
             }
         }
         if mapApplied {
+            lastAppliedDualRouteTopology = topology
+            lastLoggedChannelMapUnavailableEngineId = nil
             speakerNode.pan = -1.0 // Ch 0 -> built-in speaker
             earbudNode.pan = 1.0  // Ch 1 -> earbuds
         } else {
+            lastAppliedDualRouteTopology = nil
             speakerNode.pan = 0.0
             earbudNode.pan = 0.0
         }
@@ -287,6 +507,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         earbudNode: AVAudioPlayerNode,
         stereoEarbudSplit: Bool
     ) {
+        lastAppliedDualRouteTopology = nil
         // Shared AirPods pans the legacy speaker lane to the right pod and the earbud lane to
         // the left pod; all other non-split routes center both lanes.
         speakerNode.pan = stereoEarbudSplit ? 1.0 : 0.0
@@ -463,6 +684,16 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         } else if lane.pendingChunkTurnIds.count > lane.pendingChunks.count {
             lane.pendingChunkTurnIds = Array(lane.pendingChunkTurnIds.prefix(lane.pendingChunks.count))
         }
+        if lane.pendingChunkBuses.count < lane.pendingChunks.count {
+            lane.pendingChunkBuses.append(
+                contentsOf: Array(
+                    repeating: AudioOutputBus.defaultBus,
+                    count: lane.pendingChunks.count - lane.pendingChunkBuses.count
+                )
+            )
+        } else if lane.pendingChunkBuses.count > lane.pendingChunks.count {
+            lane.pendingChunkBuses = Array(lane.pendingChunkBuses.prefix(lane.pendingChunks.count))
+        }
     }
 
     private func normalizeActiveTurnIdsLocked(_ lane: inout PlaybackLaneState) {
@@ -500,6 +731,25 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         }
     }
 
+    /// Pure bus -> lane resolver. Split routing is only honored once the stereo split is ready
+    /// (Shared AirPods stereo pan split, or DualRoute with an applied output channel map).
+    static func resolveTargetLaneKind(
+        bus: AudioOutputBus,
+        stereoEarbudSplitActive: Bool,
+        dualRouteSplitActive: Bool,
+        supportsIndependentSplit: Bool,
+        dualRouteChannelMapApplied: Bool
+    ) -> PlaybackLaneKind {
+        let ready = stereoEarbudSplitActive
+            || (dualRouteSplitActive && supportsIndependentSplit && dualRouteChannelMapApplied)
+        guard ready else { return .speaker }
+        switch bus {
+        case .speakerOnly: return .speaker
+        case .earbudsOnly: return .earbud
+        case .defaultBus: return .both
+        }
+    }
+
     func enqueueLivePCM24kOnQueue(_ rawPCM16: Data, turnId: Int, bus: AudioOutputBus) {
         // Complete any in-flight barge-in fade before accepting fresh TTS audio so stale
         // playback cannot be stopped after the new turn has been scheduled.
@@ -507,28 +757,40 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             finishPendingBargeFlushOnQueue()
         }
         guard let host = self.host else { return }
-        let targetKind: PlaybackLaneKind = stateStore.withLockUnchecked { state in
-            let ready = state.config.stereoEarbudSplitActive
-                || (state.config.dualRouteSplitActive
-                    && state.config.dualRouteTopology.supportsIndependentSplit
-                    && state.dualRouteChannelMapApplied)
-            guard ready else { return .speaker }
-            switch bus {
-            case .speakerOnly: return .speaker
-            case .earbudsOnly: return .earbud
-            case .defaultBus: return .both
-            }
-        }
         do {
+            // Prepare FIRST so dualRouteChannelMapApplied reflects this engine build/route
+            // before choosing the target lane; otherwise the first burst on a cold engine or
+            // after a route-change teardown falls back to `.speaker`.
             _ = try host.ensureEnginePreparedOnQueue()
         } catch {
             // Preserve the TTS chunk in the pending lane and schedule a bounded retry rather than
             // silently dropping audio on a transient engine-preparation error. Keep the existing
             // post-playback echo shield armed until fresh audio can actually be scheduled.
             host.emitEngineError("Playback engine error: \(error.localizedDescription)")
-            _ = appendLiveChunkOnQueue(rawPCM16, turnId: turnId, kind: targetKind)
+            let targetKind = stateStore.withLockUnchecked { state -> PlaybackLaneKind in
+                let dualSplitConfigured = state.config.dualRouteSplitActive
+                    && state.config.dualRouteTopology.supportsIndependentSplit
+                return Self.resolveTargetLaneKind(
+                    bus: bus,
+                    stereoEarbudSplitActive: state.config.stereoEarbudSplitActive,
+                    dualRouteSplitActive: state.config.dualRouteSplitActive,
+                    supportsIndependentSplit: state.config.dualRouteTopology.supportsIndependentSplit,
+                    dualRouteChannelMapApplied: state.dualRouteChannelMapApplied || dualSplitConfigured
+                )
+            }
+            _ = appendLiveChunkOnQueue(rawPCM16, turnId: turnId, kind: targetKind, bus: bus)
             schedulePendingFlushRetryOnQueue(kind: targetKind)
             return
+        }
+
+        let targetKind = stateStore.withLockUnchecked { state -> PlaybackLaneKind in
+            Self.resolveTargetLaneKind(
+                bus: bus,
+                stereoEarbudSplitActive: state.config.stereoEarbudSplitActive,
+                dualRouteSplitActive: state.config.dualRouteSplitActive,
+                supportsIndependentSplit: state.config.dualRouteTopology.supportsIndependentSplit,
+                dualRouteChannelMapApplied: state.dualRouteChannelMapApplied
+            )
         }
 
         disarmPostPlaybackGateAndRefreshRespondingOnQueue(host: host)
@@ -536,7 +798,8 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         let (shouldFlushNow, remainingDelayMs) = appendLiveChunkOnQueue(
             rawPCM16,
             turnId: turnId,
-            kind: targetKind
+            kind: targetKind,
+            bus: bus
         )
 
         if shouldFlushNow {
@@ -556,7 +819,8 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
     private func appendLiveChunkOnQueue(
         _ rawPCM16: Data,
         turnId: Int,
-        kind: PlaybackLaneKind
+        kind: PlaybackLaneKind,
+        bus: AudioOutputBus = .defaultBus
     ) -> (Bool, Int) {
         let samplesAdded = rawPCM16.count / 2
         if turnId >= 0 {
@@ -570,6 +834,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             self.normalizePendingTurnIdsLocked(&lane)
             lane.pendingChunks.append(rawPCM16)
             lane.pendingChunkTurnIds.append(turnId)
+            lane.pendingChunkBuses.append(bus)
             lane.pendingSamples += samplesAdded
             if wasEmpty || lane.pendingChunksSinceMs <= 0 {
                 let anchorMs = nowMs.isFinite ? max(nowMs, 0.001) : Self.monotonicNowMs()
@@ -711,7 +976,8 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         expectedGeneration: UInt64,
         wasAlreadyActive: Bool,
         payload: Data,
-        turnId: Int = -1
+        turnId: Int = -1,
+        bus: AudioOutputBus = .defaultBus
     ) {
         let nowMs = currentMonotonicNowMs()
         stateStore.withLockUnchecked { state in
@@ -728,6 +994,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             let wasEmpty = lane.pendingChunks.isEmpty
             lane.pendingChunks.insert(restoredPayload, at: 0)
             lane.pendingChunkTurnIds.insert(turnId, at: 0)
+            lane.pendingChunkBuses.insert(bus, at: 0)
             lane.pendingSamples += restoredPayload.count / 2
             if wasEmpty || lane.pendingChunksSinceMs <= 0 {
                 let anchorMs = nowMs.isFinite ? max(nowMs, 0.001) : Self.monotonicNowMs()
@@ -813,7 +1080,8 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
                 expectedGeneration: burst.expectedGeneration,
                 wasAlreadyActive: burst.wasAlreadyActive,
                 payload: burst.payload,
-                turnId: burst.turnId
+                turnId: burst.turnId,
+                bus: burst.bus
             )
             schedulePendingFlushRetryOnQueue(kind: kind)
             return
@@ -954,6 +1222,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             self.normalizePendingTurnIdsLocked(&lane)
 
             let headTurn = lane.pendingChunkTurnIds.first ?? -1
+            let headBus = lane.pendingChunkBuses.first ?? .defaultBus
             if lane.oddByteRemainder != nil,
                lane.oddByteRemainderTurnId != -1,
                lane.oddByteRemainderTurnId != headTurn {
@@ -970,6 +1239,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
                 }
                 lane.pendingChunks.removeAll(keepingCapacity: true)
                 lane.pendingChunkTurnIds.removeAll(keepingCapacity: true)
+                lane.pendingChunkBuses.removeAll(keepingCapacity: true)
                 lane.pendingSamples = 0
                 lane.pendingChunksSinceMs = 0
                 self.setLaneState(lane, in: &state, for: kind)
@@ -997,6 +1267,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             }
             lane.pendingChunks.removeFirst(takeCount)
             lane.pendingChunkTurnIds.removeFirst(takeCount)
+            lane.pendingChunkBuses.removeFirst(takeCount)
             lane.pendingSamples = max(0, lane.pendingSamples - prefixBytes / 2)
             if lane.pendingChunks.isEmpty {
                 lane.pendingSamples = 0
@@ -1061,6 +1332,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
                 appliedRampBefore: applied,
                 wasAlreadyActive: wasActive,
                 turnId: headTurn,
+                bus: headBus,
                 hwTailMs: state.config.hardwareTailMs,
                 underruns: state.playbackUnderrunCount,
                 expectedGeneration: gen,
@@ -1086,7 +1358,8 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
                 expectedGeneration: burst.expectedGeneration,
                 wasAlreadyActive: burst.wasAlreadyActive,
                 payload: burst.payload,
-                turnId: burst.turnId
+                turnId: burst.turnId,
+                bus: burst.bus
             )
             return nil
         }
@@ -1668,8 +1941,10 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         var removed = false
         var remainingChunks: [Data] = []
         var remainingTurnIds: [Int] = []
+        var remainingBuses: [AudioOutputBus] = []
         remainingChunks.reserveCapacity(lane.pendingChunks.count)
         remainingTurnIds.reserveCapacity(lane.pendingChunkTurnIds.count)
+        remainingBuses.reserveCapacity(lane.pendingChunkBuses.count)
         for index in lane.pendingChunks.indices {
             let chunkTurnId = index < lane.pendingChunkTurnIds.count ? lane.pendingChunkTurnIds[index] : -1
             if chunkTurnId == turnId {
@@ -1677,11 +1952,17 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             } else {
                 remainingChunks.append(lane.pendingChunks[index])
                 remainingTurnIds.append(chunkTurnId)
+                remainingBuses.append(
+                    index < lane.pendingChunkBuses.count
+                        ? lane.pendingChunkBuses[index]
+                        : .defaultBus
+                )
             }
         }
         if removed {
             lane.pendingChunks = remainingChunks
             lane.pendingChunkTurnIds = remainingTurnIds
+            lane.pendingChunkBuses = remainingBuses
             lane.pendingSamples = remainingChunks.reduce(0) { $0 + $1.count / 2 }
             if lane.oddByteRemainderTurnId == turnId {
                 lane.oddByteRemainder = nil

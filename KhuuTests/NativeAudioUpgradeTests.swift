@@ -44,6 +44,68 @@ final class NativeAudioUpgradeTests: XCTestCase {
         XCTAssertEqual(DualRouteChannelTopology.buildSplitChannelMap(for: dualBtLe), [0, 1, 1])
     }
 
+    func testDualRouteTopologyExcludesBluetoothA2DPAsSecondaryEarbudPort() {
+        let a2dpOnly = DualRouteChannelTopology.compute(outputs: [
+            (.builtInSpeaker, 2),
+            (.bluetoothA2DP, 2),
+        ])
+        XCTAssertFalse(
+            a2dpOnly.supportsIndependentSplit,
+            "A2DP is not a DualRoute secondary earbud port; it must not enable independent channel splitting"
+        )
+        XCTAssertEqual(a2dpOnly.primarySpeakerChannels, [0, 1])
+        XCTAssertTrue(a2dpOnly.secondaryEarbudChannels.isEmpty)
+        XCTAssertEqual(a2dpOnly.totalOutputChannels, 4)
+        XCTAssertTrue(DualRouteChannelTopology.buildSplitChannelMap(for: a2dpOnly).isEmpty)
+
+        let splitCases: [(port: AVAudioSession.Port, earbudChannels: Int, expectedMap: [Int32])] = [
+            (.bluetoothHFP, 1, [0, 0, 1]),
+            (.bluetoothLE, 2, [0, 0, 1, 1]),
+            (.headphones, 2, [0, 0, 1, 1]),
+        ]
+        for splitCase in splitCases {
+            let topology = DualRouteChannelTopology.compute(outputs: [
+                (.builtInSpeaker, 2),
+                (splitCase.port, splitCase.earbudChannels),
+            ])
+            XCTAssertTrue(
+                topology.supportsIndependentSplit,
+                "\(splitCase.port.rawValue) must count as a DualRoute secondary earbud port"
+            )
+            XCTAssertEqual(topology.primarySpeakerChannels, [0, 1])
+            XCTAssertEqual(
+                topology.secondaryEarbudChannels,
+                Array(2..<(2 + splitCase.earbudChannels))
+            )
+            XCTAssertEqual(
+                DualRouteChannelTopology.buildSplitChannelMap(for: topology),
+                splitCase.expectedMap
+            )
+        }
+    }
+
+    func testDualRouteReconcileAssignsRemainderAndClampsExcessToTotalChannels() {
+        // All ports report explicit counts below the hardware total: remainder goes to the trailing port.
+        let explicitUnderflow = DualRouteChannelTopology.reconcileOutputChannelCounts(
+            outputs: [(.builtInSpeaker, 2), (.bluetoothHFP, 1)],
+            totalOutputChannels: 4
+        )
+        XCTAssertEqual(explicitUnderflow.count, 2)
+        XCTAssertEqual(explicitUnderflow.map { $0.1 }.reduce(0, +), 4)
+        XCTAssertEqual(explicitUnderflow[0].1, 2)
+        XCTAssertEqual(explicitUnderflow[1].1, 2)
+
+        // All ports report explicit counts exceeding the hardware total: excess is clamped from trailing ports.
+        let explicitOverflow = DualRouteChannelTopology.reconcileOutputChannelCounts(
+            outputs: [(.builtInSpeaker, 4), (.bluetoothHFP, 2)],
+            totalOutputChannels: 3
+        )
+        XCTAssertEqual(explicitOverflow.count, 2)
+        XCTAssertEqual(explicitOverflow.map { $0.1 }.reduce(0, +), 3)
+        XCTAssertEqual(explicitOverflow[0].1, 2)
+        XCTAssertEqual(explicitOverflow[1].1, 1)
+    }
+
     @MainActor
     func testNarrowbandDetectionDistinguishes8kHzCVSDFrom16kHzWidebandHFP() {
         // 8 kHz Bluetooth HFP CVSD is narrowband
@@ -57,6 +119,25 @@ final class NativeAudioUpgradeTests: XCTestCase {
         XCTAssertFalse(AudioRouteController.isNarrowbandSampleRate(16_000, isBluetoothRoute: false, isCarAudioRoute: true))
         // Non-BT/non-Car route is never narrowband BT
         XCTAssertFalse(AudioRouteController.isNarrowbandSampleRate(8_000, isBluetoothRoute: false, isCarAudioRoute: false))
+    }
+
+    @MainActor
+    func testDualRouteAccessoryDiscoveryFindsAirPodsInTabletopAndIdleRoutes() {
+        // Tabletop mode keeps built-in speaker output but exposes AirPods HFP as an available input.
+        XCTAssertTrue(AudioSessionCoordinator.hasEligibleDualRouteAccessory(
+            availableInputPorts: [.builtInMic, .bluetoothHFP],
+            currentOutputPorts: [.builtInSpeaker]
+        ))
+        // Idle soloAmbient route exposes AirPods only as a Bluetooth A2DP output.
+        XCTAssertTrue(AudioSessionCoordinator.hasEligibleDualRouteAccessory(
+            availableInputPorts: [.builtInMic],
+            currentOutputPorts: [.bluetoothA2DP]
+        ))
+        // Built-in mic + speaker alone are not a DualRoute secondary accessory.
+        XCTAssertFalse(AudioSessionCoordinator.hasEligibleDualRouteAccessory(
+            availableInputPorts: [.builtInMic],
+            currentOutputPorts: [.builtInSpeaker]
+        ))
     }
 
     @MainActor
@@ -492,5 +573,183 @@ final class NativeAudioUpgradeTests: XCTestCase {
             interleaved: false
         ))
         XCTAssertNotNil(LiveAudioEngine.makeAudioConverter(from: mono48k, to: mono16k))
+    }
+
+    func testAmbientSoundAnalyzerSuspendsInBackgroundAndMarksRebuildAfterFailure() throws {
+        let analyzer = AmbientSoundAnalyzer()
+        let format = try XCTUnwrap(AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 16_000,
+            channels: 1,
+            interleaved: false
+        ))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 320))
+        buffer.frameLength = 320
+
+        analyzer.setBackgroundSuspended(true)
+        XCTAssertTrue(analyzer.isBackgroundSuspendedForTesting)
+        XCTAssertEqual(analyzer.currentSnapshot(), .neutral)
+
+        // Submitting buffers or configuring while backgrounded must not schedule GPU inference
+        // and must mark the analyzer for lazy rebuild upon foreground resume.
+        analyzer.configure(format: format)
+        analyzer.submitBuffer(buffer)
+        analyzer.drainQueueForTesting()
+        XCTAssertTrue(analyzer.needsAnalyzerRebuildForTesting)
+
+        analyzer.setBackgroundSuspended(false)
+        analyzer.drainQueueForTesting()
+        XCTAssertFalse(analyzer.isBackgroundSuspendedForTesting)
+
+        // A transient classification failure must also arm lazy analyzer rebuild.
+        analyzer.simulateClassificationFailureForTesting()
+        XCTAssertTrue(analyzer.needsAnalyzerRebuildForTesting)
+        analyzer.reset()
+        analyzer.drainQueueForTesting()
+    }
+
+    func testVoiceProcessingBypassCoversDualRouteAndSharedAirPodsActivation() {
+        XCTAssertTrue(SessionConnectionStore.shouldBypassVoiceProcessing(
+            activeProfile: .sharedAirPods,
+            effectiveProfile: .sharedAirPods,
+            isSessionActivating: false,
+            isSharedAirPodsSessionConfigured: true
+        ))
+        XCTAssertTrue(SessionConnectionStore.shouldBypassVoiceProcessing(
+            activeProfile: .sharedAirPods,
+            effectiveProfile: .tabletopSpeakerphone,
+            isSessionActivating: true,
+            isSharedAirPodsSessionConfigured: false
+        ))
+        XCTAssertTrue(SessionConnectionStore.shouldBypassVoiceProcessing(
+            activeProfile: .sharedAirPods,
+            effectiveProfile: .tabletopSpeakerphone,
+            isSessionActivating: false,
+            isSharedAirPodsSessionConfigured: true
+        ))
+        XCTAssertFalse(SessionConnectionStore.shouldBypassVoiceProcessing(
+            activeProfile: .sharedAirPods,
+            effectiveProfile: .tabletopSpeakerphone,
+            isSessionActivating: false,
+            isSharedAirPodsSessionConfigured: false
+        ))
+
+        XCTAssertTrue(SessionConnectionStore.shouldBypassVoiceProcessing(
+            activeProfile: .dualRouteWhisper,
+            effectiveProfile: .dualRouteWhisper,
+            isSessionActivating: false,
+            isSharedAirPodsSessionConfigured: false
+        ))
+        XCTAssertTrue(SessionConnectionStore.shouldBypassVoiceProcessing(
+            activeProfile: .dualRouteWhisper,
+            effectiveProfile: .tabletopSpeakerphone,
+            isSessionActivating: true,
+            isSharedAirPodsSessionConfigured: false
+        ))
+        XCTAssertFalse(SessionConnectionStore.shouldBypassVoiceProcessing(
+            activeProfile: .dualRouteWhisper,
+            effectiveProfile: .tabletopSpeakerphone,
+            isSessionActivating: false,
+            isSharedAirPodsSessionConfigured: false
+        ))
+
+        for vpioProfile in [KhuuAudioProfile.tabletopSpeakerphone, .headsetEarbuds, .carAudio] {
+            XCTAssertFalse(SessionConnectionStore.shouldBypassVoiceProcessing(
+                activeProfile: vpioProfile,
+                effectiveProfile: vpioProfile,
+                isSessionActivating: false,
+                isSharedAirPodsSessionConfigured: false
+            ))
+        }
+    }
+
+    func testVoiceProcessingBypassHonorsDualRouteSessionConfiguredWhileSettling() {
+        for effectiveProfile in [KhuuAudioProfile.tabletopSpeakerphone, .dualRouteWhisper] {
+            XCTAssertTrue(SessionConnectionStore.shouldBypassVoiceProcessing(
+                activeProfile: .dualRouteWhisper,
+                effectiveProfile: effectiveProfile,
+                isSessionActivating: false,
+                isSharedAirPodsSessionConfigured: false,
+                isDualRouteSessionConfigured: true
+            ))
+        }
+        XCTAssertFalse(SessionConnectionStore.shouldBypassVoiceProcessing(
+            activeProfile: .dualRouteWhisper,
+            effectiveProfile: .tabletopSpeakerphone,
+            isSessionActivating: false,
+            isSharedAirPodsSessionConfigured: false,
+            isDualRouteSessionConfigured: false
+        ))
+    }
+
+    func testDownmixNonVpioMultichannelBufferHandlesDualRouteSumMuteAndAverage() throws {
+        let stereoFormat = try XCTUnwrap(AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 48_000,
+            channels: 2,
+            interleaved: false
+        ))
+        func makeStereoBuffer(channel0: [Float], channel1: [Float]) throws -> AVAudioPCMBuffer {
+            let buffer = try XCTUnwrap(AVAudioPCMBuffer(
+                pcmFormat: stereoFormat,
+                frameCapacity: AVAudioFrameCount(channel0.count)
+            ))
+            buffer.frameLength = AVAudioFrameCount(channel0.count)
+            let channels = try XCTUnwrap(buffer.floatChannelData)
+            for index in channel0.indices {
+                channels[0][index] = channel0[index]
+                channels[1][index] = channel1[index]
+            }
+            return buffer
+        }
+        func monoValues(of buffer: AVAudioPCMBuffer) throws -> [Float] {
+            XCTAssertEqual(buffer.format.channelCount, 1)
+            let channel = try XCTUnwrap(buffer.floatChannelData?[0])
+            return (0..<Int(buffer.frameLength)).map { channel[$0] }
+        }
+
+        // DualRoute split active, primary speaker mic not muted: sum both mics and clamp to [-1, 1].
+        let summed = AudioCapturePipeline.downmixNonVpioMultichannelBufferIfNeeded(
+            try makeStereoBuffer(
+                channel0: [0.25, 0.9, -0.9],
+                channel1: [0.35, 0.9, -0.9]
+            ),
+            dualRouteSplitActive: true,
+            mutePrimarySpeakerMic: false
+        )
+        let summedMono = try monoValues(of: summed)
+        XCTAssertEqual(summedMono.count, 3)
+        XCTAssertEqual(summedMono[0], 0.60, accuracy: 1e-5)
+        XCTAssertEqual(summedMono[1], 1.0, accuracy: 1e-5)
+        XCTAssertEqual(summedMono[2], -1.0, accuracy: 1e-5)
+
+        // DualRoute split active with speaker playing: mute channel 0 bleed, keep only AirPods mic ch 1.
+        let muted = AudioCapturePipeline.downmixNonVpioMultichannelBufferIfNeeded(
+            try makeStereoBuffer(
+                channel0: [0.40, 0.40],
+                channel1: [0.30, 0.30]
+            ),
+            dualRouteSplitActive: true,
+            mutePrimarySpeakerMic: true
+        )
+        let mutedMono = try monoValues(of: muted)
+        XCTAssertEqual(mutedMono.count, 2)
+        for sample in mutedMono {
+            XCTAssertEqual(sample, 0.30, accuracy: 1e-5)
+        }
+
+        // Non-DualRoute multichannel input is averaged to mono.
+        let averaged = AudioCapturePipeline.downmixNonVpioMultichannelBufferIfNeeded(
+            try makeStereoBuffer(
+                channel0: [0.20, 0.50],
+                channel1: [0.60, 0.10]
+            ),
+            dualRouteSplitActive: false,
+            mutePrimarySpeakerMic: false
+        )
+        let averagedMono = try monoValues(of: averaged)
+        XCTAssertEqual(averagedMono.count, 2)
+        XCTAssertEqual(averagedMono[0], 0.40, accuracy: 1e-5)
+        XCTAssertEqual(averagedMono[1], 0.30, accuracy: 1e-5)
     }
 }

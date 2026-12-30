@@ -925,6 +925,9 @@ export class LiveSessionProtocolGuard {
     frame: ClientLiveFrame
   ): LiveGuardResult | null {
     if ('type' in frame && frame.type === 'contextSeed') {
+      if (Array.isArray(frame.turns) && frame.turns.length === 0) {
+        return { inputs: [], contextSeed: [] };
+      }
       const turns = sanitizeContextSeedTurns(frame.turns);
       if (turns.length > 0) {
         return { inputs: [], contextSeed: turns };

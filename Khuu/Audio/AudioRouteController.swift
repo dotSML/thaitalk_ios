@@ -20,7 +20,7 @@ public struct DualRouteChannelTopology: Sendable, Equatable {
         .builtInSpeaker, .headphones, .bluetoothA2DP, .bluetoothLE, .carAudio, .airPlay, .usbAudio,
     ]
     private static let earbudPorts: Set<AVAudioSession.Port> = [
-        .headphones, .bluetoothHFP, .bluetoothA2DP, .bluetoothLE,
+        .headphones, .bluetoothHFP, .bluetoothLE,
     ]
     private static let speakerPorts: Set<AVAudioSession.Port> = [.builtInSpeaker, .builtInReceiver]
 
@@ -62,7 +62,7 @@ public struct DualRouteChannelTopology: Sendable, Equatable {
         }
 
         let currentTotal = resolved.reduce(0) { $0 + $1.channels }
-        if totalOutputChannels > currentTotal {
+        if totalOutputChannels > 0 && totalOutputChannels > currentTotal {
             var remaining = totalOutputChannels - currentTotal
 
             // First pass: upgrade unknown stereo-capable ports up to 2 channels
@@ -88,6 +88,24 @@ public struct DualRouteChannelTopology: Sendable, Equatable {
                     resolved[idx].channels += 1
                     remaining -= 1
                 }
+            }
+
+            // Final pass: if all ports reported counts whose sum is still below the hardware
+            // total, add the remainder to the trailing output port so the sum matches exactly.
+            if remaining > 0 {
+                resolved[resolved.count - 1].channels += remaining
+            }
+        } else if totalOutputChannels > 0,
+                  currentTotal > totalOutputChannels,
+                  totalOutputChannels >= resolved.count {
+            // Clamp excess channels from trailing ports (minimum 1 channel per port) so the
+            // reconciled sum matches the hardware total exactly.
+            var excess = currentTotal - totalOutputChannels
+            for idx in resolved.indices.reversed() where excess > 0 {
+                let reducible = max(0, resolved[idx].channels - 1)
+                let reduction = min(excess, reducible)
+                resolved[idx].channels -= reduction
+                excess -= reduction
             }
         }
 
@@ -275,6 +293,8 @@ public final class AudioRouteController {
         set { coordinator.tabletopSessionMode = newValue }
     }
     public var isDualRouteActive: Bool { coordinator.isDualRouteActive }
+    /// True while DualRoute `.multiRoute` session configuration is active or settling HFP output channels.
+    public var isDualRouteSessionConfigured: Bool { coordinator.isDualRouteSessionConfigured }
     public var dualRouteTopology: DualRouteChannelTopology { coordinator.dualRouteTopology }
     /// Channel count of the active hardware output route (2 for stereo A2DP / headphones).
     public var outputChannelCount: Int { coordinator.outputChannelCount }
@@ -291,6 +311,10 @@ public final class AudioRouteController {
     public var lastError: String? { coordinator.lastError }
     /// True while this controller has successfully configured and activated `AVAudioSession`.
     public var isSessionActive: Bool { coordinator.isSessionActive }
+    /// True while `AVAudioSession` is asynchronously activating a newly requested profile.
+    public var isSessionActivating: Bool { coordinator.sessionState == .activating }
+    /// True while Shared AirPods session configuration is active or awaiting A2DP negotiation.
+    public var isSharedAirPodsSessionConfigured: Bool { coordinator.isSharedAirPodsSessionConfigured }
     /// True for external/wireless output routes where hardware AEC can lose its reference signal.
     public var isExternalPlaybackRoute: Bool { coordinator.isExternalPlaybackRoute }
     /// When true, AdaptiveEchoShield automatically widens its post-playback capture gate.

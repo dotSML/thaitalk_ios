@@ -269,17 +269,23 @@ test('Gemini Live Translate preserves underlying upstream setup error details', 
   );
 });
 
-test('Gemini Live Translate guardrail quarantines meta-commentary output and audio for that turn, then recovers cleanly', async () => {
-  let callbacks: OpenGeminiLiveTranslateSessionParams['callbacks'] | null = null;
+test('Gemini Live Translate guardrail quarantines meta-commentary output and audio for that turn, rotates the poisoned slot, then recovers cleanly', async () => {
+  const callbacksList: OpenGeminiLiveTranslateSessionParams['callbacks'][] = [];
+  const closedSessions: number[] = [];
   const { options, events } = createBaseOptions(makeParams(), {
     openLiveTranslateSession: async (params) => {
-      callbacks = params.callbacks;
-      return fakeTranslateSession();
+      callbacksList.push(params.callbacks);
+      const index = callbacksList.length;
+      return fakeTranslateSession({
+        close: () => {
+          closedSessions.push(index);
+        },
+      });
     },
   });
 
   const controller = await connectGeminiLiveTranslateBridge(options);
-  const cb = callbacks!;
+  const cb = callbacksList[0]!;
   cb.onmessage({
     serverContent: {
       inputTranscription: { text: 'Hello' },
@@ -299,8 +305,9 @@ test('Gemini Live Translate guardrail quarantines meta-commentary output and aud
   assert.equal(events.audio.length, 0);
   assert.equal(events.inputs.length, 1);
   assert.equal(events.inputs[0]?.text, 'Hello');
+  assert.deepEqual(events.completes, [{ empty: true, turnId: 1 }]);
 
-  // Later chunks of the rejected turn must stay quarantined.
+  // Later chunks from the old poisoned session must stay quarantined.
   cb.onmessage({
     serverContent: {
       outputTranscription: { text: ' 추가al output' },
@@ -313,9 +320,21 @@ test('Gemini Live Translate guardrail quarantines meta-commentary output and aud
   assert.equal(events.audio.length, 0);
   assert.deepEqual(events.completes, [{ empty: true, turnId: 1 }]);
 
-  // Next turn recovers with clean caption + audio.
-  cb.onmessage({
+  const deadline = Date.now() + 1_000;
+  while (
+    (callbacksList.length < 2 || !closedSessions.includes(1)) &&
+    Date.now() < deadline
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(callbacksList.length, 2, 'guardrail rejection must rotate the poisoned slot');
+  assert.ok(closedSessions.includes(1), 'poisoned upstream session must be closed');
+
+  // Fresh session recovers on the next genuine input with clean caption + audio.
+  const freshCb = callbacksList[1]!;
+  freshCb.onmessage({
     serverContent: {
+      inputTranscription: { text: 'Hello again' },
       outputTranscription: { text: 'สวัสดีครับ' },
       modelTurn: { parts: [{ inlineData: { data: 'GOOD_AUDIO' } }] },
       turnComplete: true,
@@ -326,7 +345,7 @@ test('Gemini Live Translate guardrail quarantines meta-commentary output and aud
   assert.equal(events.audio.length, 1);
   assert.equal(events.audio[0]?.data, 'GOOD_AUDIO');
   assert.equal(events.audio[0]?.targetLang, 'th');
-  assert.deepEqual(events.completes[1], { empty: false, turnId: 2 });
+  assert.equal(events.completes.at(-1)?.empty, false);
 
   controller.close();
 });
@@ -658,6 +677,76 @@ test('Gemini Live Translate rejects third-language input captions/output, keeps 
   assert.equal(et.events.inputs.length, 1);
   assert.equal(et.events.outputs.length, 1);
   etController.close();
+});
+
+test('Gemini Live Translate drops phantom noise and foreign-script input transcription without clearing post-cancel suppression', async () => {
+  let callbacks: OpenGeminiLiveTranslateSessionParams['callbacks'] | null = null;
+  const { options, events } = createBaseOptions(
+    makeParams({ direction: 'en-to-th' }),
+    {
+      openLiveTranslateSession: async (params) => {
+        callbacks = params.callbacks;
+        return fakeTranslateSession();
+      },
+    }
+  );
+  const controller = await connectGeminiLiveTranslateBridge(options);
+  const cb = callbacks!;
+
+  // Establish post-cancel suppression.
+  controller.onCancelPlayback();
+
+  // Ambient noise phantoms and foreign-script tokens must be dropped without
+  // clearing suppression or triggering phantom translations.
+  cb.onmessage({
+    serverContent: {
+      inputTranscription: { text: '<noise>', languageCode: 'en-US' },
+      outputTranscription: { text: 'สวัสดีครับ' },
+      modelTurn: { parts: [{ inlineData: { data: 'QkFE' } }] },
+      turnComplete: true,
+    },
+  });
+  cb.onmessage({
+    serverContent: {
+      inputTranscription: { text: '[music]', languageCode: 'en-US' },
+    },
+  });
+  cb.onmessage({
+    serverContent: {
+      inputTranscription: { text: 'Привет мир', languageCode: 'en-US' },
+      outputTranscription: { text: 'สวัสดีครับ' },
+      modelTurn: { parts: [{ inlineData: { data: 'QkFE' } }] },
+      turnComplete: true,
+    },
+  });
+  assert.equal(events.inputs.length, 0);
+  assert.equal(events.outputs.length, 0);
+  assert.equal(events.audio.length, 0);
+  assert.equal(events.guardrail.length, 0);
+
+  // Suppression is still active until genuine input arrives.
+  cb.onmessage({
+    serverContent: {
+      outputTranscription: { text: 'สวัสดีครับ' },
+      turnComplete: true,
+    },
+  });
+  assert.equal(events.outputs.length, 0);
+
+  // Genuine English input clears suppression and translates.
+  cb.onmessage({
+    serverContent: {
+      inputTranscription: { text: 'Hello', languageCode: 'en-US' },
+      outputTranscription: { text: 'สวัสดีครับ' },
+      modelTurn: { parts: [{ inlineData: { data: 'R09PRA==' } }] },
+      turnComplete: true,
+    },
+  });
+  assert.equal(events.inputs.at(-1)?.text, 'Hello');
+  assert.equal(events.outputs.at(-1)?.text, 'สวัสดีครับ');
+  assert.equal(events.audio.at(-1)?.data, 'R09PRA==');
+
+  controller.close();
 });
 
 test('Gemini Live Translate auto mode emits each input caption only from the slot owning the input language', async () => {
@@ -1096,7 +1185,7 @@ test('Gemini Live Translate emits a pre-turn foreign-language guardrail event on
   controller.close();
 });
 
-test('Gemini Live Translate gender/memory updates are no-ops and later rebind still uses initial snapshots', async () => {
+test('Gemini Live Translate applies live memory updates by rotating slots with the new memory block in system instructions', async () => {
   const opens: OpenGeminiLiveTranslateSessionParams[] = [];
   const params = makeParams({
     direction: 'en-to-th',
@@ -1136,29 +1225,55 @@ test('Gemini Live Translate gender/memory updates are no-ops and later rebind st
   assert.equal(params.enSpeakerGender, 'male');
   assert.equal(params.thSpeakerGender, 'female');
 
-  // Memory update is a no-op and does not mutate params or rotate.
+  // Memory update applies all fields and rotates with the new instruction.
   controller.updateMemory?.({
-    speakerMemory: { vocabulary: ['Beta'], corrections: [] },
+    speakerMemory: {
+      vocabulary: ['Beta'],
+      corrections: [{ id: 'c1', heard: 'beta', meant: 'Beta', lang: 'en' }],
+    },
     sessionGlossary: 'LateTerm',
     scenePreset: 'travel',
+    pausePacing: 'relaxed',
+    simultaneousSpeech: true,
   });
-  assert.equal(opens.length, 1);
-  assert.deepEqual(params.speakerMemory.vocabulary, ['Alpha']);
-  assert.equal(params.sessionGlossary, 'InitialTerm');
-  assert.equal(params.scenePreset, 'everyday');
-
-  // A tone update rotates; it still uses stale gender/memory snapshots.
-  controller.onToneUpdate('polite');
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await new Promise((resolve) => setTimeout(resolve, 15));
   assert.equal(opens.length, 2);
+  assert.deepEqual(params.speakerMemory.vocabulary, ['Beta']);
+  assert.equal(params.sessionGlossary, 'LateTerm');
+  assert.equal(params.scenePreset, 'travel');
+  assert.equal(params.pausePacing, 'relaxed');
+  assert.equal(params.simultaneousSpeech, true);
   const secondConfig = opens[1]?.config as {
     systemInstruction?: string;
     speechConfig?: { voiceConfig?: { prebuiltVoiceConfig?: { voiceName?: string } } };
   };
   assert.equal(secondConfig.speechConfig?.voiceConfig?.prebuiltVoiceConfig?.voiceName, 'Puck');
-  assert.match(secondConfig.systemInstruction ?? '', /Alpha/);
-  assert.match(secondConfig.systemInstruction ?? '', /InitialTerm/);
-  assert.doesNotMatch(secondConfig.systemInstruction ?? '', /Beta|LateTerm/);
+  assert.match(secondConfig.systemInstruction ?? '', /Beta/);
+  assert.match(secondConfig.systemInstruction ?? '', /LateTerm/);
+  assert.match(secondConfig.systemInstruction ?? '', /Scene: travel/);
+  assert.doesNotMatch(secondConfig.systemInstruction ?? '', /Alpha|InitialTerm/);
+
+  // No-op memory update does not rotate again.
+  controller.updateMemory?.({
+    speakerMemory: {
+      vocabulary: ['Beta'],
+      corrections: [{ id: 'c1', heard: 'beta', meant: 'Beta', lang: 'en' }],
+    },
+    sessionGlossary: 'LateTerm',
+    scenePreset: 'travel',
+  });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(opens.length, 2);
+
+  // A tone update rotates using the latest memory block.
+  controller.onToneUpdate('polite');
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(opens.length, 3);
+  const thirdConfig = opens[2]?.config as { systemInstruction?: string };
+  assert.match(thirdConfig.systemInstruction ?? '', /Register: formal/);
+  assert.match(thirdConfig.systemInstruction ?? '', /Scene: travel/);
+  assert.match(thirdConfig.systemInstruction ?? '', /Beta/);
+  assert.match(thirdConfig.systemInstruction ?? '', /LateTerm/);
 
   // Same partnerProfile JSON does not rotate; a changed profile rotates and applies new glossary.
   const sameProfile = {
@@ -1167,27 +1282,28 @@ test('Gemini Live Translate gender/memory updates are no-ops and later rebind st
     customGlossary: { Siam: 'สยาม' },
   };
   controller.updatePartnerProfile?.(sameProfile);
-  assert.equal(opens.length, 2);
+  assert.equal(opens.length, 3);
   controller.updatePartnerProfile?.({
     politeParticle: 'kha',
     register: 'polite',
     customGlossary: { Pad: 'ผัด' },
   });
-  await new Promise((resolve) => setTimeout(resolve, 10));
-  assert.equal(opens.length, 3);
-  const thirdConfig = opens[2]?.config as { systemInstruction?: string };
-  assert.match(thirdConfig.systemInstruction ?? '', /Register: polite/);
-  assert.match(thirdConfig.systemInstruction ?? '', /"Pad" -> "ผัด"/);
-  assert.doesNotMatch(thirdConfig.systemInstruction ?? '', /"Siam"/);
-  assert.match(thirdConfig.systemInstruction ?? '', /Alpha/);
-  assert.match(thirdConfig.systemInstruction ?? '', /InitialTerm/);
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(opens.length, 4);
+  const fourthConfig = opens[3]?.config as { systemInstruction?: string };
+  assert.match(fourthConfig.systemInstruction ?? '', /Register: polite/);
+  assert.match(fourthConfig.systemInstruction ?? '', /"Pad" -> "ผัด"/);
+  assert.doesNotMatch(fourthConfig.systemInstruction ?? '', /"Siam"/);
+  assert.match(fourthConfig.systemInstruction ?? '', /Beta/);
+  assert.match(fourthConfig.systemInstruction ?? '', /LateTerm/);
 
   // Null profile clears and rotates.
   controller.updatePartnerProfile?.(null);
-  await new Promise((resolve) => setTimeout(resolve, 10));
-  assert.equal(opens.length, 4);
-  const fourthConfig = opens[3]?.config as { systemInstruction?: string };
-  assert.doesNotMatch(fourthConfig.systemInstruction ?? '', /"Pad"/);
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(opens.length, 5);
+  const fifthConfig = opens[4]?.config as { systemInstruction?: string };
+  assert.doesNotMatch(fifthConfig.systemInstruction ?? '', /"Pad"/);
   assert.equal(params.partnerProfile, undefined);
+  assert.match(fifthConfig.systemInstruction ?? '', /Beta/);
   controller.close();
 });

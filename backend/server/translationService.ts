@@ -1042,6 +1042,7 @@ export async function polishRegisterTranslation(params: {
   speakerGender: SpeakerGender;
   partnerLanguage?: PartnerLanguage;
   partnerProfile?: Partial<PartnerProfile>;
+  speakerMemory?: SpeakerMemory;
   verifiedContext?: ContextMessage[];
   /** Optional explicit model overrides (eval harness); defaults preserve env-based behavior. */
   primaryModel?: string;
@@ -1074,6 +1075,7 @@ export async function polishRegisterTranslation(params: {
       tone: params.tone,
       speakerGender: params.speakerGender,
       contextHistory: (params.verifiedContext ?? []).slice(-3),
+      speakerMemory: params.speakerMemory,
       partnerProfile: params.partnerProfile,
       proMode: false,
       primaryModel: params.primaryModel,

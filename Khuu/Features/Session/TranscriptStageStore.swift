@@ -62,6 +62,7 @@ public final class TranscriptStageStore {
     @ObservationIgnored private var maybeDeactivateAfterTrailingPlaybackHook: @MainActor () -> Void = {}
     @ObservationIgnored private var resolveDualRouteBusHook: @MainActor (LanguageCode?) -> AudioOutputBus = { _ in .defaultBus }
     @ObservationIgnored private var finishManualTurnHook: @MainActor () -> Void = {}
+    @ObservationIgnored private var syncAudioConfigHook: @MainActor () -> Void = {}
     @ObservationIgnored var onDidClearTranscriptHook: (@MainActor () -> Void)?
 
     private struct PendingPhoneticEnrichment {
@@ -109,7 +110,8 @@ public final class TranscriptStageStore {
         markStandalonePlayback: @escaping @MainActor () -> Void,
         maybeDeactivateAfterTrailingPlayback: @escaping @MainActor () -> Void,
         resolveDualRouteBus: @escaping @MainActor (LanguageCode?) -> AudioOutputBus,
-        finishManualTurn: @escaping @MainActor () -> Void
+        finishManualTurn: @escaping @MainActor () -> Void,
+        syncAudioConfig: @escaping @MainActor () -> Void = {}
     ) {
         settingsProvider = settings
         speakerMemoryProvider = speakerMemory
@@ -121,6 +123,7 @@ public final class TranscriptStageStore {
         maybeDeactivateAfterTrailingPlaybackHook = maybeDeactivateAfterTrailingPlayback
         resolveDualRouteBusHook = resolveDualRouteBus
         finishManualTurnHook = finishManualTurn
+        syncAudioConfigHook = syncAudioConfig
     }
 
     private var settings: UserSettings { settingsProvider() }
@@ -233,6 +236,9 @@ public final class TranscriptStageStore {
         audioEngine.stopReplay()
         offlineService?.stopSpeaking()
         turns.removeAll()
+        if sessionConnection.isAutoLiveActive {
+            ws.send(.contextSeed([]))
+        }
         committedTurnCount = 0
         turnsRevision &+= 1
         pendingPhoneticEnrichments.removeAll()
@@ -642,6 +648,9 @@ public final class TranscriptStageStore {
                 turnsRevision &+= 1
                 persistence.saveTurns(turns)
                 recordLearnedCorrection(heard: oldTurn.originalText, meant: clean, lang: oldTurn.sourceLang)
+                if sessionConnection.isAutoLiveActive {
+                    ws.send(.contextSeed(recentContextMessages(limit: 6)))
+                }
                 return true
             } catch {
                 errorMessage = error.localizedDescription
@@ -687,6 +696,9 @@ public final class TranscriptStageStore {
             }
 
             recordLearnedCorrection(heard: oldTurn.originalText, meant: clean, lang: oldTurn.sourceLang)
+            if sessionConnection.isAutoLiveActive {
+                ws.send(.contextSeed(recentContextMessages(limit: 6)))
+            }
             return true
         } catch is CancellationError {
             return false
@@ -830,7 +842,7 @@ public final class TranscriptStageStore {
         let playbackRate: Float = slow ? 0.72 : 1.0
 
         if let cached = fetchTtsCache(key: cacheKey) {
-            playReplayData(cached, turnId: tokenId, playbackRate: playbackRate, bus: bus)
+            playReplayData(cached, turnId: tokenId, playbackRate: playbackRate, bus: bus, targetLang: targetLang)
             return
         }
 
@@ -865,7 +877,7 @@ public final class TranscriptStageStore {
             )
             storeTtsCache(key: cacheKey, data: wav)
             guard replayingTurnId == tokenId, replayGeneration == expectedReplayGen else { return }
-            playReplayData(wav, turnId: tokenId, playbackRate: playbackRate, bus: bus)
+            playReplayData(wav, turnId: tokenId, playbackRate: playbackRate, bus: bus, targetLang: targetLang)
         } catch is CancellationError {
             if replayingTurnId == tokenId && replayGeneration == expectedReplayGen {
                 replayingTurnId = nil
@@ -1002,7 +1014,12 @@ public final class TranscriptStageStore {
         replayGeneration &+= 1
         replayingTurnId = turn.id
         replayingSlow = false
-        playReplayData(data, turnId: turn.id, bus: resolveDualRouteBusHook(turn.targetLang))
+        playReplayData(
+            data,
+            turnId: turn.id,
+            bus: resolveDualRouteBusHook(turn.targetLang),
+            targetLang: turn.targetLang
+        )
         return true
     }
 
@@ -1029,14 +1046,17 @@ public final class TranscriptStageStore {
         _ data: Data,
         turnId: String,
         playbackRate: Float = 1.0,
-        bus: AudioOutputBus = .defaultBus
+        bus: AudioOutputBus = .defaultBus,
+        targetLang: LanguageCode? = nil
     ) {
         markStandalonePlaybackHook()
         audioRoute.ensureActive(profile: sessionConnection.desiredCaptureProfile, intent: .tabletopFarField)
+        syncAudioConfigHook()
+        let resolvedBus = targetLang.map { resolveDualRouteBusHook($0) } ?? bus
         audioEngine.playWavData(
             data,
             playbackRate: playbackRate,
-            bus: bus,
+            bus: resolvedBus,
             isStandaloneHistoryReplay: true
         ) { [weak self] in
             Task { @MainActor [weak self] in

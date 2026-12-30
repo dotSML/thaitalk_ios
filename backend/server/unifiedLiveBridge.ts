@@ -83,6 +83,7 @@ import {
 import { FaceToFacePresetVoiceMatcher } from './shared/utils/sonioxVoiceMatcher.ts';
 import {
   SonioxSessionContextTracker,
+  applySpeakerMemoryCorrectionsToTranscript,
   buildSonioxLiveStartConfig,
   computeThirdLangRatio,
   isLowConfidenceAutoNoiseFragment,
@@ -964,6 +965,11 @@ export async function connectUnifiedLiveBridge(
   const cancelledAudioTurnIds = new Set<number>();
   const recentSpokenOutputs: RecentSpokenOutput[] = [];
   const echoDroppedTurnIds = new Set<number>();
+  let lastStickyFinalizedTurn: {
+    normText: string;
+    atMs: number;
+    avgConfidence: number | undefined;
+  } | null = null;
 
   const buildCoalesceTuning = (
     overrides: Partial<ServerDevConfig>,
@@ -1144,6 +1150,12 @@ export async function connectUnifiedLiveBridge(
         guardrailRejectCount,
       });
     }
+    if (
+      emitted.action === 'rejected' ||
+      emitted.reason === 'repetition_loop'
+    ) {
+      sttSessionRef?.requestFreshRotation?.('loop_recovery');
+    }
     options.onGuardrailEvent?.(emitted);
     emitHealthEvent({
       code: 'guardrail_reject',
@@ -1154,6 +1166,17 @@ export async function connectUnifiedLiveBridge(
   };
 
   const sendAgentText = (text: string, endOfSegment: boolean): boolean => {
+    if (currentOutputIsolated) {
+      // AirPods / wired headphones cannot leak playback acoustically into the
+      // mic, so never open a new agent_text echo-suppression segment. Only
+      // allow closing an already-open turn (with end_of_segment=true) that was
+      // started before outputIsolated flipped on.
+      if (!endOfSegment) return false;
+      const hasOpenTurn = Array.from(agentTextSentCharsByTurn.keys()).some(
+        (id) => !agentTextEndedTurns.has(id)
+      );
+      if (!hasOpenTurn) return false;
+    }
     return sttSessionRef?.sendAgentText?.(text, endOfSegment) ?? false;
   };
 
@@ -1304,6 +1327,9 @@ export async function connectUnifiedLiveBridge(
     const openIds = Array.from(agentTextSentCharsByTurn.keys()).filter(
       (id) => !agentTextEndedTurns.has(id)
     );
+    if (openIds.length > 0) {
+      sendAgentText('', true);
+    }
     for (const id of openIds) {
       clearAgentTextTimer(id);
       markAgentTextEnded(id);
@@ -1318,9 +1344,6 @@ export async function connectUnifiedLiveBridge(
     turnEmittedAudioMsByTurnId.clear();
     clientPlaybackEndedTurnIds.clear();
     clientProgressSeenTurns.clear();
-    if (openIds.length > 0) {
-      sendAgentText('', true);
-    }
   };
 
   const closeAgentTextTurnWithFlush = (
@@ -1348,10 +1371,6 @@ export async function connectUnifiedLiveBridge(
       text.length > 0 && clampedCloseChars > sentChars
         ? text.slice(sentChars, clampedCloseChars)
         : '';
-    agentTextSentCharsByTurn.delete(turnId);
-    // Always mark the closed/cancelled turn ended so late playback_progress
-    // frames can never reopen maps or emit stale text after cancellation.
-    markAgentTextEnded(turnId);
     if (hasOpenSegment) {
       if (!anotherTurnStillOpen) {
         // Closing the last open turn: flush ONLY played/complete unsent text
@@ -1363,6 +1382,10 @@ export async function connectUnifiedLiveBridge(
     } else if (flushText) {
       sendAgentText(flushText, !anotherTurnStillOpen);
     }
+    agentTextSentCharsByTurn.delete(turnId);
+    // Always mark the closed/cancelled turn ended so late playback_progress
+    // frames can never reopen maps or emit stale text after cancellation.
+    markAgentTextEnded(turnId);
     clearAgentTextTurnMaps(turnId);
   };
 
@@ -1374,18 +1397,18 @@ export async function connectUnifiedLiveBridge(
     const hasOpenSegment =
       agentTextSentCharsByTurn.has(turnId) &&
       !agentTextEndedTurns.has(turnId);
-    agentTextSentCharsByTurn.delete(turnId);
     const anotherTurnStillOpen = hasOtherOpenAgentTextTurn(turnId);
     if (sendEndIfOpen && hasOpenSegment) {
-      markAgentTextEnded(turnId);
       // Ref-count open turns: close the shared agent_text segment only when no
       // other turn still has open playback.
       if (!anotherTurnStillOpen) {
         sendAgentText('', true);
       }
+      markAgentTextEnded(turnId);
     } else if (hasOpenSegment) {
       markAgentTextEnded(turnId);
     }
+    agentTextSentCharsByTurn.delete(turnId);
     clearAgentTextTurnMaps(turnId);
   };
 
@@ -2705,10 +2728,10 @@ export async function connectUnifiedLiveBridge(
     const now = Date.now();
     const rawCleaned = cleanLiveTranscript(turn.text);
     const deloopedInput = deloopTranscript(rawCleaned);
-    const cleanedOriginal = deloopedInput.droppedEntirely
+    const cleanedOriginalRaw = deloopedInput.droppedEntirely
       ? ''
       : deloopedInput.text;
-    const cleanedForLang = cleanedOriginal || rawCleaned || turn.text;
+    const cleanedForLang = cleanedOriginalRaw || rawCleaned || turn.text;
     const langs = resolveLaneAwareTurnLanguages({
       text: cleanedForLang,
       lane,
@@ -2716,6 +2739,11 @@ export async function connectUnifiedLiveBridge(
       partnerLang: params.partnerLang,
       detectedLangHint: turn.detectedLangHint,
     });
+    const cleanedOriginal = applySpeakerMemoryCorrectionsToTranscript(
+      cleanedOriginalRaw,
+      getEffectiveSpeakerMemory(),
+      langs.sourceLang
+    );
     // Record languages before hygiene drops so dropped-turn telemetry/stats always
     // know source/target language even when no translator dispatch occurs.
     turnSourceLangById.set(turnId, langs.sourceLang);
@@ -3097,6 +3125,32 @@ export async function connectUnifiedLiveBridge(
       sttLagMs: currentSttLagMs,
     };
     translator.onTurnDispatched(task);
+
+    const stickyNormText = cleanedOriginal
+      .normalize('NFC')
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, ' ');
+    const previousStickyTurn = lastStickyFinalizedTurn;
+    const isRepeatedShortTurn =
+      stickyNormText.length >= 2 &&
+      stickyNormText.length <= 48 &&
+      previousStickyTurn !== null &&
+      previousStickyTurn.normText === stickyNormText &&
+      now - previousStickyTurn.atMs >= 0 &&
+      now - previousStickyTurn.atMs <= 12_000;
+    const isLowConfidenceTurn =
+      typeof turn.avgConfidence === 'number' &&
+      Number.isFinite(turn.avgConfidence) &&
+      turn.avgConfidence < 0.62;
+    lastStickyFinalizedTurn = {
+      normText: stickyNormText,
+      atMs: now,
+      avgConfidence: turn.avgConfidence,
+    };
+    if (isRepeatedShortTurn || isLowConfidenceTurn) {
+      sttSessionRef?.requestFreshRotation?.('loop_recovery');
+    }
   };
 
   const initialSplitConfig = resolveSplitOnSpeakerChange(devConfig);
@@ -3223,7 +3277,28 @@ export async function connectUnifiedLiveBridge(
           }
         }
 
-        options.onInputTranscript(text, turnId, {
+        let emittedInputText = text;
+        const effectiveMemory = getEffectiveSpeakerMemory();
+        const correctedCommitted = applySpeakerMemoryCorrectionsToTranscript(
+          committed,
+          effectiveMemory,
+          langs?.sourceLang
+        );
+        if (correctedCommitted !== committed) {
+          const previousRawCommitted = committed.slice(
+            0,
+            Math.max(0, committed.length - text.length)
+          );
+          const previousCorrected = applySpeakerMemoryCorrectionsToTranscript(
+            previousRawCommitted,
+            effectiveMemory,
+            langs?.sourceLang
+          );
+          if (correctedCommitted.startsWith(previousCorrected)) {
+            emittedInputText = correctedCommitted.slice(previousCorrected.length);
+          }
+        }
+        options.onInputTranscript(emittedInputText, turnId, {
           ...(langs ?? {}),
           ...(liveGatheringSpeakerMeta ?? {}),
           echoFiltered: true,
@@ -3706,10 +3781,19 @@ export async function connectUnifiedLiveBridge(
         }
       }
     },
-    onContextSeed: (turns: ContextMessage[]) => {
+    onContextSeed: (
+      turns: ContextMessage[],
+      seedOptions?: { replaceLiveTurns?: boolean }
+    ) => {
       if (closed) return;
       const hadContext = contextTracker.getRecent(1).length > 0;
-      const seeded = contextTracker.seed(turns);
+      const replaceLiveTurns = seedOptions?.replaceLiveTurns === true;
+      const seeded = replaceLiveTurns
+        ? contextTracker.replace(turns)
+        : contextTracker.seed(turns);
+      if (replaceLiveTurns && hadContext) {
+        sttSession.requestFreshRotation?.('loop_recovery');
+      }
       translator.onContextSeed?.(turns, hadContext, seeded);
     },
     onCancelPlayback: (turnId?: number) => {
@@ -3778,6 +3862,7 @@ export async function connectUnifiedLiveBridge(
         serverCompletedTurnIds.clear();
       }
       translator.onCancelPlayback(turnId);
+      sttSession.requestFreshRotation?.('loop_recovery');
     },
     onPlaybackProgress: (event: LivePlaybackProgressEvent) => {
       handlePlaybackProgress(event);
@@ -3821,7 +3906,19 @@ export async function connectUnifiedLiveBridge(
         if (!hasNewerActiveOrQueuedTurns) {
           clientPlaybackActiveUntilAt = 0;
         }
-        if (event.turnId !== undefined) {
+        if (
+          event.turnId !== undefined &&
+          clientProgressSeenTurns.has(event.turnId) &&
+          !agentTextEndedTurns.has(event.turnId)
+        ) {
+          // Client already reported fine-grained playback_progress: an early
+          // playbackState ended (barge-in/stop) must only flush actually-played
+          // chars, never resolveAgentTextTargetChars' full-text audioEnded path.
+          const lastPlayedChars =
+            agentTextLastPlayedCharsByTurn.get(event.turnId) ?? 0;
+          closeAgentTextTurnWithFlush(event.turnId, lastPlayedChars);
+          clientPlaybackEndedTurnIds.add(event.turnId);
+        } else if (event.turnId !== undefined) {
           handlePlaybackProgress({
             turnId: event.turnId,
             audioEnded: true,
@@ -3857,11 +3954,15 @@ export async function connectUnifiedLiveBridge(
           getOrCreateSonioxTtsClient().prewarm();
         }
       }
+      let correctionsChanged = false;
       if (update.speakerMemory) {
         const speakerMemoryChanged =
           JSON.stringify(update.speakerMemory) !==
           JSON.stringify(currentSpeakerMemory);
         if (speakerMemoryChanged) {
+          correctionsChanged =
+            JSON.stringify(update.speakerMemory.corrections ?? []) !==
+            JSON.stringify(currentSpeakerMemory.corrections ?? []);
           currentSpeakerMemory = update.speakerMemory;
           needsSttRefresh = true;
           needsTranslatorUpdate = true;
@@ -3890,6 +3991,9 @@ export async function connectUnifiedLiveBridge(
       }
       if (needsSttRefresh) {
         sttSession.scheduleMemoryRefresh();
+      }
+      if (correctionsChanged) {
+        sttSession.requestFreshRotation?.('loop_recovery');
       }
     },
     updateAmbient: (update: SanitizedAmbientUpdate) => {

@@ -184,9 +184,13 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
     private static let streamAnalysisWindowSeconds = 0.75
     private static let streamAnalysisWindowPreferredTimescale: Int32 = 1_000
     private static let streamAnalysisOverlapFactor = 0.5
+    private static let analyzerRebuildCooldownMs: Double = 5_000
 
     private struct State {
         var enabled: Bool = true
+        var backgroundSuspended: Bool = false
+        var needsAnalyzerRebuild: Bool = false
+        var lastRebuildAttemptAtMs: Double = 0
         var generation: UInt64 = 0
         var tracker = AmbientSoundTracker()
         var latest: AmbientSoundSnapshot = .neutral
@@ -240,6 +244,51 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
         notifyClear?(false)
     }
 
+    /// Suspends SoundAnalysis / CoreML Metal GPU submissions while the app is backgrounded
+    /// (background audio continues with RMS/VPIO gating, avoiding
+    /// `kIOGPUCommandBufferCallbackErrorBackgroundExecutionNotPermitted`), and lazily
+    /// rebuilds the `SNAudioStreamAnalyzer` upon returning to the foreground if needed.
+    public func setBackgroundSuspended(_ suspended: Bool) {
+        let (changed, shouldRebuild, notifyClear): (Bool, Bool, (@Sendable (Bool) -> Void)?) = lock.withLockUnchecked { state in
+            guard state.backgroundSuspended != suspended else {
+                return (false, false, nil)
+            }
+            state.backgroundSuspended = suspended
+            if suspended {
+                return (true, false, Self.clearClassificationStateLocked(&state))
+            }
+            let rebuild = state.enabled && state.needsAnalyzerRebuild
+            return (true, rebuild, nil)
+        }
+        guard changed else { return }
+        notifyClear?(false)
+        if shouldRebuild {
+            queue.async { [weak self] in
+                self?.rebuildStreamAnalyzerIfNeededOnQueue(ignoreCooldown: true)
+            }
+        }
+    }
+
+    internal var isBackgroundSuspendedForTesting: Bool {
+        lock.withLockUnchecked { $0.backgroundSuspended }
+    }
+
+    internal var needsAnalyzerRebuildForTesting: Bool {
+        lock.withLockUnchecked { $0.needsAnalyzerRebuild }
+    }
+
+    internal func simulateClassificationFailureForTesting() {
+        let generation = lock.withLockUnchecked { $0.generation }
+        handleClassificationFailure(
+            NSError(domain: "KhuuSoundAnalysisTest", code: 1),
+            generation: generation
+        )
+    }
+
+    internal func drainQueueForTesting() {
+        queue.sync {}
+    }
+
     public func updateNoiseFloor(_ floor: Double) {
         guard floor.isFinite else { return }
         lock.withLockUnchecked { $0.latestNoiseFloor = floor }
@@ -251,7 +300,7 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
             callback: (@Sendable (Bool) -> Void)?
         )
         let result: SnapshotResult = lock.withLockUnchecked { state -> SnapshotResult in
-            guard state.enabled else { return (snapshot: .neutral, callback: nil) }
+            guard state.enabled, !state.backgroundSuspended else { return (snapshot: .neutral, callback: nil) }
             if let lastAt = state.lastResultAtMs, (nowMs - lastAt) > Self.staleResultIntervalMs {
                 // Stale neural classifier results must never pin ambientNoisy=true forever.
                 return (snapshot: .neutral, callback: Self.clearClassificationStateLocked(&state))
@@ -294,6 +343,7 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
         let box = SendableAudioFormatBox(format: format)
         let generation = lock.withLockUnchecked { state -> UInt64 in
             state.generation &+= 1
+            state.needsAnalyzerRebuild = false
             return state.generation
         }
         queue.async { [weak self] in
@@ -303,6 +353,15 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
             self.observerProxy = nil
             self.configuredFormat = box.format
             self.analysisFramePosition = 0
+            let isSuspended = self.lock.withLockUnchecked { state -> Bool in
+                guard state.generation == generation else { return true }
+                if state.backgroundSuspended {
+                    state.needsAnalyzerRebuild = true
+                    return true
+                }
+                return false
+            }
+            guard !isSuspended else { return }
             do {
                 let stream = try self.makeStreamAnalyzer(format: box.format, generation: generation)
                 self.streamAnalyzer = stream.analyzer
@@ -310,6 +369,11 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
             } catch {
                 self.streamAnalyzer = nil
                 self.observerProxy = nil
+                self.lock.withLockUnchecked { state in
+                    if state.generation == generation {
+                        state.needsAnalyzerRebuild = true
+                    }
+                }
             }
         }
     }
@@ -327,6 +391,7 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
     public func reset() {
         let notifyClear: (@Sendable (Bool) -> Void)? = lock.withLockUnchecked { state in
             state.generation &+= 1
+            state.needsAnalyzerRebuild = false
             return Self.clearClassificationStateLocked(&state)
         }
         notifyClear?(false)
@@ -339,10 +404,46 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
         }
     }
 
+    private func rebuildStreamAnalyzerIfNeededOnQueue(ignoreCooldown: Bool) {
+        guard let format = configuredFormat else { return }
+        let nowMs = Self.monotonicNowMs()
+        let generation: UInt64? = lock.withLockUnchecked { state in
+            guard state.enabled, !state.backgroundSuspended else { return nil }
+            let needsRebuild = state.needsAnalyzerRebuild || self.streamAnalyzer == nil
+            guard needsRebuild else { return nil }
+            if !ignoreCooldown,
+               state.lastRebuildAttemptAtMs > 0,
+               (nowMs - state.lastRebuildAttemptAtMs) < Self.analyzerRebuildCooldownMs {
+                return nil
+            }
+            state.lastRebuildAttemptAtMs = nowMs
+            state.needsAnalyzerRebuild = false
+            return state.generation
+        }
+        guard let generation else { return }
+        do {
+            let stream = try makeStreamAnalyzer(format: format, generation: generation)
+            streamAnalyzer?.removeAllRequests()
+            streamAnalyzer = stream.analyzer
+            observerProxy = stream.proxy
+            analysisFramePosition = 0
+        } catch {
+            lock.withLockUnchecked { state in
+                if state.generation == generation {
+                    state.needsAnalyzerRebuild = true
+                }
+            }
+        }
+    }
+
     /// Seamlessly refreshes the stream analyzer on `queue` after ~5 minutes of continuous
     /// audio so `analysisFramePosition` never grows unbounded over long sessions.
     private func refreshStreamAnalyzerOnQueue(format: AVAudioFormat) {
-        let generation = lock.withLockUnchecked { $0.generation }
+        let generation: UInt64? = lock.withLockUnchecked { state in
+            guard state.enabled, !state.backgroundSuspended else { return nil }
+            return state.generation
+        }
+        guard let generation else { return }
         do {
             let stream = try makeStreamAnalyzer(format: format, generation: generation)
             streamAnalyzer?.removeAllRequests()
@@ -359,7 +460,9 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
     public func submitBuffer(_ buffer: AVAudioPCMBuffer) {
         guard buffer.frameLength > 0, let channelPtr = buffer.floatChannelData?[0] else { return }
         let accepted = lock.withLockUnchecked { state -> Bool in
-            guard state.enabled, state.inFlightBuffers < Self.maxInFlightBuffers else { return false }
+            guard state.enabled,
+                  !state.backgroundSuspended,
+                  state.inFlightBuffers < Self.maxInFlightBuffers else { return false }
             state.inFlightBuffers += 1
             return true
         }
@@ -381,14 +484,22 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
             defer {
                 self.lock.withLockUnchecked { $0.inFlightBuffers = max(0, $0.inFlightBuffers - 1) }
             }
+            // Re-check background suspension on `queue` immediately before touching CoreML/Metal
+            // to close the race where a buffer was enqueued right as the app entered background.
+            let canRun = self.lock.withLockUnchecked { $0.enabled && !$0.backgroundSuspended }
+            guard canRun else { return }
             if let cfg = self.configuredFormat,
                cfg.sampleRate != box.buffer.format.sampleRate || cfg.channelCount != box.buffer.format.channelCount {
                 self.resetClassificationStateAndNotifyIfNoisy()
                 return
             }
+            self.rebuildStreamAnalyzerIfNeededOnQueue(ignoreCooldown: false)
             if let cfg = self.configuredFormat,
                self.analysisFramePosition >= Int64(cfg.sampleRate * 300.0) {
                 self.refreshStreamAnalyzerOnQueue(format: cfg)
+            }
+            guard self.lock.withLockUnchecked({ $0.enabled && !$0.backgroundSuspended }) else {
+                return
             }
             guard let analyzer = self.streamAnalyzer else {
                 self.resetClassificationStateAndNotifyIfNoisy()
@@ -411,7 +522,9 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
         )
         let nowMs = Self.monotonicNowMs()
         let (isCurrent, changed, isNoisy, callback) = lock.withLockUnchecked { state -> (Bool, Bool, Bool, (@Sendable (Bool) -> Void)?) in
-            guard state.enabled, state.generation == generation else { return (false, false, false, nil) }
+            guard state.enabled, !state.backgroundSuspended, state.generation == generation else {
+                return (false, false, false, nil)
+            }
             let prev = state.latest.isAmbientNoisy
             let snap = state.tracker.ingest(
                 speechConfidence: finalSpeech,
@@ -431,8 +544,14 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
     }
 
     fileprivate func handleClassificationFailure(_: Error, generation: UInt64) {
-        // Gracefully degrade to RMS-only gating if SoundAnalysis model fails on Simulator,
-        // and clear ambientNoisy so a failure cannot leave the flag stuck true forever.
-        resetClassificationStateAndNotifyIfNoisy(generation: generation)
+        // Gracefully degrade to RMS-only gating if SoundAnalysis fails (e.g. Simulator or a
+        // race at background transition), clear ambientNoisy so it cannot stick true, and mark
+        // the stream analyzer for lazy rebuild once back in the foreground.
+        let notifyClear: (@Sendable (Bool) -> Void)? = lock.withLockUnchecked { state in
+            guard state.generation == generation else { return nil }
+            state.needsAnalyzerRebuild = true
+            return Self.clearClassificationStateLocked(&state)
+        }
+        notifyClear?(false)
     }
 }

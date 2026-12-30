@@ -140,9 +140,9 @@ public struct AudioCaptureConfig: Sendable {
     public var simultaneousSpeech: Bool = false
     /// Speakerphone output ducking target gain while simultaneous playback overlaps local speech.
     public var simultaneousSpeakerDuckGain: Double = 0.62
-    /// Stop streaming uplink audio frames only after deep idle silence (`> 30 s` default).
+    /// Stop streaming uplink audio frames only after deep idle silence (`> 8 s` default).
     /// `0` disables idle pausing. Local VAD/speech gate keeps running at full 50 Hz.
-    public var idleSilencePauseMs: Double = 30_000
+    public var idleSilencePauseMs: Double = 8_000
     /// True in Auto mode when the active engine is Soniox STT-backed and keeps the
     /// socket alive via JSON ping/pong rather than requiring continuous audio frames.
     public var isSonioxIdlePauseEligible: Bool = false
@@ -206,6 +206,7 @@ public protocol LiveAudioEngineProviding: AnyObject, Sendable {
     var onAmbientNoisyChanged: (@Sendable (Bool) -> Void)? { get set }
     var isVoiceProcessingActive: Bool { get }
     var isCapturing: Bool { get }
+    var isCaptureRequestedOrActive: Bool { get }
     var isDualRouteChannelMapApplied: Bool { get }
     var hasPendingLivePlayback: Bool { get }
 
@@ -244,10 +245,12 @@ public protocol LiveAudioEngineProviding: AnyObject, Sendable {
     func releaseOwnership(_ lease: AudioEngineOwnershipLease)
     func setExternalSpeechActive(_ active: Bool)
     func notifyAudioRouteChanged()
+    func setBackgroundSuspended(_ suspended: Bool)
 }
 
 public extension LiveAudioEngineProviding {
     var isCapturing: Bool { true }
+    var isCaptureRequestedOrActive: Bool { isCapturing }
     var hasPendingLivePlayback: Bool { false }
 
     @discardableResult
@@ -273,6 +276,8 @@ public extension LiveAudioEngineProviding {
     func setExternalSpeechActive(_ active: Bool) {}
 
     func notifyAudioRouteChanged() {}
+
+    func setBackgroundSuspended(_ suspended: Bool) {}
 
     func notifyTurnCompleted(turnId: Int) { notifyTurnCompleted() }
     func cancelLivePlayback(turnId: Int) { flushLivePlayback() }
@@ -337,6 +342,8 @@ struct PlaybackLaneState {
     var oddByteRemainder: UInt8? = nil
     /// Parallel metadata for `pendingChunks`; missing entries are treated as untagged (`-1`).
     var pendingChunkTurnIds: [Int] = []
+    /// Parallel metadata for `pendingChunks`; missing entries default to `.defaultBus`.
+    var pendingChunkBuses: [AudioOutputBus] = []
     /// FIFO metadata for scheduled buffers matching `activeBuffers`.
     var activeChunkTurnIds: [Int] = []
     var oddByteRemainderTurnId: Int = -1
@@ -361,6 +368,7 @@ struct PlaybackLaneState {
         pendingSamples = 0
         oddByteRemainder = nil
         pendingChunkTurnIds.removeAll(keepingCapacity: false)
+        pendingChunkBuses.removeAll(keepingCapacity: false)
         activeChunkTurnIds.removeAll(keepingCapacity: false)
         oddByteRemainderTurnId = -1
         pendingChunksSinceMs = 0
@@ -405,6 +413,7 @@ struct EngineState {
     var isMicModeProbeActive = false
     var isVoiceProcessingActive = false
     var isVpioConvergedOnCurrentRoute = false
+    var didPrimeInputNodeBeforeStart = false
     var dualRouteChannelMapApplied = false
     var isMuted = false
     var captureGeneration: UInt64 = 0
@@ -643,6 +652,16 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         stateStore.withLockUnchecked { $0.isCapturing }
     }
 
+    /// True while capture is actively running or a `startCapture()` request is already in flight
+    /// on `audioQueue` (prevents route/ready heal paths from queuing duplicate tap installs).
+    public var isCaptureRequestedOrActive: Bool {
+        isCapturing || captureRequested.withLock { $0 }
+    }
+
+    public func setBackgroundSuspended(_ suspended: Bool) {
+        telemetry.setAmbientBackgroundSuspended(suspended)
+    }
+
     public var isDualRouteChannelMapApplied: Bool {
         stateStore.withLockUnchecked { $0.dualRouteChannelMapApplied }
     }
@@ -740,6 +759,14 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     internal var graphBuildStepObserverForTesting: (@Sendable (EngineGraphLifecycleStep) -> Void)? {
         get { stateStore.withLockUnchecked { $0.graphBuildStepObserverForTesting } }
         set { stateStore.withLockUnchecked { $0.graphBuildStepObserverForTesting = newValue } }
+    }
+
+    internal var inputNodePrimedBeforeStartForTesting: Bool {
+        stateStore.withLockUnchecked { $0.didPrimeInputNodeBeforeStart }
+    }
+
+    internal var didPrimeInputNodeBeforeStartForTesting: Bool {
+        stateStore.withLockUnchecked { $0.didPrimeInputNodeBeforeStart }
     }
 
     /// Synchronous test trigger for exercising engine preparation on `audioQueue`.
@@ -2039,7 +2066,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         lastError: Error? = nil
     ) {
         guard retryAttempt <= Self.maxCaptureRebuildRetryAttempts else {
-            rollbackFailedCaptureStartOnQueue()
+            rollbackFailedCaptureStartOnQueue(expectedSessionGeneration: expectedGeneration)
             let reason = lastError?.localizedDescription ?? "Audio hardware route is not ready yet"
             emitEngineError("Audio engine reconfigure failed: \(reason)")
             return
@@ -2074,7 +2101,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                         lastError: error
                     )
                 } else {
-                    self.rollbackFailedCaptureStartOnQueue()
+                    self.rollbackFailedCaptureStartOnQueue(expectedSessionGeneration: expectedGeneration)
                     self.emitEngineError("Audio engine reconfigure failed: \(error.localizedDescription)")
                 }
             }
@@ -2120,6 +2147,15 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         }
     }
 
+    /// Test seam: marks a pending configuration-change recovery item on `audioQueue` so unit
+    /// tests can verify the liveness watchdog defers instead of racing with route recovery.
+    internal func setPendingConfigReconfigureForTesting(_ active: Bool) {
+        audioQueue.sync {
+            configReconfigureWorkItem?.cancel()
+            configReconfigureWorkItem = active ? DispatchWorkItem {} : nil
+        }
+    }
+
     private func performCaptureLivenessWatchdogCheckOnQueue() {
         let nowMs = currentMonotonicNowMs()
         let snapshot = stateStore.withLockUnchecked { state -> (
@@ -2151,7 +2187,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             )
         }
         guard snapshot.isCapturing, !snapshot.isMuted else { return }
-        if captureRetryWorkItem != nil || captureRebuildRetryWorkItem != nil {
+        if captureRetryWorkItem != nil
+            || captureRebuildRetryWorkItem != nil
+            || configReconfigureWorkItem != nil {
             armCaptureLivenessWatchdogOnQueue()
             return
         }
@@ -2262,7 +2300,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     }
 
 
-    func ensureEnginePreparedOnQueue() throws -> AVAudioEngine {
+    func ensureEnginePreparedOnQueue(restoreCaptureTapOnRebuild: Bool = true) throws -> AVAudioEngine {
         // Verify/re-activate the AVAudioSession profile state before touching AVAudioEngine, then
         // drain any queued configure/activate work so the graph observes the freshly configured
         // session (never blocks main).
@@ -2283,9 +2321,15 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 // Rebuild only when the requested AEC intent differs from what this graph was
                 // built with. A hardware/multiRoute route that silently declines VPIO must not
                 // trigger an infinite teardown loop on every enqueued playback chunk.
-                rebuildEnginePreservingStateOnQueue()
-                if let rebuilt = engine {
-                    return rebuilt
+                if restoreCaptureTapOnRebuild {
+                    rebuildEnginePreservingStateOnQueue()
+                    if let rebuilt = engine {
+                        return rebuilt
+                    }
+                } else {
+                    // Caller (`startCaptureOnQueue`) is about to install the capture tap itself;
+                    // tear down and fall through to build one fresh engine without double-tapping.
+                    teardownEngineGraphOnQueue(preserveTurnAudio: true)
                 }
             } else {
                 if existing.isRunning {
@@ -2322,12 +2366,12 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     }
                     let sessionGeneration = captureGeneration.withLock { $0 }
                     if captureSnapshot.isCapturing {
-                        if captureRequested.withLock({ $0 }) {
+                        if restoreCaptureTapOnRebuild, captureRequested.withLock({ $0 }) {
                             pendingCaptureRestore = (
                                 sessionGeneration: sessionGeneration,
                                 dspGeneration: captureSnapshot.dspGeneration
                             )
-                        } else {
+                        } else if !captureRequested.withLock({ $0 }) {
                             // A synchronous stop superseded this epoch while the graph was torn
                             // down; clear capture state so a dead tap is never reported active.
                             captureRequested.withLock { $0 = false }
@@ -2402,7 +2446,10 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                captureGeneration.withLock({ $0 }) == pendingCaptureRestore.sessionGeneration {
                 // The old graph (and its capture tap) was torn down above and rebuilding failed:
                 // never leave `isCapturing == true` without an installed tap.
-                clearCaptureStateAfterFailedEngineRebuildOnQueue(reason: error)
+                clearCaptureStateAfterFailedEngineRebuildOnQueue(
+                    reason: error,
+                    expectedSessionGeneration: pendingCaptureRestore.sessionGeneration
+                )
             }
             throw error
         }
@@ -2433,11 +2480,24 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             Self.logger.warning(
                 "Capture tap restore after engine rebuild failed (\(error.localizedDescription, privacy: .public)); clearing capture state"
             )
-            clearCaptureStateAfterFailedEngineRebuildOnQueue(reason: error)
+            clearCaptureStateAfterFailedEngineRebuildOnQueue(
+                reason: error,
+                expectedSessionGeneration: expectedSessionGeneration
+            )
         }
     }
 
-    private func clearCaptureStateAfterFailedEngineRebuildOnQueue(reason: Error) {
+    private func clearCaptureStateAfterFailedEngineRebuildOnQueue(
+        reason: Error,
+        expectedSessionGeneration: UInt64? = nil
+    ) {
+        if let expectedSessionGeneration {
+            if captureGeneration.withLock({ $0 }) == expectedSessionGeneration {
+                captureRequested.withLock { $0 = false }
+            }
+        } else {
+            captureRequested.withLock { $0 = false }
+        }
         captureRebuildRetryWorkItem?.cancel()
         captureRebuildRetryWorkItem = nil
         captureRetryWorkItem?.cancel()
@@ -2587,7 +2647,11 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
 
         do {
             // 1. Enable VPIO FIRST while stopped, before accessing mainMixerNode or outputNode.
+            // When VPIO is bypassed (Shared AirPods / DualRoute Whisper), explicitly access and
+            // prime `newEngine.inputNode` while stopped so AURemoteIO initializes with Bus 1
+            // input enabled instead of starting output-only (`EnableIO = 0`).
             var vpioActive = false
+            var preStartNonVpioInputFormat: AVAudioFormat? = nil
             if enableVPIO {
                 stepObserver?(.enableVPIO)
                 let vpioHook = stateStore.withLockUnchecked { $0.vpioEnableHookForTesting }
@@ -2599,9 +2663,33 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     try inputNode.setVoiceProcessingEnabled(true)
                     vpioActive = inputNode.isVoiceProcessingEnabled
                 }
+            } else {
+                preStartNonVpioInputFormat = try KhuuObjCException.perform {
+                    let inputNode = newEngine.inputNode
+                    let inputFmt = inputNode.inputFormat(forBus: 0)
+                    _ = inputNode.outputFormat(forBus: 0)
+                    return inputFmt
+                }
             }
 
             // 2. Validate the post-VPIO hardware output format before attaching/connecting anything.
+            // On real hardware (not headless unit tests), never start an output-only engine when
+            // capture is requested but the input route has not finished activating yet; throw
+            // route-not-ready so the bounded capture retry ladder builds a fresh primed engine.
+            if !enableVPIO,
+               stateStore.withLockUnchecked({ $0.sessionFormatValidatorForTesting }) == nil,
+               captureRequested.withLock({ $0 }),
+               let preStartNonVpioInputFormat,
+               preStartNonVpioInputFormat.sampleRate <= 0 || preStartNonVpioInputFormat.channelCount == 0 {
+                throw NSError(
+                    domain: "KhuuAudio",
+                    code: Self.routeNotReadyErrorCode,
+                    userInfo: [NSLocalizedDescriptionKey: "Audio hardware route is not ready yet"]
+                )
+            }
+            if !newEngine.isRunning {
+                stateStore.withLockUnchecked { $0.didPrimeInputNodeBeforeStart = true }
+            }
             stepObserver?(.validateOutputFormat)
             let outputFormat = try KhuuObjCException.perform {
                 newEngine.outputNode.outputFormat(forBus: 0)
@@ -2618,6 +2706,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             stepObserver?(.attachAndConnectPlayback)
             let graph = try attachGraphNodesOnQueue(
                 to: newEngine,
+                enableVPIO: enableVPIO,
+                hardwareOutputFormat: outputFormat,
                 liveMono24k: liveMono24k,
                 stereo24k: stereo24k,
                 gain: gain,
@@ -2679,6 +2769,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
 
     private func attachGraphNodesOnQueue(
         to newEngine: AVAudioEngine,
+        enableVPIO: Bool,
+        hardwareOutputFormat: AVAudioFormat,
         liveMono24k: AVAudioFormat,
         stereo24k: AVAudioFormat,
         gain: Double,
@@ -2713,10 +2805,50 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             newEngine.connect(rep, to: pitch, format: liveMono24k)
             newEngine.connect(pitch, to: mixer, format: liveMono24k)
             newEngine.connect(mixer, to: mainMixer, format: stereo24k)
-            // Explicitly bind mainMixer -> outputNode using the post-VPIO format so VPIO Bus 0
-            // always receives a live playback reference before prepare()/start().
-            newEngine.connect(mainMixer, to: newEngine.outputNode, format: nil)
-            mainMixer.outputVolume = Self.clampedOutputVolume(
+        }
+
+        // Explicitly bind mainMixer -> outputNode using the post-VPIO format so VPIO Bus 0
+        // always receives a live playback reference before prepare()/start(). On non-VPIO
+        // multichannel routes (DualRoute .multiRoute), pin the outputNode client input stream
+        // to 2-channel stereo so ChannelMap source channels 0 (speaker) and 1 (earbuds) exist
+        // regardless of physical hardware channel count (e.g. 3-4 discrete channels).
+        let explicitOutputClientFormat: AVAudioFormat? = {
+            guard !enableVPIO,
+                  hardwareOutputFormat.sampleRate > 0,
+                  hardwareOutputFormat.channelCount >= 2 else {
+                return nil
+            }
+            return AVAudioFormat(
+                standardFormatWithSampleRate: hardwareOutputFormat.sampleRate,
+                channels: 2
+            )
+        }()
+        if let explicitOutputClientFormat {
+            do {
+                try KhuuObjCException.perform {
+                    newEngine.connect(
+                        newEngine.mainMixerNode,
+                        to: newEngine.outputNode,
+                        format: explicitOutputClientFormat
+                    )
+                }
+            } catch {
+                try KhuuObjCException.perform {
+                    newEngine.connect(
+                        newEngine.mainMixerNode,
+                        to: newEngine.outputNode,
+                        format: nil
+                    )
+                }
+            }
+        } else {
+            try KhuuObjCException.perform {
+                newEngine.connect(newEngine.mainMixerNode, to: newEngine.outputNode, format: nil)
+            }
+        }
+
+        try KhuuObjCException.perform {
+            newEngine.mainMixerNode.outputVolume = Self.clampedOutputVolume(
                 for: gain,
                 allowOverUnity: allowOverUnity
             )
@@ -2782,6 +2914,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         audioQueue.async { [weak self] in
             guard let self else { return }
             self.configReconfigureWorkItem?.cancel()
+            // Pause the capture liveness watchdog during the 80 ms CoreAudio route-settle
+            // debounce so it cannot misdiagnose the stopped engine as a capture stall.
+            self.cancelCaptureLivenessWatchdogOnQueue()
             // Cancel pending flush work items immediately so none can fire during the 80 ms debounce
             // after CoreAudio stops the engine on route change/interruption. Keep lane completion
             // watchdogs armed (and re-arm any missing ones) so flapping config changes cannot leave
@@ -2965,18 +3100,26 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         captureRetryWorkItem = nil
 
         do {
-            let eng = try ensureEnginePreparedOnQueue()
+            let eng = try ensureEnginePreparedOnQueue(restoreCaptureTapOnRebuild: false)
             guard generationLock.withLock({ $0 }) == expectedGeneration else { return }
             try installCaptureTapCoreOnQueue(eng, clearManualBuffer: clearManualBuffer)
         } catch {
             if Self.isRouteNotReadyError(error) || Self.isInputFormatUnavailableError(error) {
+                if self.engine != nil {
+                    // Tear down the broken (possibly output-only/dead-tap) engine graph BEFORE
+                    // scheduling the next retry rung so the retry builds a fresh AVAudioEngine
+                    // with inputNode primed instead of returning the same dead running engine.
+                    let preservedRetryAttempt = captureRouteNotReadyRetryAttempt
+                    teardownEngineGraphOnQueue(preserveTurnAudio: true)
+                    captureRouteNotReadyRetryAttempt = preservedRetryAttempt
+                }
                 if scheduleCaptureRetryOnQueue(
                     clearManualBuffer: clearManualBuffer,
                     expectedGeneration: expectedGeneration
                 ) {
                     return
                 }
-                rollbackFailedCaptureStartOnQueue()
+                rollbackFailedCaptureStartOnQueue(expectedSessionGeneration: expectedGeneration)
                 if Self.isInputFormatUnavailableError(error) {
                     emitEngineError("Microphone input format unavailable")
                 } else {
@@ -2985,11 +3128,11 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 return
             }
             if Self.isResamplerInitError(error) {
-                rollbackFailedCaptureStartOnQueue()
+                rollbackFailedCaptureStartOnQueue(expectedSessionGeneration: expectedGeneration)
                 emitEngineError("Unable to initialize PCM resampler")
                 return
             }
-            rollbackFailedCaptureStartOnQueue()
+            rollbackFailedCaptureStartOnQueue(expectedSessionGeneration: expectedGeneration)
             emitEngineError("Audio capture failed: \(error.localizedDescription)")
         }
     }
@@ -3122,7 +3265,14 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
 
     /// Rolls back a failed capture start so a dead mic never leaves `isCapturing == true`
     /// or a stale tap/DSP generation behind.
-    private func rollbackFailedCaptureStartOnQueue() {
+    private func rollbackFailedCaptureStartOnQueue(expectedSessionGeneration: UInt64? = nil) {
+        if let expectedSessionGeneration {
+            if captureGeneration.withLock({ $0 }) == expectedSessionGeneration {
+                captureRequested.withLock { $0 = false }
+            }
+        } else {
+            captureRequested.withLock { $0 = false }
+        }
         captureRetryWorkItem?.cancel()
         captureRetryWorkItem = nil
         captureRouteNotReadyRetryAttempt = 0
@@ -3247,12 +3397,23 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         let alreadyCapturing = stateStore.withLockUnchecked { $0.isCapturing }
         if alreadyCapturing { return }
 
-        let eng = try ensureEnginePreparedOnQueue()
-        let inputNode = eng.inputNode
-        capture.removeTap(from: eng)
+        let initialEng = try ensureEnginePreparedOnQueue()
+        var inputNode = initialEng.inputNode
+        capture.removeTap(from: initialEng)
 
-        let hwFormat = try KhuuObjCException.perform {
+        var hwFormat = try KhuuObjCException.perform {
             inputNode.outputFormat(forBus: 0)
+        }
+        if !Self.isValidInputFormat(hwFormat) {
+            // A prior output-only/non-VPIO graph can expose an invalid input format on this
+            // route. Tear it down once and rebuild a fresh primed engine before giving up.
+            teardownEngineGraphOnQueue(preserveTurnAudio: true)
+            let rebuilt = try ensureEnginePreparedOnQueue()
+            inputNode = rebuilt.inputNode
+            capture.removeTap(from: rebuilt)
+            hwFormat = try KhuuObjCException.perform {
+                inputNode.outputFormat(forBus: 0)
+            }
         }
         guard Self.isValidInputFormat(hwFormat) else {
             throw NSError(

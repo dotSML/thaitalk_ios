@@ -4216,6 +4216,100 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertFalse(vm.speakerMemory.vocabulary.contains { $0.unicodeScalars.count > 16 })
     }
 
+    func testCorrectTurnDuringAutoLiveSendsMemoryUpdateAndContextSeedWithCorrectedText() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(readyFrame())
+        let listening = await waitUntil { vm.liveState == .listening }
+        XCTAssertTrue(listening)
+
+        let misheard = "วันนี้ตอนเย็นเราไปกินข้าวแถวทองหล่อกับพอยกันไหมเธอ"
+        let corrected = "วันนี้ตอนเย็นเราไปกินข้าวแถวทองหล่อกับพลอยกันไหมเธอ"
+        let turn = ConversationTurn(
+            id: "turn-corr-live",
+            speaker: .th,
+            sourceLang: .th,
+            targetLang: .en,
+            originalText: misheard,
+            translatedText: "Are we going to dinner near Thonglor with Poy tonight?",
+            tone: .couple
+        )
+        XCTAssertTrue(vm.transcriptStage.appendTurn(turn))
+        env.api.setTranslateHandler { _ in
+            TranslateResponseDTO(
+                translation: "Dinner near Thonglor with Ploy?",
+                phonetic: "",
+                alternatives: []
+            )
+        }
+
+        let beforeCount = env.ws.sentFrames.count
+        let ok = await vm.correctTurn(turnId: turn.id, correctedOriginal: corrected)
+        XCTAssertTrue(ok)
+
+        let frames = Array(env.ws.sentFrames.dropFirst(beforeCount))
+        let memoryUpdates = frames.compactMap { frame -> SpeakerMemory? in
+            if case .memoryUpdate(let memory, _, _, _, _) = frame { return memory }
+            return nil
+        }
+        XCTAssertFalse(memoryUpdates.isEmpty, "correctTurn must send .memoryUpdate")
+        XCTAssertTrue(
+            memoryUpdates.contains { memory in
+                memory.corrections.contains { $0.heard == "พอย" && $0.meant == "พลอย" }
+            },
+            "memoryUpdate must carry the learned correction"
+        )
+
+        let contextSeeds = frames.compactMap { frame -> [ContextMessage]? in
+            if case .contextSeed(let turns) = frame { return turns }
+            return nil
+        }
+        XCTAssertEqual(contextSeeds.count, 1, "correctTurn must send exactly one .contextSeed")
+        let seededTurns = contextSeeds.first ?? []
+        XCTAssertEqual(seededTurns.first?.originalText, corrected)
+        XCTAssertEqual(seededTurns.first?.translatedText, "Dinner near Thonglor with Ploy?")
+        XCTAssertFalse(
+            seededTurns.contains { $0.originalText.contains("พอย") },
+            "contextSeed must not retain the misheard original text"
+        )
+    }
+
+    func testClearConversationDuringAutoLiveSendsEmptyContextSeed() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(readyFrame())
+        let listening = await waitUntil { vm.liveState == .listening }
+        XCTAssertTrue(listening)
+
+        let turn = ConversationTurn(
+            id: "turn-clear-live",
+            speaker: .en,
+            sourceLang: .en,
+            targetLang: .th,
+            originalText: "Hello",
+            translatedText: "สวัสดี",
+            tone: .couple
+        )
+        XCTAssertTrue(vm.transcriptStage.appendTurn(turn))
+
+        let beforeCount = env.ws.sentFrames.count
+        vm.clearConversation()
+        XCTAssertTrue(vm.turns.isEmpty)
+
+        let frames = Array(env.ws.sentFrames.dropFirst(beforeCount))
+        let emptyContextSeeds = frames.filter { frame in
+            if case .contextSeed(let turns) = frame { return turns.isEmpty }
+            return false
+        }
+        XCTAssertEqual(emptyContextSeeds.count, 1, "clearConversation must send .contextSeed([])")
+    }
+
     func testTelemetrySidUsesServerReadySidAndCaptureCountersWorkWhenHudHidden() async {
         let env = makeEnv()
         defer { env.cleanup() }
@@ -4267,7 +4361,7 @@ final class ConversationViewModelTests: XCTestCase {
 
         XCTAssertEqual(env.engine.lastConfig?.highPassCutoffHz, 250)
         XCTAssertEqual(env.engine.lastConfig?.whisperSafe, true)
-        XCTAssertEqual(env.engine.lastConfig?.idleSilencePauseMs ?? 0, 30_000, accuracy: 0.001)
+        XCTAssertEqual(env.engine.lastConfig?.idleSilencePauseMs ?? 0, 8_000, accuracy: 0.001)
 
         vm.devSettings.client.highPassCutoffHz = 10
         vm.syncAudioConfig()
@@ -4275,14 +4369,14 @@ final class ConversationViewModelTests: XCTestCase {
 
         vm.devSettings.enabled = false
         vm.syncAudioConfig()
-        XCTAssertEqual(env.engine.lastConfig?.idleSilencePauseMs ?? 0, 30_000, accuracy: 0.001)
+        XCTAssertEqual(env.engine.lastConfig?.idleSilencePauseMs ?? 0, 8_000, accuracy: 0.001)
         XCTAssertEqual(env.engine.lastConfig?.outputBusGain ?? 0, 0.88, accuracy: 0.001)
         XCTAssertEqual(env.engine.lastConfig?.playbackHighPassCutoffHz ?? 0, 160, accuracy: 0.001)
         XCTAssertEqual(env.engine.lastConfig?.playbackPeakLimiterEnabled, true)
         XCTAssertEqual(env.engine.lastConfig?.vpioColdStartOnsetRampMs ?? 0, 200, accuracy: 0.001)
-        XCTAssertEqual(env.engine.lastConfig?.speechGateConfig.openStreamDuringAecPlayback, true)
-        XCTAssertEqual(env.engine.lastConfig?.speechGateConfig.conversationalHoldMs ?? 0, 13_500, accuracy: 0.001)
-        XCTAssertEqual(env.engine.lastConfig?.speechGateConfig.comfortFloorGain ?? 0, 0.10, accuracy: 0.001)
+        XCTAssertEqual(env.engine.lastConfig?.speechGateConfig.openStreamDuringAecPlayback, false)
+        XCTAssertEqual(env.engine.lastConfig?.speechGateConfig.conversationalHoldMs ?? 0, 0, accuracy: 0.001)
+        XCTAssertEqual(env.engine.lastConfig?.speechGateConfig.comfortFloorGain ?? 0, 0.0, accuracy: 0.001)
         XCTAssertEqual(env.engine.lastConfig?.whisperSafe, true)
     }
 

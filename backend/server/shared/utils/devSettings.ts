@@ -100,7 +100,7 @@ export const DEFAULT_CLIENT_DEV_CONFIG: Readonly<ClientDevConfig> = {
   speechGateHangoverMs: 1900,
   speechGatePlaybackHangoverMs: 700,
   speechGatePreRollMs: 400,
-  idleSilencePauseMs: 30000,
+  idleSilencePauseMs: 8000,
   manualReleaseDrainMs: 300,
 
   duplexMode: 'auto',

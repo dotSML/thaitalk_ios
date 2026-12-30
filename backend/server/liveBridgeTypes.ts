@@ -182,7 +182,10 @@ export interface SonioxLiveBridgeController {
     thSpeakerGender: SpeakerGender
   ) => LiveDevConfigUpdateResult | void;
   onVoiceOutputUpdate: (muted: boolean) => void;
-  onContextSeed: (turns: ContextMessage[]) => void;
+  onContextSeed: (
+    turns: ContextMessage[],
+    options?: { replaceLiveTurns?: boolean }
+  ) => void;
   onCancelPlayback: (turnId?: number) => void;
   onPlaybackState: (event: ClientPlaybackStateEvent) => void;
   onPlaybackProgress?: (event: LivePlaybackProgressEvent) => void;

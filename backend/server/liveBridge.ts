@@ -1867,7 +1867,9 @@ async function handleClientConnection(
       }
       if (result.contextSeed) {
         params.recentContext = result.contextSeed;
-        activeBridge?.onContextSeed(result.contextSeed);
+        activeBridge?.onContextSeed(result.contextSeed, {
+          replaceLiveTurns: true,
+        });
         return;
       }
       if (result.toneUpdate) {
