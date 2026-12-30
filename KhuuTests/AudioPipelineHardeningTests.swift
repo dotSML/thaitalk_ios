@@ -841,7 +841,11 @@ final class AudioPipelineHardeningTests: XCTestCase {
 
         XCTAssertTrue(coordinator.ensureActive(profile: .tabletopSpeakerphone, intent: .tabletopFarField))
         coordinator.schedulePostEngineStartMicVerification()
-        try? await Task.sleep(for: .milliseconds(80))
+        var verifyWait = 0
+        while verifyCount.withLock({ $0 }) < 1 && verifyWait < 100 {
+            try? await Task.sleep(for: .milliseconds(10))
+            verifyWait += 1
+        }
         AudioSessionCoordinator.sessionIOQueue.sync {}
         XCTAssertEqual(verifyCount.withLock { $0 }, 1)
 
@@ -876,8 +880,12 @@ final class AudioPipelineHardeningTests: XCTestCase {
         coordinator.sessionDeactivateDelayMsForTesting = 80
 
         coordinator.apply(profile: .tabletopSpeakerphone, intent: .tabletopFarField)
-        AudioSessionCoordinator.sessionIOQueue.sync {}
-        try? await Task.sleep(for: .milliseconds(30))
+        var activeWait = 0
+        while coordinator.sessionStateForTesting != .active && activeWait < 100 {
+            try? await Task.sleep(for: .milliseconds(10))
+            activeWait += 1
+        }
+        XCTAssertEqual(coordinator.sessionStateForTesting, .active)
 
         // Deactivate then immediately reapply within the delay window -> deactivation is cancelled.
         coordinator.deactivate()
@@ -894,7 +902,11 @@ final class AudioPipelineHardeningTests: XCTestCase {
         // the pending hardware deactivation.
         coordinator.deactivate()
         XCTAssertEqual(deactivateCalls.withLock { $0 }, 0)
-        try? await Task.sleep(for: .milliseconds(150))
+        var deactivateWait = 0
+        while deactivateCalls.withLock({ $0 }) < 1 && deactivateWait < 100 {
+            try? await Task.sleep(for: .milliseconds(10))
+            deactivateWait += 1
+        }
         AudioSessionCoordinator.sessionIOQueue.sync {}
         XCTAssertEqual(deactivateCalls.withLock { $0 }, 1)
     }
@@ -1322,7 +1334,7 @@ final class AudioPipelineHardeningTests: XCTestCase {
         // A clean deactivate with no newer generation does execute hardware deactivation once.
         coordinator.deactivate()
         var deactivateWait = 0
-        while deactivateCalls.withLock({ $0 }) < 1 && deactivateWait < 200 {
+        while deactivateCalls.withLock({ $0 }) < 1 && deactivateWait < 400 {
             try? await Task.sleep(for: .milliseconds(5))
             deactivateWait += 1
         }

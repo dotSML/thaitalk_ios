@@ -296,11 +296,11 @@ final class NativeAudioUpgradeTests: XCTestCase {
         XCTAssertTrue(SessionConnectionStore.defaultVoiceProcessingAGC(for: .carAudio, gatheringMode: false))
 
         let defaultDuck = LiveAudioEngine.makeOtherAudioDuckingConfiguration(advancedDuckingEnabled: false)
-        XCTAssertFalse(defaultDuck.enableAdvancedDucking)
+        XCTAssertFalse(defaultDuck.enableAdvancedDucking.boolValue)
         XCTAssertEqual(defaultDuck.duckingLevel, .min)
 
         let abDuck = LiveAudioEngine.makeOtherAudioDuckingConfiguration(advancedDuckingEnabled: true)
-        XCTAssertTrue(abDuck.enableAdvancedDucking)
+        XCTAssertTrue(abDuck.enableAdvancedDucking.boolValue)
         XCTAssertEqual(abDuck.duckingLevel, .default)
 
         // iOS 18+ safe teardown order disables VPIO strictly BEFORE stopping the engine.

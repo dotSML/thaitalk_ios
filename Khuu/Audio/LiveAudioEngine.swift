@@ -2735,7 +2735,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         advancedDuckingEnabled: Bool
     ) -> AVAudioVoiceProcessingOtherAudioDuckingConfiguration {
         AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
-            enableAdvancedDucking: advancedDuckingEnabled,
+            enableAdvancedDucking: ObjCBool(advancedDuckingEnabled),
             duckingLevel: advancedDuckingEnabled ? .default : .min
         )
     }
