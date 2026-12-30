@@ -59,7 +59,7 @@ public struct MicModePickerButton: View {
         if isVoiceIsolation {
             return "Voice Isolation on — may mute the person across the table · Tap to change"
         }
-        return "Current: \(modeLabel) · Standard recommended for tabletop"
+        return "Current: \(modeLabel) · Wide Spectrum or Standard recommended for tabletop"
     }
 
     private var iconTint: Color {

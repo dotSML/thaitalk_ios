@@ -463,7 +463,7 @@ public struct ServerConnectionSheet: View {
                 HStack(alignment: .top, spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .accessibilityHidden(true)
-                    Text("Voice Isolation can mute the person across the table. Standard is recommended for tabletop and car conversations.")
+                    Text("Voice Isolation can mute the person across the table. Wide Spectrum or Standard is recommended for tabletop and Gathering conversations.")
                 }
                 .font(.caption)
                 .foregroundStyle(KhuuTheme.warningText(colorScheme))

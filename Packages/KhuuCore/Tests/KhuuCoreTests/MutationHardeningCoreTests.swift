@@ -49,7 +49,7 @@ struct MutationHardeningCoreTests {
     @Test("CORE-02 quiet-tail boundary reopens exactly at decayQuietMs")
     func core02QuietTailBoundary() {
         let shield = AdaptiveEchoShield()
-        let input = echoInput(nowMs: 1_400)
+        let input = echoInput(nowMs: 1_600)
         let first = shield.evaluate(input)
         let second = shield.evaluate(input)
         let third = shield.evaluate(input)

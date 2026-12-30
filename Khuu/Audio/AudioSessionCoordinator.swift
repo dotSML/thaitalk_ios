@@ -92,6 +92,9 @@ final class AudioSessionCoordinator {
     nonisolated private static let preferredHardwareIOBufferDuration: TimeInterval = 0.010
     nonisolated private static let microphoneModeProbeTimeoutSeconds: Int = 45
     nonisolated private static let microphoneModeProbeSettleDelayMs: Int = 150
+    nonisolated private static let postStartMicVerifyDelayMs: Int = 150
+    nonisolated private static let sessionDeactivateDelayMs: Int = 500
+    nonisolated private static let routeMicRepinCooldownSeconds: TimeInterval = 0.50
     nonisolated private static let sharedAirPodsRecheckDelaysMs: [Int] = [200, 400, 700, 1100, 1600]
     nonisolated private static let bluetoothLatencyFloorMs = 260
     nonisolated private static let carAudioLatencyFloorMs = 240
@@ -99,10 +102,6 @@ final class AudioSessionCoordinator {
     nonisolated private static let maxOutputLatencyMs = 480
     nonisolated private static let selfApplySuppressionWindowSeconds: TimeInterval = 0.35
     nonisolated private static let selfMuteSuppressionWindowSeconds: TimeInterval = 0.35
-    /// Per-process cache of whether CoreAudio rejected `.farFieldInput` (`'!pri'`) for
-    /// `.playAndRecord` + `.voiceChat`. Once rejected, subsequent activations skip it entirely
-    /// so they activate in one call without repeated errors or warning spam.
-    nonisolated private static let tabletopFarFieldRejectedLock = OSAllocatedUnfairLock(initialState: false)
     /// Serial FIFO queue for all blocking `AVAudioSession` configure/activate/deactivate calls
     /// so the main thread never stalls on CoreAudio XPC.
     nonisolated static let sessionIOQueue = DispatchQueue(
@@ -129,6 +128,17 @@ final class AudioSessionCoordinator {
         guard let coordinator else { return }
         Task { @MainActor in
             _ = coordinator.ensureActive(profile: request.profile, intent: request.intent)
+        }
+    }
+
+    /// Non-blocking bridge called by `LiveAudioEngine` right after `engine.start()` succeeds:
+    /// schedules a 150 ms verification pass to re-pin `.builtInMic` and upward `.front`
+    /// `.omnidirectional` if `AUVoiceIO` hardware initialization reset the capsule.
+    nonisolated static func schedulePostEngineStartMicVerificationFromAudioEngine() {
+        let coordinator = activeCoordinatorLock.withLock { $0.coordinator }
+        guard let coordinator else { return }
+        Task { @MainActor in
+            coordinator.schedulePostEngineStartMicVerification()
         }
     }
 
@@ -178,6 +188,8 @@ final class AudioSessionCoordinator {
     var isCarAudioAvailable: Bool = false
     var carPortName: String? = nil
     var autoSwitchForCarAudio: Bool = true
+    /// Tabletop speakerphone `AVAudioSession.Mode` key (`"videoChat"` default, `"voiceChat"` for Stage A A/B).
+    var tabletopSessionMode: String = "videoChat"
     var isDualRouteActive: Bool = false
     var dualRouteTopology: DualRouteChannelTopology = DualRouteChannelTopology()
     /// Channel count of the active hardware output route (2 for stereo A2DP / headphones).
@@ -220,15 +232,23 @@ final class AudioSessionCoordinator {
     /// Deterministic seams for exercising the async `sessionIOQueue` path without CoreAudio hardware.
     var hardwareApplyOverrideForTesting: (@Sendable (KhuuAudioProfile, AudioCaptureIntent) -> HardwareApplyOutcome)? = nil
     var hardwareDeactivateOverrideForTesting: (@Sendable () -> Void)? = nil
+    var postStartMicVerifyDelayMsForTesting: Int? = nil
+    var postStartMicVerifyHookForTesting: (@Sendable (AudioCaptureIntent) -> Bool)? = nil
+    var sessionDeactivateDelayMsForTesting: Int? = nil
 
     private let tokenBag = RouteObserverTokenBag()
     private let hardwareOpGeneration = OSAllocatedUnfairLock<UInt64>(initialState: 0)
     private var isSessionConfiguredForEffectiveProfile = false
+    private var configuredTabletopSessionMode: String = "videoChat"
     private var isMicModeProbeActive = false
     private var micModeProbeActivatedSession = false
     private var micModeProbeGeneration: UInt64 = 0
     private var stopMicModeProbeHandler: (@MainActor () -> Void)?
     private var micModeProbeCleanupTask: Task<Void, Never>?
+    private var postStartMicVerifyTask: Task<Void, Never>?
+    private var postStartMicVerifyGeneration: UInt64 = 0
+    private var pendingDeactivateWorkItem: DispatchWorkItem?
+    private var lastRouteMicRepinUptime: TimeInterval = 0
     private var didResignActiveDuringMicModeProbe = false
     private var savedPreCarProfile: KhuuAudioProfile?
     private var userOverrodeInCarSession = false
@@ -252,6 +272,7 @@ final class AudioSessionCoordinator {
 
     var sharedAirPodsRecheckTaskForTesting: Task<Void, Never>? { sharedAirPodsRecheckTask }
     var micModeProbeCleanupTaskForTesting: Task<Void, Never>? { micModeProbeCleanupTask }
+    var postStartMicVerifyTaskForTesting: Task<Void, Never>? { postStartMicVerifyTask }
     var isSessionConfiguredForEffectiveProfileForTesting: Bool { isSessionConfiguredForEffectiveProfile }
     var sessionStateForTesting: SessionActivationState { sessionState }
 
@@ -412,10 +433,12 @@ final class AudioSessionCoordinator {
     /// `AVAudioSession` (which blocks the main thread and triggers `AVAudioEngineConfigurationChange`).
     @discardableResult
     func ensureActive(profile: KhuuAudioProfile, intent: AudioCaptureIntent = .tabletopFarField) -> Bool {
+        let tabletopModeMatches = profile != .tabletopSpeakerphone || configuredTabletopSessionMode == tabletopSessionMode
         if sessionState == .active,
            isSessionConfiguredForEffectiveProfile,
            activeProfile == profile,
            activeCaptureIntent == intent,
+           tabletopModeMatches,
            !isMicModeProbeActive,
            effectiveProfile == profile || (profile == .sharedAirPods && isSharedAirPodsSessionConfigured) {
             return true
@@ -426,6 +449,7 @@ final class AudioSessionCoordinator {
         if sessionState == .activating,
            activeProfile == profile,
            activeCaptureIntent == intent,
+           tabletopModeMatches,
            !isMicModeProbeActive {
             return true
         }
@@ -442,6 +466,9 @@ final class AudioSessionCoordinator {
 
     func apply(profile: KhuuAudioProfile, intent: AudioCaptureIntent = .tabletopFarField) {
         stopMicrophoneModeProbe(releaseIfIdle: false)
+        cancelPostStartMicVerification()
+        pendingDeactivateWorkItem?.cancel()
+        pendingDeactivateWorkItem = nil
         if profile != .sharedAirPods {
             cancelSharedAirPodsRechecks()
             isSharedAirPodsSessionConfigured = false
@@ -458,6 +485,7 @@ final class AudioSessionCoordinator {
             }
         }
         isSessionConfiguredForEffectiveProfile = false
+        configuredTabletopSessionMode = tabletopSessionMode
         sessionState = .activating
         isSessionDesiredActive = true
         activeProfile = profile
@@ -473,6 +501,7 @@ final class AudioSessionCoordinator {
 
         let expectedGen = bumpHardwareOpGeneration()
         let previousEffectiveProfile = effectiveProfile
+        let requestedTabletopMode = Self.resolvedTabletopSessionMode(tabletopSessionMode)
 
         if let override = sessionActivationOverrideForTesting {
             let ok = override(profile, intent)
@@ -519,6 +548,7 @@ final class AudioSessionCoordinator {
                 outcome = Self.performHardwareApplyOnSessionIOQueue(
                     profile: profile,
                     intent: intent,
+                    tabletopSessionMode: requestedTabletopMode,
                     previousEffectiveProfile: previousEffectiveProfile
                 )
             }
@@ -574,16 +604,23 @@ final class AudioSessionCoordinator {
         onRouteDidChange?()
     }
 
-    /// Robust, idempotent teardown: cancels mic-mode probe and Shared AirPods recheck tasks,
-    /// resets desired/configured session state, and deactivates the hardware session if it was active.
+    /// Robust, idempotent teardown: cancels mic-mode probe, post-start mic verification, and
+    /// Shared AirPods recheck tasks, resets desired/configured session state, and schedules a
+    /// generation-fenced ~500 ms delayed hardware deactivation (iOS 18+ safety margin after playback
+    /// drains) so rapid stop/start transitions never deactivate a newly active session.
     func deactivate() {
         stopMicrophoneModeProbe(releaseIfIdle: false)
+        cancelPostStartMicVerification()
         cancelSharedAirPodsRechecks()
+        let hadPendingDeactivation = pendingDeactivateWorkItem != nil
+        pendingDeactivateWorkItem?.cancel()
+        pendingDeactivateWorkItem = nil
         activeActivityTokens.removeAll(keepingCapacity: false)
         let shouldDeactivateHardware = isSessionActive
             || sessionState == .activating
             || isSessionDesiredActive
             || isSessionConfiguredForEffectiveProfile
+            || hadPendingDeactivation
         isSharedAirPodsSessionConfigured = false
         sharedAirPodsFallbackExhausted = false
         lastDualRouteEligibilitySnapshot = nil
@@ -611,7 +648,8 @@ final class AudioSessionCoordinator {
             } else {
                 let generationLock = hardwareOpGeneration
                 let deactivateOverride = hardwareDeactivateOverrideForTesting
-                Self.sessionIOQueue.async {
+                let delayMs = max(0, sessionDeactivateDelayMsForTesting ?? Self.sessionDeactivateDelayMs)
+                let workItem = DispatchWorkItem { [weak self] in
                     guard generationLock.withLock({ $0 }) == expectedGen else { return }
                     if let deactivateOverride {
                         deactivateOverride()
@@ -621,6 +659,22 @@ final class AudioSessionCoordinator {
                             context: "deactivate"
                         )
                     }
+                    if let self {
+                        Task { @MainActor in
+                            if self.hardwareOpGeneration.withLock({ $0 }) == expectedGen {
+                                self.pendingDeactivateWorkItem = nil
+                            }
+                        }
+                    }
+                }
+                pendingDeactivateWorkItem = workItem
+                if delayMs == 0 {
+                    Self.sessionIOQueue.async(execute: workItem)
+                } else {
+                    Self.sessionIOQueue.asyncAfter(
+                        deadline: .now() + .milliseconds(delayMs),
+                        execute: workItem
+                    )
                 }
             }
         }
@@ -630,13 +684,18 @@ final class AudioSessionCoordinator {
     private nonisolated static func performHardwareApplyOnSessionIOQueue(
         profile: KhuuAudioProfile,
         intent: AudioCaptureIntent,
+        tabletopSessionMode: AVAudioSession.Mode = .videoChat,
         previousEffectiveProfile: KhuuAudioProfile
     ) -> HardwareApplyOutcome {
         let session = AVAudioSession.sharedInstance()
         do {
             switch profile {
             case .tabletopSpeakerphone:
-                let tabletopNotice = try configureTabletopSpeakerphone(session: session, intent: intent)
+                let tabletopNotice = try configureTabletopSpeakerphone(
+                    session: session,
+                    intent: intent,
+                    sessionMode: tabletopSessionMode
+                )
                 return makeHardwareApplyOutcome(
                     effectiveProfile: .tabletopSpeakerphone,
                     fallbackNotice: tabletopNotice
@@ -660,14 +719,10 @@ final class AudioSessionCoordinator {
             case .dualRouteWhisper:
                 if hasEligibleSecondaryDeviceOnSessionIOQueue(session: session) {
                     do {
-                        let dualRouteOptions: AVAudioSession.CategoryOptions =
-                            shouldAttemptTabletopFarField(for: .tabletopFarField)
-                            ? [.allowBluetoothHFP, .farFieldInput]
-                            : [.allowBluetoothHFP]
                         try session.setCategory(
                             .multiRoute,
                             mode: .dualRoute,
-                            options: dualRouteOptions
+                            options: [.allowBluetoothHFP]
                         )
                         try applyPreferred48kIOConfiguration(session: session)
                         try? configureBuiltInMicPolarPattern(session: session, intent: intent)
@@ -680,7 +735,11 @@ final class AudioSessionCoordinator {
                             isDualRouteActive: true
                         )
                     } catch {
-                        let tabletopNotice = try configureTabletopSpeakerphone(session: session, intent: intent)
+                        let tabletopNotice = try configureTabletopSpeakerphone(
+                            session: session,
+                            intent: intent,
+                            sessionMode: tabletopSessionMode
+                        )
                         return makeHardwareApplyOutcome(
                             effectiveProfile: .tabletopSpeakerphone,
                             fallbackNotice: tabletopNotice.map { "DualRoute unavailable; using Tabletop Speakerphone. \($0)" }
@@ -688,7 +747,11 @@ final class AudioSessionCoordinator {
                         )
                     }
                 } else {
-                    let tabletopNotice = try configureTabletopSpeakerphone(session: session, intent: intent)
+                    let tabletopNotice = try configureTabletopSpeakerphone(
+                        session: session,
+                        intent: intent,
+                        sessionMode: tabletopSessionMode
+                    )
                     return makeHardwareApplyOutcome(
                         effectiveProfile: .tabletopSpeakerphone,
                         fallbackNotice: tabletopNotice.map { "Connect earbuds for DualRoute Whisper; using Speakerphone. \($0)" }
@@ -728,7 +791,11 @@ final class AudioSessionCoordinator {
                     Self.logger.warning(
                         "Shared AirPods configuration failed (\(error.localizedDescription, privacy: .public)); falling back to Tabletop Speakerphone"
                     )
-                    let tabletopNotice = try configureTabletopSpeakerphone(session: session, intent: intent)
+                    let tabletopNotice = try configureTabletopSpeakerphone(
+                        session: session,
+                        intent: intent,
+                        sessionMode: tabletopSessionMode
+                    )
                     return makeHardwareApplyOutcome(
                         effectiveProfile: .tabletopSpeakerphone,
                         isSharedAirPodsSessionConfigured: false,
@@ -928,84 +995,220 @@ final class AudioSessionCoordinator {
         }
     }
 
+    /// Resolves the `AVAudioSession.Mode` for tabletop speakerphone.
+    /// Defaults to `.videoChat` (hands-free speakerphone conferencing, preserved by `AUVoiceIO`);
+    /// `"voiceChat"` is retained solely as a DevSettings A/B comparison override.
+    nonisolated static func resolvedTabletopSessionMode(_ modeKey: String) -> AVAudioSession.Mode {
+        modeKey == "voiceChat" ? .voiceChat : .videoChat
+    }
+
     /// Category options for the tabletop speakerphone profile.
-    /// `.farFieldInput` disables the near-field telephony beamformer so the far/softer speaker
-    /// across the table is not suppressed; `.handheldDirectional` intentionally omits it.
-    /// `.allowBluetoothHFP` is intentionally NOT set so connected AirPods in a pocket cannot
-    /// silently hijack tabletop speakerphone into mono HFP call audio.
+    /// Strictly omits `.farFieldInput` (an iOS 26.2 Bluetooth HFP accessory option that triggers
+    /// CoreAudio `'!pri'` errors without `.allowBluetoothHFP`) and omits `.allowBluetoothHFP` so
+    /// pocketed AirPods cannot hijack tabletop speakerphone audio.
     nonisolated static func tabletopSpeakerphoneOptions(
-        for intent: AudioCaptureIntent,
-        includeFarField: Bool = true
+        for _: AudioCaptureIntent
     ) -> AVAudioSession.CategoryOptions {
-        var options: AVAudioSession.CategoryOptions = [.defaultToSpeaker]
-        if intent == .tabletopFarField && includeFarField {
-            options.insert(.farFieldInput)
-        }
-        return options
+        [.defaultToSpeaker]
     }
 
-    /// True only when far-field tabletop options are requested and CoreAudio has not already
-    /// rejected `.farFieldInput` in this process.
-    nonisolated static func shouldAttemptTabletopFarField(for intent: AudioCaptureIntent) -> Bool {
-        intent == .tabletopFarField && !tabletopFarFieldRejectedLock.withLock { $0 }
-    }
-
-    /// Records that CoreAudio rejected `.farFieldInput` so future activations skip it.
-    nonisolated static func markTabletopFarFieldRejected() {
-        tabletopFarFieldRejectedLock.withLock { $0 = true }
-    }
-
-    /// Test seam: clears the process-wide `.farFieldInput` rejection cache.
-    nonisolated static func resetTabletopFarFieldRejectionCacheForTesting() {
-        tabletopFarFieldRejectedLock.withLock { $0 = false }
-    }
-
-    /// Returns a non-fatal notice when `.farFieldInput` had to fall back, so callers can surface it.
+    /// Deterministic tabletop speakerphone activation sequence:
+    /// 1. Configure `.playAndRecord` + `.videoChat` (default) + `[.defaultToSpeaker]` and 48 kHz / 10 ms IO.
+    /// 2. Call `setActive(true)`.
+    /// 3. Immediately pin `.builtInMic` via `setPreferredInput` (since `.videoChat` implicitly enables
+    ///    `.allowBluetoothHFP` inside CoreAudio).
+    /// 4. Select `.front` -> `.top`/`.upper` `.omnidirectional` (explicitly disqualifying `.back`).
     @discardableResult
     private nonisolated static func configureTabletopSpeakerphone(
         session: AVAudioSession,
-        intent: AudioCaptureIntent
+        intent: AudioCaptureIntent,
+        sessionMode: AVAudioSession.Mode = .videoChat
     ) throws -> String? {
-        var fallbackNotice: String?
-        let tryFarField = shouldAttemptTabletopFarField(for: intent)
-        do {
-            try session.setCategory(
-                .playAndRecord,
-                mode: .voiceChat,
-                options: tabletopSpeakerphoneOptions(for: intent, includeFarField: tryFarField)
-            )
-        } catch {
-            // Never let a hardware/toolchain rejection of `.farFieldInput` block session activation,
-            // but never fall back silently: log + propagate a clear non-fatal notice.
-            // Only the first rejection is logged; the cache suppresses repeats entirely.
-            guard tryFarField else { throw error }
-            markTabletopFarFieldRejected()
-            Self.logger.warning(
-                "Tabletop .farFieldInput rejected (\(error.localizedDescription, privacy: .public)); falling back to standard tabletop category options"
-            )
-            fallbackNotice = "Far-field microphone mode unavailable; using standard tabletop speakerphone."
-            try session.setCategory(
-                .playAndRecord,
-                mode: .voiceChat,
-                options: tabletopSpeakerphoneOptions(for: intent, includeFarField: false)
-            )
-        }
-        // Explicitly pin the built-in mic so a connected Bluetooth HFP device cannot hijack capture.
-        if let builtInMic = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
-            try? session.setPreferredInput(builtInMic)
-        } else {
-            try? session.setPreferredInput(nil)
-        }
+        try session.setCategory(
+            .playAndRecord,
+            mode: sessionMode,
+            options: tabletopSpeakerphoneOptions(for: intent)
+        )
         try applyPreferred48kIOConfiguration(session: session)
-        if session.availableInputs?.contains(where: { $0.portType == .builtInMic }) == true {
-            try? configureBuiltInMicPolarPattern(session: session, intent: intent)
-        }
         try session.setActive(true, options: [])
-        // Post-activation re-verify: VPIO can reset the polar pattern when the route settles.
-        if session.currentRoute.inputs.contains(where: { $0.portType == .builtInMic }) {
-            try? configureBuiltInMicPolarPattern(session: session, intent: intent)
+        _ = verifyAndRepinTabletopBuiltInMic(session: session, intent: intent, forcePin: true)
+        return nil
+    }
+
+    /// Verifies `.builtInMic` and upward `.front` -> `.top`/`.upper` `.omnidirectional` selection
+    /// and re-applies when drifted (e.g., 150 ms after `engine.start()` or on route change).
+    /// Returns `true` if a hardware session write was performed.
+    @discardableResult
+    nonisolated static func verifyAndRepinTabletopBuiltInMic(
+        session: AVAudioSession,
+        intent: AudioCaptureIntent,
+        forcePin: Bool = false
+    ) -> Bool {
+        guard let builtInMic = session.availableInputs?.first(where: { $0.portType == .builtInMic }) else {
+            if forcePin {
+                try? session.setPreferredInput(nil)
+            }
+            return false
         }
-        return fallbackNotice
+        let currentInputPorts = session.currentRoute.inputs.map(\.portType)
+        let isBuiltInActive = currentInputPorts.first == .builtInMic
+        let dataSources = builtInMic.dataSources ?? []
+        let desiredPatterns = desiredPolarPatterns(for: intent)
+        let orderedSources = intent == .tabletopFarField
+            ? prioritizedFarFieldDataSources(dataSources)
+            : dataSources
+        let bestCandidate: (source: AVAudioSessionDataSourceDescription, pattern: AVAudioSession.PolarPattern)? = {
+            for pattern in desiredPatterns {
+                for source in orderedSources {
+                    if let supported = source.supportedPolarPatterns, supported.contains(pattern) {
+                        return (source, pattern)
+                    }
+                }
+            }
+            return nil
+        }()
+
+        let selectedSource = builtInMic.selectedDataSource
+        let selectedPattern = selectedSource?.selectedPolarPattern
+        let needsRepin = forcePin || needsBuiltInMicRepin(
+            currentInputPorts: currentInputPorts,
+            selectedOrientation: selectedSource?.orientation,
+            selectedLocation: selectedSource?.location,
+            selectedPolarPattern: selectedPattern,
+            desiredOrientation: bestCandidate?.source.orientation,
+            desiredLocation: bestCandidate?.source.location,
+            desiredPolarPattern: bestCandidate?.pattern
+        )
+        guard needsRepin else { return false }
+
+        if forcePin || !isBuiltInActive {
+            try? session.setPreferredInput(builtInMic)
+        }
+        try? configureBuiltInMicPolarPattern(session: session, intent: intent)
+        return true
+    }
+
+    /// Pure, unit-testable drift predicate for post-start / route-change tabletop mic verification.
+    nonisolated static func needsBuiltInMicRepin(
+        currentInputPorts: [AVAudioSession.Port],
+        selectedOrientation: AVAudioSession.Orientation?,
+        selectedLocation: AVAudioSession.Location?,
+        selectedPolarPattern: AVAudioSession.PolarPattern?,
+        desiredOrientation: AVAudioSession.Orientation?,
+        desiredLocation: AVAudioSession.Location?,
+        desiredPolarPattern: AVAudioSession.PolarPattern?
+    ) -> Bool {
+        if currentInputPorts.first != .builtInMic {
+            return true
+        }
+        if selectedOrientation == .back {
+            return true
+        }
+        if let desiredPolarPattern, selectedPolarPattern != desiredPolarPattern {
+            return true
+        }
+        if let desiredOrientation, selectedOrientation != desiredOrientation {
+            return true
+        }
+        if desiredOrientation == nil, let desiredLocation, selectedLocation != desiredLocation {
+            return true
+        }
+        return false
+    }
+
+    private func cancelPostStartMicVerification() {
+        postStartMicVerifyGeneration &+= 1
+        postStartMicVerifyTask?.cancel()
+        postStartMicVerifyTask = nil
+    }
+
+    /// Schedules a 150 ms post-`engine.start()` verification pass that inspects `.builtInMic` and
+    /// upward `.front` `.omnidirectional` selection and re-applies if `AUVoiceIO` reset them.
+    func schedulePostEngineStartMicVerification() {
+        guard isSessionDesiredActive,
+              effectiveProfile == .tabletopSpeakerphone,
+              activeCaptureIntent == .tabletopFarField else {
+            return
+        }
+        cancelPostStartMicVerification()
+        let verifyGen = postStartMicVerifyGeneration
+        let expectedHwGen = hardwareOpGeneration.withLock { $0 }
+        let intent = activeCaptureIntent
+        let delayMs = max(0, postStartMicVerifyDelayMsForTesting ?? Self.postStartMicVerifyDelayMs)
+        let generationLock = hardwareOpGeneration
+        let testHook = postStartMicVerifyHookForTesting
+
+        postStartMicVerifyTask = Task { @MainActor [weak self] in
+            if delayMs > 0 {
+                try? await Task.sleep(for: .milliseconds(delayMs))
+            }
+            guard let self,
+                  !Task.isCancelled,
+                  self.postStartMicVerifyGeneration == verifyGen,
+                  self.isSessionActive,
+                  self.isSessionDesiredActive,
+                  self.effectiveProfile == .tabletopSpeakerphone,
+                  self.activeCaptureIntent == .tabletopFarField else {
+                return
+            }
+            self.postStartMicVerifyTask = nil
+            Self.sessionIOQueue.async { [weak self] in
+                guard generationLock.withLock({ $0 }) == expectedHwGen else { return }
+                let didWrite: Bool
+                if let testHook {
+                    didWrite = testHook(intent)
+                } else {
+                    didWrite = Self.verifyAndRepinTabletopBuiltInMic(
+                        session: AVAudioSession.sharedInstance(),
+                        intent: intent,
+                        forcePin: false
+                    )
+                }
+                guard didWrite, let self else { return }
+                Task { @MainActor in
+                    guard self.hardwareOpGeneration.withLock({ $0 }) == expectedHwGen else { return }
+                    self.lastSelfApplyUptime = self.currentUptime()
+                    self.refreshRouteSnapshot()
+                }
+            }
+        }
+    }
+
+    private func enqueueRouteChangeTabletopMicVerificationIfNeeded() {
+        guard isSessionDesiredActive,
+              isSessionActive,
+              effectiveProfile == .tabletopSpeakerphone,
+              activeCaptureIntent == .tabletopFarField else {
+            return
+        }
+        let now = currentUptime()
+        guard (now - lastRouteMicRepinUptime) >= Self.routeMicRepinCooldownSeconds else {
+            return
+        }
+        lastRouteMicRepinUptime = now
+        let expectedHwGen = hardwareOpGeneration.withLock { $0 }
+        let intent = activeCaptureIntent
+        let generationLock = hardwareOpGeneration
+        let testHook = postStartMicVerifyHookForTesting
+        Self.sessionIOQueue.async { [weak self] in
+            guard generationLock.withLock({ $0 }) == expectedHwGen else { return }
+            let didWrite: Bool
+            if let testHook {
+                didWrite = testHook(intent)
+            } else {
+                didWrite = Self.verifyAndRepinTabletopBuiltInMic(
+                    session: AVAudioSession.sharedInstance(),
+                    intent: intent,
+                    forcePin: false
+                )
+            }
+            guard didWrite, let self else { return }
+            Task { @MainActor in
+                guard self.hardwareOpGeneration.withLock({ $0 }) == expectedHwGen else { return }
+                self.lastSelfApplyUptime = self.currentUptime()
+                self.refreshRouteSnapshot()
+            }
+        }
     }
 
     /// Configures A2DP stereo headphone output while capturing from the built-in mic.
@@ -1324,41 +1527,20 @@ final class AudioSessionCoordinator {
     private nonisolated static func configureCarAudio(session: AVAudioSession) throws {
         let carInput = session.availableInputs?.first(where: { $0.portType == .carAudio })
         var options: AVAudioSession.CategoryOptions = [.defaultToSpeaker]
-        let tryFarField: Bool
         if carInput != nil {
             options.insert(.allowBluetoothHFP)
-            tryFarField = false
-        } else {
-            tryFarField = shouldAttemptTabletopFarField(for: .tabletopFarField)
-            if tryFarField {
-                options.insert(.farFieldInput)
-            }
         }
-        do {
-            try session.setCategory(
-                .playAndRecord,
-                mode: .voiceChat,
-                options: options
-            )
-        } catch {
-            guard tryFarField else { throw error }
-            markTabletopFarFieldRejected()
-            Self.logger.warning(
-                "Car audio .farFieldInput rejected (\(error.localizedDescription, privacy: .public)); falling back to standard category options"
-            )
-            options.remove(.farFieldInput)
-            try session.setCategory(
-                .playAndRecord,
-                mode: .voiceChat,
-                options: options
-            )
-        }
+        try session.setCategory(
+            .playAndRecord,
+            mode: .voiceChat,
+            options: options
+        )
         try applyPreferred48kIOConfiguration(session: session)
         if let carInput {
             try? session.setPreferredInput(carInput)
         } else if let builtInMic = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
-            // Output-only CarPlay: pin the phone's built-in mic (far-field) instead of letting
-            // activation drift onto a narrowband Bluetooth HFP input.
+            // Output-only CarPlay: pin the phone's built-in mic instead of letting activation
+            // drift onto a narrowband Bluetooth HFP input.
             try? session.setPreferredInput(builtInMic)
         } else {
             try? session.setPreferredInput(nil)
@@ -1420,15 +1602,16 @@ final class AudioSessionCoordinator {
         }
 
         if intent == .tabletopFarField {
-            // No data source accepted omnidirectional. Clear any pinned capsule so iOS's
-            // `.farFieldInput` multi-mic array captures both tabletop speakers symmetrically.
+            // No valid non-back data source accepted omnidirectional. Clear any pinned capsule so
+            // iOS keeps built-in speakerphone capture unpinned rather than selecting `.back`.
             try? builtInMic.setPreferredDataSource(nil)
             try? session.setPreferredInput(builtInMic)
         }
     }
 
     /// Prefers built-in mic data sources facing straight upward from the table (Front),
-    /// then Top/Upper, over Bottom/Back which can point at the phone holder or table.
+    /// then Top/Upper, over Bottom — and explicitly disqualifies `.back` (which points straight
+    /// down into the table cavity under the camera bump when lying flat face-up).
     /// Preserves the system ordering as the stable tie-breaker.
     nonisolated static func prioritizedFarFieldDataSources(
         _ dataSources: [AVAudioSessionDataSourceDescription]
@@ -1440,20 +1623,23 @@ final class AudioSessionCoordinator {
         _ items: [T],
         attributes: (T) -> (orientation: AVAudioSession.Orientation?, location: AVAudioSession.Location?)
     ) -> [T] {
-        items.enumerated().sorted { lhs, rhs in
-            let lhsAttr = attributes(lhs.element)
-            let rhsAttr = attributes(rhs.element)
-            let lhsPriority = farFieldDataSourcePriority(
-                orientation: lhsAttr.orientation,
-                location: lhsAttr.location
-            )
-            let rhsPriority = farFieldDataSourcePriority(
-                orientation: rhsAttr.orientation,
-                location: rhsAttr.location
-            )
-            if lhsPriority != rhsPriority { return lhsPriority < rhsPriority }
-            return lhs.offset < rhs.offset
-        }.map(\.element)
+        items.enumerated()
+            .filter { attributes($0.element).orientation != .back }
+            .sorted { lhs, rhs in
+                let lhsAttr = attributes(lhs.element)
+                let rhsAttr = attributes(rhs.element)
+                let lhsPriority = farFieldDataSourcePriority(
+                    orientation: lhsAttr.orientation,
+                    location: lhsAttr.location
+                )
+                let rhsPriority = farFieldDataSourcePriority(
+                    orientation: rhsAttr.orientation,
+                    location: rhsAttr.location
+                )
+                if lhsPriority != rhsPriority { return lhsPriority < rhsPriority }
+                return lhs.offset < rhs.offset
+            }
+            .map(\.element)
     }
 
     private nonisolated static func farFieldDataSourcePriority(
@@ -1464,7 +1650,7 @@ final class AudioSessionCoordinator {
         if orientation == .front {
             return 0
         }
-        // Top/Upper still face forward or upward; Bottom/Back/nil point away from the partner.
+        // Top/Upper still face forward or upward; Bottom/nil point away from the far partner.
         if orientation == .top || location == .upper {
             return 1
         }
@@ -1801,6 +1987,7 @@ final class AudioSessionCoordinator {
 
         let didAutoSwitch = isSessionDesiredActive ? syncAutoCarAudioProfileIfNeeded() : false
         if !didAutoSwitch {
+            enqueueRouteChangeTabletopMicVerificationIfNeeded()
             onRouteDidChange?()
         }
     }

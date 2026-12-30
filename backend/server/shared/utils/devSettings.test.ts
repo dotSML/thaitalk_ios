@@ -36,7 +36,7 @@ test('DEV_SETTING_SPECS matches every client and server config key with valid se
   const clientKeys = Object.keys(DEFAULT_CLIENT_DEV_CONFIG);
   const serverKeys = Object.keys(DEFAULT_SERVER_DEV_CONFIG);
   assert.equal(clientKeys.length, 26);
-  assert.equal(serverKeys.length, 46);
+  assert.equal(serverKeys.length, 47);
 
   // Client and server key namespaces must be disjoint (flat JSON import depends on this)
   const serverKeySet = new Set(serverKeys);
@@ -269,7 +269,8 @@ test('sanitizeServerDevConfig validates allowlists, clamps hard caps, supports n
 test('default dev config values match tuned runtime defaults and updated setting descriptions', () => {
   assert.equal(DEFAULT_CLIENT_DEV_CONFIG.speechGateIdleRmsMin, 0.001);
   assert.equal(DEFAULT_CLIENT_DEV_CONFIG.speechGatePlaybackRmsMin, 0.003);
-  assert.equal(DEFAULT_CLIENT_DEV_CONFIG.idleSilencePauseMs, 8_000);
+  assert.equal(DEFAULT_CLIENT_DEV_CONFIG.idleSilencePauseMs, 30_000);
+  assert.equal(DEFAULT_CLIENT_DEV_CONFIG.outputBusGain, 0.88);
   assert.equal(DEFAULT_CLIENT_DEV_CONFIG.ttsOnsetRampMs, 20);
   assert.equal(DEFAULT_CLIENT_DEV_CONFIG.playbackFirstBurstCushionMs, 55);
   assert.equal(DEFAULT_SERVER_DEV_CONFIG.maxEndpointDelayMs, 1500);
@@ -292,6 +293,39 @@ test('default dev config values match tuned runtime defaults and updated setting
     regionSpec.options?.find((opt) => opt.value === 'auto')?.label,
     'Auto (uses server SONIOX_REGION)'
   );
+  const lookaheadSpec = DEV_SETTING_SPECS.find(
+    (spec) => spec.key === 'agentTextLookaheadMs'
+  );
+  assert.ok(lookaheadSpec);
+  assert.equal(lookaheadSpec.scope, 'server');
+  assert.equal(lookaheadSpec.section, 'server-echo-gathering');
+  assert.equal(lookaheadSpec.control, 'number');
+  assert.equal(lookaheadSpec.defaultValue, 700);
+  assert.equal(lookaheadSpec.min, 80);
+  assert.equal(lookaheadSpec.max, 1200);
+  assert.equal(lookaheadSpec.step, 50);
+  assert.equal(lookaheadSpec.integer, true);
+  assert.equal(lookaheadSpec.unit, 'ms');
+  assert.equal(lookaheadSpec.applyMode, 'live');
+  assert.equal(DEFAULT_SERVER_DEV_CONFIG.agentTextLookaheadMs, 700);
+});
+
+test('agentTextLookaheadMs sanitizes, clamps, and resolves bounds within 80..1200 ms', () => {
+  assert.deepEqual(sanitizeServerDevConfig({ agentTextLookaheadMs: 10 }), {
+    agentTextLookaheadMs: 80,
+  });
+  assert.deepEqual(sanitizeServerDevConfig({ agentTextLookaheadMs: 9999 }), {
+    agentTextLookaheadMs: 1200,
+  });
+  assert.deepEqual(sanitizeServerDevConfig({ agentTextLookaheadMs: 749.6 }), {
+    agentTextLookaheadMs: 750,
+  });
+  assert.deepEqual(sanitizeServerDevConfig({ agentTextLookaheadMs: 'fast' }), {});
+  assert.equal(
+    resolveServerDevConfig({ agentTextLookaheadMs: 950 }).agentTextLookaheadMs,
+    950
+  );
+  assert.equal(resolveServerDevConfig().agentTextLookaheadMs, 700);
 });
 
 test('simultaneous speech dev config keys validate, clamp, and resolve with expected defaults', () => {

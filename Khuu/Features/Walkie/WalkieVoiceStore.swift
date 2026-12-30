@@ -673,6 +673,10 @@ public final class WalkieVoiceStore {
     private func makeManualCaptureConfig() -> AudioCaptureConfig {
         var cfg = AudioCaptureConfig()
         cfg.turnMode = "manual"
+        cfg.voiceProcessingAGC = SessionConnectionStore.defaultVoiceProcessingAGC(
+            for: audioRoute.effectiveProfile,
+            gatheringMode: false
+        )
         cfg.hardwareTailMs = audioRoute.outputLatencyMs
         cfg.narrowbandMode = audioRoute.isNarrowbandHardware
         return cfg

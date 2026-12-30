@@ -56,10 +56,163 @@ export const SONIOX_PRO_LIVE_VOICE_MODEL = buildLiveSessionModelName(
 
 export const STREAMING_TTS_APPEND_MIN_BREAK_CHARS = 24;
 export const STREAMING_TTS_THAI_MAX_CHARS = 48;
+export const DEFAULT_AGENT_TEXT_LOOKAHEAD_MS = 700;
+export const MIN_AGENT_TEXT_LOOKAHEAD_MS = 80;
+export const MAX_AGENT_TEXT_LOOKAHEAD_MS = 1200;
 const STREAMING_TTS_BREAK_CHAR_RE = /[.!?…,;:—–\n\s]/;
 const THAI_COMBINING_MARK_RE = /[\u0E30-\u0E3A\u0E45-\u0E4E]/;
 const THAI_LEADING_VOWEL_RE = /[\u0E40-\u0E44]/;
 const ANY_THAI_SCRIPT_RE = /[\u0E00-\u0E7F]/;
+
+export interface AgentTextPlaybackEvent {
+  turnId?: number;
+  text?: string;
+  playedMs?: number;
+  durationMs?: number;
+  characterIndex?: number;
+  audioEnded?: boolean;
+}
+
+export interface ResolveAgentTextTargetCharsParams {
+  text: string;
+  event: AgentTextPlaybackEvent;
+  playedChars: number;
+  lookaheadMs?: number;
+  targetLang?: LanguageCode;
+  characterStartTimesMs?: ReadonlyArray<number>;
+}
+
+const agentTextWordSegmenters = new Map<'en' | 'et' | 'th', Intl.Segmenter>();
+const agentTextGraphemeSegmenter = new Intl.Segmenter(undefined, {
+  granularity: 'grapheme',
+});
+
+function getAgentTextWordSegmenter(
+  locale: 'en' | 'et' | 'th'
+): Intl.Segmenter {
+  let segmenter = agentTextWordSegmenters.get(locale);
+  if (!segmenter) {
+    segmenter = new Intl.Segmenter(locale, { granularity: 'word' });
+    agentTextWordSegmenters.set(locale, segmenter);
+  }
+  return segmenter;
+}
+
+export function snapAgentTextOffsetGraphemeSafeFloor(
+  text: string,
+  offset: number
+): number {
+  const clamped = Math.max(0, Math.min(text.length, Math.floor(offset)));
+  if (clamped <= 0 || clamped >= text.length) return clamped;
+  for (const { segment, index } of agentTextGraphemeSegmenter.segment(text)) {
+    const end = index + segment.length;
+    if (end < clamped) continue;
+    if (end === clamped) return clamped;
+    return index;
+  }
+  return clamped;
+}
+
+export function isTruncatedAgentTextPlaybackEnd(
+  event: AgentTextPlaybackEvent
+): boolean {
+  if (event.audioEnded !== true) return false;
+  const hasPlayedMs =
+    typeof event.playedMs === 'number' && Number.isFinite(event.playedMs);
+  const hasDurationMs =
+    typeof event.durationMs === 'number' && Number.isFinite(event.durationMs);
+  return (
+    hasPlayedMs &&
+    hasDurationMs &&
+    (event.durationMs as number) > 0 &&
+    (event.playedMs as number) + 100 < (event.durationMs as number)
+  );
+}
+
+/**
+ * Resolves the grapheme-safe character offset of TTS `agent_text` to send to
+ * Soniox given playback progress and word/clause start-time gating:
+ * - Targets `playedMs + lookaheadMs` (default 700 ms ahead of playout).
+ * - Uses aligned TTS character start timestamps when available, otherwise
+ *   proportional `(wordStartIndex / text.length) * effectiveDurationMs`.
+ * - Advances through every word/clause whose start time is within the horizon,
+ *   always landing on a grapheme boundary.
+ * - On truncated/barge-in `audioEnded` playback (`playedMs + 100 < durationMs`),
+ *   returns only `playedChars` so unplayed future words are never sent.
+ * - On completed `audioEnded` playback (or missing timing metadata), returns the
+ *   full text length.
+ */
+export function resolveAgentTextTargetChars(
+  params: ResolveAgentTextTargetCharsParams
+): number {
+  const { text, event, playedChars, targetLang, characterStartTimesMs } = params;
+  if (!text) return 0;
+  const textLength = text.length;
+  const safePlayedChars = snapAgentTextOffsetGraphemeSafeFloor(
+    text,
+    typeof playedChars === 'number' && Number.isFinite(playedChars)
+      ? Math.round(playedChars)
+      : 0
+  );
+
+  if (event.audioEnded === true) {
+    if (isTruncatedAgentTextPlaybackEnd(event)) {
+      return safePlayedChars;
+    }
+    return textLength;
+  }
+
+  const lookaheadMs =
+    typeof params.lookaheadMs === 'number' &&
+    Number.isFinite(params.lookaheadMs)
+      ? Math.max(0, params.lookaheadMs)
+      : DEFAULT_AGENT_TEXT_LOOKAHEAD_MS;
+  const effectiveDurationMs =
+    typeof event.durationMs === 'number' &&
+    Number.isFinite(event.durationMs) &&
+    event.durationMs > 0
+      ? event.durationMs
+      : Math.max(250, textLength * 55);
+  const hasEventPlayedMs =
+    typeof event.playedMs === 'number' && Number.isFinite(event.playedMs);
+  const playedMs = hasEventPlayedMs
+    ? Math.max(0, event.playedMs as number)
+    : safePlayedChars <= 0
+      ? 0
+      : (safePlayedChars / textLength) * effectiveDurationMs;
+  const horizonMs = playedMs + lookaheadMs;
+
+  const locale: 'en' | 'et' | 'th' =
+    targetLang === 'th' || targetLang === 'et' || targetLang === 'en'
+      ? targetLang
+      : ANY_THAI_SCRIPT_RE.test(text)
+        ? 'th'
+        : 'en';
+  const segmenter = getAgentTextWordSegmenter(locale);
+  // Select timestamp mode once per call: when aligned TTS timestamps are present
+  // (even partially for an earlier simultaneous clause), words past the aligned
+  // range are treated as not-yet-synthesized (past horizon) rather than falling
+  // back to proportional estimates that could leak future words early.
+  const hasAlignedTimestamps =
+    Array.isArray(characterStartTimesMs) && characterStartTimesMs.length > 0;
+  let target = safePlayedChars;
+  for (const segment of segmenter.segment(text)) {
+    if (!segment.segment.trim()) continue;
+    const wordStartIndex = segment.index;
+    const alignedStartMs = hasAlignedTimestamps
+      ? characterStartTimesMs[wordStartIndex]
+      : undefined;
+    const wordStartMs = hasAlignedTimestamps
+      ? typeof alignedStartMs === 'number' && Number.isFinite(alignedStartMs)
+        ? Math.max(0, alignedStartMs)
+        : Number.POSITIVE_INFINITY
+      : (wordStartIndex / textLength) * effectiveDurationMs;
+    if (wordStartMs <= horizonMs) {
+      target = Math.max(target, wordStartIndex + segment.segment.length);
+    }
+  }
+  return snapAgentTextOffsetGraphemeSafeFloor(text, target);
+}
 
 /**
  * Splits a pending streaming TTS text buffer into a safe chunk to send to
@@ -564,11 +717,11 @@ function attachBoundedGlossaryTerms(
 export function buildSonioxLiveStartConfig(
   params: SonioxLiveConfigParams
 ): SonioxLiveStartPayload {
-  const directional = resolveDirectionalSourceTarget(params.direction);
-
-  const languageHints = directional
-    ? [directional.sourceLang]
-    : ['th', params.partnerLang];
+  // Always pass the explicit bilingual pair for the session on stt-rt-v6 start
+  // messages (both Auto and directional modes). Non-strict LID preserves code-
+  // switching while sharpening noisy-cafe Thai/Estonian/English recognition.
+  const partnerLang: PartnerLanguage = params.partnerLang === 'et' ? 'et' : 'en';
+  const languageHints = [partnerLang, 'th'];
 
   const terms = collectSonioxContextTerms(params);
   const general = buildSonioxGeneralContext(params);
@@ -584,17 +737,10 @@ export function buildSonioxLiveStartConfig(
   attachBoundedGlossaryTerms(context, general, terms, translationTerms);
 
   const isAuto = params.turnMode === 'auto';
-  // `language_hints_strict: auto` keeps strict single-language hints for directional/
-  // manual streams, while bidirectional `['th', partnerLang]` Auto Live must leave
-  // strict hints off: multi-language strict mode degrades bilingual LID and forces
-  // ambient noise into hinted words (e.g. `ฮะ`/`โอเค`); stray third-language tokens
-  // are already stripped by `isStrayThirdLanguageNoiseToken`.
-  const useStrictLanguageHint =
-    params.languageHintsStrict === 'on'
-      ? true
-      : params.languageHintsStrict === 'off'
-      ? false
-      : Boolean(directional);
+  // Pair hints stay non-strict by default (auto/off/undefined): strict multi-
+  // language hints degrade bilingual LID and force ambient noise into hinted
+  // words (e.g. `ฮะ`/`โอเค`). Only an explicit `on` override sets the flag.
+  const useStrictLanguageHint = params.languageHintsStrict === 'on';
   const sampleRate: 8000 | 16000 = params.sampleRate === 8000 ? 8000 : 16000;
   const maxEndpointDelayMs =
     typeof params.maxEndpointDelayMs === 'number' &&

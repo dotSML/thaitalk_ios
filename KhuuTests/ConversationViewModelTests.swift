@@ -4255,7 +4255,7 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(env.engine.stopCaptureCount, 1)
     }
 
-    func testDevAudioConfigClampsCutoffUsesEightSecondIdlePauseAndKeepsTabletopWhisperSafe() {
+    func testDevAudioConfigClampsCutoffUsesThirtySecondIdlePauseAndKeepsTabletopWhisperSafe() {
         let env = makeEnv()
         defer { env.cleanup() }
         let vm = env.vm
@@ -4267,7 +4267,7 @@ final class ConversationViewModelTests: XCTestCase {
 
         XCTAssertEqual(env.engine.lastConfig?.highPassCutoffHz, 250)
         XCTAssertEqual(env.engine.lastConfig?.whisperSafe, true)
-        XCTAssertEqual(env.engine.lastConfig?.idleSilencePauseMs ?? 0, 8_000, accuracy: 0.001)
+        XCTAssertEqual(env.engine.lastConfig?.idleSilencePauseMs ?? 0, 30_000, accuracy: 0.001)
 
         vm.devSettings.client.highPassCutoffHz = 10
         vm.syncAudioConfig()
@@ -4275,7 +4275,14 @@ final class ConversationViewModelTests: XCTestCase {
 
         vm.devSettings.enabled = false
         vm.syncAudioConfig()
-        XCTAssertEqual(env.engine.lastConfig?.idleSilencePauseMs ?? 0, 8_000, accuracy: 0.001)
+        XCTAssertEqual(env.engine.lastConfig?.idleSilencePauseMs ?? 0, 30_000, accuracy: 0.001)
+        XCTAssertEqual(env.engine.lastConfig?.outputBusGain ?? 0, 0.88, accuracy: 0.001)
+        XCTAssertEqual(env.engine.lastConfig?.playbackHighPassCutoffHz ?? 0, 160, accuracy: 0.001)
+        XCTAssertEqual(env.engine.lastConfig?.playbackPeakLimiterEnabled, true)
+        XCTAssertEqual(env.engine.lastConfig?.vpioColdStartOnsetRampMs ?? 0, 200, accuracy: 0.001)
+        XCTAssertEqual(env.engine.lastConfig?.speechGateConfig.openStreamDuringAecPlayback, true)
+        XCTAssertEqual(env.engine.lastConfig?.speechGateConfig.conversationalHoldMs ?? 0, 13_500, accuracy: 0.001)
+        XCTAssertEqual(env.engine.lastConfig?.speechGateConfig.comfortFloorGain ?? 0, 0.10, accuracy: 0.001)
         XCTAssertEqual(env.engine.lastConfig?.whisperSafe, true)
     }
 

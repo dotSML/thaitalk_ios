@@ -34,6 +34,7 @@ import {
   resolveSonioxTtsVoice,
 } from '../shared/utils/sonioxFastLiveLogic.ts';
 import { isGeminiConfigured } from '../geminiClient.ts';
+import type { SonioxTtsTimestamps } from '../sonioxTtsClient.ts';
 import type {
   ConnectUnifiedLiveBridgeOptions,
   DispatchedLiveTurnTask,
@@ -288,7 +289,10 @@ export function createLlmTurnTranslator(
     } = host.reserveLaneFirstAudioBarrier(targetLang);
 
     let prevBarrierPassed = false;
-    const localPreBarrierAudioChunks: string[] = [];
+    const localPreBarrierAudioChunks: Array<{
+      chunk: string;
+      timestamps?: SonioxTtsTimestamps;
+    }> = [];
     let detachedTtsLaunched = false;
 
     const canStreamVoice = () =>
@@ -302,18 +306,35 @@ export function createLlmTurnTranslator(
     let ttsStartedAt: number | null = null;
     let firstAudioAt: number | null = null;
 
-    const pushSequencedAudio = (audioBase64: string) => {
+    const emitTurnAudio = (
+      chunk: string,
+      timestamps?: SonioxTtsTimestamps
+    ) => {
+      if (host.emitAudio) {
+        host.emitAudio(turnId, chunk, timestamps);
+      } else {
+        host.audioSequencer.pushAudio(turnId, chunk);
+      }
+    };
+
+    const pushSequencedAudio = (
+      audioBase64: string,
+      timestamps?: SonioxTtsTimestamps
+    ) => {
       if (!canStreamVoice()) return;
       hadAudibleAudio = true;
       if (firstAudioAt === null) {
         firstAudioAt = Date.now();
       }
       if (prevBarrierPassed) {
-        host.audioSequencer.pushAudio(turnId, audioBase64);
+        emitTurnAudio(audioBase64, timestamps);
         markThisTurnFirstAudioReady();
         return;
       }
-      localPreBarrierAudioChunks.push(audioBase64);
+      localPreBarrierAudioChunks.push({
+        chunk: audioBase64,
+        ...(timestamps ? { timestamps } : {}),
+      });
     };
 
     const flushLocalPreBarrierAudio = () => {
@@ -324,9 +345,9 @@ export function createLlmTurnTranslator(
         markThisTurnFirstAudioReady();
         return;
       }
-      for (const chunk of chunks) {
+      for (const buffered of chunks) {
         if (!canStreamVoice()) break;
-        host.audioSequencer.pushAudio(turnId, chunk);
+        emitTurnAudio(buffered.chunk, buffered.timestamps);
       }
       markThisTurnFirstAudioReady();
     };
@@ -454,8 +475,8 @@ export function createLlmTurnTranslator(
           voice: ttsVoice,
           initialText: `${cleanInitial}${trailingSpace}`,
           textEnd,
-          onAudio: (audioBase64) => {
-            pushSequencedAudio(audioBase64);
+          onAudio: (audioBase64, timestamps) => {
+            pushSequencedAudio(audioBase64, timestamps);
           },
           onDone: (result) => {
             ttsState.settled = true;
@@ -979,8 +1000,8 @@ export function createLlmTurnTranslator(
               voice,
               initialText: text,
               textEnd: true,
-              onAudio: (audioBase64) => {
-                pushSequencedAudio(audioBase64);
+              onAudio: (audioBase64, timestamps) => {
+                pushSequencedAudio(audioBase64, timestamps);
               },
               onDone: (result) => {
                 if (result.receivedAudio && canStreamVoice()) {

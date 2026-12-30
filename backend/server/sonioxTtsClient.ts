@@ -228,6 +228,7 @@ interface PendingTtsPayload {
 }
 
 export interface SonioxTtsTimestamps {
+  streamId?: string;
   characterStartTimesSeconds: number[];
   characterEndTimesSeconds: number[];
 }
@@ -1221,6 +1222,7 @@ export class SonioxTtsWebSocketClient {
         stream.characterStartTimesSeconds.length > 0 ||
           stream.characterEndTimesSeconds.length > 0
           ? {
+              streamId: stream.streamId,
               characterStartTimesSeconds: [
                 ...stream.characterStartTimesSeconds,
               ],

@@ -12,6 +12,7 @@ import { SONIOX_TTS_EU_WS_URL, SONIOX_TTS_GLOBAL_WS_URL } from './shared/utils/s
 import { SonioxLanguageLaneRouter } from './shared/utils/sonioxDuplexLogic.ts';
 import {
   SONIOX_STT_HARD_ROTATE_AFTER_MS,
+  SONIOX_STT_KEEPALIVE_INTERVAL_MS,
   SONIOX_STT_MAX_PROCESSING_LAG_MS,
   SONIOX_STT_NO_ACCEPTED_TOKEN_STALL_MS,
   SONIOX_STT_ZERO_TOKEN_SPEECH_STALL_MS,
@@ -1890,6 +1891,79 @@ test('SonioxSttSession treats soft far-field PCM (rms ~0.002) as active non-sile
     };
     assert.ok(internal.lastNonSilentAudioSentAt > 0, 'soft rms~0.0027 audio must count as active speech');
     assert.equal(internal.nonSilentAudioFrameSeq, 1);
+  } finally {
+    await teardownTestSttServer(session, server);
+  }
+});
+
+test('SonioxSttSession defaults to 5s JSON ping keepalives and low-RMS comfort-floor PCM does not trigger deaf-ASR stall', async () => {
+  assert.equal(SONIOX_STT_KEEPALIVE_INTERVAL_MS, 5_000);
+  const receivedJsonFrames: Array<Record<string, unknown>> = [];
+  const healthEvents: Array<Record<string, unknown>> = [];
+  const server = await startTestWebSocketServer((ws) => {
+    ws.on('message', (raw, isBinary) => {
+      if (isBinary) return;
+      const text = wsRawDataToUtf8(raw);
+      if (!text.startsWith('{')) return;
+      const msg = JSON.parse(text) as Record<string, unknown>;
+      receivedJsonFrames.push(msg);
+      if (msg.model || msg.type === 'ping') {
+        ws.send(JSON.stringify({ type: 'pong' }));
+      }
+    });
+  });
+  const { port, sockets } = server;
+  let session: SonioxSttSession | null = null;
+  try {
+    session = await connectTestSttSession(port, {
+      apiKey: 'sk_test_default_keepalive_comfort',
+      staleTimeoutMs: 60_000,
+      asrStallTimeoutMs: 10_000,
+      zeroTokenSpeechStallTimeoutMs: 0,
+      noAcceptedTokenStallTimeoutMs: 80,
+      maxSessionMs: 60_000,
+      refreshIdleDelayMs: 5,
+      maxBufferedBytes: 512_000,
+    });
+    assert.equal(
+      (session as unknown as { pingIntervalMs: number }).pingIntervalMs,
+      5_000
+    );
+    session.start(
+      makeBasicSttHandlers({
+        onHealthEvent: (event) =>
+          healthEvents.push(event as Record<string, unknown>),
+      })
+    );
+    await waitForCondition(
+      () =>
+        sockets.length >= 1 &&
+        receivedJsonFrames.some((frame) => frame.type === 'ping'),
+      1_000,
+      'default keepalive ping frame'
+    );
+    const pingFrame = receivedJsonFrames.find(
+      (frame) => frame.type === 'ping'
+    );
+    assert.deepEqual(pingFrame, { type: 'ping' });
+
+    // Quiet comfort-floor floor (RMS ~0.0045, below the 0.008 speech RMS gate)
+    // must never arm the sustained-voice deaf-ASR stall timer.
+    const lowRmsPcm = Buffer.alloc(320);
+    for (let i = 0; i < 160; i++) {
+      lowRmsPcm.writeInt16LE(i % 2 === 0 ? 147 : -147, i * 2);
+    }
+    session.sendAudioPcm16(lowRmsPcm);
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    (
+      session as unknown as { runKeepaliveTick: () => void }
+    ).runKeepaliveTick();
+    assert.equal(
+      healthEvents.some((event) => event.code === 'asr_stall'),
+      false,
+      'low-RMS comfort-floor PCM must not trigger a deaf-ASR stall'
+    );
+    assert.equal(sockets.length, 1, 'comfort-floor PCM must keep the stream open');
   } finally {
     await teardownTestSttServer(session, server);
   }

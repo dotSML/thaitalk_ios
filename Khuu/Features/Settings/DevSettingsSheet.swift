@@ -5,13 +5,18 @@ import UIKit
 private enum DevClientField: CaseIterable {
     case echoCancellation
     case voiceProcessingAGC
+    case vpioAdvancedDucking
+    case tabletopSessionMode
     case neuralVadEnabled
     case ambientSoundAnalysisEnabled
     case binaryAudioEnabled
     case whisperSafeMode
     case highPassCutoffHz
     case outputBusGain
+    case playbackHighPassCutoffHz
+    case playbackPeakLimiterEnabled
     case ttsOnsetRampMs
+    case vpioColdStartOnsetRampMs
     case bargeInFadeOutMs
     case simultaneousSpeakerDuckGain
     case uncertainConfidenceThreshold
@@ -22,6 +27,10 @@ private enum DevClientField: CaseIterable {
     case speechGateMinOnsetMs
     case speechGateHangoverMs
     case speechGatePlaybackHangoverMs
+    case openStreamDuringAecPlayback
+    case conversationalHoldMs
+    case comfortFloorGain
+    case idleSilencePauseMs
     case duplexMode
     case echoDecayMinMs
     case echoDecayMaxMs
@@ -32,13 +41,18 @@ private enum DevClientField: CaseIterable {
         switch self {
         case .echoCancellation: return "Hardware VPIO AEC"
         case .voiceProcessingAGC: return "VPIO Auto Gain Control (AGC)"
+        case .vpioAdvancedDucking: return "VPIO Advanced Ducking"
+        case .tabletopSessionMode: return "Tabletop Session Mode"
         case .neuralVadEnabled: return "Neural SoundAnalysis VAD"
         case .ambientSoundAnalysisEnabled: return "Ambient Noise Auto-Detect"
         case .binaryAudioEnabled: return "Binary WebSocket Audio"
         case .whisperSafeMode: return "Whisper Safe Mode"
         case .highPassCutoffHz: return "High-Pass Cutoff"
         case .outputBusGain: return "Output Bus Gain"
+        case .playbackHighPassCutoffHz: return "Playback HPF Cutoff"
+        case .playbackPeakLimiterEnabled: return "Playback -1.5 dBTP Limiter"
         case .ttsOnsetRampMs: return "TTS Onset Ramp"
+        case .vpioColdStartOnsetRampMs: return "VPIO Cold-Start Ramp"
         case .bargeInFadeOutMs: return "Barge-In Fade Out"
         case .simultaneousSpeakerDuckGain: return "Simultaneous Speaker Duck"
         case .uncertainConfidenceThreshold: return "Uncertain Confidence Threshold"
@@ -49,6 +63,10 @@ private enum DevClientField: CaseIterable {
         case .speechGateMinOnsetMs: return "Min Speech Onset"
         case .speechGateHangoverMs: return "Hangover"
         case .speechGatePlaybackHangoverMs: return "Playback Hangover"
+        case .openStreamDuringAecPlayback: return "Open Stream During AEC Playback"
+        case .conversationalHoldMs: return "Conversational Hold"
+        case .comfortFloorGain: return "Soft Comfort Floor Gain"
+        case .idleSilencePauseMs: return "Deep-Idle Pause Delay"
         case .duplexMode: return "Duplex Mode"
         case .echoDecayMinMs: return "Echo Decay Min"
         case .echoDecayMaxMs: return "Echo Decay Max"
@@ -61,13 +79,18 @@ private enum DevClientField: CaseIterable {
         switch self {
         case .echoCancellation: return client.echoCancellation != def.echoCancellation
         case .voiceProcessingAGC: return client.voiceProcessingAGC != def.voiceProcessingAGC
+        case .vpioAdvancedDucking: return client.vpioAdvancedDucking != def.vpioAdvancedDucking
+        case .tabletopSessionMode: return client.tabletopSessionMode != def.tabletopSessionMode
         case .neuralVadEnabled: return client.neuralVadEnabled != def.neuralVadEnabled
         case .ambientSoundAnalysisEnabled: return client.ambientSoundAnalysisEnabled != def.ambientSoundAnalysisEnabled
         case .binaryAudioEnabled: return client.binaryAudioEnabled != def.binaryAudioEnabled
         case .whisperSafeMode: return client.whisperSafeMode != def.whisperSafeMode
         case .highPassCutoffHz: return !DevSettingCatalog.approxEqual(client.highPassCutoffHz, def.highPassCutoffHz)
         case .outputBusGain: return !DevSettingCatalog.approxEqual(client.outputBusGain, def.outputBusGain)
+        case .playbackHighPassCutoffHz: return !DevSettingCatalog.approxEqual(client.playbackHighPassCutoffHz, def.playbackHighPassCutoffHz)
+        case .playbackPeakLimiterEnabled: return client.playbackPeakLimiterEnabled != def.playbackPeakLimiterEnabled
         case .ttsOnsetRampMs: return !DevSettingCatalog.approxEqual(client.ttsOnsetRampMs, def.ttsOnsetRampMs)
+        case .vpioColdStartOnsetRampMs: return !DevSettingCatalog.approxEqual(client.vpioColdStartOnsetRampMs, def.vpioColdStartOnsetRampMs)
         case .bargeInFadeOutMs: return !DevSettingCatalog.approxEqual(client.bargeInFadeOutMs, def.bargeInFadeOutMs)
         case .simultaneousSpeakerDuckGain: return !DevSettingCatalog.approxEqual(client.simultaneousSpeakerDuckGain, def.simultaneousSpeakerDuckGain)
         case .uncertainConfidenceThreshold: return !DevSettingCatalog.approxEqual(client.uncertainConfidenceThreshold, def.uncertainConfidenceThreshold)
@@ -78,6 +101,10 @@ private enum DevClientField: CaseIterable {
         case .speechGateMinOnsetMs: return !DevSettingCatalog.approxEqual(client.speechGateMinOnsetMs, def.speechGateMinOnsetMs)
         case .speechGateHangoverMs: return !DevSettingCatalog.approxEqual(client.speechGateHangoverMs, def.speechGateHangoverMs)
         case .speechGatePlaybackHangoverMs: return !DevSettingCatalog.approxEqual(client.speechGatePlaybackHangoverMs, def.speechGatePlaybackHangoverMs)
+        case .openStreamDuringAecPlayback: return client.openStreamDuringAecPlayback != def.openStreamDuringAecPlayback
+        case .conversationalHoldMs: return !DevSettingCatalog.approxEqual(client.conversationalHoldMs, def.conversationalHoldMs)
+        case .comfortFloorGain: return !DevSettingCatalog.approxEqual(client.comfortFloorGain, def.comfortFloorGain)
+        case .idleSilencePauseMs: return !DevSettingCatalog.approxEqual(client.idleSilencePauseMs, def.idleSilencePauseMs)
         case .duplexMode: return client.duplexMode != def.duplexMode
         case .echoDecayMinMs: return !DevSettingCatalog.approxEqual(client.echoDecayMinMs, def.echoDecayMinMs)
         case .echoDecayMaxMs: return !DevSettingCatalog.approxEqual(client.echoDecayMaxMs, def.echoDecayMaxMs)
@@ -94,6 +121,7 @@ private enum DevServerField: CaseIterable {
     case maxEndpointDelayMs
     case emitTurnTelemetry
     case echoGuardEnabled
+    case agentTextLookaheadMs
     case bargeInEnabled
     case simultaneousMinStartChars
 
@@ -105,6 +133,7 @@ private enum DevServerField: CaseIterable {
         case .maxEndpointDelayMs: return "Max Endpoint Delay"
         case .emitTurnTelemetry: return "Emit Turn Telemetry"
         case .echoGuardEnabled: return "Server Echo Guard"
+        case .agentTextLookaheadMs: return "Agent Text Lookahead"
         case .bargeInEnabled: return "Server Barge-In"
         case .simultaneousMinStartChars: return "Simultaneous Start Chars"
         }
@@ -118,6 +147,7 @@ private enum DevServerField: CaseIterable {
         case .maxEndpointDelayMs: return server.maxEndpointDelayMs != nil
         case .emitTurnTelemetry: return server.emitTurnTelemetry != nil
         case .echoGuardEnabled: return server.echoGuardEnabled != nil
+        case .agentTextLookaheadMs: return server.agentTextLookaheadMs != nil
         case .bargeInEnabled: return server.bargeInEnabled != nil
         case .simultaneousMinStartChars: return server.simultaneousMinStartChars != nil
         }
@@ -128,13 +158,18 @@ private enum DevFieldGroup {
     static let audio: [DevClientField] = [
         .echoCancellation,
         .voiceProcessingAGC,
+        .vpioAdvancedDucking,
+        .tabletopSessionMode,
         .neuralVadEnabled,
         .ambientSoundAnalysisEnabled,
         .binaryAudioEnabled,
         .whisperSafeMode,
         .highPassCutoffHz,
         .outputBusGain,
+        .playbackHighPassCutoffHz,
+        .playbackPeakLimiterEnabled,
         .ttsOnsetRampMs,
+        .vpioColdStartOnsetRampMs,
         .bargeInFadeOutMs,
         .simultaneousSpeakerDuckGain,
         .uncertainConfidenceThreshold,
@@ -148,6 +183,10 @@ private enum DevFieldGroup {
         .speechGateMinOnsetMs,
         .speechGateHangoverMs,
         .speechGatePlaybackHangoverMs,
+        .openStreamDuringAecPlayback,
+        .conversationalHoldMs,
+        .comfortFloorGain,
+        .idleSilencePauseMs,
     ]
 
     static let echo: [DevClientField] = [
@@ -165,18 +204,25 @@ private enum DevFieldGroup {
         .maxEndpointDelayMs,
         .emitTurnTelemetry,
         .echoGuardEnabled,
+        .agentTextLookaheadMs,
         .bargeInEnabled,
         .simultaneousMinStartChars,
     ]
 }
 
 private enum DevSettingBounds {
-    static let outputBusGain: ClosedRange<Double> = 0.5...1.5
+    static let outputBusGain: ClosedRange<Double> = 0.5...1.15
+    static let playbackHighPassCutoffHz: ClosedRange<Double> = 0...250
+    static let vpioColdStartOnsetRampMs: ClosedRange<Double> = 0...500
+    static let conversationalHoldMs: ClosedRange<Double> = 0...30_000
+    static let comfortFloorGain: ClosedRange<Double> = 0.0...0.50
+    static let idleSilencePauseMs: ClosedRange<Double> = 0...60_000
     static let simultaneousSpeakerDuckGain: ClosedRange<Double> = 0.35...1.0
     static let zeroTo800Ms: ClosedRange<Double> = 0...800
     static let speechGateMinOnsetMs: ClosedRange<Double> = 20...600
     static let uncertainConfidenceThreshold: ClosedRange<Double> = 0.50...0.95
     static let serverMaxEndpointDelayMs: ClosedRange<Double> = 500...3000
+    static let serverAgentTextLookaheadMs: ClosedRange<Double> = 80...1200
     static let serverSimultaneousMinStartChars: ClosedRange<Double> = 8...80
 }
 
@@ -388,6 +434,21 @@ public struct DevSettingsSheet: View {
                     draftClient.voiceProcessingAGC = defaultClient.voiceProcessingAGC
                 }
                 toggleRow(
+                    DevClientField.vpioAdvancedDucking.title,
+                    isModified: clientIsModified(.vpioAdvancedDucking),
+                    isOn: $draftClient.vpioAdvancedDucking
+                ) {
+                    draftClient.vpioAdvancedDucking = defaultClient.vpioAdvancedDucking
+                }
+                pickerRow(
+                    DevClientField.tabletopSessionMode.title,
+                    isModified: clientIsModified(.tabletopSessionMode),
+                    selection: $draftClient.tabletopSessionMode,
+                    options: [("videoChat", "Video Chat"), ("voiceChat", "Voice Chat")]
+                ) {
+                    draftClient.tabletopSessionMode = defaultClient.tabletopSessionMode
+                }
+                toggleRow(
                     DevClientField.neuralVadEnabled.title,
                     isModified: clientIsModified(.neuralVadEnabled),
                     isOn: $draftClient.neuralVadEnabled
@@ -436,6 +497,22 @@ public struct DevSettingsSheet: View {
                     explicitModified: clientIsModified(.outputBusGain)
                 )
                 stepperRow(
+                    DevClientField.playbackHighPassCutoffHz.title,
+                    unit: "Hz",
+                    value: $draftClient.playbackHighPassCutoffHz,
+                    defaultVal: defaultClient.playbackHighPassCutoffHz,
+                    range: DevSettingBounds.playbackHighPassCutoffHz,
+                    step: 10,
+                    explicitModified: clientIsModified(.playbackHighPassCutoffHz)
+                )
+                toggleRow(
+                    DevClientField.playbackPeakLimiterEnabled.title,
+                    isModified: clientIsModified(.playbackPeakLimiterEnabled),
+                    isOn: $draftClient.playbackPeakLimiterEnabled
+                ) {
+                    draftClient.playbackPeakLimiterEnabled = defaultClient.playbackPeakLimiterEnabled
+                }
+                stepperRow(
                     DevClientField.ttsOnsetRampMs.title,
                     unit: "ms",
                     value: $draftClient.ttsOnsetRampMs,
@@ -443,6 +520,15 @@ public struct DevSettingsSheet: View {
                     range: 0...500,
                     step: 25,
                     explicitModified: clientIsModified(.ttsOnsetRampMs)
+                )
+                stepperRow(
+                    DevClientField.vpioColdStartOnsetRampMs.title,
+                    unit: "ms",
+                    value: $draftClient.vpioColdStartOnsetRampMs,
+                    defaultVal: defaultClient.vpioColdStartOnsetRampMs,
+                    range: DevSettingBounds.vpioColdStartOnsetRampMs,
+                    step: 20,
+                    explicitModified: clientIsModified(.vpioColdStartOnsetRampMs)
                 )
                 stepperRow(
                     DevClientField.bargeInFadeOutMs.title,
@@ -546,6 +632,41 @@ public struct DevSettingsSheet: View {
                     range: 200...2000,
                     step: 100,
                     explicitModified: clientIsModified(.speechGatePlaybackHangoverMs)
+                )
+                toggleRow(
+                    DevClientField.openStreamDuringAecPlayback.title,
+                    isModified: clientIsModified(.openStreamDuringAecPlayback),
+                    isOn: $draftClient.openStreamDuringAecPlayback
+                ) {
+                    draftClient.openStreamDuringAecPlayback = defaultClient.openStreamDuringAecPlayback
+                }
+                stepperRow(
+                    DevClientField.conversationalHoldMs.title,
+                    unit: "ms",
+                    value: $draftClient.conversationalHoldMs,
+                    defaultVal: defaultClient.conversationalHoldMs,
+                    range: DevSettingBounds.conversationalHoldMs,
+                    step: 1000,
+                    explicitModified: clientIsModified(.conversationalHoldMs)
+                )
+                stepperRow(
+                    DevClientField.comfortFloorGain.title,
+                    unit: "×",
+                    decimals: 2,
+                    value: $draftClient.comfortFloorGain,
+                    defaultVal: defaultClient.comfortFloorGain,
+                    range: DevSettingBounds.comfortFloorGain,
+                    step: 0.02,
+                    explicitModified: clientIsModified(.comfortFloorGain)
+                )
+                stepperRow(
+                    DevClientField.idleSilencePauseMs.title,
+                    unit: "ms",
+                    value: $draftClient.idleSilencePauseMs,
+                    defaultVal: defaultClient.idleSilencePauseMs,
+                    range: DevSettingBounds.idleSilencePauseMs,
+                    step: 2000,
+                    explicitModified: clientIsModified(.idleSilencePauseMs)
                 )
             }
         }
@@ -658,6 +779,16 @@ public struct DevSettingsSheet: View {
                 ) {
                     draftServer.echoGuardEnabled = nil
                 }
+                stepperRow(
+                    DevServerField.agentTextLookaheadMs.title,
+                    unit: "ms",
+                    value: optionalIntBinding(\.agentTextLookaheadMs, defaultValue: ServerDevConfig.defaultAgentTextLookaheadMs),
+                    defaultVal: Double(ServerDevConfig.defaultAgentTextLookaheadMs),
+                    range: DevSettingBounds.serverAgentTextLookaheadMs,
+                    step: 50,
+                    explicitModified: serverIsModified(.agentTextLookaheadMs),
+                    onReset: { draftServer.agentTextLookaheadMs = nil }
+                )
                 toggleRow(
                     DevServerField.bargeInEnabled.title,
                     isModified: serverIsModified(.bargeInEnabled),
@@ -704,6 +835,11 @@ public struct DevSettingsSheet: View {
     private func loadAndSanitizeDraft() {
         draftClient = vm.sessionConnection.devSettings.client
         draftClient.outputBusGain = clamped(draftClient.outputBusGain, to: DevSettingBounds.outputBusGain)
+        draftClient.playbackHighPassCutoffHz = clamped(draftClient.playbackHighPassCutoffHz, to: DevSettingBounds.playbackHighPassCutoffHz)
+        draftClient.vpioColdStartOnsetRampMs = clamped(draftClient.vpioColdStartOnsetRampMs, to: DevSettingBounds.vpioColdStartOnsetRampMs)
+        draftClient.conversationalHoldMs = clamped(draftClient.conversationalHoldMs, to: DevSettingBounds.conversationalHoldMs)
+        draftClient.comfortFloorGain = clamped(draftClient.comfortFloorGain, to: DevSettingBounds.comfortFloorGain)
+        draftClient.idleSilencePauseMs = clamped(draftClient.idleSilencePauseMs, to: DevSettingBounds.idleSilencePauseMs)
         draftClient.simultaneousSpeakerDuckGain = clamped(draftClient.simultaneousSpeakerDuckGain, to: DevSettingBounds.simultaneousSpeakerDuckGain)
         if draftClient.echoDecayMaxMs < draftClient.echoDecayMinMs {
             draftClient.echoDecayMaxMs = draftClient.echoDecayMinMs
@@ -725,6 +861,11 @@ public struct DevSettingsSheet: View {
     private func commitDraftAndPersist() {
         var cleanClient = draftClient
         cleanClient.outputBusGain = clamped(cleanClient.outputBusGain, to: DevSettingBounds.outputBusGain)
+        cleanClient.playbackHighPassCutoffHz = clamped(cleanClient.playbackHighPassCutoffHz, to: DevSettingBounds.playbackHighPassCutoffHz)
+        cleanClient.vpioColdStartOnsetRampMs = clamped(cleanClient.vpioColdStartOnsetRampMs, to: DevSettingBounds.vpioColdStartOnsetRampMs)
+        cleanClient.conversationalHoldMs = clamped(cleanClient.conversationalHoldMs, to: DevSettingBounds.conversationalHoldMs)
+        cleanClient.comfortFloorGain = clamped(cleanClient.comfortFloorGain, to: DevSettingBounds.comfortFloorGain)
+        cleanClient.idleSilencePauseMs = clamped(cleanClient.idleSilencePauseMs, to: DevSettingBounds.idleSilencePauseMs)
         cleanClient.simultaneousSpeakerDuckGain = clamped(cleanClient.simultaneousSpeakerDuckGain, to: DevSettingBounds.simultaneousSpeakerDuckGain)
         cleanClient.echoPostPlaybackGateMs = clamped(cleanClient.echoPostPlaybackGateMs, to: DevSettingBounds.zeroTo800Ms)
         cleanClient.speechGatePreRollMs = clamped(cleanClient.speechGatePreRollMs, to: DevSettingBounds.zeroTo800Ms)

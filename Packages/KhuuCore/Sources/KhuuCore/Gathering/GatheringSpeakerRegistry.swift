@@ -59,12 +59,11 @@ private enum SpeakerSampleRateDefaults {
 public enum SpeakerPitchEstimator {
     private static let pitchMinHz = 75.0
     private static let pitchMaxHz = 340.0
-    private static let voicedRmsMin = 0.012
+    private static let voicedRmsMin = 0.0035
     private static let frameSeconds = 0.03
     private static let hopSeconds = 0.015
     private static let maxFrames = 240
     private static let yinAbsoluteThreshold = 0.15
-    private static let yinFallbackThreshold = 0.25
     private static let boundarySkipThreshold = 0.05
 
     private static func decodePcm16Samples(_ pcm16: Data, sampleCount: Int) -> [Int16] {
@@ -127,27 +126,13 @@ public enum SpeakerPitchEstimator {
     ) -> Int {
         var bestTau = -1
         for tau in minLag...maxLag {
-            if cmndf[tau] < yinAbsoluteThreshold {
+            if cmndf[tau] <= yinAbsoluteThreshold {
                 var localMin = tau
                 while localMin + 1 <= maxLag && cmndf[localMin + 1] < cmndf[localMin] {
                     localMin += 1
                 }
                 bestTau = localMin
                 break
-            }
-        }
-        if bestTau == -1 {
-            var globalMinTau = minLag
-            var globalMinVal = cmndf[minLag]
-            for tau in (minLag + 1)...maxLag {
-                let val = cmndf[tau]
-                if val < globalMinVal {
-                    globalMinVal = val
-                    globalMinTau = tau
-                }
-            }
-            if globalMinVal < yinFallbackThreshold {
-                bestTau = globalMinTau
             }
         }
         return bestTau
@@ -215,19 +200,32 @@ public enum SpeakerPitchEstimator {
             : baseHop
 
         let samples = decodePcm16Samples(pcm16, sampleCount: totalSamples)
+        var segmentPeak = 0.0
+        for sample in samples {
+            let magnitude = abs(Double(sample) / 32768.0)
+            if magnitude > segmentPeak {
+                segmentPeak = magnitude
+            }
+        }
+        if segmentPeak < voicedRmsMin { return nil }
+        let normGain = min(0.25 / segmentPeak, 0.25 / voicedRmsMin)
+
         var frame = [Double](repeating: 0, count: frameSamples)
         var cmndf = [Double](repeating: 0, count: maxLag + 1)
         var voicedF0s: [Double] = []
 
         var start = 0
         while start <= maxStart {
-            let rms = normalizeFrame(
+            let rawRms = normalizeFrame(
                 samples: samples,
                 start: start,
                 frameSamples: frameSamples,
                 frame: &frame
             )
-            if rms >= voicedRmsMin {
+            if rawRms >= voicedRmsMin {
+                for i in 0..<frameSamples {
+                    frame[i] *= normGain
+                }
                 computeCmndf(frame: frame, cmndf: &cmndf, maxLag: maxLag, windowSize: windowSize)
                 let bestTau = selectBestTau(cmndf: cmndf, minLag: minLag, maxLag: maxLag)
                 if bestTau >= minLag,

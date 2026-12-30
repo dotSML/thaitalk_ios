@@ -56,7 +56,8 @@ export const GATHERING_RING_BUFFER_DEFAULT_MS = 45_000;
 
 const PITCH_MIN_HZ = 75;
 const PITCH_MAX_HZ = 340;
-const PITCH_VOICED_RMS_MIN = 0.012;
+const PITCH_VOICED_RMS_MIN = 0.0035;
+const PITCH_SEGMENT_NORM_PEAK = 0.25;
 const FACE_TO_FACE_CLONE_SPEECH_RMS_MIN = 0.008;
 const FACE_TO_FACE_MAX_CLONE_ATTEMPTS = 2;
 const GATHERING_MAX_CLONE_ATTEMPTS = 2;
@@ -64,7 +65,6 @@ const PITCH_FRAME_SECONDS = 0.03;
 const PITCH_HOP_SECONDS = 0.015;
 const PITCH_MAX_FRAMES = 240;
 const YIN_ABSOLUTE_THRESHOLD = 0.15;
-const YIN_FALLBACK_THRESHOLD = 0.25;
 const MIN_SPEAKER_SAMPLE_RATE = 4000;
 const PITCH_SAMPLE_WINDOW = 16;
 const PITCH_CHANGE_THRESHOLD_HZ = 5;
@@ -95,9 +95,10 @@ function computeMedian(values: number[]): number {
 
 /**
  * Pure TypeScript YIN-style normalized difference / autocorrelation F0 estimator.
- * Scans overlapping 30 ms voiced frames (`rms >= 0.012`) across 75–340 Hz and
- * returns the median voiced fundamental frequency in Hz, or `null` if unvoiced
- * or too short.
+ * Peak-normalizes each extracted segment to `0.25` (-12 dBFS) before scanning
+ * overlapping 30 ms voiced frames (`rawRms >= 0.0035`) across 75–340 Hz,
+ * requiring YIN cumulative mean normalized difference dip `<= 0.15`. Returns the
+ * median voiced fundamental frequency in Hz, or `null` if unvoiced or too short.
  */
 export function estimateSpeakerPitchHz(
   pcm16: Buffer | Uint8Array,
@@ -128,6 +129,20 @@ export function estimateSpeakerPitchHz(
       : baseHop;
 
   const view = new DataView(pcm16.buffer, pcm16.byteOffset, totalSamples * 2);
+  let segmentPeak = 0;
+  for (let i = 0; i < totalSamples; i++) {
+    const sample = view.getInt16(i * 2, true) / 32768;
+    const magnitude = sample < 0 ? -sample : sample;
+    if (magnitude > segmentPeak) segmentPeak = magnitude;
+  }
+  if (segmentPeak < PITCH_VOICED_RMS_MIN) {
+    return null;
+  }
+  const normGain = Math.min(
+    PITCH_SEGMENT_NORM_PEAK / segmentPeak,
+    PITCH_SEGMENT_NORM_PEAK / PITCH_VOICED_RMS_MIN
+  );
+
   const frame = new Float64Array(frameSamples);
   const cmndf = new Float64Array(maxLag + 1);
   const voicedF0s: number[] = [];
@@ -147,9 +162,12 @@ export function estimateSpeakerPitchHz(
       frame[i] = centered;
       energy += centered * centered;
     }
-    const rms = Math.sqrt(energy / frameSamples);
-    if (rms < PITCH_VOICED_RMS_MIN) {
+    const rawRms = Math.sqrt(energy / frameSamples);
+    if (rawRms < PITCH_VOICED_RMS_MIN) {
       continue;
+    }
+    for (let i = 0; i < frameSamples; i++) {
+      frame[i] = frame[i]! * normGain;
     }
 
     cmndf[0] = 1;
@@ -166,7 +184,7 @@ export function estimateSpeakerPitchHz(
 
     let bestTau = -1;
     for (let tau = minLag; tau <= maxLag; tau++) {
-      if (cmndf[tau]! < YIN_ABSOLUTE_THRESHOLD) {
+      if (cmndf[tau]! <= YIN_ABSOLUTE_THRESHOLD) {
         let localMin = tau;
         while (
           localMin + 1 <= maxLag &&
@@ -176,21 +194,6 @@ export function estimateSpeakerPitchHz(
         }
         bestTau = localMin;
         break;
-      }
-    }
-
-    if (bestTau === -1) {
-      let globalMinTau = minLag;
-      let globalMinVal = cmndf[minLag]!;
-      for (let tau = minLag + 1; tau <= maxLag; tau++) {
-        const val = cmndf[tau]!;
-        if (val < globalMinVal) {
-          globalMinVal = val;
-          globalMinTau = tau;
-        }
-      }
-      if (globalMinVal < YIN_FALLBACK_THRESHOLD) {
-        bestTau = globalMinTau;
       }
     }
 

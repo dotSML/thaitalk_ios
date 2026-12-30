@@ -11,6 +11,9 @@ import {
   AUTO_TURN_COALESCE_NUMBER_FAST_MS,
   AUTO_TURN_COALESCE_NUMBER_MS,
   AUTO_TURN_COALESCE_NUMBER_RELAXED_MS,
+  DEFAULT_AGENT_TEXT_LOOKAHEAD_MS,
+  MAX_AGENT_TEXT_LOOKAHEAD_MS,
+  MIN_AGENT_TEXT_LOOKAHEAD_MS,
   SONIOX_CONTEXT_MAX_TERMS,
   SONIOX_LIVE_MODEL,
   SONIOX_MAX_ENDPOINT_DELAY_FAST_MS,
@@ -40,6 +43,7 @@ import {
   isStandaloneHesitationFiller,
   mergeCompletedSonioxTurns,
   pickSonioxGeminiSlotForTurn,
+  resolveAgentTextTargetChars,
   resolveAutoTurnCoalesceDelayMs,
   resolveLaneAwareTurnLanguages,
   resolveSonioxGeminiSlotPlan,
@@ -88,9 +92,9 @@ test('buildSonioxLiveStartConfig builds two-way auto live config with Estonian a
   assert.equal(cfg.audio_format, 'pcm_s16le');
   assert.equal(cfg.sample_rate, 16000);
   assert.equal(cfg.num_channels, 1);
-  assert.deepEqual(cfg.language_hints, ['th', 'et']);
-  // Bidirectional Auto Live leaves strict hints off by default (multi-language
-  // strict mode degrades bilingual LID and forces ambient noise into hinted words).
+  assert.deepEqual(cfg.language_hints, ['et', 'th']);
+  // Pair hints stay non-strict by default (multi-language strict mode degrades
+  // bilingual LID and forces ambient noise into hinted words).
   assert.equal(cfg.language_hints_strict, undefined);
   assert.equal(cfg.enable_language_identification, true);
   assert.equal(cfg.enable_endpoint_detection, true);
@@ -129,22 +133,22 @@ test('buildSonioxLiveStartConfig builds one-way manual config and filters generi
   assert.equal(cfg.max_endpoint_delay_ms, undefined);
   assert.equal(cfg.endpoint_sensitivity, undefined);
   assert.equal(cfg.endpoint_latency_adjustment_level, undefined);
-  assert.deepEqual(cfg.language_hints, ['et']);
-  assert.equal(cfg.language_hints_strict, true);
+  assert.deepEqual(cfg.language_hints, ['et', 'th']);
+  assert.equal(cfg.language_hints_strict, undefined);
   assert.equal(cfg.translation, undefined);
   assert.equal(cfg.context?.terms, undefined);
 });
 
-test('buildSonioxLiveStartConfig locks all four manual directions to strict single-language hints', () => {
+test('buildSonioxLiveStartConfig passes explicit pair language_hints with non-strict LID on manual, auto, and directional streams', () => {
   const cases: Array<{
     direction: 'en-to-th' | 'et-to-th' | 'th-to-en' | 'th-to-et';
     partnerLang: 'en' | 'et';
     expectedHint: string[];
   }> = [
-    { direction: 'en-to-th', partnerLang: 'en', expectedHint: ['en'] },
-    { direction: 'et-to-th', partnerLang: 'et', expectedHint: ['et'] },
-    { direction: 'th-to-en', partnerLang: 'en', expectedHint: ['th'] },
-    { direction: 'th-to-et', partnerLang: 'et', expectedHint: ['th'] },
+    { direction: 'en-to-th', partnerLang: 'en', expectedHint: ['en', 'th'] },
+    { direction: 'et-to-th', partnerLang: 'et', expectedHint: ['et', 'th'] },
+    { direction: 'th-to-en', partnerLang: 'en', expectedHint: ['en', 'th'] },
+    { direction: 'th-to-et', partnerLang: 'et', expectedHint: ['et', 'th'] },
   ];
 
   for (const item of cases) {
@@ -155,28 +159,31 @@ test('buildSonioxLiveStartConfig locks all four manual directions to strict sing
       tone: 'couple',
     });
     assert.deepEqual(cfg.language_hints, item.expectedHint);
-    assert.equal(cfg.language_hints_strict, true);
+    assert.equal(cfg.language_hints_strict, undefined);
+    assert.equal(cfg.enable_language_identification, true);
     assert.equal(cfg.enable_endpoint_detection, false);
 
-    // Single-language directional Auto Live ALSO enables strict hints
+    // Directional Auto Live also carries pair hints with non-strict LID by default.
     const autoCfg = buildSonioxLiveStartConfig({
       direction: item.direction,
       partnerLang: item.partnerLang,
       turnMode: 'auto',
       tone: 'couple',
     });
-    assert.equal(autoCfg.language_hints_strict, true);
+    assert.deepEqual(autoCfg.language_hints, item.expectedHint);
+    assert.equal(autoCfg.language_hints_strict, undefined);
+    assert.equal(autoCfg.enable_language_identification, true);
     assert.equal(autoCfg.enable_endpoint_detection, true);
   }
 
-  // Bidirectional Auto Live omits strict bilingual hints by default; explicit
-  // 'on' still forces them and 'off' keeps them omitted.
+  // 'auto' and 'off' keep strict hints omitted; explicit 'on' forces true.
   const biAutoCfg = buildSonioxLiveStartConfig({
     direction: 'auto',
-    partnerLang: 'et',
+    partnerLang: 'en',
     turnMode: 'auto',
     tone: 'couple',
   });
+  assert.deepEqual(biAutoCfg.language_hints, ['en', 'th']);
   assert.equal(biAutoCfg.language_hints_strict, undefined);
   const biAutoStrictOnCfg = buildSonioxLiveStartConfig({
     direction: 'auto',
@@ -185,6 +192,7 @@ test('buildSonioxLiveStartConfig locks all four manual directions to strict sing
     tone: 'couple',
     languageHintsStrict: 'on',
   });
+  assert.deepEqual(biAutoStrictOnCfg.language_hints, ['et', 'th']);
   assert.equal(biAutoStrictOnCfg.language_hints_strict, true);
   const biAutoStrictOffCfg = buildSonioxLiveStartConfig({
     direction: 'auto',
@@ -193,6 +201,7 @@ test('buildSonioxLiveStartConfig locks all four manual directions to strict sing
     tone: 'couple',
     languageHintsStrict: 'off',
   });
+  assert.deepEqual(biAutoStrictOffCfg.language_hints, ['et', 'th']);
   assert.equal(biAutoStrictOffCfg.language_hints_strict, undefined);
 });
 
@@ -5537,4 +5546,176 @@ test('SonioxLiveTurnAssembler non-gathering open-turn safety cap splits runaway 
     ],
   });
   assert.equal(belowHardRes.completedTurn, null);
+});
+
+test('resolveAgentTextTargetChars exports 700ms lookahead constants and gates English/Estonian/Thai words by start time', () => {
+  assert.equal(DEFAULT_AGENT_TEXT_LOOKAHEAD_MS, 700);
+  assert.equal(MIN_AGENT_TEXT_LOOKAHEAD_MS, 80);
+  assert.equal(MAX_AGENT_TEXT_LOOKAHEAD_MS, 1200);
+
+  const english = 'Hello world again';
+  // Word starts: Hello=0, world=6, again=12.
+  const englishStarts = Array.from({ length: english.length }, (_, i) =>
+    i < 6 ? i * 40 : i < 12 ? 500 + (i - 6) * 60 : 1400 + (i - 12) * 50
+  );
+  assert.equal(
+    resolveAgentTextTargetChars({
+      text: english,
+      event: { playedMs: 0, durationMs: 3000, audioEnded: false },
+      playedChars: 0,
+      targetLang: 'en',
+      characterStartTimesMs: englishStarts,
+    }),
+    'Hello world'.length
+  );
+  // Horizon exactly at the next word's start time still includes that whole word.
+  assert.equal(
+    resolveAgentTextTargetChars({
+      text: english,
+      event: { playedMs: 0, durationMs: 3000, audioEnded: false },
+      playedChars: 0,
+      lookaheadMs: 1400,
+      targetLang: 'en',
+      characterStartTimesMs: englishStarts,
+    }),
+    english.length
+  );
+
+  const estonian = 'Tere hommikust kuidas';
+  const etStarts = Array.from({ length: estonian.length }, (_, i) =>
+    i < 5 ? i * 50 : i < 15 ? 450 + (i - 5) * 40 : 1300 + (i - 15) * 50
+  );
+  assert.equal(
+    resolveAgentTextTargetChars({
+      text: estonian,
+      event: { playedMs: 0, durationMs: 2600, audioEnded: false },
+      playedChars: 0,
+      targetLang: 'et',
+      characterStartTimesMs: etStarts,
+    }),
+    'Tere hommikust'.length
+  );
+
+  // Thai aligned timestamps: include words whose start <= horizon, never split clusters.
+  const thai = 'สวัสดีครับวันนี้';
+  const thaiStarts = Array.from({ length: thai.length }, (_, i) =>
+    i < 6 ? i * 40 : i < 10 ? 500 + (i - 6) * 30 : 1500 + (i - 10) * 50
+  );
+  const thaiTarget = resolveAgentTextTargetChars({
+    text: thai,
+    event: { playedMs: 0, durationMs: 3000, audioEnded: false },
+    playedChars: 0,
+    targetLang: 'th',
+    characterStartTimesMs: thaiStarts,
+  });
+  assert.ok(thaiTarget >= 10, `expected Thai words through index 10, got ${thaiTarget}`);
+  assert.ok(thaiTarget < thai.length, 'third Thai word starts past 700ms horizon');
+});
+
+test('resolveAgentTextTargetChars falls back to proportional word timing and grapheme-safe boundaries', () => {
+  const text = 'one two three four five six seven eight nine ten';
+  const expectedThroughThree = text.indexOf(' four');
+  assert.equal(
+    resolveAgentTextTargetChars({
+      text,
+      event: { playedMs: 0, durationMs: 4000, audioEnded: false },
+      playedChars: 0,
+      targetLang: 'en',
+    }),
+    expectedThroughThree
+  );
+  // Shorter lookahead advances only through the first word's start window.
+  assert.equal(
+    resolveAgentTextTargetChars({
+      text,
+      event: { playedMs: 0, durationMs: 4000, audioEnded: false },
+      playedChars: 0,
+      lookaheadMs: 80,
+      targetLang: 'en',
+    }),
+    'one'.length
+  );
+  // Missing playedMs estimates from playedChars/text.length * duration.
+  const twoWords = 'abcdefghij klmnopqrst';
+  assert.equal(
+    resolveAgentTextTargetChars({
+      text: twoWords,
+      event: { durationMs: 2100, audioEnded: false },
+      playedChars: 10,
+      targetLang: 'en',
+    }),
+    twoWords.length
+  );
+  assert.equal(
+    resolveAgentTextTargetChars({
+      text: twoWords,
+      event: { durationMs: 2100, audioEnded: false },
+      playedChars: 0,
+      targetLang: 'en',
+    }),
+    'abcdefghij'.length
+  );
+  // Truncated/barge-in audioEnded never sends unplayed future words.
+  assert.equal(
+    resolveAgentTextTargetChars({
+      text,
+      event: { playedMs: 200, durationMs: 4000, audioEnded: true },
+      playedChars: 5,
+      targetLang: 'en',
+    }),
+    5
+  );
+  assert.equal(
+    resolveAgentTextTargetChars({
+      text,
+      event: { playedMs: 3990, durationMs: 4000, audioEnded: true },
+      playedChars: 20,
+      targetLang: 'en',
+    }),
+    text.length
+  );
+  assert.equal(
+    resolveAgentTextTargetChars({
+      text,
+      event: { audioEnded: true },
+      playedChars: 0,
+      targetLang: 'en',
+    }),
+    text.length
+  );
+  // Grapheme-safe truncation: never split a Thai combining cluster or emoji pair.
+  assert.equal(
+    resolveAgentTextTargetChars({
+      text: 'กัข',
+      event: { playedMs: 10, durationMs: 1000, audioEnded: true },
+      playedChars: 1,
+      targetLang: 'th',
+    }),
+    0
+  );
+  assert.equal(
+    resolveAgentTextTargetChars({
+      text: 'ab😀cd',
+      event: { playedMs: 10, durationMs: 1000, audioEnded: true },
+      playedChars: 3,
+      targetLang: 'en',
+    }),
+    2
+  );
+  // Partial aligned timestamps (e.g. first clause synthesized in Simultaneous Speech)
+  // must NOT fall back to proportional timing and leak un-synthesized future words early.
+  const twoClauseText = 'hello world later clause';
+  const partialStarts = new Array<number>(11).fill(0); // covers only "hello world"
+  partialStarts[6] = 300;
+  assert.equal(
+    resolveAgentTextTargetChars({
+      text: twoClauseText,
+      event: { playedMs: 0, durationMs: 1000, audioEnded: false },
+      playedChars: 0,
+      lookaheadMs: 700,
+      targetLang: 'en',
+      characterStartTimesMs: partialStarts,
+    }),
+    11
+  );
 });

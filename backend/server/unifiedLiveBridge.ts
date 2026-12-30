@@ -87,8 +87,11 @@ import {
   computeThirdLangRatio,
   isLowConfidenceAutoNoiseFragment,
   isStandaloneHesitationFiller,
+  isTruncatedAgentTextPlaybackEnd,
+  resolveAgentTextTargetChars,
   resolveLaneAwareTurnLanguages,
   restoreMissingQuestionMark,
+  snapAgentTextOffsetGraphemeSafeFloor,
   type AutoTurnCoalesceTuning,
   type CompletedSonioxTurn,
   type SonioxLiveConfigParams,
@@ -134,6 +137,7 @@ import type { LiveSttSession } from './liveBridgeTypes.ts';
 import {
   SonioxTtsWebSocketClient,
   type SonioxRegion,
+  type SonioxTtsTimestamps,
 } from './sonioxTtsClient.ts';
 import {
   SonioxEphemeralVoiceManager,
@@ -167,26 +171,6 @@ const GEMINI_CUSTOM_VOCABULARY_LIMIT = 1_000;
 const FACE_TO_FACE_TH_SLOT: FaceToFaceVoiceSlot = 'f2f-th';
 const FACE_TO_FACE_PARTNER_SLOT: FaceToFaceVoiceSlot = 'f2f-partner';
 const GEMINI_MENTION_RE = /GEMINI_API_KEY|\bGemini\b/i;
-const AGENT_TEXT_PRESEED_MAX_CODE_UNITS = 16;
-const agentTextGraphemeSegmenter = new Intl.Segmenter(undefined, {
-  granularity: 'grapheme',
-});
-
-function extractAgentTextGraphemeSafePrefix(
-  text: string,
-  maxCodeUnits: number
-): string {
-  if (!text || maxCodeUnits <= 0) return '';
-  if (text.length <= maxCodeUnits) return text;
-  let end = 0;
-  for (const { segment, index } of agentTextGraphemeSegmenter.segment(text)) {
-    const nextEnd = index + segment.length;
-    if (nextEnd > maxCodeUnits) break;
-    end = nextEnd;
-  }
-  return text.slice(0, end);
-}
-
 function faceToFaceSlotForSourceLang(
   sourceLang: LanguageCode
 ): FaceToFaceVoiceSlot {
@@ -206,6 +190,25 @@ function buildGeminiCustomVocabulary(terms: readonly unknown[]): string[] {
     if (customVocabulary.length >= GEMINI_CUSTOM_VOCABULARY_LIMIT) break;
   }
   return customVocabulary;
+}
+
+interface TurnCharTimestampStreamState {
+  streamId?: string;
+  streamStartCharIndex: number;
+  streamOffsetMs: number;
+  rawStartTimesMs: number[];
+  streamEndMs: number;
+}
+
+function isTimestampPrefixExtension(
+  previous: ReadonlyArray<number>,
+  next: ReadonlyArray<number>
+): boolean {
+  if (next.length < previous.length) return false;
+  for (let i = 0; i < previous.length; i++) {
+    if (Math.abs(next[i]! - previous[i]!) > 1e-6) return false;
+  }
+  return true;
 }
 
 function resolvePlayedCharacterCount(
@@ -238,24 +241,6 @@ function resolvePlayedCharacterCount(
     );
   }
   return sentChars;
-}
-
-function resolveAgentTextTargetChars(
-  text: string,
-  event: LivePlaybackProgressEvent,
-  playedChars: number
-): number {
-  const durationMs =
-    typeof event.durationMs === 'number' && event.durationMs > 0
-      ? event.durationMs
-      : Math.max(250, text.length * 55);
-  const lookaheadChars = Math.max(
-    1,
-    Math.ceil((text.length * 80) / durationMs)
-  );
-  return event.audioEnded
-    ? text.length
-    : Math.min(text.length, playedChars + lookaheadChars);
 }
 
 function resolveProviderAuthConfigErrorMessage(
@@ -798,7 +783,15 @@ export async function connectUnifiedLiveBridge(
     (currentAecActive || currentOutputIsolated) &&
     now >= simultaneousEchoHoldUntilAt;
   const agentTextSentCharsByTurn = new Map<number, number>();
+  const agentTextLastPlayedCharsByTurn = new Map<number, number>();
+  const agentTextLastTextByTurn = new Map<number, string>();
   const agentTextEndedTurns = new Set<number>();
+  const turnCharStartTimesMsByTurnId = new Map<number, number[]>();
+  const turnCharTimestampStreamStateByTurnId = new Map<
+    number,
+    TurnCharTimestampStreamState
+  >();
+  const turnEmittedAudioMsByTurnId = new Map<number, number>();
   const clientPlaybackEndedTurnIds = new Set<number>();
   const clientProgressSeenTurns = new Set<number>();
   const serverCompletedTurnIds = new Set<number>();
@@ -1164,6 +1157,92 @@ export async function connectUnifiedLiveBridge(
     return sttSessionRef?.sendAgentText?.(text, endOfSegment) ?? false;
   };
 
+  const accumulateTurnCharStartTimes = (
+    turnId: number,
+    timestamps?: SonioxTtsTimestamps
+  ): void => {
+    if (
+      !timestamps ||
+      !Array.isArray(timestamps.characterStartTimesSeconds) ||
+      timestamps.characterStartTimesSeconds.length === 0
+    ) {
+      return;
+    }
+    const rawStartsMs = timestamps.characterStartTimesSeconds.map((seconds) =>
+      typeof seconds === 'number' && Number.isFinite(seconds)
+        ? Math.max(0, seconds * 1000)
+        : 0
+    );
+    const rawEndsMs = Array.isArray(timestamps.characterEndTimesSeconds)
+      ? timestamps.characterEndTimesSeconds.map((seconds) =>
+          typeof seconds === 'number' && Number.isFinite(seconds)
+            ? Math.max(0, seconds * 1000)
+            : 0
+        )
+      : [];
+    let relativeEndMs = rawStartsMs[rawStartsMs.length - 1] ?? 0;
+    for (const startMs of rawStartsMs) {
+      if (startMs > relativeEndMs) relativeEndMs = startMs;
+    }
+    for (const endMs of rawEndsMs) {
+      if (endMs > relativeEndMs) relativeEndMs = endMs;
+    }
+
+    const flat = turnCharStartTimesMsByTurnId.get(turnId) ?? [];
+    const prevState = turnCharTimestampStreamStateByTurnId.get(turnId);
+    const incomingStreamId =
+      typeof timestamps.streamId === 'string' && timestamps.streamId.length > 0
+        ? timestamps.streamId
+        : undefined;
+    const isSameStream =
+      prevState !== undefined &&
+      (incomingStreamId !== undefined && prevState.streamId !== undefined
+        ? prevState.streamId === incomingStreamId
+        : isTimestampPrefixExtension(prevState.rawStartTimesMs, rawStartsMs));
+    if (isSameStream) {
+      // Same TTS stream: Soniox resends the cumulative timestamp array on each
+      // audio flush, so replace this stream's suffix without duplicating.
+      flat.length = Math.min(flat.length, prevState.streamStartCharIndex);
+      for (let i = 0; i < rawStartsMs.length; i++) {
+        flat[prevState.streamStartCharIndex + i] =
+          rawStartsMs[i]! + prevState.streamOffsetMs;
+      }
+      turnCharStartTimesMsByTurnId.set(turnId, flat);
+      turnCharTimestampStreamStateByTurnId.set(turnId, {
+        ...prevState,
+        streamId: incomingStreamId ?? prevState.streamId,
+        rawStartTimesMs: rawStartsMs,
+        streamEndMs: prevState.streamOffsetMs + relativeEndMs,
+      });
+      return;
+    }
+
+    // New TTS stream for this turn (e.g. a continuation clause in Simultaneous
+    // Speech): offset its relative timestamps after the previous stream's end
+    // (or accumulated emitted audio duration if an intermediate stream had no timestamps).
+    const baseCharIndex = prevState
+      ? Math.max(
+          prevState.streamStartCharIndex + prevState.rawStartTimesMs.length,
+          flat.length
+        )
+      : flat.length;
+    const emittedAudioMs = turnEmittedAudioMsByTurnId.get(turnId) ?? 0;
+    const streamOffsetMs = prevState
+      ? Math.max(prevState.streamEndMs, emittedAudioMs)
+      : emittedAudioMs;
+    for (let i = 0; i < rawStartsMs.length; i++) {
+      flat[baseCharIndex + i] = rawStartsMs[i]! + streamOffsetMs;
+    }
+    turnCharStartTimesMsByTurnId.set(turnId, flat);
+    turnCharTimestampStreamStateByTurnId.set(turnId, {
+      streamId: incomingStreamId,
+      streamStartCharIndex: baseCharIndex,
+      streamOffsetMs,
+      rawStartTimesMs: rawStartsMs,
+      streamEndMs: streamOffsetMs + relativeEndMs,
+    });
+  };
+
   const clearAgentTextTimer = (turnId: number): void => {
     const timer = agentTextCleanupTimers.get(turnId);
     if (timer) {
@@ -1182,6 +1261,11 @@ export async function connectUnifiedLiveBridge(
   const clearAllAgentTextState = (): void => {
     clearAllAgentTextCleanupTimers();
     agentTextSentCharsByTurn.clear();
+    agentTextLastPlayedCharsByTurn.clear();
+    agentTextLastTextByTurn.clear();
+    turnCharStartTimesMsByTurnId.clear();
+    turnCharTimestampStreamStateByTurnId.clear();
+    turnEmittedAudioMsByTurnId.clear();
     clientPlaybackEndedTurnIds.clear();
     clientProgressSeenTurns.clear();
   };
@@ -1204,6 +1288,18 @@ export async function connectUnifiedLiveBridge(
     return false;
   };
 
+  const clearAgentTextTurnMaps = (turnId: number): void => {
+    agentTextLastPlayedCharsByTurn.delete(turnId);
+    agentTextLastTextByTurn.delete(turnId);
+    turnCharStartTimesMsByTurnId.delete(turnId);
+    turnCharTimestampStreamStateByTurnId.delete(turnId);
+    turnEmittedAudioMsByTurnId.delete(turnId);
+    clientPlaybackEndedTurnIds.delete(turnId);
+    clientProgressSeenTurns.delete(turnId);
+    serverCompletedTurnIds.delete(turnId);
+    turnOutputTextById.delete(turnId);
+  };
+
   const settleAllAgentTextTurns = (): void => {
     const openIds = Array.from(agentTextSentCharsByTurn.keys()).filter(
       (id) => !agentTextEndedTurns.has(id)
@@ -1211,14 +1307,63 @@ export async function connectUnifiedLiveBridge(
     for (const id of openIds) {
       clearAgentTextTimer(id);
       markAgentTextEnded(id);
+      clearAgentTextTurnMaps(id);
     }
     clearAllAgentTextCleanupTimers();
     agentTextSentCharsByTurn.clear();
+    agentTextLastPlayedCharsByTurn.clear();
+    agentTextLastTextByTurn.clear();
+    turnCharStartTimesMsByTurnId.clear();
+    turnCharTimestampStreamStateByTurnId.clear();
+    turnEmittedAudioMsByTurnId.clear();
     clientPlaybackEndedTurnIds.clear();
     clientProgressSeenTurns.clear();
     if (openIds.length > 0) {
       sendAgentText('', true);
     }
+  };
+
+  const closeAgentTextTurnWithFlush = (
+    turnId: number,
+    closeChars: number,
+    textOverride?: string
+  ): void => {
+    clearAgentTextTimer(turnId);
+    const text =
+      typeof textOverride === 'string' && textOverride.length > 0
+        ? textOverride
+        : turnOutputTextById.get(turnId) ??
+          agentTextLastTextByTurn.get(turnId) ??
+          '';
+    const sentChars = agentTextSentCharsByTurn.get(turnId) ?? 0;
+    const hasOpenSegment =
+      agentTextSentCharsByTurn.has(turnId) &&
+      !agentTextEndedTurns.has(turnId);
+    const anotherTurnStillOpen = hasOtherOpenAgentTextTurn(turnId);
+    const clampedCloseChars = snapAgentTextOffsetGraphemeSafeFloor(
+      text,
+      closeChars
+    );
+    const flushText =
+      text.length > 0 && clampedCloseChars > sentChars
+        ? text.slice(sentChars, clampedCloseChars)
+        : '';
+    agentTextSentCharsByTurn.delete(turnId);
+    // Always mark the closed/cancelled turn ended so late playback_progress
+    // frames can never reopen maps or emit stale text after cancellation.
+    markAgentTextEnded(turnId);
+    if (hasOpenSegment) {
+      if (!anotherTurnStillOpen) {
+        // Closing the last open turn: flush ONLY played/complete unsent text
+        // together with end_of_segment=true; unplayed future words are dropped.
+        sendAgentText(flushText, true);
+      } else if (flushText) {
+        sendAgentText(flushText, false);
+      }
+    } else if (flushText) {
+      sendAgentText(flushText, !anotherTurnStillOpen);
+    }
+    clearAgentTextTurnMaps(turnId);
   };
 
   const finishAgentTextTurn = (
@@ -1241,10 +1386,7 @@ export async function connectUnifiedLiveBridge(
     } else if (hasOpenSegment) {
       markAgentTextEnded(turnId);
     }
-    clientPlaybackEndedTurnIds.delete(turnId);
-    clientProgressSeenTurns.delete(turnId);
-    serverCompletedTurnIds.delete(turnId);
-    turnOutputTextById.delete(turnId);
+    clearAgentTextTurnMaps(turnId);
   };
 
   const scheduleAgentTextSafetyEnd = (turnId: number): void => {
@@ -1349,30 +1491,56 @@ export async function connectUnifiedLiveBridge(
       (typeof event.text === 'string' && event.text) ||
       '';
     const sentChars = agentTextSentCharsByTurn.get(turnId) ?? 0;
-    const playedChars = resolvePlayedCharacterCount(text, event, sentChars);
-    // Tiny 80ms lookahead max: feed agent_text only up to confirmed/near-current
-    // playback so Soniox never swallows real Thai quick replies inside STT.
-    const targetChars = resolveAgentTextTargetChars(text, event, playedChars);
-    if (text && targetChars > sentChars) {
-      const chunk = text.slice(sentChars, targetChars);
-      if (chunk) {
-        sendAgentText(chunk, false);
-        agentTextSentCharsByTurn.set(turnId, targetChars);
-      }
+    const rawPlayedChars = resolvePlayedCharacterCount(text, event, sentChars);
+    const playedChars = snapAgentTextOffsetGraphemeSafeFloor(
+      text,
+      rawPlayedChars
+    );
+    agentTextLastPlayedCharsByTurn.set(turnId, playedChars);
+    if (text) {
+      agentTextLastTextByTurn.set(turnId, text);
     }
-    if (event.audioEnded) {
-      lastPlaybackEndAt = Date.now();
-      if (!serverCompletedTurnIds.has(turnId) && isSimultaneousSpeechActive()) {
-        // Simultaneous Speech: the client may drain a clause's TTS buffer before the
-        // speaker has finished and the turn has completed. Keep the agent_text segment
-        // open so subsequent clauses in the same ongoing turn keep streaming deltas,
-        // but remember the client already finished audio so emitComplete closes it
-        // immediately instead of waiting on the slow safety timer.
-        clientPlaybackEndedTurnIds.add(turnId);
-        return;
+    const targetChars = resolveAgentTextTargetChars({
+      text,
+      event,
+      playedChars,
+      lookaheadMs: devConfig.agentTextLookaheadMs,
+      targetLang: turnTargetLangById.get(turnId),
+      characterStartTimesMs: turnCharStartTimesMsByTurnId.get(turnId),
+    });
+    if (!event.audioEnded) {
+      if (text && targetChars > sentChars) {
+        const chunk = text.slice(sentChars, targetChars);
+        if (chunk && sendAgentText(chunk, false)) {
+          agentTextSentCharsByTurn.set(turnId, targetChars);
+        }
       }
-      finishAgentTextTurn(turnId, true);
+      return;
     }
+    lastPlaybackEndAt = Date.now();
+    // Truncated/barge-in audioEnded (playedMs + 100 < durationMs) MUST close the
+    // agent_text segment immediately even during Simultaneous Speech so unplayed
+    // future clauses are never fed into Soniox after interruption.
+    if (isTruncatedAgentTextPlaybackEnd(event)) {
+      closeAgentTextTurnWithFlush(turnId, targetChars, text);
+      return;
+    }
+    if (!serverCompletedTurnIds.has(turnId) && isSimultaneousSpeechActive()) {
+      // Simultaneous Speech: the client may drain a clause's TTS buffer before the
+      // speaker has finished and the turn has completed. Keep the agent_text segment
+      // open so subsequent clauses in the same ongoing turn keep streaming deltas,
+      // but remember the client already finished audio so emitComplete closes it
+      // immediately instead of waiting on the slow safety timer.
+      if (text && targetChars > sentChars) {
+        const chunk = text.slice(sentChars, targetChars);
+        if (chunk && sendAgentText(chunk, false)) {
+          agentTextSentCharsByTurn.set(turnId, targetChars);
+        }
+      }
+      clientPlaybackEndedTurnIds.add(turnId);
+      return;
+    }
+    closeAgentTextTurnWithFlush(turnId, targetChars, text);
   };
 
   const attachTurnTelemetry = (
@@ -1673,6 +1841,10 @@ export async function connectUnifiedLiveBridge(
       // New audio reached the client, so any earlier client-side audioEnded for
       // this turn no longer means playback is finished.
       clientPlaybackEndedTurnIds.delete(turnId);
+      turnEmittedAudioMsByTurnId.set(
+        turnId,
+        (turnEmittedAudioMsByTurnId.get(turnId) ?? 0) + chunkDurationMs
+      );
       if (targetLang) {
         echoTracker.noteAudioEmitted(
           turnId,
@@ -1692,20 +1864,25 @@ export async function connectUnifiedLiveBridge(
           now,
           targetLang ? resolveOutputLane(targetLang) : undefined
         );
-        // Tight opening agent_text pre-seed on first emitted audio chunk: closes the
-        // ~250ms blind window where Soniox received ZERO agent_text during short TTS
-        // playback (e.g. "โอเค", "ได้เลย", "ครับ"). Later characters pace smoothly via
-        // handlePlaybackProgress (playedChars + 80ms lookahead).
+        // Opening agent_text pre-seed on first emitted audio chunk at playedMs=0
+        // with the configured lookahead (700 ms default), so short/medium
+        // utterances establish Soniox's lead time immediately on audio emission.
         if (
           !agentTextSentCharsByTurn.has(turnId) &&
           !agentTextEndedTurns.has(turnId)
         ) {
-          const seedText = extractAgentTextGraphemeSafePrefix(
-            spokenText,
-            AGENT_TEXT_PRESEED_MAX_CODE_UNITS
-          );
+          const seedTargetChars = resolveAgentTextTargetChars({
+            text: spokenText,
+            event: { playedMs: 0, audioEnded: false },
+            playedChars: 0,
+            lookaheadMs: devConfig.agentTextLookaheadMs,
+            targetLang,
+            characterStartTimesMs: turnCharStartTimesMsByTurnId.get(turnId),
+          });
+          const seedText =
+            seedTargetChars > 0 ? spokenText.slice(0, seedTargetChars) : '';
           if (seedText && sendAgentText(seedText, false)) {
-            agentTextSentCharsByTurn.set(turnId, seedText.length);
+            agentTextSentCharsByTurn.set(turnId, seedTargetChars);
           }
         }
       }
@@ -1963,6 +2140,10 @@ export async function connectUnifiedLiveBridge(
       }
       agentTextSentCharsByTurn.delete(turnId);
       agentTextEndedTurns.delete(turnId);
+      agentTextLastPlayedCharsByTurn.delete(turnId);
+      agentTextLastTextByTurn.delete(turnId);
+      turnCharStartTimesMsByTurnId.delete(turnId);
+      turnCharTimestampStreamStateByTurnId.delete(turnId);
     }
     options.onOutputTranscript(
       '',
@@ -2081,6 +2262,11 @@ export async function connectUnifiedLiveBridge(
     contextTracker,
     audioSequencer,
     echoTracker,
+    emitAudio: (turnId, chunk, timestamps) => {
+      if (closed || isAborted() || cancelledAudioTurnIds.has(turnId)) return;
+      accumulateTurnCharStartTimes(turnId, timestamps);
+      audioSequencer.pushAudio(turnId, chunk);
+    },
     getOrCreateSonioxTtsClient,
     getExistingSonioxTtsClient: () => sonioxTtsClient,
     setTurnLanguages: (turnId, langs) => {
@@ -3534,34 +3720,59 @@ export async function connectUnifiedLiveBridge(
       if (typeof turnId === 'number' && turnId > 0) {
         // Scope cleanup to the cancelled turn so concurrent/queued turns keep
         // their agent_text echo-suppression offsets and ended markers intact.
-        clearAgentTextTimer(turnId);
-        const hadOpenAgentTextSegment =
-          agentTextSentCharsByTurn.has(turnId) &&
-          !agentTextEndedTurns.has(turnId);
-        agentTextSentCharsByTurn.delete(turnId);
-        markAgentTextEnded(turnId);
-        // Ref-count active open turns: only close the shared agent_text segment
-        // when no other turn still has open playback.
-        if (hadOpenAgentTextSegment && !hasOtherOpenAgentTextTurn(turnId)) {
-          sendAgentText('', true);
-        }
-        clientPlaybackEndedTurnIds.delete(turnId);
-        clientProgressSeenTurns.delete(turnId);
-        serverCompletedTurnIds.delete(turnId);
+        // Flush ONLY already-played unsent text with end_of_segment=true (when
+        // closing the last open turn); drop all unplayed future words.
+        const lastPlayedChars =
+          agentTextLastPlayedCharsByTurn.get(turnId) ?? 0;
+        closeAgentTextTurnWithFlush(turnId, lastPlayedChars);
       } else {
         clearAllAgentTextCleanupTimers();
-        let hasOpenAgentTextSegment = false;
-        for (const id of agentTextSentCharsByTurn.keys()) {
-          if (!agentTextEndedTurns.has(id)) {
-            hasOpenAgentTextSegment = true;
-            break;
+        const openIds = Array.from(agentTextSentCharsByTurn.keys()).filter(
+          (id) => !agentTextEndedTurns.has(id)
+        );
+        if (openIds.length === 1) {
+          const onlyOpenId = openIds[0]!;
+          const lastPlayedChars =
+            agentTextLastPlayedCharsByTurn.get(onlyOpenId) ?? 0;
+          closeAgentTextTurnWithFlush(onlyOpenId, lastPlayedChars);
+        } else if (openIds.length > 1) {
+          for (let index = 0; index < openIds.length; index++) {
+            const id = openIds[index]!;
+            const isLast = index === openIds.length - 1;
+            const text =
+              turnOutputTextById.get(id) ?? agentTextLastTextByTurn.get(id) ?? '';
+            const sentChars = agentTextSentCharsByTurn.get(id) ?? 0;
+            const lastPlayed = snapAgentTextOffsetGraphemeSafeFloor(
+              text,
+              agentTextLastPlayedCharsByTurn.get(id) ?? 0
+            );
+            const flushText =
+              text.length > 0 && lastPlayed > sentChars
+                ? text.slice(sentChars, lastPlayed)
+                : '';
+            markAgentTextEnded(id);
+            if (isLast) {
+              sendAgentText(flushText, true);
+            } else if (flushText) {
+              sendAgentText(flushText, false);
+            }
+            clearAgentTextTurnMaps(id);
           }
+          agentTextSentCharsByTurn.clear();
+          agentTextLastPlayedCharsByTurn.clear();
+          agentTextLastTextByTurn.clear();
+          turnCharStartTimesMsByTurnId.clear();
+          turnCharTimestampStreamStateByTurnId.clear();
+          turnEmittedAudioMsByTurnId.clear();
+          clientPlaybackEndedTurnIds.clear();
+          clientProgressSeenTurns.clear();
+          serverCompletedTurnIds.clear();
         }
-        if (hasOpenAgentTextSegment) {
-          sendAgentText('', true);
-        }
-        agentTextSentCharsByTurn.clear();
-        agentTextEndedTurns.clear();
+        agentTextLastPlayedCharsByTurn.clear();
+        agentTextLastTextByTurn.clear();
+        turnCharStartTimesMsByTurnId.clear();
+        turnCharTimestampStreamStateByTurnId.clear();
+        turnEmittedAudioMsByTurnId.clear();
         clientPlaybackEndedTurnIds.clear();
         clientProgressSeenTurns.clear();
         serverCompletedTurnIds.clear();

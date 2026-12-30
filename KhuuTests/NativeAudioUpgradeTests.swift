@@ -280,10 +280,43 @@ final class NativeAudioUpgradeTests: XCTestCase {
         let dev = try JSONDecoder().decode(ClientDevConfig.self, from: legacyDevJson)
         XCTAssertFalse(dev.echoCancellation)
         XCTAssertEqual(dev.highPassCutoffHz, 80)
-        XCTAssertTrue(dev.voiceProcessingAGC)
+        XCTAssertFalse(dev.voiceProcessingAGC)
+        XCTAssertFalse(dev.vpioAdvancedDucking)
+        XCTAssertEqual(dev.tabletopSessionMode, "videoChat")
         XCTAssertTrue(dev.neuralVadEnabled)
         XCTAssertTrue(dev.ambientSoundAnalysisEnabled)
         XCTAssertTrue(dev.binaryAudioEnabled)
+    }
+
+    func testStageAVpioDefaultsDuckingAndTeardownOrder() {
+        XCTAssertFalse(SessionConnectionStore.defaultVoiceProcessingAGC(for: .tabletopSpeakerphone, gatheringMode: false))
+        XCTAssertFalse(SessionConnectionStore.defaultVoiceProcessingAGC(for: .headsetEarbuds, gatheringMode: true))
+        XCTAssertFalse(SessionConnectionStore.defaultVoiceProcessingAGC(for: .dualRouteWhisper, gatheringMode: false))
+        XCTAssertTrue(SessionConnectionStore.defaultVoiceProcessingAGC(for: .headsetEarbuds, gatheringMode: false))
+        XCTAssertTrue(SessionConnectionStore.defaultVoiceProcessingAGC(for: .carAudio, gatheringMode: false))
+
+        let defaultDuck = LiveAudioEngine.makeOtherAudioDuckingConfiguration(advancedDuckingEnabled: false)
+        XCTAssertFalse(defaultDuck.enableAdvancedDucking)
+        XCTAssertEqual(defaultDuck.duckingLevel, .min)
+
+        let abDuck = LiveAudioEngine.makeOtherAudioDuckingConfiguration(advancedDuckingEnabled: true)
+        XCTAssertTrue(abDuck.enableAdvancedDucking)
+        XCTAssertEqual(abDuck.duckingLevel, .default)
+
+        // iOS 18+ safe teardown order disables VPIO strictly BEFORE stopping the engine.
+        let steps = OSAllocatedUnfairLock(initialState: [EngineTeardownStep]())
+        let engine = AVAudioEngine()
+        LiveAudioEngine.safeStopAndTeardownEngine(engine, players: []) { step in
+            steps.withLock { $0.append(step) }
+        }
+        let recorded = steps.withLock { $0 }
+        let disableIdx = recorded.firstIndex(of: .disableVPIO)
+        let stopIdx = recorded.firstIndex(of: .stopEngine)
+        XCTAssertNotNil(disableIdx)
+        XCTAssertNotNil(stopIdx)
+        if let disableIdx, let stopIdx {
+            XCTAssertLessThan(disableIdx, stopIdx, "setVoiceProcessingEnabled(false) must run before engine.stop()")
+        }
     }
 
 

@@ -237,9 +237,11 @@ final class UIPolishTests: XCTestCase {
         client.outputBusGain -= 1e-7
         XCTAssertEqual(DevSettingCatalog.modifiedCount(client: client, server: server), 0)
 
-        // Flip all 24 client settings + all 8 server settings = 32 total
+        // Flip all 33 client settings + all 9 server settings = 42 total
         client.echoCancellation = false
-        client.voiceProcessingAGC = false
+        client.voiceProcessingAGC = true
+        client.vpioAdvancedDucking = true
+        client.tabletopSessionMode = "voiceChat"
         client.neuralVadEnabled = false
         client.ambientSoundAnalysisEnabled = false
         client.whisperSafeMode = "off"
@@ -251,13 +253,20 @@ final class UIPolishTests: XCTestCase {
         client.speechGatePlaybackHangoverMs = 500
         client.speechGatePreRollMs = 300
         client.speechGateMinOnsetMs = 400
+        client.openStreamDuringAecPlayback = false
+        client.conversationalHoldMs = 0
+        client.comfortFloorGain = 0.0
+        client.idleSilencePauseMs = 8_000
         client.duplexMode = "half-duplex"
         client.echoDecayMinMs = 500
         client.echoDecayMaxMs = 1000
         client.echoPostPlaybackGateMs = 650
         client.uncertainConfidenceThreshold = 0.8
-        client.outputBusGain = 1.25
+        client.outputBusGain = 1.10
+        client.playbackHighPassCutoffHz = 0
+        client.playbackPeakLimiterEnabled = false
         client.ttsOnsetRampMs = 150
+        client.vpioColdStartOnsetRampMs = 20
         client.bargeInFadeOutMs = 40
         client.playbackFirstBurstCushionMs = 130
         client.simultaneousSpeakerDuckGain = 0.85
@@ -269,10 +278,11 @@ final class UIPolishTests: XCTestCase {
         server.geminiLiveTranslateModel = "gemini-4-live-translate"
         server.emitTurnTelemetry = false
         server.echoGuardEnabled = false
+        server.agentTextLookaheadMs = 80
         server.bargeInEnabled = true
         server.simultaneousMinStartChars = 28
 
-        XCTAssertEqual(DevSettingCatalog.modifiedCount(client: client, server: server), 32)
+        XCTAssertEqual(DevSettingCatalog.modifiedCount(client: client, server: server), 42)
     }
 
     func testSampleRateFormattingIncludes44Point1kHz() {
@@ -787,15 +797,30 @@ final class UIPolishTests: XCTestCase {
         let client = ClientDevConfig()
         XCTAssertEqual(client.speechGateIdleRmsMin, 0.0010, accuracy: 1e-9)
         XCTAssertEqual(client.speechGatePlaybackRmsMin, 0.0030, accuracy: 1e-9)
-        XCTAssertEqual(client.idleSilencePauseMs, 8_000, accuracy: 0.001)
+        XCTAssertEqual(client.idleSilencePauseMs, 30_000, accuracy: 0.001)
+        XCTAssertEqual(client.outputBusGain, 0.88, accuracy: 0.001)
+        XCTAssertEqual(client.playbackHighPassCutoffHz, 160, accuracy: 0.001)
+        XCTAssertTrue(client.playbackPeakLimiterEnabled)
         XCTAssertEqual(client.ttsOnsetRampMs, 20, accuracy: 0.001)
+        XCTAssertEqual(client.vpioColdStartOnsetRampMs, 200, accuracy: 0.001)
+        XCTAssertTrue(client.openStreamDuringAecPlayback)
+        XCTAssertEqual(client.conversationalHoldMs, 13_500, accuracy: 0.001)
+        XCTAssertEqual(client.comfortFloorGain, 0.10, accuracy: 0.001)
         XCTAssertEqual(ServerDevConfig.defaultMaxEndpointDelayMs, 1500)
+        XCTAssertEqual(ServerDevConfig.defaultAgentTextLookaheadMs, 700)
 
         let decoded = try JSONDecoder().decode(ClientDevConfig.self, from: Data("{}".utf8))
         XCTAssertEqual(decoded.speechGateIdleRmsMin, 0.0010, accuracy: 1e-9)
         XCTAssertEqual(decoded.speechGatePlaybackRmsMin, 0.0030, accuracy: 1e-9)
-        XCTAssertEqual(decoded.idleSilencePauseMs, 8_000, accuracy: 0.001)
+        XCTAssertEqual(decoded.idleSilencePauseMs, 30_000, accuracy: 0.001)
+        XCTAssertEqual(decoded.outputBusGain, 0.88, accuracy: 0.001)
+        XCTAssertEqual(decoded.playbackHighPassCutoffHz, 160, accuracy: 0.001)
+        XCTAssertTrue(decoded.playbackPeakLimiterEnabled)
         XCTAssertEqual(decoded.ttsOnsetRampMs, 20, accuracy: 0.001)
+        XCTAssertEqual(decoded.vpioColdStartOnsetRampMs, 200, accuracy: 0.001)
+        XCTAssertTrue(decoded.openStreamDuringAecPlayback)
+        XCTAssertEqual(decoded.conversationalHoldMs, 13_500, accuracy: 0.001)
+        XCTAssertEqual(decoded.comfortFloorGain, 0.10, accuracy: 0.001)
     }
 
     @MainActor
@@ -866,6 +891,7 @@ final class UIPolishTests: XCTestCase {
             )
         )
         XCTAssertTrue(SessionConnectionStore.tabletopVoiceIsolationWarningMessage.contains("Control Center"))
+        XCTAssertTrue(SessionConnectionStore.tabletopVoiceIsolationWarningMessage.contains("Wide Spectrum"))
         XCTAssertTrue(SessionConnectionStore.tabletopVoiceIsolationWarningMessage.contains("Standard"))
     }
 

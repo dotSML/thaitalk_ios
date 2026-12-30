@@ -281,17 +281,16 @@ struct MutationHardeningGatheringTests {
         )
     }
 
-    @Test("GATH-26 YIN fallback threshold, boundary skip guards, and parabolic refinement are deterministic")
+    @Test("GATH-26 strict YIN threshold, boundary skip guards, and parabolic refinement are deterministic")
     func gath26YinFallbackSkipAndRefinementBranches() {
-        // Global-minimum fallback (<0.25 but never <0.15) resolves mixed period 28/84.
+        // The old 0.25 global-minimum fallback is removed: mixed period 28/84 never dips <= 0.15.
         let mixed = mutationMixedSquarePCM16(
             samples: 1_200,
             periods: [28, 84],
             amplitudes: [10_000, 6_000]
         )
         let fallbackPitch = SpeakerPitchEstimator.estimateSpeakerPitchHz(pcm16: mixed, sampleRate: 6_000)
-        #expect(fallbackPitch != nil)
-        #expect(abs((fallbackPitch ?? 0) - 107.3) < 1e-9)
+        #expect(fallbackPitch == nil)
 
         // Best-tau exactly at maxLag skips parabolic refinement and yields 75.0 Hz.
         let maxLagPitch = SpeakerPitchEstimator.estimateSpeakerPitchHz(

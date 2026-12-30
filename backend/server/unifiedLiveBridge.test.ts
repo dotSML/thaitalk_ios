@@ -72,6 +72,7 @@ import { attachLiveTranslateWebSocket } from './liveBridge.ts';
 import { resolveServerDevConfig } from './shared/utils/devSettings.ts';
 import {
   SonioxSessionContextTracker,
+  resolveAgentTextTargetChars,
   type SonioxStreamMessage,
 } from './shared/utils/sonioxLiveLogic.ts';
 import {
@@ -145,6 +146,7 @@ async function waitForCondition(
 function createFakeLiveSttSession(options: {
   agentTextFrames?: Array<{ text: string; endOfSegment: boolean }>;
   onStart?: (handlers: LiveSttSessionHandlers) => void;
+  shouldFailAgentText?: () => boolean;
 } = {}): LiveSttSession {
   return {
     backend: 'soniox-stt-rt-v6',
@@ -162,6 +164,7 @@ function createFakeLiveSttSession(options: {
     sendAudioPcm16: () => {},
     sendFinalize: () => true,
     sendAgentText: (text, endOfSegment) => {
+      if (options.shouldFailAgentText?.()) return false;
       options.agentTextFrames?.push({ text, endOfSegment });
       return true;
     },
@@ -11581,7 +11584,7 @@ test('Unified Live paces agent_text echo-suppression frames from playback_progre
     );
     assert.deepEqual(agentFrames()[0], {
       type: 'agent_text',
-      text: 'สวั',
+      text: 'สวัสดีครับ',
       end_of_segment: false,
     });
 
@@ -11594,16 +11597,11 @@ test('Unified Live paces agent_text echo-suppression frames from playback_progre
       audioEnded: true,
     });
     await waitForCondition(
-      () => agentFrames().length === 3,
+      () => agentFrames().length === 2,
       1_000,
-      'remaining playback progress chunk + segment end'
+      'completed playback segment end'
     );
     assert.deepEqual(agentFrames()[1], {
-      type: 'agent_text',
-      text: 'สดีครับ',
-      end_of_segment: false,
-    });
-    assert.deepEqual(agentFrames()[2], {
       type: 'agent_text',
       text: '',
       end_of_segment: true,
@@ -11616,7 +11614,7 @@ test('Unified Live paces agent_text echo-suppression frames from playback_progre
       audioEnded: true,
     });
     await new Promise((r) => setTimeout(r, 25));
-    assert.equal(agentFrames().length, 3);
+    assert.equal(agentFrames().length, 2);
 
     // Cancel while playing an open segment closes it with end_of_segment=true.
     controller.onPlaybackProgress?.({
@@ -11628,18 +11626,23 @@ test('Unified Live paces agent_text echo-suppression frames from playback_progre
       audioEnded: false,
     });
     await waitForCondition(
-      () => agentFrames().length === 4,
+      () => agentFrames().length === 3,
       1_000,
       'turn 2 agent_text chunk'
     );
+    assert.deepEqual(agentFrames()[2], {
+      type: 'agent_text',
+      text: 'ขอบคุณมากครับ',
+      end_of_segment: false,
+    });
     controller.onCancelPlayback();
     await waitForCondition(
-      () => agentFrames().length === 5,
+      () => agentFrames().length === 4,
       1_000,
       'turn 2 cancel segment end'
     );
-    assert.equal(agentFrames()[4]?.end_of_segment, true);
-    assert.equal(agentFrames()[4]?.text, '');
+    assert.equal(agentFrames()[3]?.end_of_segment, true);
+    assert.equal(agentFrames()[3]?.text, '');
   } finally {
     controller?.close();
     wss.close();
@@ -11647,7 +11650,7 @@ test('Unified Live paces agent_text echo-suppression frames from playback_progre
   }
 });
 
-test('agent_text playback pacing falls back to playedMs/durationMs ratio, text.length*55 duration with 250ms floor, and 80ms lookahead', async () => {
+test('agent_text playback pacing uses 700ms word-start lookahead with playedMs/durationMs and duration fallbacks', async () => {
   resetSonioxSttRegionPreferenceForTests();
   const server = http.createServer();
   const wss = new WebSocketServer({ noServer: true });
@@ -11701,29 +11704,29 @@ test('agent_text playback pacing falls back to playedMs/durationMs ratio, text.l
       await waitForCondition(() => agentFrames().length >= count, 1_000, label);
       return agentFrames()[count - 1]!;
     };
-    const text10 = 'abcdefghij';
-
-    // No characterIndex -> playedMs/durationMs proportional fallback: 5/10 * 10 = 5
-    // chars; 80ms lookahead over 1000ms = ceil(0.8) = 1; total 6.
+    const words = 'one two three four five six';
+    // No characterIndex -> playedMs/durationMs ratio: 500/4000 * 27 = 3.375 -> 3.
+    // Horizon 500 + 700 = 1200ms includes words whose proportional start <= 1200ms:
+    // one (0), two (593), three (1185), stopping before four (2074).
     controller.onPlaybackProgress?.({
       turnId: 1,
-      text: text10,
+      text: words,
       playedMs: 500,
-      durationMs: 1000,
+      durationMs: 4000,
       audioEnded: false,
     });
     const proportional = await waitForFrame(1, 'proportional playedMs fallback');
     assert.deepEqual(proportional, {
       type: 'agent_text',
-      text: 'abcdef',
+      text: 'one two three',
       end_of_segment: false,
     });
 
-    // Non-finite characterIndex falls through to proportional branch with Math.round:
-    // 250/1000 * 10 = 2.5 -> 3 chars + 1 lookahead = 4 chars.
+    // Non-finite characterIndex falls through to proportional branch; with a
+    // 1000ms duration and 250ms played, 700ms lookahead covers the full short text.
     controller.onPlaybackProgress?.({
       turnId: 2,
-      text: text10,
+      text: words,
       characterIndex: Number.NaN,
       playedMs: 250,
       durationMs: 1000,
@@ -11732,23 +11735,23 @@ test('agent_text playback pacing falls back to playedMs/durationMs ratio, text.l
     const rounded = await waitForFrame(2, 'non-finite characterIndex fallback');
     assert.deepEqual(rounded, {
       type: 'agent_text',
-      text: 'abcd',
+      text: words,
       end_of_segment: false,
     });
 
-    // Missing durationMs for 10-char text -> max(250, 10*55=550)=550ms; lookahead
-    // ceil(800/550)=2; playedChars falls back to sentChars=0 -> first 2 chars.
+    // Missing durationMs: effectiveDuration = max(250, 10*55=550)=550ms; the
+    // 700ms lookahead with playedMs=500 covers the full 10-char single word.
     controller.onPlaybackProgress?.({
       turnId: 3,
-      text: text10,
+      text: 'abcdefghij',
       playedMs: 500,
       audioEnded: false,
     });
     const defaultDuration = await waitForFrame(3, 'text.length*55 duration fallback');
-    assert.equal(defaultDuration.text, 'ab');
+    assert.equal(defaultDuration.text, 'abcdefghij');
     assert.equal(defaultDuration.end_of_segment, false);
 
-    // 2-char text -> max(250, 110)=250ms floor; lookahead ceil(160/250)=1 -> 1 char.
+    // 2-char text -> max(250, 110)=250ms floor; 700ms lookahead covers both chars.
     controller.onPlaybackProgress?.({
       turnId: 4,
       text: 'ab',
@@ -11756,7 +11759,7 @@ test('agent_text playback pacing falls back to playedMs/durationMs ratio, text.l
       audioEnded: false,
     });
     const floorDuration = await waitForFrame(4, '250ms duration floor');
-    assert.equal(floorDuration.text, 'a');
+    assert.equal(floorDuration.text, 'ab');
     assert.equal(floorDuration.end_of_segment, false);
 
     // playedMs > durationMs clamps playedChars to text.length and sends full text
@@ -11775,31 +11778,31 @@ test('agent_text playback pacing falls back to playedMs/durationMs ratio, text.l
       end_of_segment: false,
     });
 
-    // Close the extra turns 2-5 without emitting trailers so turn 1 is the last
-    // open agent_text turn when its audioEnded trailer is tested below.
+    // Cancel turns 2-5 while turn 1 remains open: the shared segment stays open.
     for (const closedTurnId of [2, 3, 4, 5]) {
       controller.onCancelPlayback?.(closedTurnId);
     }
+    await new Promise((resolve) => setTimeout(resolve, 25));
     assert.equal(agentFrames().length, 5);
+    assert.equal(
+      agentFrames().some((frame) => frame.end_of_segment === true),
+      false
+    );
 
-    // audioEnded forces all remaining chars for turn 1 (sent=6) then closes segment.
+    // audioEnded completion flushes all remaining chars for turn 1 together
+    // with end_of_segment=true in a single closing frame (sent=13).
     controller.onPlaybackProgress?.({
       turnId: 1,
-      text: text10,
+      text: words,
       audioEnded: true,
     });
-    const remainder = await waitForFrame(6, 'turn 1 audioEnded remainder');
-    assert.deepEqual(remainder, {
+    const closing = await waitForFrame(6, 'turn 1 audioEnded closing remainder');
+    assert.deepEqual(closing, {
       type: 'agent_text',
-      text: 'ghij',
-      end_of_segment: false,
-    });
-    const trailer = await waitForFrame(7, 'turn 1 audioEnded trailer');
-    assert.deepEqual(trailer, {
-      type: 'agent_text',
-      text: '',
+      text: ' four five six',
       end_of_segment: true,
     });
+    assert.equal(agentFrames().length, 6);
   } finally {
     controller?.close();
     wss.close();
@@ -12336,17 +12339,13 @@ test('Soniox Gemini Polish replaces output, syncs server text for agent_text and
     });
     const agentFrames = () =>
       receivedFrames.filter((frame) => frame.type === 'agent_text');
-    await waitForCondition(() => agentFrames().length >= 2, 2_000, 'agent_text frames');
+    await waitForCondition(() => agentFrames().length >= 1, 2_000, 'agent_text frames');
     assert.deepEqual(agentFrames()[0], {
       type: 'agent_text',
       text: 'สวัสดีครับผม',
-      end_of_segment: false,
-    });
-    assert.deepEqual(agentFrames()[1], {
-      type: 'agent_text',
-      text: '',
       end_of_segment: true,
     });
+    assert.equal(agentFrames().length, 1);
   } finally {
     restoreMockFetch();
     restoreGeminiKey();
@@ -12787,8 +12786,8 @@ async function runSimultaneousStreamingScenario(
 
     const agentFrames = () =>
       sttFrames.filter((frame) => frame.type === 'agent_text');
-    // First emitted audio chunk immediately pre-seeds a tight <=16-char opening
-    // agent_text prefix, closing the ~250ms blind window during short TTS playback.
+    // First emitted audio chunk immediately pre-seeds the 700ms opening agent_text
+    // lookahead lead, word-gated to the first clause's spoken text.
     await waitForCondition(
       () => agentFrames().length === 1,
       1_000,
@@ -12798,9 +12797,8 @@ async function runSimultaneousStreamingScenario(
     assert.equal(preseedFrame.end_of_segment, false);
     assert.ok(
       typeof preseedFrame.text === 'string' &&
-        preseedFrame.text.length > 0 &&
-        preseedFrame.text.length <= 16,
-      `${modelId} opening agent_text pre-seed must be non-empty and <=16 chars`
+        preseedFrame.text.length > 0,
+      `${modelId} opening agent_text pre-seed must be non-empty`
     );
     const turnOutputSoFar = outputs
       .filter((o) => o.turnId === turnId)
@@ -12808,8 +12806,8 @@ async function runSimultaneousStreamingScenario(
       .join('');
     assert.equal(
       String(preseedFrame.text),
-      turnOutputSoFar.slice(0, 16),
-      `${modelId} opening agent_text pre-seed must be the first <=16 chars of spoken text`
+      turnOutputSoFar.trimEnd(),
+      `${modelId} opening agent_text pre-seed must cover the 700ms word-gated clause prefix`
     );
     controller.onPlaybackProgress?.({
       turnId,
@@ -12828,10 +12826,6 @@ async function runSimultaneousStreamingScenario(
     assert.ok(
       typeof firstAgent.text === 'string' && firstAgent.text.length > 0,
       'Confirmed playback progress must feed non-empty agent_text'
-    );
-    assert.ok(
-      String(firstAgent.text).length <= 16,
-      'opening agent_text pre-seed/lookahead must stay capped at 16 chars'
     );
     assert.ok(
       turnOutputSoFar.startsWith(String(firstAgent.text)),
@@ -12960,9 +12954,9 @@ async function runSimultaneousStreamingScenario(
     );
     assert.equal(
       agentFrames()
-        .filter((frame) => frame.end_of_segment !== true)
         .map((frame) => (typeof frame.text === 'string' ? frame.text : ''))
-        .join(''),
+        .join('')
+        .trimEnd(),
       fullOutput.trimEnd()
     );
     assert.ok(ttsConnections >= 1, 'Expected Soniox TTS WebSocket connection');
@@ -12983,7 +12977,7 @@ async function runSimultaneousStreamingScenario(
   }
 }
 
-test('Simultaneous Speech streams clause-paced Soniox TTS before <end>, paces agent_text from playback_progress without pre-seeding, and bypasses polish on soniox_sts_v6 and soniox_gemini_polish', async () => {
+test('Simultaneous Speech streams clause-paced Soniox TTS before <end>, pre-seeds 700ms agent_text and paces from playback_progress, and bypasses polish on soniox_sts_v6 and soniox_gemini_polish', async () => {
   await runSimultaneousStreamingScenario('soniox_sts_v6');
   await runSimultaneousStreamingScenario('soniox_gemini_polish');
 });
@@ -14692,6 +14686,11 @@ test('Scoped onCancelPlayback(turnId) preserves other turns agent_text offsets a
       throw new Error('Expected turn 2 agent_text chunk text');
     }
     const turn2FirstChunk = rawTurn2FirstChunk;
+    assert.equal(
+      turn2FirstChunk,
+      turn2Text,
+      '700ms lookahead covers the full short turn 2 text'
+    );
 
     // Scoped cancel of turn 1 while turn 2 still has open playback must NOT send
     // end_of_segment (ref-counted shared segment stays open for turn 2).
@@ -14715,8 +14714,8 @@ test('Scoped onCancelPlayback(turnId) preserves other turns agent_text offsets a
     await new Promise((resolve) => setTimeout(resolve, 25));
     assert.equal(agentFrames().length, 2);
 
-    // Turn 2's sent-character offset survived the scoped cancel: only the
-    // remaining suffix is emitted, then its own end_of_segment trailer.
+    // Turn 2's sent-character offset survived the scoped cancel: the 700ms
+    // lookahead already covered the full short text, so completion closes cleanly.
     controller.onPlaybackProgress?.({
       turnId: 2,
       text: turn2Text,
@@ -14726,14 +14725,12 @@ test('Scoped onCancelPlayback(turnId) preserves other turns agent_text offsets a
       audioEnded: true,
     });
     await waitForCondition(
-      () => agentFrames().length === 4,
+      () => agentFrames().length === 3,
       1_000,
-      'turn 2 remaining suffix + segment end'
+      'turn 2 segment end'
     );
-    assert.equal(agentFrames()[2]?.end_of_segment, false);
-    assert.equal(agentFrames()[2]?.text, turn2Text.slice(turn2FirstChunk.length));
-    assert.equal(agentFrames()[3]?.end_of_segment, true);
-    assert.equal(agentFrames()[3]?.text, '');
+    assert.equal(agentFrames()[2]?.end_of_segment, true);
+    assert.equal(agentFrames()[2]?.text, '');
   } finally {
     controller?.close();
     wss.close();
@@ -19083,47 +19080,60 @@ test('agent_text out-of-order playback_progress (turn 2 before turn 1, late fram
     requireWs(sttWs, 'Out-of-order STT');
     const agentFrames = () =>
       sttFrames.filter((frame) => frame.type === 'agent_text');
-    const turn1Text = 'สวัสดีครับ';
-    const turn2Text = 'ขอบคุณมากครับ';
-    const chunkFor = (text: string, characterIndex: number) => {
-      const lookahead = Math.max(1, Math.ceil((text.length * 80) / 1000));
-      return text.slice(0, Math.min(text.length, characterIndex + lookahead));
+    const turn1Text = 'one two three four five six seven eight nine ten';
+    const turn2Text = 'alpha beta gamma delta epsilon zeta eta theta';
+    const chunkFor = (
+      text: string,
+      playedMs: number,
+      characterIndex: number
+    ) => {
+      const target = resolveAgentTextTargetChars({
+        text,
+        event: { playedMs, durationMs: 5000, audioEnded: false },
+        playedChars: characterIndex,
+        targetLang: 'en',
+      });
+      return text.slice(0, Math.min(text.length, target));
     };
+    const turn2FirstChunk = chunkFor(turn2Text, 200, 2);
+    const turn1FirstChunk = chunkFor(turn1Text, 300, 3);
+    assert.ok(turn2FirstChunk.length < turn2Text.length);
+    assert.ok(turn1FirstChunk.length < turn1Text.length);
 
     // Turn 2 reports playback progress BEFORE turn 1 (parallel pipeline completion order).
     controller.onPlaybackProgress?.({
       turnId: 2,
       text: turn2Text,
       playedMs: 200,
-      durationMs: 1000,
+      durationMs: 5000,
       characterIndex: 2,
       audioEnded: false,
     });
     await waitForCondition(() => agentFrames().length === 1, 1_000, 'turn 2 chunk');
-    assert.equal(agentFrames()[0]?.text, chunkFor(turn2Text, 2));
-    assert.ok(!String(agentFrames()[0]?.text).includes('สวัสดี'));
+    assert.equal(agentFrames()[0]?.text, turn2FirstChunk);
+    assert.ok(!String(agentFrames()[0]?.text).includes('one'));
 
     // Turn 1 opens its own independent offset on the shared segment.
     controller.onPlaybackProgress?.({
       turnId: 1,
       text: turn1Text,
       playedMs: 300,
-      durationMs: 1000,
+      durationMs: 5000,
       characterIndex: 3,
       audioEnded: false,
     });
     await waitForCondition(() => agentFrames().length === 2, 1_000, 'turn 1 chunk');
     const turn1First = agentFrames()[1]?.text;
-    assert.equal(turn1First, chunkFor(turn1Text, 3));
-    assert.ok(!String(turn1First).includes('ขอบ'));
+    assert.equal(turn1First, turn1FirstChunk);
+    assert.ok(!String(turn1First).includes('alpha'));
 
     // Turn 2 ends while turn 1 is still open: suffix must stream, but shared segment
     // must remain open (no premature end_of_segment).
     controller.onPlaybackProgress?.({
       turnId: 2,
       text: turn2Text,
-      playedMs: 1000,
-      durationMs: 1000,
+      playedMs: 5000,
+      durationMs: 5000,
       characterIndex: turn2Text.length,
       audioEnded: true,
     });
@@ -19132,38 +19142,36 @@ test('agent_text out-of-order playback_progress (turn 2 before turn 1, late fram
       1_000,
       'turn 2 suffix'
     );
-    assert.equal(agentFrames()[2]?.text, turn2Text.slice(chunkFor(turn2Text, 2).length));
+    assert.equal(
+      agentFrames()[2]?.text,
+      turn2Text.slice(turn2FirstChunk.length)
+    );
     assert.equal(
       agentFrames().some((frame) => frame.end_of_segment === true),
       false,
       'turn 2 end must not close the segment while turn 1 is still open'
     );
 
-    // Turn 1 ends: remaining suffix + exactly one final trailer.
+    // Turn 1 ends: remaining suffix flushed with end_of_segment=true closes once.
     controller.onPlaybackProgress?.({
       turnId: 1,
       text: turn1Text,
-      playedMs: 1000,
-      durationMs: 1000,
+      playedMs: 5000,
+      durationMs: 5000,
       characterIndex: turn1Text.length,
       audioEnded: true,
     });
     await waitForCondition(
       () => agentFrames().filter((frame) => frame.end_of_segment === true).length === 1,
       1_000,
-      'single final trailer'
+      'single final closing frame'
     );
     assert.deepEqual(agentFrames()[3], {
       type: 'agent_text',
-      text: turn1Text.slice(chunkFor(turn1Text, 3).length),
-      end_of_segment: false,
-    });
-    assert.deepEqual(agentFrames()[4], {
-      type: 'agent_text',
-      text: '',
+      text: turn1Text.slice(turn1FirstChunk.length),
       end_of_segment: true,
     });
-    assert.equal(agentFrames().length, 5);
+    assert.equal(agentFrames().length, 4);
 
     // Late frames after both turns ended must be ignored with zero extra output.
     controller.onPlaybackProgress?.({
@@ -19191,7 +19199,7 @@ test('agent_text out-of-order playback_progress (turn 2 before turn 1, late fram
       audioEnded: true,
     });
     await new Promise((resolve) => setTimeout(resolve, 60));
-    assert.equal(agentFrames().length, 5);
+    assert.equal(agentFrames().length, 4);
     assert.equal(
       agentFrames().filter((frame) => frame.end_of_segment === true).length,
       1
@@ -19362,15 +19370,13 @@ test('agent_text early audioEnded before server turnComplete closes once on non-
         `${liveModel} must not emit a duplicate final agent_text trailer`
       );
       assert.equal(controller.getUsageStats?.()?.agentTextSafetyFires, 0);
-      assert.ok(
-        agentFrames().some(
-          (frame) =>
-            typeof frame.text === 'string' &&
-            frame.text.length > 0 &&
-            frame.end_of_segment !== true
-        ),
-        `${liveModel} must stream agent_text chunks before the early trailer`
-      );
+      assert.deepEqual(agentFrames(), [
+        {
+          type: 'agent_text',
+          text: 'สวัสดีครับ',
+          end_of_segment: true,
+        },
+      ]);
     } finally {
       controller?.close();
       wss.close();
@@ -19734,7 +19740,7 @@ test('Unified Live opening agent_text pre-seed is grapheme-safe for Thai combini
       sourceLang: 'en',
       targetLang: 'th',
       outputText: `${thaiBases}\u0E48ข้าวครับ`,
-      expectedPrefix: thaiBases.slice(0, 15),
+      expectedPrefix: `${thaiBases}\u0E48`,
     },
     {
       direction: 'th-to-en',
@@ -19826,7 +19832,17 @@ test('Unified Live opening agent_text pre-seed is grapheme-safe for Thai combini
       const preseed = sttFrames.find((frame) => frame.type === 'agent_text');
       assert.equal(preseed?.end_of_segment, false);
       assert.equal(preseed?.text, entry.expectedPrefix);
-      assert.equal(String(preseed?.text).length <= 16, true);
+      const preseedText = String(preseed?.text ?? '');
+      // 700ms pre-seed must remain grapheme-safe: no dangling surrogate or split cluster.
+      assert.equal(/[\uD800-\uDBFF]$/.test(preseedText), false);
+      const remainder = entry.outputText.slice(preseedText.length);
+      assert.equal(
+        entry.targetLang === 'th'
+          ? /^[\u0E30-\u0E3A\u0E45-\u0E4E]/.test(remainder)
+          : /^[\uDC00-\uDFFF]/.test(remainder),
+        false,
+        `pre-seed must not leave a combining mark/low surrogate dangling at the remainder`
+      );
     } finally {
       controller?.close();
       wss.close();
@@ -20582,7 +20598,7 @@ test('Unified Live appends consecutiveStalls to asr_stall details, escalates loc
       characterIndex: 4,
     });
     assert.deepEqual(agentTextFrames, [
-      { text: 'hello', endOfSegment: false },
+      { text: 'hello world', endOfSegment: false },
     ]);
 
     handlers.onHealthEvent({
@@ -20718,7 +20734,7 @@ test('Unified Live settles open agent_text turns before asr_stall and periodic-s
     });
     handlers.onBeforeAsrStallSwap();
     assert.deepEqual(agentTextFrames, [
-      { text: 'hello', endOfSegment: false },
+      { text: 'hello world', endOfSegment: false },
       { text: '', endOfSegment: true },
     ]);
 
@@ -20731,9 +20747,9 @@ test('Unified Live settles open agent_text turns before asr_stall and periodic-s
     });
     handlers.onBeforeSocketCommit('periodic-session-refresh');
     assert.deepEqual(agentTextFrames, [
-      { text: 'hello', endOfSegment: false },
+      { text: 'hello world', endOfSegment: false },
       { text: '', endOfSegment: true },
-      { text: 'secon', endOfSegment: false },
+      { text: 'second turn', endOfSegment: false },
       { text: '', endOfSegment: true },
     ]);
   } finally {
@@ -21297,6 +21313,359 @@ test('Unified Live cuts off mid-stream input repetition loops, withholds looped 
     assert.equal(rotated.reconnect_token, undefined);
     assert.equal(rotated.last_request, undefined);
     assert.equal(rotated.model, 'stt-rt-v6');
+  } finally {
+    controller?.close();
+    wss.close();
+    await closeServer(server);
+  }
+});
+
+test('agent_text lookahead honors live agentTextLookaheadMs dev config overrides', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const originalConnect = Object.getOwnPropertyDescriptor(
+    SonioxSttSession,
+    'connect'
+  );
+  assert.ok(originalConnect, 'SonioxSttSession.connect must exist');
+  const agentTextFrames: Array<{ text: string; endOfSegment: boolean }> = [];
+  const fakeSession = createFakeLiveSttSession({ agentTextFrames });
+  SonioxSttSession.connect = async () =>
+    fakeSession as unknown as SonioxSttSession;
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null =
+    null;
+  try {
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_agent_text_lookahead_dev_override',
+      params: makeBaseParams({
+        liveModel: 'soniox_gemini_polish',
+        liveTts: 'soniox-tts-rt-v2',
+        direction: 'en-to-th',
+        turnMode: 'auto',
+        textOnly: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: () => {},
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+    });
+    const text = 'one two three four five six seven eight nine ten';
+
+    controller.onPlaybackProgress?.({
+      turnId: 1,
+      text,
+      playedMs: 0,
+      durationMs: 4000,
+      audioEnded: false,
+    });
+    assert.equal(agentTextFrames[0]?.text, 'one two three');
+    assert.equal(agentTextFrames[0]?.endOfSegment, false);
+
+    const lowered = controller.updateDevConfig?.({
+      agentTextLookaheadMs: 80,
+    });
+    assert.ok(lowered);
+    assert.equal(lowered.appliedDevConfig.agentTextLookaheadMs, 80);
+    assert.deepEqual(lowered.pendingRestartKeys, []);
+    controller.onPlaybackProgress?.({
+      turnId: 2,
+      text,
+      playedMs: 0,
+      durationMs: 4000,
+      audioEnded: false,
+    });
+    assert.equal(agentTextFrames[1]?.text, 'one');
+    assert.equal(agentTextFrames[1]?.endOfSegment, false);
+
+    const raised = controller.updateDevConfig?.({
+      agentTextLookaheadMs: 1200,
+    });
+    assert.ok(raised);
+    assert.equal(raised.appliedDevConfig.agentTextLookaheadMs, 1200);
+    controller.onPlaybackProgress?.({
+      turnId: 3,
+      text,
+      playedMs: 0,
+      durationMs: 4000,
+      audioEnded: false,
+    });
+    assert.equal(agentTextFrames[2]?.text, 'one two three four');
+    assert.equal(agentTextFrames[2]?.endOfSegment, false);
+  } finally {
+    controller?.close();
+    Object.defineProperty(SonioxSttSession, 'connect', originalConnect);
+  }
+});
+
+test('barge-in truncated audioEnded and onCancelPlayback flush only played unsent agent_text with end_of_segment and drop future words', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const originalConnect = Object.getOwnPropertyDescriptor(
+    SonioxSttSession,
+    'connect'
+  );
+  assert.ok(originalConnect, 'SonioxSttSession.connect must exist');
+  const agentTextFrames: Array<{ text: string; endOfSegment: boolean }> = [];
+  let failNextAgentText = false;
+  const fakeSession = createFakeLiveSttSession({
+    agentTextFrames,
+    shouldFailAgentText: () => {
+      if (!failNextAgentText) return false;
+      failNextAgentText = false;
+      return true;
+    },
+  });
+  SonioxSttSession.connect = async () =>
+    fakeSession as unknown as SonioxSttSession;
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null =
+    null;
+  try {
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_agent_text_bargein_flush',
+      params: makeBaseParams({
+        liveModel: 'soniox_gemini_polish',
+        liveTts: 'soniox-tts-rt-v2',
+        direction: 'en-to-th',
+        turnMode: 'auto',
+        textOnly: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: () => {},
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+    });
+    const text = 'one two three four';
+
+    // Truncated playback first event: flush only the played slice (5 chars) with
+    // end_of_segment=true; never send unplayed future words.
+    controller.onPlaybackProgress?.({
+      turnId: 1,
+      text,
+      playedMs: 200,
+      durationMs: 4000,
+      characterIndex: 5,
+      audioEnded: true,
+    });
+    assert.deepEqual(agentTextFrames[0], {
+      text: 'one t',
+      endOfSegment: true,
+    });
+    assert.equal(agentTextFrames.length, 1);
+
+    // Lookahead sent 3 chars; barge-in at 5 played chars flushes ONLY the played
+    // unsent suffix ' t' with end_of_segment=true.
+    controller.onPlaybackProgress?.({
+      turnId: 2,
+      text,
+      playedMs: 0,
+      durationMs: 4000,
+      characterIndex: 0,
+      audioEnded: false,
+    });
+    assert.deepEqual(agentTextFrames[1], {
+      text: 'one',
+      endOfSegment: false,
+    });
+    controller.onPlaybackProgress?.({
+      turnId: 2,
+      text,
+      playedMs: 200,
+      durationMs: 4000,
+      characterIndex: 5,
+      audioEnded: true,
+    });
+    assert.deepEqual(agentTextFrames[2], {
+      text: ' t',
+      endOfSegment: true,
+    });
+
+    // Cancel with lookahead already ahead of playback closes with an empty
+    // end_of_segment frame and drops unplayed future words.
+    controller.onPlaybackProgress?.({
+      turnId: 3,
+      text,
+      playedMs: 0,
+      durationMs: 4000,
+      characterIndex: 0,
+      audioEnded: false,
+    });
+    assert.deepEqual(agentTextFrames[3], {
+      text: 'one',
+      endOfSegment: false,
+    });
+    controller.onCancelPlayback?.(3);
+    assert.deepEqual(agentTextFrames[4], {
+      text: '',
+      endOfSegment: true,
+    });
+
+    // Cancel with played-but-unsent chars (previous lookahead send failed) flushes
+    // only text.slice(sentChars, lastPlayedChars) with end_of_segment=true.
+    failNextAgentText = true;
+    controller.onPlaybackProgress?.({
+      turnId: 4,
+      text,
+      playedMs: 200,
+      durationMs: 4000,
+      characterIndex: 5,
+      audioEnded: false,
+    });
+    assert.equal(agentTextFrames.length, 5);
+    controller.onCancelPlayback?.(4);
+    assert.deepEqual(agentTextFrames[5], {
+      text: 'one t',
+      endOfSegment: true,
+    });
+    assert.equal(agentTextFrames.length, 6);
+  } finally {
+    controller?.close();
+    Object.defineProperty(SonioxSttSession, 'connect', originalConnect);
+  }
+});
+
+test('Soniox TTS onAudio timestamps thread into agent_text word-start lookahead gating', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  let sttWs: WebSocket | null = null;
+  const sttFrames: Array<Record<string, unknown>> = [];
+  const translatedText = 'one two three four';
+  const startsSec = Array.from({ length: translatedText.length }, (_, i) =>
+    i < 4
+      ? i * 0.05
+      : i < 8
+        ? 2.0 + (i - 4) * 0.05
+        : i < 13
+          ? 4.0 + (i - 8) * 0.05
+          : 6.0 + (i - 13) * 0.05
+  );
+  const endsSec = startsSec.map((value) => value + 0.05);
+
+  server.on('upgrade', (req, socket, head) => {
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      if (req.url?.includes('tts')) {
+        ws.on('message', (raw) => {
+          const text = wsRawDataToUtf8(raw);
+          if (!text.startsWith('{')) return;
+          const msg = JSON.parse(text) as Record<string, unknown>;
+          if (
+            typeof msg.stream_id !== 'string' ||
+            typeof msg.text !== 'string' ||
+            msg.text.length === 0
+          ) {
+            return;
+          }
+          ws.send(
+            JSON.stringify({
+              stream_id: msg.stream_id,
+              audio: Buffer.alloc(4800, 0x22).toString('base64'),
+              audio_end: msg.text_end === true,
+              character_start_times_seconds: startsSec,
+              character_end_times_seconds: endsSec,
+            })
+          );
+        });
+        return;
+      }
+      sttWs = ws;
+      ws.on('message', (raw) => {
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        sttFrames.push(msg);
+        handleSonioxSttPing(ws, msg);
+      });
+    });
+  });
+  const port = await listenEphemeral(server);
+  let controller: SonioxLiveBridgeController | null = null;
+  try {
+    let audioTurnId = 0;
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_tts_timestamps_agent_text',
+      params: makeBaseParams({
+        direction: 'th-to-en',
+        partnerLang: 'en',
+        turnMode: 'auto',
+        liveModel: 'soniox_sts_v6',
+        liveTts: 'soniox-tts-rt-v2',
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: (_chunk, turnId) => {
+        audioTurnId = turnId;
+        return true;
+      },
+      onTurnComplete: () => {},
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      ttsCandidateUrls: [`ws://127.0.0.1:${port}/tts-websocket`],
+      trailingSettleMs: 60,
+      maxSettleMs: 200,
+      manualFinalizeSettleMs: 40,
+      manualFinalizeMaxSettleMs: 120,
+      manualFinalizeWaitEmptyMs: 300,
+    });
+    const ws = requireWs(sttWs, 'STT');
+    ws.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'สวัสดีครับ',
+            is_final: true,
+            language: 'th',
+            translation_status: 'original',
+          },
+          {
+            text: translatedText,
+            is_final: true,
+            language: 'en',
+            source_language: 'th',
+            translation_status: 'translation',
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    const agentFrames = () =>
+      sttFrames.filter((frame) => frame.type === 'agent_text');
+    await waitForCondition(
+      () => audioTurnId > 0 && agentFrames().length >= 1,
+      2_500,
+      'timestamped TTS pre-seed agent_text'
+    );
+    // Aligned timestamps: word 'two' starts at 2000ms, outside the 700ms opening
+    // horizon, so the pre-seed is only 'one' (proportional fallback would include
+    // 'one two three').
+    assert.deepEqual(agentFrames()[0], {
+      type: 'agent_text',
+      text: 'one',
+      end_of_segment: false,
+    });
+
+    controller.onPlaybackProgress?.({
+      turnId: audioTurnId,
+      text: translatedText,
+      playedMs: 2000,
+      durationMs: 6000,
+      audioEnded: false,
+    });
+    await waitForCondition(
+      () => agentFrames().length >= 2,
+      1_000,
+      'timestamp-gated agent_text progress chunk'
+    );
+    assert.deepEqual(agentFrames()[1], {
+      type: 'agent_text',
+      text: ' two',
+      end_of_segment: false,
+    });
   } finally {
     controller?.close();
     wss.close();

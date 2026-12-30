@@ -89,7 +89,7 @@ test('estimateSpeakerPitchHz accurately tracks male, neutral, and female voiced 
   const subPitch = estimateSpeakerPitchHz(sub, 16000);
   assert.ok(subPitch !== null && Math.abs(subPitch - 130) < 3, `Expected ~130Hz, got ${subPitch}`);
 
-  // Silence, ultra-quiet (< 0.012 RMS), white noise, and too-short buffers return null
+  // Silence, ultra-quiet (< 0.0035 RMS), white noise, and too-short buffers return null
   assert.equal(estimateSpeakerPitchHz(Buffer.alloc(3200), 16000), null);
   assert.equal(estimateSpeakerPitchHz(synthVoicedPcm16(120, 200, 16000, 0.004), 16000), null);
   assert.equal(estimateSpeakerPitchHz(synthWhiteNoisePcm16(300, 16000), 16000), null);
@@ -1095,4 +1095,64 @@ test('FaceToFaceVoiceCloneTracker resets pending enrollment on sample-rate switc
   );
   assert.equal(stillStarved.readyForClone, false);
   assert.deepEqual(starved.getPendingCloneSlots(), []);
+});
+
+test('estimateSpeakerPitchHz tracks -46/-48 dBFS soft voices after peak normalization to 0.25 while rejecting sub-floor RMS and white noise', () => {
+  // -46 dBFS RMS (~0.0050): peak amplitude ~0.010.
+  const softMale46 = estimateSpeakerPitchHz(
+    synthVoicedPcm16(115, 250, 16000, 0.01),
+    16000
+  );
+  assert.ok(
+    softMale46 !== null && Math.abs(softMale46 - 115) < 3,
+    `Expected ~115Hz at -46 dBFS, got ${softMale46}`
+  );
+  const softFemale46 = estimateSpeakerPitchHz(
+    synthVoicedPcm16(225, 250, 16000, 0.01),
+    16000
+  );
+  assert.ok(
+    softFemale46 !== null && Math.abs(softFemale46 - 225) < 4,
+    `Expected ~225Hz at -46 dBFS, got ${softFemale46}`
+  );
+
+  // -48 dBFS RMS (~0.0040): peak amplitude ~0.008.
+  const softMale48 = estimateSpeakerPitchHz(
+    synthVoicedPcm16(120, 250, 16000, 0.008),
+    16000
+  );
+  assert.ok(
+    softMale48 !== null && Math.abs(softMale48 - 120) < 3,
+    `Expected ~120Hz at -48 dBFS, got ${softMale48}`
+  );
+  const softFemale48 = estimateSpeakerPitchHz(
+    synthVoicedPcm16(215, 250, 8000, 0.008),
+    8000
+  );
+  assert.ok(
+    softFemale48 !== null && Math.abs(softFemale48 - 215) < 4,
+    `Expected ~215Hz at -48 dBFS @8k, got ${softFemale48}`
+  );
+
+  // Segment peak below 0.0035 returns null immediately; frame RMS below
+  // 0.0035 also returns null even when the segment peak clears the floor.
+  assert.equal(
+    estimateSpeakerPitchHz(synthVoicedPcm16(120, 250, 16000, 0.003), 16000),
+    null
+  );
+  assert.equal(
+    estimateSpeakerPitchHz(synthVoicedPcm16(120, 250, 16000, 0.006), 16000),
+    null
+  );
+  // White noise has no CMNDF dip <= 0.15 and must never produce a false F0.
+  for (const amplitude of [0.008, 0.05, 0.15, 0.35]) {
+    assert.equal(
+      estimateSpeakerPitchHz(
+        synthWhiteNoisePcm16(300, 16000, amplitude),
+        16000
+      ),
+      null,
+      `white noise amplitude ${amplitude} must be unvoiced`
+    );
+  }
 });

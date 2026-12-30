@@ -174,6 +174,7 @@ final class AudioCapturePipeline: @unchecked Sendable {
     private var captureScratchSamples: [Float] = []
     private var continuousClosedGateSilenceMs: Double = 0
     private var isIdleSilencePaused: Bool = false
+    private var lastGateStreamState: SpeechGateStreamState = .closedSilence
 
     init(
         stateStore: AudioEngineStateStore,
@@ -389,6 +390,7 @@ final class AudioCapturePipeline: @unchecked Sendable {
             self.telemetry.resetThrottle()
             self.continuousClosedGateSilenceMs = 0
             self.isIdleSilencePaused = false
+            self.lastGateStreamState = .closedSilence
         }
     }
 
@@ -410,6 +412,7 @@ final class AudioCapturePipeline: @unchecked Sendable {
             self.consecutiveConvertFailures = 0
             self.continuousClosedGateSilenceMs = 0
             self.isIdleSilencePaused = false
+            self.lastGateStreamState = .closedSilence
             guard self.activeDspGeneration < nextGeneration else { return }
             self.captureConverter = nil
             self.captureTargetFormat = nil
@@ -426,34 +429,50 @@ final class AudioCapturePipeline: @unchecked Sendable {
         dspQueue.async { [weak self] in
             self?.continuousClosedGateSilenceMs = 0
             self?.isIdleSilencePaused = false
+            self?.lastGateStreamState = .closedSilence
         }
     }
 
     func resetIdleSilencePauseOnDspQueue() {
         continuousClosedGateSilenceMs = 0
         isIdleSilencePaused = false
+        lastGateStreamState = .closedSilence
     }
 
     /// DSP-queue-only read of whether idle silence pause is suppressing upstream frames.
     var isIdleSilencePausedOnDspQueue: Bool { isIdleSilencePaused }
 
+    private static func allowsDeepIdlePause(for streamState: SpeechGateStreamState) -> Bool {
+        switch streamState {
+        case .comfortFloor, .closedSilence:
+            return true
+        case .unitySpeech, .unityPlaybackOpen, .unityConversationalHold, .comfortCrossfade:
+            return false
+        }
+    }
+
     /// Advances the closed-gate idle-silence pause state machine on `dspQueue`.
-    /// Returns `true` when redundant zero-PCM frames should be suppressed.
+    /// Returns `true` when redundant frames should be suppressed during deep idle (`> 30 s`).
     func updateIdleSilencePauseOnDspQueue(
         gateOpen: Bool,
         modelOrPlaybackActive: Bool,
         config: AudioCaptureConfig,
-        frameDurationMs: Double = 20
+        frameDurationMs: Double = 20,
+        streamState: SpeechGateStreamState = .closedSilence
     ) -> Bool {
         let safeFrameMs = (frameDurationMs.isFinite && frameDurationMs > 0)
             ? frameDurationMs
             : Self.defaultFrameDurationMs
-        if gateOpen || modelOrPlaybackActive {
+        if gateOpen || modelOrPlaybackActive || streamState == .unityPlaybackOpen {
             continuousClosedGateSilenceMs = 0
             isIdleSilencePaused = false
         }
-        if !gateOpen && !modelOrPlaybackActive {
-            accumulateClosedGateSilence(frameDurationMs: safeFrameMs, config: config)
+        if !gateOpen && !modelOrPlaybackActive && streamState != .unityPlaybackOpen {
+            accumulateClosedGateSilence(
+                frameDurationMs: safeFrameMs,
+                config: config,
+                streamState: streamState
+            )
         }
         return isIdleSilencePaused
     }
@@ -464,11 +483,18 @@ final class AudioCapturePipeline: @unchecked Sendable {
             && config.idleSilencePauseMs > 0
     }
 
-    private func accumulateClosedGateSilence(frameDurationMs: Double, config: AudioCaptureConfig) {
+    private func accumulateClosedGateSilence(
+        frameDurationMs: Double,
+        config: AudioCaptureConfig,
+        streamState: SpeechGateStreamState
+    ) {
         if isIdlePauseEligible(config) {
             continuousClosedGateSilenceMs += frameDurationMs
-            if continuousClosedGateSilenceMs >= config.idleSilencePauseMs {
+            if continuousClosedGateSilenceMs >= config.idleSilencePauseMs
+                && Self.allowsDeepIdlePause(for: streamState) {
                 isIdleSilencePaused = true
+            } else {
+                isIdleSilencePaused = false
             }
         } else {
             continuousClosedGateSilenceMs = 0
@@ -476,9 +502,10 @@ final class AudioCapturePipeline: @unchecked Sendable {
         }
     }
 
-    /// Pre-gate phase of the per-frame idle-silence pause update. Uses the gate phase from before
-    /// this frame so the returned suppression flag can be passed into `LiveSpeechGate` with zero
-    /// read-before-update drift (pre-roll entries always match what upstream actually sent).
+    /// Pre-gate phase of the per-frame idle-silence pause update. Uses the gate phase and stream
+    /// state from before this frame so the returned suppression flag matches what upstream actually
+    /// sent (pre-roll entries never create phantom clock debt). Never pauses while the gate is in
+    /// playback-open, conversational-hold, or comfort-crossfade states.
     func beginIdleSilencePauseForFrameOnDspQueue(
         previousGateOpen: Bool,
         modelOrPlaybackActive: Bool,
@@ -489,30 +516,42 @@ final class AudioCapturePipeline: @unchecked Sendable {
             gateOpen: previousGateOpen,
             modelOrPlaybackActive: modelOrPlaybackActive,
             config: config,
-            frameDurationMs: frameDurationMs
+            frameDurationMs: frameDurationMs,
+            streamState: lastGateStreamState
         )
     }
 
     /// Post-gate reconciliation for the per-frame idle-silence pause update. If the gate actually
-    /// opened on this frame the pause state resets; if it just closed (`previousGateOpen == true`)
-    /// this frame is accounted once as closed-gate silence.
+    /// opened on this frame (or stays in unity hold/playback/crossfade) pause resets to false;
+    /// once `> idleSilencePauseMs` elapses in `.comfortFloor`/`.closedSilence`, uplink packets pause.
     func finishIdleSilencePauseForFrameOnDspQueue(
         previousGateOpen: Bool,
         gateOpen: Bool,
         modelOrPlaybackActive: Bool,
         config: AudioCaptureConfig,
-        frameDurationMs: Double = 20
+        frameDurationMs: Double = 20,
+        streamState: SpeechGateStreamState = .closedSilence
     ) -> Bool {
+        lastGateStreamState = streamState
         let safeFrameMs = (frameDurationMs.isFinite && frameDurationMs > 0)
             ? frameDurationMs
             : Self.defaultFrameDurationMs
-        if gateOpen || modelOrPlaybackActive {
+        if gateOpen || modelOrPlaybackActive || streamState == .unityPlaybackOpen {
             continuousClosedGateSilenceMs = 0
             isIdleSilencePaused = false
             return isIdleSilencePaused
         }
         if previousGateOpen {
-            accumulateClosedGateSilence(frameDurationMs: safeFrameMs, config: config)
+            accumulateClosedGateSilence(
+                frameDurationMs: safeFrameMs,
+                config: config,
+                streamState: streamState
+            )
+        } else if !Self.allowsDeepIdlePause(for: streamState) {
+            isIdleSilencePaused = false
+        } else if isIdlePauseEligible(config),
+                  continuousClosedGateSilenceMs >= config.idleSilencePauseMs {
+            isIdleSilencePaused = true
         }
         return isIdleSilencePaused
     }

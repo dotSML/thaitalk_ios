@@ -750,20 +750,26 @@ final class AudioPipelineHardeningTests: XCTestCase {
 
     // MARK: - Far-field tabletop capture
 
-    func testTabletopSpeakerphoneOptionsIncludeFarFieldOnlyForTabletopFarField() {
+    func testTabletopSpeakerphoneUsesVideoChatAndOmitsFarFieldAndHFP() {
+        XCTAssertEqual(
+            AudioSessionCoordinator.resolvedTabletopSessionMode("videoChat"),
+            .videoChat
+        )
+        XCTAssertEqual(
+            AudioSessionCoordinator.resolvedTabletopSessionMode("unknown"),
+            .videoChat
+        )
+        XCTAssertEqual(
+            AudioSessionCoordinator.resolvedTabletopSessionMode("voiceChat"),
+            .voiceChat
+        )
+
         let tabletop = AudioSessionCoordinator.tabletopSpeakerphoneOptions(for: .tabletopFarField)
-        XCTAssertTrue(tabletop.contains(.farFieldInput))
+        // iOS 26.2 .farFieldInput is a Bluetooth HFP accessory option; never set it on built-in mic.
+        XCTAssertFalse(tabletop.contains(.farFieldInput))
         XCTAssertTrue(tabletop.contains(.defaultToSpeaker))
         // Never enable HFP on tabletop speakerphone: pocketed AirPods must not hijack to mono HFP.
         XCTAssertFalse(tabletop.contains(.allowBluetoothHFP))
-
-        let fallback = AudioSessionCoordinator.tabletopSpeakerphoneOptions(
-            for: .tabletopFarField,
-            includeFarField: false
-        )
-        XCTAssertFalse(fallback.contains(.farFieldInput))
-        XCTAssertTrue(fallback.contains(.defaultToSpeaker))
-        XCTAssertFalse(fallback.contains(.allowBluetoothHFP))
 
         let handheld = AudioSessionCoordinator.tabletopSpeakerphoneOptions(for: .handheldDirectional)
         XCTAssertFalse(handheld.contains(.farFieldInput))
@@ -771,22 +777,126 @@ final class AudioPipelineHardeningTests: XCTestCase {
         XCTAssertFalse(handheld.contains(.allowBluetoothHFP))
     }
 
-    func testTabletopFarFieldRejectionCacheSuppressesRetriesUntilReset() {
-        defer { AudioSessionCoordinator.resetTabletopFarFieldRejectionCacheForTesting() }
-        AudioSessionCoordinator.resetTabletopFarFieldRejectionCacheForTesting()
+    func testBuiltInMicDriftPredicateDetectsPortCapsuleAndPolarPatternDrift() {
+        // Already pinned to built-in Front Omnidirectional -> no repin needed.
+        XCTAssertFalse(
+            AudioSessionCoordinator.needsBuiltInMicRepin(
+                currentInputPorts: [.builtInMic],
+                selectedOrientation: .front,
+                selectedLocation: .upper,
+                selectedPolarPattern: .omnidirectional,
+                desiredOrientation: .front,
+                desiredLocation: .upper,
+                desiredPolarPattern: .omnidirectional
+            )
+        )
+        // Bluetooth HFP hijacked input -> must repin.
+        XCTAssertTrue(
+            AudioSessionCoordinator.needsBuiltInMicRepin(
+                currentInputPorts: [.bluetoothHFP],
+                selectedOrientation: .front,
+                selectedLocation: .upper,
+                selectedPolarPattern: .omnidirectional,
+                desiredOrientation: .front,
+                desiredLocation: .upper,
+                desiredPolarPattern: .omnidirectional
+            )
+        )
+        // Back capsule selected -> always disqualified, must repin.
+        XCTAssertTrue(
+            AudioSessionCoordinator.needsBuiltInMicRepin(
+                currentInputPorts: [.builtInMic],
+                selectedOrientation: .back,
+                selectedLocation: .lower,
+                selectedPolarPattern: .omnidirectional,
+                desiredOrientation: .front,
+                desiredLocation: .upper,
+                desiredPolarPattern: .omnidirectional
+            )
+        )
+        // VPIO reset polar pattern to cardioid -> must repin.
+        XCTAssertTrue(
+            AudioSessionCoordinator.needsBuiltInMicRepin(
+                currentInputPorts: [.builtInMic],
+                selectedOrientation: .front,
+                selectedLocation: .upper,
+                selectedPolarPattern: .cardioid,
+                desiredOrientation: .front,
+                desiredLocation: .upper,
+                desiredPolarPattern: .omnidirectional
+            )
+        )
+    }
 
-        XCTAssertTrue(AudioSessionCoordinator.shouldAttemptTabletopFarField(for: .tabletopFarField))
-        XCTAssertFalse(AudioSessionCoordinator.shouldAttemptTabletopFarField(for: .handheldDirectional))
+    @MainActor
+    func testPostEngineStartMicVerificationFiresAfterDelayAndCancelsOnDeactivate() async {
+        let coordinator = AudioSessionCoordinator()
+        coordinator.sessionActivationOverrideForTesting = { _, _ in true }
+        coordinator.postStartMicVerifyDelayMsForTesting = 15
+        let verifyCount = OSAllocatedUnfairLock(initialState: 0)
+        coordinator.postStartMicVerifyHookForTesting = { _ in
+            verifyCount.withLock { $0 += 1 }
+            return false
+        }
 
-        AudioSessionCoordinator.markTabletopFarFieldRejected()
+        XCTAssertTrue(coordinator.ensureActive(profile: .tabletopSpeakerphone, intent: .tabletopFarField))
+        coordinator.schedulePostEngineStartMicVerification()
+        try? await Task.sleep(for: .milliseconds(80))
+        AudioSessionCoordinator.sessionIOQueue.sync {}
+        XCTAssertEqual(verifyCount.withLock { $0 }, 1)
 
-        XCTAssertFalse(AudioSessionCoordinator.shouldAttemptTabletopFarField(for: .tabletopFarField))
-        XCTAssertFalse(AudioSessionCoordinator.shouldAttemptTabletopFarField(for: .handheldDirectional))
+        // Rapid deactivate cancels a pending post-start verification before it can fire.
+        coordinator.postStartMicVerifyDelayMsForTesting = 120
+        coordinator.schedulePostEngineStartMicVerification()
+        coordinator.deactivate()
+        try? await Task.sleep(for: .milliseconds(180))
+        AudioSessionCoordinator.sessionIOQueue.sync {}
+        XCTAssertEqual(verifyCount.withLock { $0 }, 1)
+    }
 
-        AudioSessionCoordinator.resetTabletopFarFieldRejectionCacheForTesting()
+    @MainActor
+    func testDelayedSessionDeactivationRunsAfterDelayAndCancelsOnRapidReapply() async {
+        let coordinator = AudioSessionCoordinator()
+        let deactivateCalls = OSAllocatedUnfairLock(initialState: 0)
+        coordinator.hardwareApplyOverrideForTesting = { profile, _ in
+            HardwareApplyOutcome(
+                effectiveProfile: profile,
+                isDualRouteActive: false,
+                isSharedAirPodsSessionConfigured: false,
+                isSharedAirPodsStereoReady: nil,
+                fallbackNotice: nil,
+                errorMessage: nil,
+                cancelSharedAirPodsRechecks: false,
+                scheduleSharedAirPodsRecheck: false
+            )
+        }
+        coordinator.hardwareDeactivateOverrideForTesting = {
+            deactivateCalls.withLock { $0 += 1 }
+        }
+        coordinator.sessionDeactivateDelayMsForTesting = 80
 
-        XCTAssertTrue(AudioSessionCoordinator.shouldAttemptTabletopFarField(for: .tabletopFarField))
-        XCTAssertFalse(AudioSessionCoordinator.shouldAttemptTabletopFarField(for: .handheldDirectional))
+        coordinator.apply(profile: .tabletopSpeakerphone, intent: .tabletopFarField)
+        AudioSessionCoordinator.sessionIOQueue.sync {}
+        try? await Task.sleep(for: .milliseconds(30))
+
+        // Deactivate then immediately reapply within the delay window -> deactivation is cancelled.
+        coordinator.deactivate()
+        XCTAssertEqual(deactivateCalls.withLock { $0 }, 0)
+        coordinator.apply(profile: .tabletopSpeakerphone, intent: .tabletopFarField)
+        try? await Task.sleep(for: .milliseconds(140))
+        AudioSessionCoordinator.sessionIOQueue.sync {}
+        XCTAssertEqual(deactivateCalls.withLock { $0 }, 0)
+
+        // Deactivate without reapply -> fires after the configured delay.
+        coordinator.deactivate()
+        XCTAssertEqual(deactivateCalls.withLock { $0 }, 0)
+        // A second redundant deactivate() within the 500 ms delay window must NOT drop
+        // the pending hardware deactivation.
+        coordinator.deactivate()
+        XCTAssertEqual(deactivateCalls.withLock { $0 }, 0)
+        try? await Task.sleep(for: .milliseconds(150))
+        AudioSessionCoordinator.sessionIOQueue.sync {}
+        XCTAssertEqual(deactivateCalls.withLock { $0 }, 1)
     }
 
     func testAmbientSoundTrackerDoesNotTreatChatterAsRejectedNoise() {
@@ -1393,10 +1503,106 @@ final class AudioPipelineHardeningTests: XCTestCase {
         XCTAssertFalse(pipeline.isIdleSilencePausedOnDspQueue)
     }
 
-    func testLiveAudioEngineDefaultTTSRampAndIdlePauseAreTuned() {
+    func testLiveAudioEngineDefaultTTSRampOutputGainAndDeepIdlePauseAreTuned() {
         let config = AudioCaptureConfig()
         XCTAssertEqual(config.ttsOnsetRampMs, 20.0, accuracy: 0.0001)
-        XCTAssertEqual(config.idleSilencePauseMs, 8_000.0, accuracy: 0.0001)
+        XCTAssertEqual(config.vpioColdStartOnsetRampMs, 200.0, accuracy: 0.0001)
+        XCTAssertEqual(config.outputBusGain, 0.88, accuracy: 0.0001)
+        XCTAssertEqual(config.playbackHighPassCutoffHz, 160.0, accuracy: 0.0001)
+        XCTAssertTrue(config.playbackPeakLimiterEnabled)
+        XCTAssertEqual(config.idleSilencePauseMs, 30_000.0, accuracy: 0.0001)
+
+        // Stage B cold-start 200 ms onset ramp applies ONLY on unconverged speaker lanes.
+        XCTAssertEqual(
+            AudioPlaybackPipeline.resolveOnsetRampMs(
+                ttsOnsetRampMs: 20,
+                coldStartRampMs: 200,
+                isVpioConvergedOnCurrentRoute: false,
+                isSpeakerAudibleLane: true
+            ),
+            200,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            AudioPlaybackPipeline.resolveOnsetRampMs(
+                ttsOnsetRampMs: 20,
+                coldStartRampMs: 200,
+                isVpioConvergedOnCurrentRoute: true,
+                isSpeakerAudibleLane: true
+            ),
+            20,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            AudioPlaybackPipeline.resolveOnsetRampMs(
+                ttsOnsetRampMs: 20,
+                coldStartRampMs: 200,
+                isVpioConvergedOnCurrentRoute: false,
+                isSpeakerAudibleLane: false
+            ),
+            20,
+            accuracy: 0.001
+        )
+
+        // Default outputVolume clamps strictly to [0.2, 1.0]; DevSettings A/B permits up to 1.15.
+        XCTAssertEqual(LiveAudioEngine.clampedOutputVolume(for: 0.88, allowOverUnity: false), 0.88, accuracy: 1e-5)
+        XCTAssertEqual(LiveAudioEngine.clampedOutputVolume(for: 1.10, allowOverUnity: false), 1.0, accuracy: 1e-5)
+        XCTAssertEqual(LiveAudioEngine.clampedOutputVolume(for: 1.10, allowOverUnity: true), 1.10, accuracy: 1e-5)
+        XCTAssertEqual(LiveAudioEngine.clampedOutputVolume(for: 1.50, allowOverUnity: true), 1.15, accuracy: 1e-5)
+    }
+
+    func testCapturePipelineNeverPausesDuringConversationalHoldOrCrossfadeAndPausesInComfortFloorAfterDeepIdle() {
+        let stateStore = AudioEngineStateStore()
+        let dspQueue = DispatchQueue(label: "ee.personal.khuu.tests.deep-idle")
+        let telemetry = AudioTelemetryPublisher()
+        let pipeline = AudioCapturePipeline(stateStore: stateStore, dspQueue: dspQueue, telemetry: telemetry)
+
+        var config = AudioCaptureConfig()
+        config.turnMode = "auto"
+        config.isSonioxIdlePauseEligible = true
+        config.idleSilencePauseMs = 60
+
+        dspQueue.sync {
+            // Even past 60 ms elapsed, conversational hold and crossfade MUST keep uplink streaming.
+            for _ in 0..<5 {
+                _ = pipeline.beginIdleSilencePauseForFrameOnDspQueue(
+                    previousGateOpen: false,
+                    modelOrPlaybackActive: false,
+                    config: config,
+                    frameDurationMs: 20
+                )
+                let paused = pipeline.finishIdleSilencePauseForFrameOnDspQueue(
+                    previousGateOpen: false,
+                    gateOpen: false,
+                    modelOrPlaybackActive: false,
+                    config: config,
+                    frameDurationMs: 20,
+                    streamState: .unityConversationalHold
+                )
+                XCTAssertFalse(paused)
+            }
+            let pausedDuringCrossfade = pipeline.finishIdleSilencePauseForFrameOnDspQueue(
+                previousGateOpen: false,
+                gateOpen: false,
+                modelOrPlaybackActive: false,
+                config: config,
+                frameDurationMs: 20,
+                streamState: .comfortCrossfade
+            )
+            XCTAssertFalse(pausedDuringCrossfade)
+
+            // Once settled into comfortFloor past idleSilencePauseMs, deep-idle pauses uplink.
+            let pausedInComfortFloor = pipeline.finishIdleSilencePauseForFrameOnDspQueue(
+                previousGateOpen: false,
+                gateOpen: false,
+                modelOrPlaybackActive: false,
+                config: config,
+                frameDurationMs: 20,
+                streamState: .comfortFloor
+            )
+            XCTAssertTrue(pausedInComfortFloor)
+            pipeline.resetIdleSilencePauseOnDspQueue()
+        }
     }
 
     func testAudioTelemetryPublisherFreezesUpwardAdaptationBelowHighSnrThreshold() {
@@ -1448,7 +1654,7 @@ final class AudioPipelineHardeningTests: XCTestCase {
 
     // MARK: - Audio regression hardening
 
-    func testPrioritizedFarFieldDataSourcesPrefersFrontTopUpperOverBottom() {
+    func testPrioritizedFarFieldDataSourcesPrefersFrontTopUpperAndDisqualifiesBack() {
         let bottom = FarFieldDataSourceStub(dataSourceName: "Bottom", orientation: .bottom, location: .lower)
         let back = FarFieldDataSourceStub(dataSourceName: "Back", orientation: .back, location: .lower)
         let upper = FarFieldDataSourceStub(dataSourceName: "Upper", orientation: nil, location: .upper)
@@ -1460,14 +1666,17 @@ final class AudioPipelineHardeningTests: XCTestCase {
         ]) { ($0.orientation, $0.location) }
         XCTAssertEqual(
             ordered.map(\.dataSourceName),
-            ["Front", "Upper", "Top", "Bottom", "Back"],
-            "Far-field tabletop capture must prioritize Front, then Top/Upper, over Bottom/Back"
+            ["Front", "Upper", "Top", "Bottom"],
+            "Far-field tabletop capture must prioritize Front, then Top/Upper, over Bottom, and disqualify Back"
         )
 
-        // System order remains the stable tie-breaker within each priority tier.
+        // Back capsule is strictly disqualified when face-up on a table.
         XCTAssertEqual(
             AudioSessionCoordinator.prioritizedFarFieldOrder([bottom, back]) { ($0.orientation, $0.location) }.map(\.dataSourceName),
-            ["Bottom", "Back"]
+            ["Bottom"]
+        )
+        XCTAssertTrue(
+            AudioSessionCoordinator.prioritizedFarFieldOrder([back]) { ($0.orientation, $0.location) }.isEmpty
         )
         XCTAssertEqual(
             AudioSessionCoordinator.prioritizedFarFieldOrder([front, top]) { ($0.orientation, $0.location) }.map(\.dataSourceName),

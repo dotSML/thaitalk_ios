@@ -86,10 +86,22 @@ final class AdaptiveEchoShieldTests: XCTestCase {
         XCTAssertTrue(early.shielded)
         XCTAssertEqual(early.reason, .decayTail)
 
+        // Non-AEC fallback widens default decay floor to 550 ms (inside 500-800 ms)
+        let earlyAfter360 = shield.evaluate(
+            makeInput(
+                nowMs: endedAt + 420,
+                playbackEndedAtMs: endedAt,
+                frameRms: 0.003,
+                noiseFloor: 0.005
+            )
+        )
+        XCTAssertTrue(earlyAfter360.shielded)
+        XCTAssertEqual(earlyAfter360.reason, .decayTail)
+
         for step in 0..<2 {
             let settling = shield.evaluate(
                 makeInput(
-                    nowMs: endedAt + 380 + Double(step * 20),
+                    nowMs: endedAt + 560 + Double(step * 20),
                     playbackEndedAtMs: endedAt,
                     frameRms: 0.003,
                     noiseFloor: 0.005
@@ -100,7 +112,7 @@ final class AdaptiveEchoShieldTests: XCTestCase {
 
         let reopened = shield.evaluate(
             makeInput(
-                nowMs: endedAt + 420,
+                nowMs: endedAt + 600,
                 playbackEndedAtMs: endedAt,
                 frameRms: 0.003,
                 noiseFloor: 0.005
@@ -111,9 +123,11 @@ final class AdaptiveEchoShieldTests: XCTestCase {
         XCTAssertEqual(reopened.reason, .open)
     }
 
-    func testDefaultPostPlaybackEchoGateIs360msAndDisarmIsSafe() {
+    func testDefaultPostPlaybackEchoGateAndNonAecWidenedFloorAndDisarmIsSafe() {
         XCTAssertEqual(AdaptiveEchoShield.decayMinDefaultMs, 360)
         XCTAssertEqual(AdaptiveEchoShield.postPlaybackGateDefaultMs, 360)
+        XCTAssertEqual(AdaptiveEchoShield.nonAecDecayMinDefaultMs, 550)
+        XCTAssertEqual(AdaptiveEchoShield.routeWidenedNonAecDecayMinDefaultMs, 680)
         let shield = AdaptiveEchoShield()
         let earlyAfter360 = shield.evaluate(
             makeInput(

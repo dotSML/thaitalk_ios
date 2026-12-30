@@ -386,6 +386,76 @@ public enum PCMCodec {
         return applyFadeOutPCM16(decoded, fadeMs: fadeMs, sampleRate: sampleRate).base64EncodedString()
     }
 
+    /// Linearly scales every Int16LE sample by a finite clamped gain `>= 0`.
+    public static func scalePCM16(_ pcm16: Data, gain: Double) -> Data {
+        let sampleCount = pcm16.count / 2
+        guard sampleCount > 0 else { return Data() }
+        let safeGain = gain.isFinite ? max(0.0, gain) : 0.0
+        if safeGain == 0.0 {
+            return Data(count: sampleCount * 2)
+        }
+        var out = Data(count: sampleCount * 2)
+        pcm16.withUnsafeBytes { src in
+            out.withUnsafeMutableBytes { dst in
+                for i in 0..<sampleCount {
+                    let raw = src.loadUnaligned(fromByteOffset: i * 2, as: Int16.self)
+                    let sample = Double(Int16(littleEndian: raw))
+                    let scaled = jsRound(sample * safeGain)
+                    let clamped = max(pcm16ClampMin, min(pcm16ClampMax, scaled))
+                    let outSample = Int16(clamped)
+                    dst.storeBytes(of: outSample.littleEndian, toByteOffset: i * 2, as: Int16.self)
+                }
+            }
+        }
+        return out
+    }
+
+    /// Applies a raised-cosine gain crossfade from `startGain` to `endGain` over
+    /// `rampTotalSamples` starting at `rampOffsetSamples`, returning the advanced offset.
+    /// Samples at or after `rampTotalSamples` hold `endGain`.
+    public static func applyGainRampPCM16(
+        _ pcm16: Data,
+        startGain: Double,
+        endGain: Double,
+        rampTotalSamples: Int,
+        rampOffsetSamples: Int
+    ) -> (data: Data, nextOffsetSamples: Int) {
+        let sampleCount = pcm16.count / 2
+        let safeStart = startGain.isFinite ? max(0.0, startGain) : 0.0
+        let safeEnd = endGain.isFinite ? max(0.0, endGain) : 0.0
+        let total = max(0, rampTotalSamples)
+        let initialOffset = max(0, rampOffsetSamples)
+        let nextOffset: Int = total > 0 ? min(total, initialOffset + sampleCount) : 0
+        guard sampleCount > 0 else { return (Data(), nextOffset) }
+
+        var out = Data(count: sampleCount * 2)
+        var offset = initialOffset
+        pcm16.withUnsafeBytes { src in
+            out.withUnsafeMutableBytes { dst in
+                for i in 0..<sampleCount {
+                    let gain: Double
+                    if total <= 0 || offset >= total {
+                        gain = safeEnd
+                    } else {
+                        let progress = Double(offset) / Double(total)
+                        let weight = 0.5 * (1.0 - cos(Double.pi * progress))
+                        gain = safeStart + (safeEnd - safeStart) * weight
+                    }
+                    let raw = src.loadUnaligned(fromByteOffset: i * 2, as: Int16.self)
+                    let sample = Double(Int16(littleEndian: raw))
+                    let scaled = jsRound(sample * gain)
+                    let clamped = max(pcm16ClampMin, min(pcm16ClampMax, scaled))
+                    let outSample = Int16(clamped)
+                    dst.storeBytes(of: outSample.littleEndian, toByteOffset: i * 2, as: Int16.self)
+                    if total > 0 && offset < total {
+                        offset += 1
+                    }
+                }
+            }
+        }
+        return (out, nextOffset)
+    }
+
     /// Losslessly coalesces raw PCM16LE chunks into one (or two balanced) sample-aligned frames.
     public static func coalescePCM16Chunks(
         _ chunks: [Data],

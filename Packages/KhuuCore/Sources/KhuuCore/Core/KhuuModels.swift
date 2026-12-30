@@ -1287,7 +1287,10 @@ public struct UserSettings: Codable, Sendable, Equatable {
 
 public struct ClientDevConfig: Codable, Sendable, Equatable {
     private static let defaultEchoCancellation = true
-    private static let defaultVoiceProcessingAGC = true
+    private static let defaultVoiceProcessingAGC = false
+    private static let defaultVpioAdvancedDucking = false
+    private static let defaultTabletopSessionMode = "videoChat"
+    private static let supportedTabletopSessionModes: Set<String> = ["videoChat", "voiceChat"]
     private static let defaultNeuralVadEnabled = true
     private static let defaultAmbientSoundAnalysisEnabled = true
     private static let defaultHighPassCutoffHz = 65.0
@@ -1299,13 +1302,13 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
     private static let defaultSpeechGatePlaybackHangoverMs = 700.0
     private static let defaultSpeechGatePreRollMs = 400.0
     private static let defaultSpeechGateMinOnsetMs = 40.0
-    private static let defaultIdleSilencePauseMs = 8_000.0
+    private static let defaultIdleSilencePauseMs = 30_000.0
     private static let defaultDuplexMode = "auto"
     private static let defaultEchoDecayMinMs = 360.0
     private static let defaultEchoDecayMaxMs = 920.0
     private static let defaultEchoPostPlaybackGateMs = 360.0
     private static let defaultUncertainConfidenceThreshold = 0.75
-    private static let defaultOutputBusGain = 1.1
+    private static let defaultOutputBusGain = 0.88
     private static let defaultTtsOnsetRampMs = 20.0
     private static let defaultBargeInFadeOutMs = 25.0
     private static let defaultPlaybackFirstBurstCushionMs = 55.0
@@ -1313,9 +1316,22 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
     private static let minimumSimultaneousSpeakerDuckGain = 0.35
     private static let maximumSimultaneousSpeakerDuckGain = 1.0
     private static let defaultBinaryAudioEnabled = true
+    private static let defaultPlaybackHighPassCutoffHz = 160.0
+    private static let maximumPlaybackHighPassCutoffHz = 250.0
+    private static let defaultPlaybackPeakLimiterEnabled = true
+    private static let defaultVpioColdStartOnsetRampMs = 200.0
+    private static let maximumVpioColdStartOnsetRampMs = 500.0
+    private static let defaultOpenStreamDuringAecPlayback = true
+    private static let defaultConversationalHoldMs = 13_500.0
+    private static let maximumConversationalHoldMs = 30_000.0
+    private static let defaultComfortFloorGain = 0.10
+    private static let minimumComfortFloorGain = 0.0
+    private static let maximumComfortFloorGain = 0.5
 
     public var echoCancellation: Bool = true
-    public var voiceProcessingAGC: Bool = true
+    public var voiceProcessingAGC: Bool = false
+    public var vpioAdvancedDucking: Bool = false
+    public var tabletopSessionMode: String = "videoChat"
     public var neuralVadEnabled: Bool = true
     public var ambientSoundAnalysisEnabled: Bool = true
     public var highPassCutoffHz: Double = 65
@@ -1327,24 +1343,32 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
     public var speechGatePlaybackHangoverMs: Double = 700
     public var speechGatePreRollMs: Double = 400
     public var speechGateMinOnsetMs: Double = 40
-    public var idleSilencePauseMs: Double = 8_000
+    public var idleSilencePauseMs: Double = 30_000
     public var duplexMode: String = "auto"
     public var echoDecayMinMs: Double = 360
     public var echoDecayMaxMs: Double = 920
     public var echoPostPlaybackGateMs: Double = 360
     public var uncertainConfidenceThreshold: Double = 0.75
-    public var outputBusGain: Double = 1.1
+    public var outputBusGain: Double = 0.88
     public var ttsOnsetRampMs: Double = 20
     public var bargeInFadeOutMs: Double = 25
     public var playbackFirstBurstCushionMs: Double = 55
     public var simultaneousSpeakerDuckGain: Double = 0.62
     public var binaryAudioEnabled: Bool = true
+    public var playbackHighPassCutoffHz: Double = 160
+    public var playbackPeakLimiterEnabled: Bool = true
+    public var vpioColdStartOnsetRampMs: Double = 200
+    public var openStreamDuringAecPlayback: Bool = true
+    public var conversationalHoldMs: Double = 13_500
+    public var comfortFloorGain: Double = 0.10
 
     public init() {}
 
     private enum CodingKeys: String, CodingKey {
         case echoCancellation
         case voiceProcessingAGC
+        case vpioAdvancedDucking
+        case tabletopSessionMode
         case neuralVadEnabled
         case ambientSoundAnalysisEnabled
         case highPassCutoffHz
@@ -1368,6 +1392,12 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
         case playbackFirstBurstCushionMs
         case simultaneousSpeakerDuckGain
         case binaryAudioEnabled
+        case playbackHighPassCutoffHz
+        case playbackPeakLimiterEnabled
+        case vpioColdStartOnsetRampMs
+        case openStreamDuringAecPlayback
+        case conversationalHoldMs
+        case comfortFloorGain
     }
 
     private static func decodeValue<T: Decodable>(
@@ -1393,6 +1423,21 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
             from: c,
             default: Self.defaultVoiceProcessingAGC
         )
+        vpioAdvancedDucking = try Self.decodeValue(
+            Bool.self,
+            forKey: .vpioAdvancedDucking,
+            from: c,
+            default: Self.defaultVpioAdvancedDucking
+        )
+        let rawTabletopSessionMode = try Self.decodeValue(
+            String.self,
+            forKey: .tabletopSessionMode,
+            from: c,
+            default: Self.defaultTabletopSessionMode
+        )
+        tabletopSessionMode = Self.supportedTabletopSessionModes.contains(rawTabletopSessionMode)
+            ? rawTabletopSessionMode
+            : Self.defaultTabletopSessionMode
         neuralVadEnabled = try Self.decodeValue(
             Bool.self,
             forKey: .neuralVadEnabled,
@@ -1537,6 +1582,66 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
             from: c,
             default: Self.defaultBinaryAudioEnabled
         )
+        let rawPlaybackHighPassCutoffHz = try Self.decodeValue(
+            Double.self,
+            forKey: .playbackHighPassCutoffHz,
+            from: c,
+            default: Self.defaultPlaybackHighPassCutoffHz
+        )
+        playbackHighPassCutoffHz = rawPlaybackHighPassCutoffHz.isFinite
+            ? min(
+                Self.maximumPlaybackHighPassCutoffHz,
+                max(0.0, rawPlaybackHighPassCutoffHz)
+            )
+            : Self.defaultPlaybackHighPassCutoffHz
+        playbackPeakLimiterEnabled = try Self.decodeValue(
+            Bool.self,
+            forKey: .playbackPeakLimiterEnabled,
+            from: c,
+            default: Self.defaultPlaybackPeakLimiterEnabled
+        )
+        let rawVpioColdStartOnsetRampMs = try Self.decodeValue(
+            Double.self,
+            forKey: .vpioColdStartOnsetRampMs,
+            from: c,
+            default: Self.defaultVpioColdStartOnsetRampMs
+        )
+        vpioColdStartOnsetRampMs = rawVpioColdStartOnsetRampMs.isFinite
+            ? min(
+                Self.maximumVpioColdStartOnsetRampMs,
+                max(0.0, rawVpioColdStartOnsetRampMs)
+            )
+            : Self.defaultVpioColdStartOnsetRampMs
+        openStreamDuringAecPlayback = try Self.decodeValue(
+            Bool.self,
+            forKey: .openStreamDuringAecPlayback,
+            from: c,
+            default: Self.defaultOpenStreamDuringAecPlayback
+        )
+        let rawConversationalHoldMs = try Self.decodeValue(
+            Double.self,
+            forKey: .conversationalHoldMs,
+            from: c,
+            default: Self.defaultConversationalHoldMs
+        )
+        conversationalHoldMs = rawConversationalHoldMs.isFinite
+            ? min(
+                Self.maximumConversationalHoldMs,
+                max(0.0, rawConversationalHoldMs)
+            )
+            : Self.defaultConversationalHoldMs
+        let rawComfortFloorGain = try Self.decodeValue(
+            Double.self,
+            forKey: .comfortFloorGain,
+            from: c,
+            default: Self.defaultComfortFloorGain
+        )
+        comfortFloorGain = rawComfortFloorGain.isFinite
+            ? min(
+                Self.maximumComfortFloorGain,
+                max(Self.minimumComfortFloorGain, rawComfortFloorGain)
+            )
+            : Self.defaultComfortFloorGain
     }
 }
 
@@ -1544,6 +1649,7 @@ public struct ServerDevConfig: Codable, Sendable, Equatable {
     public static let defaultMaxEndpointDelayMs = 1500
     public static let defaultEmitTurnTelemetry = false
     public static let defaultSimultaneousMinStartChars = 22
+    public static let defaultAgentTextLookaheadMs = 700
     public static let supportedSonioxRegions: Set<String> = ["auto", "eu", "global"]
 
     public var maxEndpointDelayMs: Int?
@@ -1554,6 +1660,7 @@ public struct ServerDevConfig: Codable, Sendable, Equatable {
     public var bargeInEnabled: Bool?
     public var emitTurnTelemetry: Bool?
     public var simultaneousMinStartChars: Int?
+    public var agentTextLookaheadMs: Int?
 
     public init() {}
 

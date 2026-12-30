@@ -85,6 +85,10 @@ public final class AdaptiveEchoShield: Sendable {
     public static let decayMinDefaultMs: Double = 360
     /// Route-widened decay floor used for Bluetooth / external playback routes.
     public static let routeWidenedDecayMinDefaultMs: Double = 540
+    /// Widened default decay floor used when hardware AEC is not confirmed.
+    public static let nonAecDecayMinDefaultMs: Double = 550
+    /// Route-widened non-AEC decay floor used for Bluetooth / external playback routes.
+    public static let routeWidenedNonAecDecayMinDefaultMs: Double = 680
     public static let decayMaxDefaultMs: Double = 920
     public static let decayQuietMs: Double = 60
     /// Post-drain residual echo gate window for half-duplex / external-replay playback.
@@ -266,21 +270,15 @@ public final class AdaptiveEchoShield: Sendable {
 
         // Production callers pass the standard (360 ms) or route-widened (540 ms) default
         // through `decayMinMs`, so only genuinely different values count as custom overrides.
-        // Otherwise AEC-confirmed fast floors and clear-loud-speech bypasses stay active.
-        let matchesStandardDefault: Bool
-        let matchesRouteWidenedDefault: Bool
-        if let explicitMin, hasMin {
-            matchesStandardDefault =
-                abs(explicitMin - Self.decayMinDefaultMs) <= Self.defaultDecayMinToleranceMs
-            matchesRouteWidenedDefault =
-                abs(explicitMin - Self.routeWidenedDecayMinDefaultMs) <= Self.defaultDecayMinToleranceMs
-        } else {
-            matchesStandardDefault = true
-            matchesRouteWidenedDefault = false
-        }
-
+        // Otherwise non-AEC widening, AEC-confirmed fast floors, and clear-loud-speech
+        // bypasses stay active. Classify on the reconciled final minimum so a max-only
+        // override that lowers the floor is treated as a genuine custom value.
         let finalMin = nextMin
         let finalMax = nextMax
+        let matchesStandardDefault =
+            abs(finalMin - Self.decayMinDefaultMs) <= Self.defaultDecayMinToleranceMs
+        let matchesRouteWidenedDefault =
+            abs(finalMin - Self.routeWidenedDecayMinDefaultMs) <= Self.defaultDecayMinToleranceMs
         let hasCustomMin = !matchesStandardDefault && !matchesRouteWidenedDefault
         lock.withLock { state in
             state.decayMinMs = finalMin
@@ -336,9 +334,18 @@ public final class AdaptiveEchoShield: Sendable {
             let aecClearSpeechMinElapsedMs = normalized.usesRouteWidenedDefaultDecayMin
                 ? Self.aecWidenedClearSpeechMinElapsedMs
                 : Self.aecClearSpeechMinElapsedMs
-            let effectiveDecayMinMs = aecDefaultProtection
-                ? min(decayMinMs, aecConfirmedFloorMs)
-                : decayMinMs
+            let effectiveDecayMinMs: Double
+            if normalized.usesDefaultDecayMin {
+                if input.aecConfirmedOn {
+                    effectiveDecayMinMs = min(decayMinMs, aecConfirmedFloorMs)
+                } else {
+                    effectiveDecayMinMs = normalized.usesRouteWidenedDefaultDecayMin
+                        ? Self.routeWidenedNonAecDecayMinDefaultMs
+                        : Self.nonAecDecayMinDefaultMs
+                }
+            } else {
+                effectiveDecayMinMs = decayMinMs
+            }
 
             let currentPhase = state.phase
             let wasShielded = currentPhase.wasShielded
@@ -413,7 +420,7 @@ public final class AdaptiveEchoShield: Sendable {
                 return Self.shieldedDecision(reason: EchoShieldReason.decayTail)
             }
 
-            if playbackEndedAt > 0 && playbackEndedAt != clearedPlaybackEndedAtMs {
+            if playbackEndedAt > 0 && playbackEndedAt > clearedPlaybackEndedAtMs {
                 let elapsed = nowMs - playbackEndedAt
                 let aecClearLoudSpeech = aecDefaultProtection
                     && elapsed >= aecClearSpeechMinElapsedMs

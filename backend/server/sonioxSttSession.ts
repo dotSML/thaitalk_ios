@@ -16,7 +16,8 @@ import { terminateSocketQuietly, type SonioxRegion } from './sonioxTtsClient.ts'
 const SONIOX_STT_CONNECT_TIMEOUT_MS = 4_500;
 const SONIOX_STT_CONFIG_VERIFY_MS = 350;
 const SONIOX_STT_HEDGE_DELAY_MS = 750;
-const SONIOX_STT_KEEPALIVE_INTERVAL_MS = 4_000;
+/** JSON `{"type":"ping"}` keepalive cadence while the STT stream stays open. */
+export const SONIOX_STT_KEEPALIVE_INTERVAL_MS = 5_000;
 const SONIOX_STT_STALE_SILENCE_TIMEOUT_MS = 40_000;
 export const SONIOX_STT_ASR_STALL_TIMEOUT_MS = 12_000;
 export const SONIOX_STT_MAX_PROCESSING_LAG_MS = 3_500;

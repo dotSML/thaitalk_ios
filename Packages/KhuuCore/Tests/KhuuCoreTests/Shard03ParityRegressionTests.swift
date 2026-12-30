@@ -438,13 +438,13 @@ struct Shard03SpeechGateEchoShieldTests {
     @Test("Decay tail holds residual echo below the raised settled threshold")
     func echoShieldSettledThreshold() {
         let residual = AdaptiveEchoShield()
-        let noisy = echoInput(nowMs: 1_400, frameRms: 0.007, noiseFloor: 0.001)
+        let noisy = echoInput(nowMs: 1_600, frameRms: 0.007, noiseFloor: 0.001)
         for _ in 0..<5 {
             #expect(residual.evaluate(noisy).shielded)
         }
 
         let quietShield = AdaptiveEchoShield()
-        let quiet = echoInput(nowMs: 1_400, frameRms: 0.005, noiseFloor: 0.001)
+        let quiet = echoInput(nowMs: 1_600, frameRms: 0.005, noiseFloor: 0.001)
         #expect(quietShield.evaluate(quiet).shielded)
         #expect(quietShield.evaluate(quiet).shielded)
         let reopened = quietShield.evaluate(quiet)

@@ -54,6 +54,7 @@ import type {
 } from './shared/utils/sonioxDuplexLogic.ts';
 import type {
   SonioxRegion,
+  SonioxTtsTimestamps,
   SonioxTtsWebSocketClient,
 } from './sonioxTtsClient.ts';
 import type { SonioxEphemeralVoiceManager } from './sonioxVoiceCloneClient.ts';
@@ -476,6 +477,12 @@ export interface LiveTranslatorHost {
   readonly contextTracker: SonioxSessionContextTracker;
   readonly audioSequencer: SpokenAudioTurnSequencer;
   readonly echoTracker: SpokenOutputEchoTracker;
+  /** Pushes TTS audio through the shared sequencer, preserving optional TTS timestamps. */
+  readonly emitAudio?: (
+    turnId: number,
+    chunk: string,
+    timestamps?: SonioxTtsTimestamps
+  ) => void;
   readonly getOrCreateSonioxTtsClient: () => SonioxTtsWebSocketClient;
   readonly getExistingSonioxTtsClient: () => SonioxTtsWebSocketClient | null;
   readonly setTurnLanguages: (

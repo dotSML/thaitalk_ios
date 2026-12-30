@@ -1,5 +1,14 @@
 import Foundation
 
+public enum SpeechGateStreamState: String, Sendable, Equatable {
+    case unitySpeech
+    case unityPlaybackOpen
+    case unityConversationalHold
+    case comfortCrossfade
+    case comfortFloor
+    case closedSilence
+}
+
 public struct LiveSpeechGateConfig: Sendable, Equatable {
     public var idleRmsMin: Double?
     public var idleFloorMult: Double?
@@ -8,6 +17,11 @@ public struct LiveSpeechGateConfig: Sendable, Equatable {
     public var playbackHangoverMs: Double?
     public var preRollMs: Double?
     public var minOnsetMs: Double?
+    public var openStreamDuringAecPlayback: Bool?
+    public var postPlaybackOpenWindowMs: Double?
+    public var conversationalHoldMs: Double?
+    public var comfortFloorGain: Double?
+    public var comfortFloorCrossfadeMs: Double?
 
     public init(
         idleRmsMin: Double? = nil,
@@ -16,7 +30,12 @@ public struct LiveSpeechGateConfig: Sendable, Equatable {
         hangoverMs: Double? = nil,
         playbackHangoverMs: Double? = nil,
         preRollMs: Double? = nil,
-        minOnsetMs: Double? = nil
+        minOnsetMs: Double? = nil,
+        openStreamDuringAecPlayback: Bool? = nil,
+        postPlaybackOpenWindowMs: Double? = nil,
+        conversationalHoldMs: Double? = nil,
+        comfortFloorGain: Double? = nil,
+        comfortFloorCrossfadeMs: Double? = nil
     ) {
         self.idleRmsMin = idleRmsMin
         self.idleFloorMult = idleFloorMult
@@ -25,6 +44,11 @@ public struct LiveSpeechGateConfig: Sendable, Equatable {
         self.playbackHangoverMs = playbackHangoverMs
         self.preRollMs = preRollMs
         self.minOnsetMs = minOnsetMs
+        self.openStreamDuringAecPlayback = openStreamDuringAecPlayback
+        self.postPlaybackOpenWindowMs = postPlaybackOpenWindowMs
+        self.conversationalHoldMs = conversationalHoldMs
+        self.comfortFloorGain = comfortFloorGain
+        self.comfortFloorCrossfadeMs = comfortFloorCrossfadeMs
     }
 }
 
@@ -172,19 +196,22 @@ public struct SpeechGateFrameResult: Sendable, Equatable {
     /// True only when active speech was detected on this frame, excluding the post-speech
     /// hangover tail where `gateOpen` stays true while the gate drains.
     public let isActiveSpeech: Bool
+    public let streamState: SpeechGateStreamState
 
     public init(
         framesToSend: [String],
         framesPCM16: [Data] = [],
         gateOpen: Bool,
         hasSpeechInTurn: Bool,
-        isActiveSpeech: Bool = false
+        isActiveSpeech: Bool = false,
+        streamState: SpeechGateStreamState = .closedSilence
     ) {
         self.framesToSend = framesToSend
         self.framesPCM16 = framesPCM16
         self.gateOpen = gateOpen
         self.hasSpeechInTurn = hasSpeechInTurn
         self.isActiveSpeech = isActiveSpeech
+        self.streamState = streamState
     }
 }
 
@@ -198,6 +225,10 @@ public final class LiveSpeechGate: Sendable {
     public static let playbackOnsetMs: Double = 60
     public static let boundaryFadeMs: Double = 15
     public static let coalesceSingleMaxBytes: Int = 6400
+    public static let defaultPostPlaybackOpenWindowMs: Double = 1_500
+    public static let defaultConversationalHoldMs: Double = 13_500
+    public static let defaultComfortFloorGain: Double = 0.10
+    public static let defaultComfortFloorCrossfadeMs: Double = 30
 
     private struct FramePayload: Sendable, Equatable {
         let pcm16: Data
@@ -250,6 +281,14 @@ public final class LiveSpeechGate: Sendable {
         }
     }
 
+    private enum StreamingMode: Equatable, Sendable {
+        case legacy
+        case playbackOpen
+        case conversationalHold(remainingMs: Double)
+        case comfortCrossfade(offsetSamples: Int)
+        case comfortFloor
+    }
+
     private struct State: Sendable {
         var config = LiveSpeechGateConfig()
         var preRoll: [PreRollEntry] = []
@@ -262,6 +301,8 @@ public final class LiveSpeechGate: Sendable {
         var consecutiveSoftMs: Double = 0
         var lastGateOpenAtMs: Double = 0
         var wasPlaybackActive: Bool = false
+        var streamingMode: StreamingMode = .legacy
+        var postPlaybackOpenUntilMs: Double = 0
     }
 
     private static let referenceSampleRate = 16_000.0
@@ -313,6 +354,11 @@ public final class LiveSpeechGate: Sendable {
         let effectiveActiveThreshold: Double
         let maxIdlePreRollSamples: Int
         let maxPlaybackPreRollSamples: Int
+        let effectiveOpenStreamDuringAecPlayback: Bool
+        let effectivePostPlaybackOpenWindowMs: Double
+        let effectiveConversationalHoldMs: Double
+        let effectiveComfortFloorGain: Double
+        let effectiveComfortFloorCrossfadeMs: Double
     }
 
     private let maxPlaybackPreRollSamples16k = Int(round((referenceSampleRate * playbackPreRollMs) / 1000.0))
@@ -343,6 +389,28 @@ public final class LiveSpeechGate: Sendable {
             Self.pickNonNegative(input.config?.playbackHangoverMs, config.playbackHangoverMs) ?? Self.playbackHangoverMs
         let effectivePreRollMs = Self.pickNonNegative(input.config?.preRollMs, config.preRollMs) ?? Self.preRollMs
         let effectiveMinOnsetMs = Self.pickNonNegative(input.config?.minOnsetMs, config.minOnsetMs) ?? Self.softOnsetMs
+        let effectiveOpenStreamDuringAecPlayback =
+            input.config?.openStreamDuringAecPlayback
+            ?? config.openStreamDuringAecPlayback
+            ?? false
+        let effectivePostPlaybackOpenWindowMs =
+            Self.pickNonNegative(
+                input.config?.postPlaybackOpenWindowMs,
+                config.postPlaybackOpenWindowMs
+            ) ?? Self.defaultPostPlaybackOpenWindowMs
+        let effectiveComfortFloorGain = min(
+            1.0,
+            Self.pickNonNegative(input.config?.comfortFloorGain, config.comfortFloorGain) ?? 0.0
+        )
+        let effectiveComfortFloorCrossfadeMs =
+            Self.pickNonNegative(
+                input.config?.comfortFloorCrossfadeMs,
+                config.comfortFloorCrossfadeMs
+            ) ?? Self.defaultComfortFloorCrossfadeMs
+        let explicitConversationalHoldMs =
+            Self.pickNonNegative(input.config?.conversationalHoldMs, config.conversationalHoldMs)
+        let effectiveConversationalHoldMs = explicitConversationalHoldMs
+            ?? (effectiveComfortFloorGain > 0 ? Self.defaultConversationalHoldMs : 0.0)
 
         let safeNowMs = input.nowMs.isFinite ? input.nowMs : KhuuTiming.monotonicNowMs
         let frameRms = input.frameRms.isFinite ? input.frameRms : 0.0
@@ -447,7 +515,12 @@ public final class LiveSpeechGate: Sendable {
             fullDuplexAecPlaybackActive: fullDuplexAecPlaybackActive,
             effectiveActiveThreshold: effectiveActiveThreshold,
             maxIdlePreRollSamples: maxIdlePreRollSamples,
-            maxPlaybackPreRollSamples: maxPlaybackPreRollSamples
+            maxPlaybackPreRollSamples: maxPlaybackPreRollSamples,
+            effectiveOpenStreamDuringAecPlayback: effectiveOpenStreamDuringAecPlayback,
+            effectivePostPlaybackOpenWindowMs: effectivePostPlaybackOpenWindowMs,
+            effectiveConversationalHoldMs: effectiveConversationalHoldMs,
+            effectiveComfortFloorGain: effectiveComfortFloorGain,
+            effectiveComfortFloorCrossfadeMs: effectiveComfortFloorCrossfadeMs
         )
     }
 
@@ -467,6 +540,19 @@ public final class LiveSpeechGate: Sendable {
             if let v = config.playbackHangoverMs, v.isFinite, v >= 0 { next.playbackHangoverMs = v }
             if let v = config.preRollMs, v.isFinite, v >= 0 { next.preRollMs = v }
             if let v = config.minOnsetMs, v.isFinite, v >= 0 { next.minOnsetMs = v }
+            if let v = config.openStreamDuringAecPlayback { next.openStreamDuringAecPlayback = v }
+            if let v = config.postPlaybackOpenWindowMs, v.isFinite, v >= 0 {
+                next.postPlaybackOpenWindowMs = v
+            }
+            if let v = config.conversationalHoldMs, v.isFinite, v >= 0 {
+                next.conversationalHoldMs = v
+            }
+            if let v = config.comfortFloorGain, v.isFinite, v >= 0 {
+                next.comfortFloorGain = min(1.0, v)
+            }
+            if let v = config.comfortFloorCrossfadeMs, v.isFinite, v >= 0 {
+                next.comfortFloorCrossfadeMs = v
+            }
         }
         let resolved = next
         lock.withLock { state in
@@ -485,6 +571,8 @@ public final class LiveSpeechGate: Sendable {
         let hadSpeech = state.phase.hasSpeechInTurn
         state.phase = hadSpeech ? .closedAfterSpeech : .idle
         state.wasPlaybackActive = false
+        state.streamingMode = .legacy
+        state.postPlaybackOpenUntilMs = 0
     }
 
     public func reset() {
@@ -496,6 +584,8 @@ public final class LiveSpeechGate: Sendable {
             state.consecutiveSoftMs = 0
             state.lastGateOpenAtMs = 0
             state.wasPlaybackActive = false
+            state.streamingMode = .legacy
+            state.postPlaybackOpenUntilMs = 0
         }
     }
 
@@ -573,7 +663,13 @@ public final class LiveSpeechGate: Sendable {
     }
 
     private enum EvalAction {
-        case direct(frames: [FramePayload], gateOpen: Bool, hasSpeechInTurn: Bool, isActiveSpeech: Bool)
+        case direct(
+            frames: [FramePayload],
+            gateOpen: Bool,
+            hasSpeechInTurn: Bool,
+            isActiveSpeech: Bool,
+            streamState: SpeechGateStreamState
+        )
         case coalescePreRoll([FramePayload])
         case boundaryFade(payload: FramePayload, sampleRate: Double, hasSpeechInTurn: Bool)
     }
@@ -583,6 +679,47 @@ public final class LiveSpeechGate: Sendable {
         let gateOpen: Bool
         let hasSpeechInTurn: Bool
         let isActiveSpeech: Bool
+        let streamState: SpeechGateStreamState
+    }
+
+    private static func appendPreRollEntry(
+        state: inout State,
+        payload: FramePayload,
+        samples: Int,
+        limitSamples: Int,
+        sentAsSilence: Bool
+    ) {
+        guard limitSamples > 0 else {
+            state.preRoll.removeAll()
+            state.preRollSamples = 0
+            return
+        }
+        state.preRoll.append(
+            PreRollEntry(
+                payload: payload,
+                samples: samples,
+                sentAsSilence: sentAsSilence
+            )
+        )
+        state.preRollSamples += samples
+        while state.preRoll.count > 1 {
+            let oldest = state.preRoll[0]
+            if state.preRollSamples - oldest.samples < limitSamples {
+                break
+            }
+            let removed = state.preRoll.removeFirst()
+            state.preRollSamples -= removed.samples
+        }
+    }
+
+    private static func crossfadeTotalSamples(
+        crossfadeMs: Double,
+        sampleRate: Double
+    ) -> Int {
+        guard crossfadeMs.isFinite && crossfadeMs > 0 else { return 0 }
+        let samples = (crossfadeMs / 1000.0) * sampleRate
+        guard samples.isFinite && samples > 0 else { return 0 }
+        return max(1, Int(jsRound(samples)))
     }
 
     private static func coalescePayloads(_ payloads: [FramePayload]) -> [FramePayload] {
@@ -645,7 +782,8 @@ public final class LiveSpeechGate: Sendable {
             framesPCM16: [],
             gateOpen: outcome.gateOpen,
             hasSpeechInTurn: outcome.hasSpeechInTurn,
-            isActiveSpeech: outcome.isActiveSpeech
+            isActiveSpeech: outcome.isActiveSpeech,
+            streamState: outcome.streamState
         )
     }
 
@@ -661,7 +799,8 @@ public final class LiveSpeechGate: Sendable {
             framesPCM16: outcome.frames.map(\.pcm16),
             gateOpen: outcome.gateOpen,
             hasSpeechInTurn: outcome.hasSpeechInTurn,
-            isActiveSpeech: outcome.isActiveSpeech
+            isActiveSpeech: outcome.isActiveSpeech,
+            streamState: outcome.streamState
         )
     }
 
@@ -706,6 +845,37 @@ public final class LiveSpeechGate: Sendable {
             }
             state.wasPlaybackActive = params.effectivePlaybackActive
 
+            let playbackStreamEligible =
+                input.fullDuplexAec && params.effectiveOpenStreamDuringAecPlayback
+            if playbackStreamEligible && input.playbackActive {
+                let untilMs = params.safeNowMs + params.effectivePostPlaybackOpenWindowMs
+                if !state.postPlaybackOpenUntilMs.isFinite || untilMs > state.postPlaybackOpenUntilMs {
+                    state.postPlaybackOpenUntilMs = untilMs
+                }
+                state.streamingMode = .playbackOpen
+                state.preRoll.removeAll()
+                state.preRollSamples = 0
+                state.pendingSilenceSkipSamples = 0
+            }
+            if !playbackStreamEligible {
+                state.postPlaybackOpenUntilMs = 0
+                if state.streamingMode == .playbackOpen {
+                    state.streamingMode = .legacy
+                }
+            }
+            let inPlaybackOpenWindow = playbackStreamEligible
+                && (input.playbackActive || params.safeNowMs < state.postPlaybackOpenUntilMs)
+            var didPlaybackWindowExpire = false
+            if inPlaybackOpenWindow {
+                state.streamingMode = .playbackOpen
+                state.preRoll.removeAll()
+                state.preRollSamples = 0
+                state.pendingSilenceSkipSamples = 0
+            } else if state.streamingMode == .playbackOpen {
+                state.streamingMode = .legacy
+                didPlaybackWindowExpire = true
+            }
+
             // isRejectedNoise is advisory only: never hard-reset soft onset or veto speech between
             // 1.0x and 1.45x threshold. It only adds a small 20 ms onset cushion so real Thai speech
             // in a café/restaurant can never be permanently blocked.
@@ -747,13 +917,22 @@ public final class LiveSpeechGate: Sendable {
             let frameIsActiveSpeech: Bool
             if params.fullDuplexAecPlaybackActive {
                 if wasOpenAtStart {
-                    // Never slam an open gate shut during acoustically-cancelled playback,
-                    // but report `isActiveSpeech` only when this frame actually contains
-                    // processor speech or meets the active RMS threshold so residual echo
-                    // or silence never arms the deaf-ASR watchdog.
-                    activeSpeechDetected = true
-                    frameIsActiveSpeech = input.isProcessorSpeech
-                        || params.frameRms >= params.effectiveActiveThreshold
+                    if params.effectiveOpenStreamDuringAecPlayback {
+                        // In conversational open-stream mode keep the gate/UI speech flags
+                        // tied to actual speech energy during playback so residual echo or
+                        // silence cannot hold the gate open or false-trigger ducking.
+                        let frameHasSpeech = params.frameRms >= params.effectiveActiveThreshold
+                        activeSpeechDetected = frameHasSpeech
+                        frameIsActiveSpeech = frameHasSpeech
+                    } else {
+                        // Legacy full-duplex behavior: never slam an open gate shut during
+                        // acoustically-cancelled playback, but only report `isActiveSpeech`
+                        // when this frame actually contains processor speech or meets the
+                        // active RMS threshold.
+                        activeSpeechDetected = true
+                        frameIsActiveSpeech = input.isProcessorSpeech
+                            || params.frameRms >= params.effectiveActiveThreshold
+                    }
                 } else {
                     // Closed gate during full-duplex AEC playback: moderate 60 ms onset, but
                     // strong VPIO-confirmed partner replies above 1.6x threshold use a 40 ms
@@ -783,6 +962,7 @@ public final class LiveSpeechGate: Sendable {
 
             if activeSpeechDetected {
                 let wasClosed = !state.phase.isOpen
+                state.streamingMode = inPlaybackOpenWindow ? .playbackOpen : .legacy
                 state.phase = .open(
                     hangoverRemainingMs: params.effectivePlaybackActive
                         ? params.effectivePlaybackHangoverMs
@@ -813,7 +993,8 @@ public final class LiveSpeechGate: Sendable {
                         frames: flushed,
                         gateOpen: true,
                         hasSpeechInTurn: true,
-                        isActiveSpeech: frameIsActiveSpeech
+                        isActiveSpeech: frameIsActiveSpeech,
+                        streamState: .unitySpeech
                     )
                 }
 
@@ -821,7 +1002,8 @@ public final class LiveSpeechGate: Sendable {
                     frames: [pcmPayload],
                     gateOpen: true,
                     hasSpeechInTurn: true,
-                    isActiveSpeech: frameIsActiveSpeech
+                    isActiveSpeech: frameIsActiveSpeech,
+                    streamState: .unitySpeech
                 )
             }
 
@@ -834,7 +1016,8 @@ public final class LiveSpeechGate: Sendable {
                         frames: [pcmPayload],
                         gateOpen: true,
                         hasSpeechInTurn: state.phase.hasSpeechInTurn,
-                        isActiveSpeech: false
+                        isActiveSpeech: false,
+                        streamState: .unitySpeech
                     )
                 }
             }
@@ -846,6 +1029,215 @@ public final class LiveSpeechGate: Sendable {
                 ? params.maxPlaybackPreRollSamples
                 : params.maxIdlePreRollSamples
             state.phase = state.phase.hasSpeechInTurn ? .closedAfterSpeech : .idle
+            let closedHasSpeechInTurn = state.phase.hasSpeechInTurn
+
+            if inPlaybackOpenWindow {
+                state.streamingMode = .playbackOpen
+                state.preRoll.removeAll()
+                state.preRollSamples = 0
+                state.pendingSilenceSkipSamples = 0
+                return .direct(
+                    frames: [pcmPayload],
+                    gateOpen: false,
+                    hasSpeechInTurn: closedHasSpeechInTurn,
+                    isActiveSpeech: false,
+                    streamState: .unityPlaybackOpen
+                )
+            }
+
+            let effectiveFloorGain = params.effectiveComfortFloorGain
+            let floorActive = effectiveFloorGain > 0
+            let crossfadeTotal = Self.crossfadeTotalSamples(
+                crossfadeMs: params.effectiveComfortFloorCrossfadeMs,
+                sampleRate: params.safeSampleRate
+            )
+            let hangoverExpiredThisFrame = wasOpenAtStart
+            var startHoldRemainingMs: Double?
+            var shouldStartCrossfade = false
+            var shouldEmitFloorDirectly = false
+
+            switch state.streamingMode {
+            case .playbackOpen:
+                state.streamingMode = .legacy
+                if hangoverExpiredThisFrame {
+                    if params.effectiveConversationalHoldMs > 0 {
+                        let remaining = max(
+                            0,
+                            params.effectiveConversationalHoldMs - params.effectiveHangoverMs
+                        )
+                        if remaining > 0 {
+                            startHoldRemainingMs = remaining
+                        } else if floorActive {
+                            shouldStartCrossfade = true
+                        }
+                    } else if floorActive {
+                        shouldStartCrossfade = true
+                    }
+                } else if didPlaybackWindowExpire {
+                    if params.effectiveConversationalHoldMs > 0 {
+                        startHoldRemainingMs = params.effectiveConversationalHoldMs
+                    } else if floorActive {
+                        shouldStartCrossfade = true
+                    }
+                } else if floorActive {
+                    shouldEmitFloorDirectly = true
+                }
+            case .conversationalHold(let remaining):
+                if remaining > 0 {
+                    state.streamingMode = .conversationalHold(
+                        remainingMs: max(0, remaining - params.frameStepMs)
+                    )
+                    state.preRoll.removeAll()
+                    state.preRollSamples = 0
+                    return .direct(
+                        frames: [pcmPayload],
+                        gateOpen: false,
+                        hasSpeechInTurn: closedHasSpeechInTurn,
+                        isActiveSpeech: false,
+                        streamState: .unityConversationalHold
+                    )
+                }
+                if floorActive {
+                    shouldStartCrossfade = true
+                } else {
+                    state.streamingMode = .legacy
+                }
+            case .comfortCrossfade(let offset):
+                if !floorActive {
+                    state.streamingMode = .legacy
+                } else if crossfadeTotal <= 0 || offset >= crossfadeTotal {
+                    state.streamingMode = .comfortFloor
+                    shouldEmitFloorDirectly = true
+                } else {
+                    let ramp = PCMCodec.applyGainRampPCM16(
+                        pcmPayload.pcm16,
+                        startGain: 1.0,
+                        endGain: effectiveFloorGain,
+                        rampTotalSamples: crossfadeTotal,
+                        rampOffsetSamples: offset
+                    )
+                    let nextOffset = ramp.nextOffsetSamples
+                    state.streamingMode = nextOffset >= crossfadeTotal
+                        ? .comfortFloor
+                        : .comfortCrossfade(offsetSamples: nextOffset)
+                    return .direct(
+                        frames: [FramePayload.raw(ramp.data)],
+                        gateOpen: false,
+                        hasSpeechInTurn: closedHasSpeechInTurn,
+                        isActiveSpeech: false,
+                        streamState: .comfortCrossfade
+                    )
+                }
+            case .comfortFloor:
+                if !floorActive {
+                    state.streamingMode = .legacy
+                } else {
+                    shouldEmitFloorDirectly = true
+                }
+            case .legacy:
+                if hangoverExpiredThisFrame {
+                    if params.effectiveConversationalHoldMs > 0 {
+                        let remaining = max(
+                            0,
+                            params.effectiveConversationalHoldMs - params.effectiveHangoverMs
+                        )
+                        if remaining > 0 {
+                            startHoldRemainingMs = remaining
+                        } else if floorActive {
+                            shouldStartCrossfade = true
+                        }
+                    } else if floorActive {
+                        shouldStartCrossfade = true
+                    }
+                } else if didPlaybackWindowExpire {
+                    if params.effectiveConversationalHoldMs > 0 {
+                        startHoldRemainingMs = params.effectiveConversationalHoldMs
+                    } else if floorActive {
+                        shouldStartCrossfade = true
+                    }
+                } else if floorActive {
+                    shouldEmitFloorDirectly = true
+                }
+            }
+
+            if let remaining = startHoldRemainingMs {
+                state.streamingMode = .conversationalHold(
+                    remainingMs: max(0, remaining - params.frameStepMs)
+                )
+                state.preRoll.removeAll()
+                state.preRollSamples = 0
+                return .direct(
+                    frames: [pcmPayload],
+                    gateOpen: false,
+                    hasSpeechInTurn: closedHasSpeechInTurn,
+                    isActiveSpeech: false,
+                    streamState: .unityConversationalHold
+                )
+            }
+
+            if shouldStartCrossfade {
+                if crossfadeTotal <= 0 {
+                    state.streamingMode = .comfortFloor
+                    shouldEmitFloorDirectly = true
+                } else {
+                    let ramp = PCMCodec.applyGainRampPCM16(
+                        pcmPayload.pcm16,
+                        startGain: 1.0,
+                        endGain: effectiveFloorGain,
+                        rampTotalSamples: crossfadeTotal,
+                        rampOffsetSamples: 0
+                    )
+                    let nextOffset = ramp.nextOffsetSamples
+                    state.streamingMode = nextOffset >= crossfadeTotal
+                        ? .comfortFloor
+                        : .comfortCrossfade(offsetSamples: nextOffset)
+                    return .direct(
+                        frames: [FramePayload.raw(ramp.data)],
+                        gateOpen: false,
+                        hasSpeechInTurn: closedHasSpeechInTurn,
+                        isActiveSpeech: false,
+                        streamState: .comfortCrossfade
+                    )
+                }
+            }
+
+            if shouldEmitFloorDirectly {
+                state.streamingMode = .comfortFloor
+                let skipFrame = state.pendingSilenceSkipSamples > 0
+                if skipFrame {
+                    state.pendingSilenceSkipSamples = max(
+                        0,
+                        state.pendingSilenceSkipSamples - params.safeSamples
+                    )
+                }
+                Self.appendPreRollEntry(
+                    state: &state,
+                    payload: pcmPayload,
+                    samples: params.safeSamples,
+                    limitSamples: params.maxIdlePreRollSamples,
+                    sentAsSilence: !skipFrame && !input.upstreamSilenceSuppressed
+                )
+                if skipFrame {
+                    return .direct(
+                        frames: [],
+                        gateOpen: false,
+                        hasSpeechInTurn: closedHasSpeechInTurn,
+                        isActiveSpeech: false,
+                        streamState: .comfortFloor
+                    )
+                }
+                let scaled = FramePayload.raw(
+                    PCMCodec.scalePCM16(pcmPayload.pcm16, gain: effectiveFloorGain)
+                )
+                return .direct(
+                    frames: [scaled],
+                    gateOpen: false,
+                    hasSpeechInTurn: closedHasSpeechInTurn,
+                    isActiveSpeech: false,
+                    streamState: .comfortFloor
+                )
+            }
+
             let willApplyBoundaryFade = wasOpenAtStart && input.applyBoundaryFade
 
             if willApplyBoundaryFade {
@@ -890,7 +1282,8 @@ public final class LiveSpeechGate: Sendable {
                     frames: [],
                     gateOpen: false,
                     hasSpeechInTurn: state.phase.hasSpeechInTurn,
-                    isActiveSpeech: false
+                    isActiveSpeech: false,
+                    streamState: .closedSilence
                 )
             }
 
@@ -898,24 +1291,33 @@ public final class LiveSpeechGate: Sendable {
                 frames: [silencePayload],
                 gateOpen: false,
                 hasSpeechInTurn: state.phase.hasSpeechInTurn,
-                isActiveSpeech: false
+                isActiveSpeech: false,
+                streamState: .closedSilence
             )
         }
 
         switch action {
-        case .direct(let frames, let gateOpen, let hasSpeechInTurn, let isActiveSpeech):
+        case .direct(
+            let frames,
+            let gateOpen,
+            let hasSpeechInTurn,
+            let isActiveSpeech,
+            let streamState
+        ):
             return RawGateOutcome(
                 frames: frames,
                 gateOpen: gateOpen,
                 hasSpeechInTurn: hasSpeechInTurn,
-                isActiveSpeech: isActiveSpeech
+                isActiveSpeech: isActiveSpeech,
+                streamState: streamState
             )
         case .coalescePreRoll(let flushed):
             return RawGateOutcome(
                 frames: Self.coalescePayloads(flushed),
                 gateOpen: true,
                 hasSpeechInTurn: true,
-                isActiveSpeech: true
+                isActiveSpeech: true,
+                streamState: .unitySpeech
             )
         case .boundaryFade(let payload, let sampleRate, let hasSpeechInTurn):
             let faded: FramePayload
@@ -934,7 +1336,8 @@ public final class LiveSpeechGate: Sendable {
                 frames: [faded],
                 gateOpen: false,
                 hasSpeechInTurn: hasSpeechInTurn,
-                isActiveSpeech: false
+                isActiveSpeech: false,
+                streamState: .closedSilence
             )
         }
     }

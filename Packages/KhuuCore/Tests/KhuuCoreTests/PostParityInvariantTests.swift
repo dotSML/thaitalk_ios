@@ -1475,7 +1475,7 @@ struct PostParityEchoShieldTests {
     @Test("Quiet accumulation reopens at exactly decayQuietMs, resets on noisy frames, and reports justReopened once")
     func quietDecayAccumulation() {
         let shield = AdaptiveEchoShield()
-        let quiet = input(nowMs: 1_360, playbackEndedAtMs: 1_000, frameRms: 0.008, noiseFloor: 0.005)
+        let quiet = input(nowMs: 1_560, playbackEndedAtMs: 1_000, frameRms: 0.008, noiseFloor: 0.005)
         let first = shield.evaluate(quiet)
         let second = shield.evaluate(quiet)
         let third = shield.evaluate(quiet)
@@ -1491,7 +1491,7 @@ struct PostParityEchoShieldTests {
         let noisyShield = AdaptiveEchoShield()
         _ = noisyShield.evaluate(quiet)
         _ = noisyShield.evaluate(quiet)
-        let noisy = input(nowMs: 1_400, playbackEndedAtMs: 1_000, frameRms: 0.011, noiseFloor: 0.005)
+        let noisy = input(nowMs: 1_600, playbackEndedAtMs: 1_000, frameRms: 0.011, noiseFloor: 0.005)
         #expect(noisyShield.evaluate(noisy).shielded)
         #expect(noisyShield.evaluate(quiet).shielded)
         #expect(noisyShield.evaluate(quiet).shielded)
@@ -1501,7 +1501,7 @@ struct PostParityEchoShieldTests {
         // Invalid frame durations fall back to 20ms.
         let fallbackShield = AdaptiveEchoShield()
         let badDuration = input(
-            nowMs: 1_360,
+            nowMs: 1_560,
             playbackEndedAtMs: 1_000,
             frameRms: 0.001,
             frameDurationMs: 0

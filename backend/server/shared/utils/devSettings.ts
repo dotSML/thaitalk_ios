@@ -100,13 +100,13 @@ export const DEFAULT_CLIENT_DEV_CONFIG: Readonly<ClientDevConfig> = {
   speechGateHangoverMs: 1900,
   speechGatePlaybackHangoverMs: 700,
   speechGatePreRollMs: 400,
-  idleSilencePauseMs: 8000,
+  idleSilencePauseMs: 30000,
   manualReleaseDrainMs: 300,
 
   duplexMode: 'auto',
   echoDecayMinMs: 360,
   echoDecayMaxMs: 920,
-  outputBusGain: 1.1,
+  outputBusGain: 0.88,
   ttsOnsetRampMs: 20,
   bargeInFadeOutMs: 25,
   playbackFirstBurstCushionMs: 55,
@@ -161,6 +161,7 @@ export interface ServerDevConfig {
   echoGuardEnabled: boolean;
   echoTailMs: number;
   echoDropMinScore: number;
+  agentTextLookaheadMs: number;
   echoOscillationEnabled: boolean;
   bargeInEnabled: boolean;
   bargeInMinWords: number;
@@ -213,6 +214,7 @@ export const DEFAULT_SERVER_DEV_CONFIG: Readonly<ServerDevConfig> = {
   echoGuardEnabled: true,
   echoTailMs: 1800,
   echoDropMinScore: 0.55,
+  agentTextLookaheadMs: 700,
   echoOscillationEnabled: true,
   bargeInEnabled: false,
   bargeInMinWords: 2,
@@ -1378,6 +1380,23 @@ const SERVER_DEV_SPECS: readonly ServerDevSettingSpec[] = [
       'Detects and suppresses ping-pong translation feedback loops between languages.',
     control: 'boolean',
     defaultValue: DEFAULT_SERVER_DEV_CONFIG.echoOscillationEnabled,
+    applyMode: 'live',
+  },
+  {
+    key: 'agentTextLookaheadMs',
+    scope: 'server',
+    section: 'server-echo-gathering',
+    label: 'Soniox agent_text Lookahead',
+    constantName: 'DEFAULT_AGENT_TEXT_LOOKAHEAD_MS',
+    description:
+      'Lead time ahead of confirmed speaker playout for Soniox agent_text echo-suppression pacing (Soniox recommends 500-1000 ms).',
+    control: 'number',
+    defaultValue: DEFAULT_SERVER_DEV_CONFIG.agentTextLookaheadMs,
+    min: 80,
+    max: 1200,
+    step: 50,
+    integer: true,
+    unit: 'ms',
     applyMode: 'live',
   },
   {

@@ -26,7 +26,7 @@ public final class SessionConnectionStore {
     public internal(set) var voiceIsolationWarningDismissed: Bool = false
 
     public nonisolated static let tabletopVoiceIsolationWarningMessage =
-        "Voice Isolation is on — open Control Center → Mic Mode → Standard so the other person across the table is heard."
+        "Voice Isolation is on — open Control Center → Mic Mode → Wide Spectrum (or Standard) so the other person across the table is heard."
 
     struct CaptureTelemetryCounters: Sendable, Equatable {
         var gateClosedMs: Int = 0
@@ -855,10 +855,30 @@ public final class SessionConnectionStore {
         syncAudioConfig()
     }
 
-    private func applyDevAudioConfig(to cfg: inout AudioCaptureConfig) {
+    /// Default VPIO uplink AGC setting by route/mode: disabled for tabletop speakerphone,
+    /// DualRoute tabletop mic, Shared AirPods, and Gathering mode to prevent pause noise pumping
+    /// and post-owner ducking of softer across-the-table speakers.
+    public nonisolated static func defaultVoiceProcessingAGC(
+        for profile: KhuuAudioProfile,
+        gatheringMode: Bool
+    ) -> Bool {
+        if gatheringMode { return false }
+        switch profile {
+        case .tabletopSpeakerphone, .dualRouteWhisper, .sharedAirPods:
+            return false
+        case .headsetEarbuds, .carAudio:
+            return true
+        }
+    }
+
+    private func applyDevAudioConfig(
+        to cfg: inout AudioCaptureConfig,
+        sonioxEligible: Bool
+    ) {
         let c = devSettings.client
         cfg.aecConfirmedOn = c.echoCancellation
         cfg.voiceProcessingAGC = c.voiceProcessingAGC
+        cfg.vpioAdvancedDucking = c.vpioAdvancedDucking
         cfg.neuralVadEnabled = c.neuralVadEnabled
         cfg.ambientSoundAnalysisEnabled = c.ambientSoundAnalysisEnabled
         let cutoff = c.highPassCutoffHz.isFinite ? c.highPassCutoffHz : 65
@@ -875,7 +895,11 @@ public final class SessionConnectionStore {
                 : !diagnostics.isAmbientNoisy
         }
         cfg.outputBusGain = c.outputBusGain
+        cfg.allowOverUnityOutputGain = true
+        cfg.playbackHighPassCutoffHz = c.playbackHighPassCutoffHz
+        cfg.playbackPeakLimiterEnabled = c.playbackPeakLimiterEnabled
         cfg.ttsOnsetRampMs = c.ttsOnsetRampMs
+        cfg.vpioColdStartOnsetRampMs = c.vpioColdStartOnsetRampMs
         cfg.playbackFirstBurstCushionMs = c.playbackFirstBurstCushionMs
         cfg.speechGateConfig = LiveSpeechGateConfig(
             idleRmsMin: c.speechGateIdleRmsMin,
@@ -884,7 +908,12 @@ public final class SessionConnectionStore {
             hangoverMs: c.speechGateHangoverMs,
             playbackHangoverMs: c.speechGatePlaybackHangoverMs,
             preRollMs: c.speechGatePreRollMs,
-            minOnsetMs: c.speechGateMinOnsetMs
+            minOnsetMs: c.speechGateMinOnsetMs,
+            openStreamDuringAecPlayback: sonioxEligible ? c.openStreamDuringAecPlayback : nil,
+            postPlaybackOpenWindowMs: sonioxEligible ? LiveSpeechGate.defaultPostPlaybackOpenWindowMs : nil,
+            conversationalHoldMs: sonioxEligible ? c.conversationalHoldMs : nil,
+            comfortFloorGain: sonioxEligible ? c.comfortFloorGain : nil,
+            comfortFloorCrossfadeMs: sonioxEligible ? LiveSpeechGate.defaultComfortFloorCrossfadeMs : nil
         )
         cfg.echoPostPlaybackGateMs = max(0, min(800, c.echoPostPlaybackGateMs))
         cfg.bargeInFadeOutMs = max(0, min(300, c.bargeInFadeOutMs))
@@ -895,16 +924,34 @@ public final class SessionConnectionStore {
         )
     }
 
-    private func applyDefaultAudioConfig(to cfg: inout AudioCaptureConfig) {
+    private func applyDefaultAudioConfig(
+        to cfg: inout AudioCaptureConfig,
+        sonioxEligible: Bool
+    ) {
         cfg.bargeInFadeOutMs = 25
         cfg.aecConfirmedOn = true
-        cfg.voiceProcessingAGC = true
+        cfg.voiceProcessingAGC = Self.defaultVoiceProcessingAGC(
+            for: audioRoute.effectiveProfile,
+            gatheringMode: settings.gatheringMode
+        )
+        cfg.vpioAdvancedDucking = false
+        cfg.outputBusGain = 0.88
+        cfg.allowOverUnityOutputGain = false
+        cfg.playbackHighPassCutoffHz = PlaybackAudioConditioner.defaultHighPassCutoffHz
+        cfg.playbackPeakLimiterEnabled = true
+        cfg.ttsOnsetRampMs = 20
+        cfg.vpioColdStartOnsetRampMs = 200
         cfg.neuralVadEnabled = true
         cfg.ambientSoundAnalysisEnabled = true
         cfg.whisperSafe = true
         cfg.speechGateConfig = LiveSpeechGateConfig(
             preRollMs: LiveSpeechGate.preRollMs,
-            minOnsetMs: LiveSpeechGate.softOnsetMs
+            minOnsetMs: LiveSpeechGate.softOnsetMs,
+            openStreamDuringAecPlayback: sonioxEligible ? true : nil,
+            postPlaybackOpenWindowMs: sonioxEligible ? LiveSpeechGate.defaultPostPlaybackOpenWindowMs : nil,
+            conversationalHoldMs: sonioxEligible ? LiveSpeechGate.defaultConversationalHoldMs : nil,
+            comfortFloorGain: sonioxEligible ? LiveSpeechGate.defaultComfortFloorGain : nil,
+            comfortFloorCrossfadeMs: sonioxEligible ? LiveSpeechGate.defaultComfortFloorCrossfadeMs : nil
         )
         cfg.echoPostPlaybackGateMs = AdaptiveEchoShield.postPlaybackGateDefaultMs
         let widen = audioRoute.requiresEchoWidening
@@ -918,6 +965,17 @@ public final class SessionConnectionStore {
         defer { onAudioConfigSyncedHook?() }
         guard audioEngineLeaseProvider() else { return }
         let currentSettings = settings
+        let desiredTabletopMode = devSettings.enabled ? devSettings.client.tabletopSessionMode : "videoChat"
+        if audioRoute.tabletopSessionMode != desiredTabletopMode {
+            audioRoute.tabletopSessionMode = desiredTabletopMode
+            if audioRoute.isSessionDesiredActive,
+               audioRoute.activeProfile == .tabletopSpeakerphone {
+                _ = audioRoute.ensureActive(
+                    profile: .tabletopSpeakerphone,
+                    intent: audioRoute.activeCaptureIntent
+                )
+            }
+        }
         var cfg = AudioCaptureConfig()
         cfg.turnMode = liveMode ?? "auto"
         cfg.voiceOutputMuted = !currentSettings.autoPlayAudio
@@ -951,12 +1009,12 @@ public final class SessionConnectionStore {
         cfg.isSonioxIdlePauseEligible = liveMode == "auto" && sonioxEligible
         cfg.idleSilencePauseMs = devSettings.enabled
             ? max(0, devSettings.client.idleSilencePauseMs)
-            : 8_000
+            : 30_000
 
         if devSettings.enabled {
-            applyDevAudioConfig(to: &cfg)
+            applyDevAudioConfig(to: &cfg, sonioxEligible: sonioxEligible)
         } else {
-            applyDefaultAudioConfig(to: &cfg)
+            applyDefaultAudioConfig(to: &cfg, sonioxEligible: sonioxEligible)
         }
 
         if audioRoute.effectiveProfile == .sharedAirPods {
@@ -1047,6 +1105,7 @@ public final class SessionConnectionStore {
     }
 
     func handleAudioRouteDidChange() {
+        audioEngine.notifyAudioRouteChanged()
         resetRuntimeEchoLeakState(resetSimultaneousHold: isIsolatedEarbudRoute)
         if audioRoute.activeProfile == .sharedAirPods,
            let notice = audioRoute.fallbackNotice {

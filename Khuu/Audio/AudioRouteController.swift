@@ -269,6 +269,11 @@ public final class AudioRouteController {
         get { coordinator.autoSwitchForCarAudio }
         set { coordinator.autoSwitchForCarAudio = newValue }
     }
+    /// Tabletop speakerphone `AVAudioSession.Mode` override (`"videoChat"` default, `"voiceChat"` for Stage A A/B).
+    public var tabletopSessionMode: String {
+        get { coordinator.tabletopSessionMode }
+        set { coordinator.tabletopSessionMode = newValue }
+    }
     public var isDualRouteActive: Bool { coordinator.isDualRouteActive }
     public var dualRouteTopology: DualRouteChannelTopology { coordinator.dualRouteTopology }
     /// Channel count of the active hardware output route (2 for stereo A2DP / headphones).
@@ -464,6 +469,12 @@ public final class AudioRouteController {
     /// Stops any temporary microphone-mode probe tap started from Settings.
     public func stopMicrophoneModeProbe() {
         coordinator.stopMicrophoneModeProbe()
+    }
+
+    /// Schedules a 150 ms post-`engine.start()` verification pass that re-pins `.builtInMic` +
+    /// upward `.front`/`.top` `.omnidirectional` if `AUVoiceIO` hardware init reset the capsule.
+    public func schedulePostEngineStartMicVerification() {
+        coordinator.schedulePostEngineStartMicVerification()
     }
 
     public func refreshRouteSnapshot() {

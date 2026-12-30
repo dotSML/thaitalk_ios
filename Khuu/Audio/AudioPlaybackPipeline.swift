@@ -68,6 +68,8 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         let hwTailMs: Int
         let underruns: Int
         let expectedGeneration: UInt64
+        let highPassCutoffHz: Double
+        let limiterEnabled: Bool
     }
 
     private struct PlaybackCancelOutcome {
@@ -114,6 +116,8 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
     private var pendingBargeFlushRestoreVolume: Float?
     private var bargeFlushGeneration: UInt64 = 0
     private var lastAppliedPlayerDuck: Float = 1.0
+    private var laneConditioners: [PlaybackLaneKind: PlaybackAudioConditioner] = [:]
+    private var renderScratch: [Float] = []
     // Owned exclusively by dspQueue
     private var duckEnvelope = SimultaneousDuckingEnvelope()
 
@@ -176,6 +180,24 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         replayPlayerNode = nil
         replayTimePitchNode = nil
         livePlaybackFormat = nil
+        laneConditioners.removeAll(keepingCapacity: true)
+    }
+
+    /// Pure onset-ramp resolver: applies the 200 ms cold-start raised-cosine ramp on the first
+    /// speaker-audible TTS utterance after engine start or route change to mask VPIO initial
+    /// convergence, and uses the normal 20 ms ramp on converged turns or isolated earbuds.
+    nonisolated static func resolveOnsetRampMs(
+        ttsOnsetRampMs: Double,
+        coldStartRampMs: Double,
+        isVpioConvergedOnCurrentRoute: Bool,
+        isSpeakerAudibleLane: Bool
+    ) -> Double {
+        let baseRamp = (ttsOnsetRampMs.isFinite && ttsOnsetRampMs >= 0) ? ttsOnsetRampMs : 20.0
+        guard isSpeakerAudibleLane, !isVpioConvergedOnCurrentRoute else {
+            return baseRamp
+        }
+        let coldStart = (coldStartRampMs.isFinite && coldStartRampMs >= 0) ? coldStartRampMs : 200.0
+        return max(baseRamp, coldStart)
     }
 
     func applyRoutingAndChannelMapOnQueue() {
@@ -802,6 +824,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             kind: kind,
             expectedGeneration: burst.expectedGeneration,
             rampApplied: rampApplied,
+            rampTotalSamples: burst.rampTotalSamples,
             bufferDurationMs: bufferDurationMs,
             turnId: burst.turnId,
             nowMs: currentMonotonicNowMs()
@@ -851,6 +874,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         kind: PlaybackLaneKind,
         expectedGeneration: UInt64,
         rampApplied: Int,
+        rampTotalSamples: Int = 0,
         bufferDurationMs: Double,
         turnId: Int = -1,
         nowMs: Double
@@ -888,6 +912,13 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             let speakerAudible = kind != .earbud
                 && !state.config.stereoEarbudSplitActive
                 && !state.config.headsetOutputIsolated
+            // Mark the route's cold-start convergence ramp as consumed as soon as the first
+            // speaker-audible utterance commits to the player (even for < 200 ms utterances);
+            // `lane.activeTurnRampTotalSamples` preserves the full 200 ms ramp across any
+            // remaining chunks of that first utterance.
+            if speakerAudible {
+                state.isVpioConvergedOnCurrentRoute = true
+            }
             return (
                 committed: true,
                 speakerAudible: speakerAudible,
@@ -996,23 +1027,45 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
 
             let wasActive = lane.turnActive
             let applied = lane.rampSamplesApplied
+            let isSpeakerAudibleLane = kind != .earbud
+                && !state.config.stereoEarbudSplitActive
+                && !state.config.headsetOutputIsolated
+            let rampTotal: Int
+            if !wasActive {
+                let effectiveRampMs = Self.resolveOnsetRampMs(
+                    ttsOnsetRampMs: state.config.ttsOnsetRampMs,
+                    coldStartRampMs: state.config.vpioColdStartOnsetRampMs,
+                    isVpioConvergedOnCurrentRoute: state.isVpioConvergedOnCurrentRoute,
+                    isSpeakerAudibleLane: isSpeakerAudibleLane
+                )
+                rampTotal = max(
+                    0,
+                    Int(round((effectiveRampMs / Self.millisecondsPerSecond) * Self.livePlaybackSampleRate))
+                )
+                lane.activeTurnRampTotalSamples = rampTotal
+            } else {
+                rampTotal = max(0, lane.activeTurnRampTotalSamples)
+            }
             lane.turnActive = true
             let gen = lane.generation
             self.setLaneState(lane, in: &state, for: kind)
 
-            let rampTotal = Int(
-                round((state.config.ttsOnsetRampMs / Self.millisecondsPerSecond) * Self.livePlaybackSampleRate)
-            )
+            // Apply the 160 Hz 2nd-order Butterworth HPF uniformly to all outgoing TTS buffers
+            // (0 Hz disables via DevSettings override); only the cold-start ramp branches on
+            // `isSpeakerAudibleLane`.
+            let highPassCutoffHz = state.config.playbackHighPassCutoffHz
             return ExtractedBurst(
                 payload: combined,
                 sampleCount: sampleCount,
-                rampTotalSamples: max(0, rampTotal),
+                rampTotalSamples: rampTotal,
                 appliedRampBefore: applied,
                 wasAlreadyActive: wasActive,
                 turnId: headTurn,
                 hwTailMs: state.config.hardwareTailMs,
                 underruns: state.playbackUnderrunCount,
-                expectedGeneration: gen
+                expectedGeneration: gen,
+                highPassCutoffHz: highPassCutoffHz,
+                limiterEnabled: state.config.playbackPeakLimiterEnabled
             )
         }
     }
@@ -1042,17 +1095,49 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         var rampApplied = burst.appliedRampBefore
         let inv: Float = 1.0 / 32768.0
 
+        renderScratch.removeAll(keepingCapacity: true)
+        if renderScratch.capacity < burst.sampleCount {
+            renderScratch.reserveCapacity(burst.sampleCount)
+        }
         burst.payload.withUnsafeBytes { rawBuf in
             for i in 0..<burst.sampleCount {
                 let rawSample = rawBuf.loadUnaligned(fromByteOffset: i * 2, as: Int16.self)
-                var sample = Float(Int16(littleEndian: rawSample)) * inv
-                if burst.rampTotalSamples > 0 && rampApplied < burst.rampTotalSamples {
-                    let progress = Double(rampApplied) / Double(burst.rampTotalSamples)
-                    let gain = Float(0.5 * (1.0 - cos(Double.pi * progress)))
-                    sample *= gain
-                    rampApplied += 1
-                }
-                outPtr[i] = tanh(sample * 0.95)
+                renderScratch.append(Float(Int16(littleEndian: rawSample)) * inv)
+            }
+        }
+
+        var conditioner = laneConditioners[kind] ?? PlaybackAudioConditioner(
+            highPassCutoffHz: burst.highPassCutoffHz,
+            sampleRate: Self.livePlaybackSampleRate,
+            limiterEnabled: burst.limiterEnabled
+        )
+        let desiredCutoff: Double = {
+            guard burst.highPassCutoffHz.isFinite else {
+                return PlaybackAudioConditioner.defaultHighPassCutoffHz
+            }
+            if burst.highPassCutoffHz <= 0 { return 0.0 }
+            return min(250.0, max(40.0, burst.highPassCutoffHz))
+        }()
+        if abs(conditioner.highPassCutoffHz - desiredCutoff) > 0.1
+            || conditioner.limiterEnabled != burst.limiterEnabled {
+            conditioner.configure(
+                highPassCutoffHz: desiredCutoff,
+                sampleRate: Self.livePlaybackSampleRate,
+                limiterEnabled: burst.limiterEnabled
+            )
+        } else if !burst.wasAlreadyActive {
+            conditioner.reset()
+        }
+        conditioner.processInPlace(
+            &renderScratch,
+            rampTotalSamples: burst.rampTotalSamples,
+            rampSamplesApplied: &rampApplied
+        )
+        laneConditioners[kind] = conditioner
+
+        renderScratch.withUnsafeBufferPointer { src in
+            if let base = src.baseAddress {
+                outPtr.update(from: base, count: burst.sampleCount)
             }
         }
         return (buffer, rampApplied)
@@ -1170,9 +1255,11 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         lane.turnActive = false
         lane.awaitingStreamContinuation = false
         lane.rampSamplesApplied = 0
+        lane.activeTurnRampTotalSamples = 0
         lane.oddByteRemainder = nil
         lane.remainingScheduledAudioMs = 0
         lane.scheduledAudioUpdatedAtMs = 0
+        laneConditioners[kind]?.reset()
         if kind != .earbud,
            !state.config.stereoEarbudSplitActive,
            !state.config.headsetOutputIsolated {
@@ -1701,6 +1788,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
                 setFlushWorkItem(nil, for: kind)
             }
             cancelLaneCompletionWatchdogOnQueue(kind: kind)
+            laneConditioners[kind]?.reset()
             if let player = playerNode(for: kind) {
                 _ = try? KhuuObjCException.perform {
                     player.stop()
@@ -1733,6 +1821,9 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
     ) {
         cancelPendingFlushWorkItemsOnQueue()
         resetSimultaneousDuckingOnQueue()
+        for kind in [PlaybackLaneKind.speaker, .earbud, .both] {
+            laneConditioners[kind]?.reset()
+        }
         for player in [speakerPlayerNode, earbudPlayerNode, bothPlayerNode] {
             _ = try? KhuuObjCException.perform {
                 player?.stop()

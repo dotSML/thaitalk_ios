@@ -60,6 +60,7 @@ import {
   synthesizeNativeSpeech,
 } from '../translationService.ts';
 import { evaluateTranslationGuardrail } from '../shared/utils/translationGuardrail.ts';
+import type { SonioxTtsTimestamps } from '../sonioxTtsClient.ts';
 import { applyPartnerProfileToInstruction } from './liveTurnPrompts.ts';
 
 const FALLBACK_HTTP_TTS_TIMEOUT_MS = 10_500;
@@ -165,13 +166,18 @@ function shouldHoldSimultaneousTtsForTrailingDuplicate(text: string): boolean {
   return analysis.hasDuplicate && analysis.endsWithDuplicate;
 }
 
+interface BufferedTtsAudioChunk {
+  chunk: string;
+  timestamps?: SonioxTtsTimestamps;
+}
+
 interface DirectTurnLaneBarrier {
   prevBarrier: Promise<void>;
   markReady: () => void;
   prevBarrierPassed: boolean;
   readyCalled: boolean;
   readyRequested: boolean;
-  bufferedChunks: string[];
+  bufferedChunks: BufferedTtsAudioChunk[];
 }
 
 interface DirectTurnRuntimeState {
@@ -836,6 +842,18 @@ export function createSonioxDirectTurnTranslator(
     !host.isTurnAudioCancelled(state.turnId) &&
     !state.ttsAbortController.signal.aborted;
 
+  const emitBufferedTurnAudio = (
+    turnId: number,
+    chunk: string,
+    timestamps?: SonioxTtsTimestamps
+  ): void => {
+    if (host.emitAudio) {
+      host.emitAudio(turnId, chunk, timestamps);
+    } else {
+      host.audioSequencer.pushAudio(turnId, chunk);
+    }
+  };
+
   const flushTurnLaneBarrier = (
     state: DirectTurnRuntimeState,
     barrier: DirectTurnLaneBarrier
@@ -843,9 +861,13 @@ export function createSonioxDirectTurnTranslator(
     const chunks = barrier.bufferedChunks.splice(0);
     if (chunks.length > 0) {
       if (canStreamVoiceForState(state)) {
-        for (const chunk of chunks) {
+        for (const buffered of chunks) {
           if (!canStreamVoiceForState(state)) break;
-          host.audioSequencer.pushAudio(state.turnId, chunk);
+          emitBufferedTurnAudio(
+            state.turnId,
+            buffered.chunk,
+            buffered.timestamps
+          );
         }
       }
       barrier.readyRequested = true;
@@ -899,24 +921,28 @@ export function createSonioxDirectTurnTranslator(
 
   const pushAudioThroughTurnLaneBarrier = (
     state: DirectTurnRuntimeState,
-    audioBase64: string
+    audioBase64: string,
+    timestamps?: SonioxTtsTimestamps
   ): void => {
     if (!canStreamVoiceForState(state)) return;
     state.hadAudibleAudio = true;
     const barrier = state.laneBarrier;
     if (!barrier) {
-      host.audioSequencer.pushAudio(state.turnId, audioBase64);
+      emitBufferedTurnAudio(state.turnId, audioBase64, timestamps);
       return;
     }
     if (barrier.prevBarrierPassed) {
-      host.audioSequencer.pushAudio(state.turnId, audioBase64);
+      emitBufferedTurnAudio(state.turnId, audioBase64, timestamps);
       if (!barrier.readyCalled) {
         barrier.readyCalled = true;
         barrier.markReady();
       }
       return;
     }
-    barrier.bufferedChunks.push(audioBase64);
+    barrier.bufferedChunks.push({
+      chunk: audioBase64,
+      ...(timestamps ? { timestamps } : {}),
+    });
   };
 
   const passesFastPrefixGate = (
@@ -1189,7 +1215,7 @@ export function createSonioxDirectTurnTranslator(
   const runSonioxSingleShotTts = async (
     state: DirectTurnRuntimeState,
     text: string,
-    pushAudio: (chunk: string) => void
+    pushAudio: (chunk: string, timestamps?: SonioxTtsTimestamps) => void
   ): Promise<{ hadError: boolean; receivedAudio: boolean }> => {
     if (
       !canStreamVoiceForState(state) ||
@@ -1218,11 +1244,11 @@ export function createSonioxDirectTurnTranslator(
           voice,
           initialText: text,
           textEnd: true,
-          onAudio: (audioBase64) => {
+          onAudio: (audioBase64, timestamps) => {
             if (state.firstAudioAt === undefined) {
               state.firstAudioAt = Date.now();
             }
-            pushAudio(audioBase64);
+            pushAudio(audioBase64, timestamps);
           },
           onDone: (result) => {
             state.ttsSettled = true;
@@ -1248,8 +1274,11 @@ export function createSonioxDirectTurnTranslator(
     }
 
     const barrier = ensureTurnLaneBarrier(state, state.targetLang);
-    const pushSequenced = (audioBase64: string) => {
-      pushAudioThroughTurnLaneBarrier(state, audioBase64);
+    const pushSequenced = (
+      audioBase64: string,
+      timestamps?: SonioxTtsTimestamps
+    ) => {
+      pushAudioThroughTurnLaneBarrier(state, audioBase64, timestamps);
     };
 
     state.fallbackInFlight = true;
@@ -1545,7 +1574,7 @@ export function createSonioxDirectTurnTranslator(
       voice,
       initialText: submittedInitial,
       textEnd,
-      onAudio: (audioBase64) => {
+      onAudio: (audioBase64, timestamps) => {
         if (!canStreamVoiceForState(state)) return;
         clearFirstAudioSealTimer(state);
         state.currentStreamReceivedAudio = true;
@@ -1553,7 +1582,7 @@ export function createSonioxDirectTurnTranslator(
         if (state.firstAudioAt === undefined) {
           state.firstAudioAt = Date.now();
         }
-        pushAudioThroughTurnLaneBarrier(state, audioBase64);
+        pushAudioThroughTurnLaneBarrier(state, audioBase64, timestamps);
       },
       onDone: ({ hadError, receivedAudio }) => {
         clearTurnTtsTimers(state);
@@ -2306,8 +2335,8 @@ export function createSonioxDirectTurnTranslator(
         const ttsResult = await runSonioxSingleShotTts(
           state,
           cleanFallback,
-          (chunk) => {
-            pushAudioThroughTurnLaneBarrier(state, chunk);
+          (chunk, timestamps) => {
+            pushAudioThroughTurnLaneBarrier(state, chunk, timestamps);
           }
         );
         if (host.isClosedOrAborted() || state.completed) return;
