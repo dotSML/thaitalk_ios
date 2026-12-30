@@ -247,7 +247,7 @@ final class AudioSessionCoordinator {
     private var micModeProbeCleanupTask: Task<Void, Never>?
     private var postStartMicVerifyTask: Task<Void, Never>?
     private var postStartMicVerifyGeneration: UInt64 = 0
-    private var pendingDeactivateWorkItem: DispatchWorkItem?
+    private var pendingDeactivateTask: Task<Void, Never>?
     private var lastRouteMicRepinUptime: TimeInterval = 0
     private var didResignActiveDuringMicModeProbe = false
     private var savedPreCarProfile: KhuuAudioProfile?
@@ -467,8 +467,7 @@ final class AudioSessionCoordinator {
     func apply(profile: KhuuAudioProfile, intent: AudioCaptureIntent = .tabletopFarField) {
         stopMicrophoneModeProbe(releaseIfIdle: false)
         cancelPostStartMicVerification()
-        pendingDeactivateWorkItem?.cancel()
-        pendingDeactivateWorkItem = nil
+        cancelPendingDeactivation()
         if profile != .sharedAirPods {
             cancelSharedAirPodsRechecks()
             isSharedAirPodsSessionConfigured = false
@@ -604,6 +603,29 @@ final class AudioSessionCoordinator {
         onRouteDidChange?()
     }
 
+    private func cancelPendingDeactivation() {
+        pendingDeactivateTask?.cancel()
+        pendingDeactivateTask = nil
+    }
+
+    private nonisolated static func enqueueHardwareDeactivateOnSessionIOQueue(
+        expectedGen: UInt64,
+        generationLock: OSAllocatedUnfairLock<UInt64>,
+        deactivateOverride: (@Sendable () -> Void)?
+    ) {
+        sessionIOQueue.async {
+            guard generationLock.withLock({ $0 }) == expectedGen else { return }
+            if let deactivateOverride {
+                deactivateOverride()
+            } else {
+                attemptSessionDeactivation(
+                    session: AVAudioSession.sharedInstance(),
+                    context: "deactivate"
+                )
+            }
+        }
+    }
+
     /// Robust, idempotent teardown: cancels mic-mode probe, post-start mic verification, and
     /// Shared AirPods recheck tasks, resets desired/configured session state, and schedules a
     /// generation-fenced ~500 ms delayed hardware deactivation (iOS 18+ safety margin after playback
@@ -612,9 +634,8 @@ final class AudioSessionCoordinator {
         stopMicrophoneModeProbe(releaseIfIdle: false)
         cancelPostStartMicVerification()
         cancelSharedAirPodsRechecks()
-        let hadPendingDeactivation = pendingDeactivateWorkItem != nil
-        pendingDeactivateWorkItem?.cancel()
-        pendingDeactivateWorkItem = nil
+        let hadPendingDeactivation = pendingDeactivateTask != nil
+        cancelPendingDeactivation()
         activeActivityTokens.removeAll(keepingCapacity: false)
         let shouldDeactivateHardware = isSessionActive
             || sessionState == .activating
@@ -649,32 +670,27 @@ final class AudioSessionCoordinator {
                 let generationLock = hardwareOpGeneration
                 let deactivateOverride = hardwareDeactivateOverrideForTesting
                 let delayMs = max(0, sessionDeactivateDelayMsForTesting ?? Self.sessionDeactivateDelayMs)
-                let workItem = DispatchWorkItem { [weak self] in
-                    guard generationLock.withLock({ $0 }) == expectedGen else { return }
-                    if let deactivateOverride {
-                        deactivateOverride()
-                    } else {
-                        Self.attemptSessionDeactivation(
-                            session: AVAudioSession.sharedInstance(),
-                            context: "deactivate"
+                if delayMs == 0 {
+                    Self.enqueueHardwareDeactivateOnSessionIOQueue(
+                        expectedGen: expectedGen,
+                        generationLock: generationLock,
+                        deactivateOverride: deactivateOverride
+                    )
+                } else {
+                    pendingDeactivateTask = Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .milliseconds(delayMs))
+                        guard let self,
+                              !Task.isCancelled,
+                              self.hardwareOpGeneration.withLock({ $0 }) == expectedGen else {
+                            return
+                        }
+                        self.pendingDeactivateTask = nil
+                        Self.enqueueHardwareDeactivateOnSessionIOQueue(
+                            expectedGen: expectedGen,
+                            generationLock: generationLock,
+                            deactivateOverride: deactivateOverride
                         )
                     }
-                    if let self {
-                        Task { @MainActor in
-                            if self.hardwareOpGeneration.withLock({ $0 }) == expectedGen {
-                                self.pendingDeactivateWorkItem = nil
-                            }
-                        }
-                    }
-                }
-                pendingDeactivateWorkItem = workItem
-                if delayMs == 0 {
-                    Self.sessionIOQueue.async(execute: workItem)
-                } else {
-                    Self.sessionIOQueue.asyncAfter(
-                        deadline: .now() + .milliseconds(delayMs),
-                        execute: workItem
-                    )
                 }
             }
         }
@@ -2010,6 +2026,8 @@ final class AudioSessionCoordinator {
             // Invalidate any in-flight sessionIOQueue hardware apply so it cannot complete
             // after interruption began and falsely mark the session active/configured again.
             _ = bumpHardwareOpGeneration()
+            cancelPostStartMicVerification()
+            cancelPendingDeactivation()
             cancelSharedAirPodsRechecks()
             isSessionConfiguredForEffectiveProfile = false
             sessionState = .inactive
