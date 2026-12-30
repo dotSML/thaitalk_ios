@@ -253,10 +253,10 @@ final class UIPolishTests: XCTestCase {
         client.speechGatePlaybackHangoverMs = 500
         client.speechGatePreRollMs = 300
         client.speechGateMinOnsetMs = 400
-        client.openStreamDuringAecPlayback = false
-        client.conversationalHoldMs = 0
-        client.comfortFloorGain = 0.0
-        client.idleSilencePauseMs = 8_000
+        client.openStreamDuringAecPlayback = true
+        client.conversationalHoldMs = 13_500
+        client.comfortFloorGain = 0.10
+        client.idleSilencePauseMs = 30_000
         client.duplexMode = "half-duplex"
         client.echoDecayMinMs = 500
         client.echoDecayMaxMs = 1000
