@@ -22,6 +22,12 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
     private static let minimumFlushRetryDelayMs: Int = 20
     private static let maximumFlushRetryDelayMs: Int = 400
     private static let minimumAppliedDuckDelta: Float = 0.015
+    private static let speakerDuckingFrameMs: Double = 20.0
+    private static let tierADuckMinGain: Float = 0.25
+    private static let tierADuckMaxGain: Float = 1.0
+    private static let tierADuckAttackTimeConstantMs: Double = 50.0
+    private static let tierADuckReleaseTimeConstantMs: Double = 300.0
+    private static let tierADuckSnapEpsilon: Float = 0.0005
     private static let maxBargeInFadeOutMs: Double = 300.0
     private static let defaultBargeInFadeOutMs: Double = 25.0
     private static let minimumBargeFadeMs: Double = 5.0
@@ -95,6 +101,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
     private let dspQueue: DispatchQueue
     private let echoShield: AdaptiveEchoShield
     private let capturedTurnLock = OSAllocatedUnfairLock(uncheckedState: CapturedTurnState())
+    private let benchmarkRecorderLock = OSAllocatedUnfairLock<TabletopBenchmarkRecorder?>(initialState: nil)
 
     // Owned exclusively by audioQueue
     private var engine: AVAudioEngine?
@@ -123,6 +130,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
     private var lastLoggedChannelMapUnavailableEngineId: ObjectIdentifier?
     // Owned exclusively by dspQueue
     private var duckEnvelope = SimultaneousDuckingEnvelope()
+    private var tierADuckGain: Float = 1.0
 
     init(
         stateStore: AudioEngineStateStore,
@@ -138,6 +146,12 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
 
     func attachHost(_ host: LiveAudioEngine) {
         self.host = host
+    }
+
+    func attachBenchmarkRecorder(_ recorder: TabletopBenchmarkRecorder?) {
+        benchmarkRecorderLock.withLock { current in
+            current = recorder
+        }
     }
 
     // MARK: - Graph Attachment + Routing
@@ -617,27 +631,56 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         performLivePlaybackFlushStopOnQueue(mixer: mixer, restoringVolume: restoreVolume)
     }
 
-    /// Advances the smooth speakerphone ducking envelope on dspQueue and applies the gain only
-    /// to `speakerPlayerNode` / `bothPlayerNode` on audioQueue. Never touches mixer volumes.
-    func stepSimultaneousDuckingOnDspQueue(
+    /// Advances the Simultaneous Speech and reversible Tier-A barge-in ducking envelopes on
+    /// dspQueue and applies the combined gain only to `speakerPlayerNode` / `bothPlayerNode` on
+    /// audioQueue. Never touches mixer volumes so the barge-in fade-out remains independent.
+    func stepSpeakerDuckingOnDspQueue(
         config: AudioCaptureConfig,
-        shouldDuck: Bool
+        simultaneousShouldDuck: Bool,
+        tierATargetGain: Float,
+        tierARampMs: Double
     ) {
-        let nextDuck = duckEnvelope.step(
-            shouldDuck: shouldDuck,
+        let simDuck = duckEnvelope.step(
+            shouldDuck: simultaneousShouldDuck,
             targetDuckGain: config.simultaneousSpeakerDuckGain,
-            frameMs: 20
+            frameMs: Self.speakerDuckingFrameMs
         )
+
+        let sanitizedTierATarget = tierATargetGain.isFinite
+            ? tierATargetGain
+            : Self.tierADuckMaxGain
+        let clampedTarget = min(
+            Self.tierADuckMaxGain,
+            max(Self.tierADuckMinGain, sanitizedTierATarget)
+        )
+        let isAttack = clampedTarget < tierADuckGain
+        let explicitRampMs = (tierARampMs.isFinite && tierARampMs > 0) ? tierARampMs : 0
+        let fallbackTimeConstantMs = isAttack
+            ? Self.tierADuckAttackTimeConstantMs
+            : Self.tierADuckReleaseTimeConstantMs
+        let timeConstantMs = explicitRampMs > 0 ? explicitRampMs : fallbackTimeConstantMs
+        let alpha = Float(1.0 - exp(-Self.speakerDuckingFrameMs / timeConstantMs))
+        tierADuckGain += (clampedTarget - tierADuckGain) * alpha
+        tierADuckGain = min(Self.tierADuckMaxGain, max(Self.tierADuckMinGain, tierADuckGain))
+        if abs(clampedTarget - tierADuckGain) < Self.tierADuckSnapEpsilon {
+            tierADuckGain = clampedTarget
+        }
+
+        let tierADuck = tierADuckGain
+        let combinedDuck = min(simDuck, tierADuck)
         let stereoEarbudSplit = config.stereoEarbudSplitActive
         let headsetOutputIsolated = config.headsetOutputIsolated
         audioQueue.async { [weak self] in
             guard let self else { return }
-            guard abs(self.lastAppliedPlayerDuck - nextDuck) >= Self.minimumAppliedDuckDelta else { return }
-            self.lastAppliedPlayerDuck = nextDuck
+            let restoringUnity = combinedDuck >= Self.tierADuckMaxGain
+                && self.lastAppliedPlayerDuck != Self.tierADuckMaxGain
+            let deltaApplied = abs(self.lastAppliedPlayerDuck - combinedDuck) >= Self.minimumAppliedDuckDelta
+            guard deltaApplied || restoringUnity else { return }
+            self.lastAppliedPlayerDuck = combinedDuck
             _ = try? KhuuObjCException.perform {
-                self.speakerPlayerNode?.volume = nextDuck
+                self.speakerPlayerNode?.volume = combinedDuck
                 if !stereoEarbudSplit && !headsetOutputIsolated {
-                    self.bothPlayerNode?.volume = nextDuck
+                    self.bothPlayerNode?.volume = combinedDuck
                 } else {
                     // Isolated earbud routes never duck; restore any gain left from speakerphone.
                     self.bothPlayerNode?.volume = 1.0
@@ -646,7 +689,20 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         }
     }
 
-    /// Must run on audioQueue. Restores player-node volumes and resets the dsp-owned envelope.
+    /// Backward-compatible Simultaneous Speech-only entry point.
+    func stepSimultaneousDuckingOnDspQueue(
+        config: AudioCaptureConfig,
+        shouldDuck: Bool
+    ) {
+        stepSpeakerDuckingOnDspQueue(
+            config: config,
+            simultaneousShouldDuck: shouldDuck,
+            tierATargetGain: 1.0,
+            tierARampMs: 0
+        )
+    }
+
+    /// Must run on audioQueue. Restores player-node volumes and resets the dsp-owned envelopes.
     func resetSimultaneousDuckingOnQueue() {
         lastAppliedPlayerDuck = 1.0
         _ = try? KhuuObjCException.perform {
@@ -654,7 +710,9 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             bothPlayerNode?.volume = 1.0
         }
         dspQueue.async { [weak self] in
-            self?.duckEnvelope.reset()
+            guard let self else { return }
+            self.duckEnvelope.reset()
+            self.tierADuckGain = 1.0
         }
     }
 
@@ -751,6 +809,9 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
     }
 
     func enqueueLivePCM24kOnQueue(_ rawPCM16: Data, turnId: Int, bus: AudioOutputBus) {
+        if let recorder = benchmarkRecorderLock.withLock({ $0 }), recorder.isRecording {
+            recorder.recordTtsAudioChunk(pcm16_24k: rawPCM16)
+        }
         // Complete any in-flight barge-in fade before accepting fresh TTS audio so stale
         // playback cannot be stopped after the new turn has been scheduled.
         if pendingBargeFlushWorkItem != nil || pendingBargeFlushMixer != nil {
