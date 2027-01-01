@@ -221,13 +221,14 @@ public struct CascadedButterworthHighPassFilter: Sendable {
     public mutating func configure(
         cutoffHz: Double,
         sampleRate: Double,
-        tabletopClamp: Bool = true
+        tabletopClamp: Bool? = nil
     ) {
-        self.tabletopClamp = tabletopClamp
+        let resolvedTabletopClamp = tabletopClamp ?? self.tabletopClamp
+        self.tabletopClamp = resolvedTabletopClamp
         self.sampleRate = sampleRate.isFinite
             ? max(Self.minimumSampleRateHz, sampleRate)
             : Self.defaultSampleRateHz
-        let upperBound = tabletopClamp ? Self.tabletopMaximumCutoffHz : Self.maximumCutoffHz
+        let upperBound = resolvedTabletopClamp ? Self.tabletopMaximumCutoffHz : Self.maximumCutoffHz
         let clampedCutoff: Double
         if cutoffHz.isFinite && cutoffHz > 0 {
             clampedCutoff = min(upperBound, max(Self.minimumCutoffHz, cutoffHz))

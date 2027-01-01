@@ -134,7 +134,9 @@ public struct SubFrameImpulseClamp: Sendable {
 
         frameCounter &+= 1
         let currentFrameID = frameCounter
-        let original = samples
+        // Sanitize non-finite samples up front so every deferred sub-frame, lookahead path,
+        // and pass-through output remains finite-safe.
+        let original = samples.map { $0.isFinite ? $0 : 0 }
 
         var rawSumSq = 0.0
         for sample in original {

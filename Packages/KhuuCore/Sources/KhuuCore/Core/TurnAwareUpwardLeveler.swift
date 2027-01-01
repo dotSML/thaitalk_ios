@@ -218,6 +218,12 @@ public struct TurnAwareUpwardLeveler: Sendable {
         if !effectiveGain.isFinite {
             effectiveGain = 1.0
         }
+        // Unity effective gain after the peak-safety cap must never hard-clip samples
+        // to the -1 dBFS ceiling; leave the frame bit-exact and report 0 dB applied.
+        if effectiveGain <= 1.0001 && previousAppliedGain <= 1.0001 {
+            previousAppliedGain = 1.0
+            return 0.0
+        }
 
         let startGain = previousAppliedGain.isFinite ? previousAppliedGain : 1.0
         let rampCount = min(max(0, config.crossfadeSamples), samples.count)
