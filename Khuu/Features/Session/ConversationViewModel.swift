@@ -54,6 +54,7 @@ public final class ConversationViewModel {
     @ObservationIgnored private let manualHardDeadlineMs: UInt64
     @ObservationIgnored private var isManualFallbackInFlight = false
     @ObservationIgnored private var lastPersistedSettings: UserSettings? = nil
+    @ObservationIgnored private var lastPersistedDevSettings: DevSettingsState? = nil
     @ObservationIgnored private var stalePruneTask: Task<Void, Never>?
     @ObservationIgnored private var isStartingAutoLive = false
     @ObservationIgnored private var autoLiveStartToken: UInt64 = 0
@@ -186,6 +187,11 @@ public final class ConversationViewModel {
     /// Latest on-device Stage E benchmark session folder under Documents/TabletopBenchmarks.
     public var latestBenchmarkSessionURL: URL? {
         audioEngine.latestBenchmarkSessionDirectoryURL
+    }
+
+    /// True while the audio engine is actively writing a Stage E benchmark session.
+    public var isBenchmarkRecording: Bool {
+        audioEngine.isBenchmarkRecording
     }
 
     /// Finalizes any in-flight benchmark TTS playout event and stops the active recording session.
@@ -386,6 +392,7 @@ public final class ConversationViewModel {
         self.lastPersistedSettings = loadedSettings
 
         let loadedDevSettings = persistence.loadDevSettings()
+        self.lastPersistedDevSettings = loadedDevSettings
         let loadedAudioProfile: KhuuAudioProfile = {
             guard let rawProfile = persistence.loadAudioProfileRaw(),
                   let savedProfile = KhuuAudioProfile(rawValue: rawProfile) else {
@@ -841,11 +848,35 @@ public final class ConversationViewModel {
     }
 
     public func persistDevSettings() {
+        let previousDevSettings = lastPersistedDevSettings ?? devSettings
+        let previousBinaryAudio = previousDevSettings.enabled
+            ? previousDevSettings.client.binaryAudioEnabled
+            : true
+        let previousKpa2 = previousDevSettings.enabled
+            ? previousDevSettings.client.kpa2Enabled
+            : true
+        let currentBinaryAudio = devSettings.enabled
+            ? devSettings.client.binaryAudioEnabled
+            : true
+        let currentKpa2 = devSettings.enabled
+            ? devSettings.client.kpa2Enabled
+            : true
+        let clientWireConfigChanged =
+            previousDevSettings.client.binaryAudioEnabled != devSettings.client.binaryAudioEnabled
+            || previousDevSettings.client.kpa2Enabled != devSettings.client.kpa2Enabled
+        let effectiveWireConfigChanged = previousBinaryAudio != currentBinaryAudio
+            || previousKpa2 != currentKpa2
+        let wireFormatChanged = clientWireConfigChanged || effectiveWireConfigChanged
+        lastPersistedDevSettings = devSettings
+
         persistence.saveDevSettings(devSettings)
         syncAudioConfig()
         if isAutoLiveActive {
             ws.updateOptions(sessionConnection.buildSessionStartOptions(direction: .auto, turnMode: "auto"))
             ws.send(.devConfigUpdate(sessionConnection.effectiveServerDevConfig()))
+            if wireFormatChanged {
+                ws.forceReconnect(reason: .serverConfigChanged)
+            }
         }
     }
 
@@ -1509,7 +1540,11 @@ public final class ConversationViewModel {
     }
 
     private func handleTwoTierBargeInStopRequested() {
-        guard liveMode == "auto", !settings.simultaneousSpeech else { return }
+        // The audio engine only invokes this Tier-B stop after enforcing the effective
+        // simultaneous-speech mode (which may be OFF even when the raw user toggle is ON
+        // due to model/AEC/echo-hold gating). Never skip playback interruption here, or
+        // late audio/captions can resurrect after a barge-in.
+        guard liveMode == "auto" else { return }
         interruptLivePlayback()
     }
 
@@ -1518,7 +1553,11 @@ public final class ConversationViewModel {
         turnId: Int?,
         text: String
     ) {
-        guard benchmarkPlayoutStartedAtMs == nil else { return }
+        if benchmarkPlayoutStartedAtMs != nil {
+            // Back-to-back TTS turn without an intervening isPlaying=false: close the
+            // previous turn's tts_playout event before opening the new one.
+            finishBenchmarkTtsPlayoutIfNeeded(atMs: atMs)
+        }
         guard devSettings.client.benchmarkRecordingEnabled else { return }
         benchmarkPlayoutStartedAtMs = atMs
         benchmarkPlayoutTurnId = turnId

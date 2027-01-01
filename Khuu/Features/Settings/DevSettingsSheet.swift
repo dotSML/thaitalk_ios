@@ -837,7 +837,7 @@ public struct DevSettingsSheet: View {
                 ) {
                     draftClient.benchmarkRecordingEnabled = defaultClient.benchmarkRecordingEnabled
                 }
-                if draftClient.benchmarkRecordingEnabled {
+                if vm.isBenchmarkRecording {
                     HStack(spacing: 8) {
                         ProgressView()
                             .controlSize(.small)
@@ -845,6 +845,7 @@ public struct DevSettingsSheet: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                    .accessibilityIdentifier("dev-settings-benchmark-recording-indicator")
                 }
                 if let url = benchmarkSessionURL ?? vm.latestBenchmarkSessionURL {
                     VStack(alignment: .leading, spacing: 8) {
@@ -853,21 +854,32 @@ public struct DevSettingsSheet: View {
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
                         HStack(spacing: 12) {
-                            Button {
-                                benchmarkSessionURL = vm.stopBenchmarkRecordingAndGetURL()
-                            } label: {
-                                Label("Stop & Finalize", systemImage: "stop.circle")
+                            if vm.isBenchmarkRecording {
+                                Button {
+                                    stopBenchmarkRecordingAndPersist()
+                                } label: {
+                                    Label("Stop & Finalize", systemImage: "stop.circle")
+                                }
+                                .buttonStyle(.bordered)
+                            } else if draftClient.benchmarkRecordingEnabled {
+                                Button {
+                                    stopBenchmarkRecordingAndPersist()
+                                } label: {
+                                    Label("Stop Benchmark Recording", systemImage: "stop.circle")
+                                }
+                                .buttonStyle(.bordered)
                             }
-                            .buttonStyle(.bordered)
-                            ShareLink(item: url) {
-                                Label("Share Benchmark Session", systemImage: "square.and.arrow.up")
+                            if !vm.isBenchmarkRecording {
+                                ShareLink(item: url) {
+                                    Label("Share Benchmark Session", systemImage: "square.and.arrow.up")
+                                }
+                                .buttonStyle(.borderedProminent)
                             }
-                            .buttonStyle(.borderedProminent)
                         }
                     }
-                } else if draftClient.benchmarkRecordingEnabled {
+                } else if vm.isBenchmarkRecording || draftClient.benchmarkRecordingEnabled {
                     Button {
-                        benchmarkSessionURL = vm.stopBenchmarkRecordingAndGetURL()
+                        stopBenchmarkRecordingAndPersist()
                     } label: {
                         Label("Stop Benchmark Recording", systemImage: "stop.circle")
                     }
@@ -1013,6 +1025,12 @@ public struct DevSettingsSheet: View {
 
     private func clamped(_ value: Double, to range: ClosedRange<Double>) -> Double {
         max(range.lowerBound, min(range.upperBound, value))
+    }
+
+    private func stopBenchmarkRecordingAndPersist() {
+        benchmarkSessionURL = vm.stopBenchmarkRecordingAndGetURL()
+        draftClient.benchmarkRecordingEnabled = false
+        commitDraftAndPersist()
     }
 
     private func commitDraftAndPersist() {
