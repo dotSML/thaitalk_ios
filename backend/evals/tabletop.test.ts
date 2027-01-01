@@ -39,6 +39,13 @@ const TEMPLATE_PATH = path.join(
   'cases',
   'tabletop-manifest.template.json'
 );
+const STAGE_E_SAMPLE_DIR = path.join(
+  HERE,
+  'tabletop',
+  'fixtures',
+  'stage-e-sample'
+);
+const STAGE_E_SAMPLE_TURNS = path.join(STAGE_E_SAMPLE_DIR, 'turns.jsonl');
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -804,6 +811,104 @@ function createMockForScriptedManifest(options: {
   });
 }
 
+test('run --turns and --turns-offset-ms merge rig-script turns into a Stage E folder', async (t) => {
+  const dir = makeTempDir('khuu-tabletop-turns-cli-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const outPath = path.join(dir, 'scorecard.json');
+
+  const result = await invokeCli([
+    'run',
+    STAGE_E_SAMPLE_DIR,
+    '--mode',
+    'offline_jsonl',
+    '--wire-protocol',
+    'kpa2',
+    '--turns',
+    STAGE_E_SAMPLE_TURNS,
+    '--turns-offset-ms',
+    '0',
+    '--out',
+    outPath,
+  ]);
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stderr, '');
+  const scorecard = readJsonFile(outPath) as TabletopScorecard;
+  assert.equal(scorecard.metadata.sourceKind, 'stage_e_folder');
+  assert.equal(scorecard.metadata.sessionId, 'stage-e-sample-001');
+  assert.equal(scorecard.metadata.aecBackend, 'vpio_videoChat');
+  assert.equal(scorecard.metrics.systemSampleCount, 2);
+  assert.equal(scorecard.metrics.dspDelayMs, 12.5);
+  assert.equal(scorecard.metrics.localTierADuckingCount, 1);
+  assert.equal(scorecard.metrics.localTierADuckingLatencyP95Ms, 30);
+
+  const offsetOutPath = path.join(dir, 'scorecard-offset.json');
+  const offsetResult = await invokeCli([
+    'run',
+    STAGE_E_SAMPLE_DIR,
+    '--mode',
+    'offline_jsonl',
+    '--turns',
+    STAGE_E_SAMPLE_TURNS,
+    '--turns-offset-ms',
+    '100',
+    '--out',
+    offsetOutPath,
+  ]);
+  assert.equal(offsetResult.code, 0, offsetResult.stderr);
+  const offsetScorecard = readJsonFile(offsetOutPath) as TabletopScorecard;
+  assert.equal(offsetScorecard.metadata.sessionId, 'stage-e-sample-001');
+
+  const negativeOffset = await invokeCli([
+    'run',
+    STAGE_E_SAMPLE_DIR,
+    '--mode',
+    'offline_jsonl',
+    '--turns',
+    STAGE_E_SAMPLE_TURNS,
+    '--turns-offset-ms',
+    '-1',
+  ]);
+  assert.equal(negativeOffset.code, 1);
+  assert.equal(negativeOffset.stdout, '');
+  assert.match(negativeOffset.stderr, /turns\.jsonl.*startMs -1.*>= 0/);
+
+  const missingTurns = await invokeCli([
+    'run',
+    STAGE_E_SAMPLE_DIR,
+    '--mode',
+    'offline_jsonl',
+    '--turns',
+    path.join(dir, 'missing-turns.jsonl'),
+  ]);
+  assert.equal(missingTurns.code, 1);
+  assert.ok(missingTurns.stderr.includes('Turns file not found'));
+
+  const badOffset = await invokeCli([
+    'run',
+    STAGE_E_SAMPLE_DIR,
+    '--mode',
+    'offline_jsonl',
+    '--turns',
+    STAGE_E_SAMPLE_TURNS,
+    '--turns-offset-ms',
+    'not-a-number',
+  ]);
+  assert.equal(badOffset.code, 1);
+  assert.equal(badOffset.stdout, '');
+  assert.ok(
+    badOffset.stderr.includes('--turns-offset-ms must be an integer')
+  );
+
+  const noTurns = await invokeCli([
+    'run',
+    STAGE_E_SAMPLE_DIR,
+    '--mode',
+    'offline_jsonl',
+  ]);
+  assert.equal(noTurns.code, 1);
+  assert.ok(noTurns.stderr.includes('--turns <rig-script.jsonl>'));
+});
+
 test('--help prints CLI usage and exits 0', async () => {
   for (const args of [['--help'], ['-h'], ['run', '--help']]) {
     const result = await invokeCli(args);
@@ -813,6 +918,8 @@ test('--help prints CLI usage and exits 0', async () => {
     for (const token of ['run', 'compare', 'validate-manifest', 'init-manifest']) {
       assert.ok(result.stdout.includes(token), `missing ${token}`);
     }
+    assert.ok(result.stdout.includes('--turns <rig-script.jsonl>'));
+    assert.ok(result.stdout.includes('--turns-offset-ms <ms>'));
   }
 });
 
