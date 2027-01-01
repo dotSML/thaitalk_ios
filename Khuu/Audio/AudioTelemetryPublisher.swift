@@ -216,6 +216,21 @@ final class AudioTelemetryPublisher: @unchecked Sendable {
         ambientAnalyzer.setBackgroundSuspended(suspended)
     }
 
+    /// While Silero VAD is driving speech gating, SoundAnalysis runs only during a 2 s
+    /// active window every 20 s to conserve battery/thermals. Passing `false` restores
+    /// the original continuous SoundAnalysis path.
+    func setAmbientLowDutyMode(_ enabled: Bool) {
+        ambientAnalyzer.setLowDutyMode(enabled)
+    }
+
+    func setLowDutyMode(_ enabled: Bool) {
+        setAmbientLowDutyMode(enabled)
+    }
+
+    var isAmbientLowDutyMode: Bool {
+        ambientAnalyzer.isLowDutyMode
+    }
+
     func configureAmbientAnalyzer(format: AVAudioFormat) {
         ambientAnalyzer.configure(format: format)
     }
