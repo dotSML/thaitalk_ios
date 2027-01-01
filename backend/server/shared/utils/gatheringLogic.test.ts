@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import type { LiveBinaryAudioFrameTelemetry } from '../../httpSecurity.ts';
 import {
   GATHERING_CLONE_MAX_AUDIO_MS,
   GATHERING_CLONE_MIN_SPEECH_MS,
@@ -11,11 +12,13 @@ import {
   GATHERING_SONIOX_MALE_VOICES,
   GATHERING_SONIOX_NEUTRAL_VOICES,
   GATHERING_SPEAKER_FALLBACK_WINDOW_MS,
+  KPA2_CLEAN_SPEECH_MIN_PROB,
   FaceToFaceVoiceCloneTracker,
   GatheringSpeakerRegistry,
   SpeakerPcmRingBuffer,
   estimateSpeakerPitchHz,
   inferGenderFromPitchHz,
+  invertLevelerGainPcm16,
 } from './gatheringLogic.ts';
 
 function synthVoicedPcm16(
@@ -52,6 +55,53 @@ function synthWhiteNoisePcm16(
     seed = (1664525 * seed + 1013904223) >>> 0;
     const norm = (seed / 0xffffffff) * 2 - 1;
     buf.writeInt16LE(Math.round(norm * amplitude * 32767), i * 2);
+  }
+  return buf;
+}
+
+function scalePcm16(pcm: Buffer, gain: number): Buffer {
+  const sampleCount = Math.floor(pcm.byteLength / 2);
+  const out = Buffer.allocUnsafe(pcm.byteLength);
+  for (let i = 0; i < sampleCount; i++) {
+    const scaled = Math.round(pcm.readInt16LE(i * 2) * gain);
+    out.writeInt16LE(Math.max(-32768, Math.min(32767, scaled)), i * 2);
+  }
+  return out;
+}
+
+function pcm16Rms(pcm: Buffer): number {
+  const sampleCount = Math.floor(pcm.byteLength / 2);
+  if (sampleCount <= 0) return 0;
+  let sumSq = 0;
+  for (let i = 0; i < sampleCount; i++) {
+    const sample = pcm.readInt16LE(i * 2) / 32768;
+    sumSq += sample * sample;
+  }
+  return Math.sqrt(sumSq / sampleCount);
+}
+
+function makeTelemetry(
+  overrides: Partial<LiveBinaryAudioFrameTelemetry> = {}
+): LiveBinaryAudioFrameTelemetry {
+  return {
+    sileroSpeechProb: 0.95,
+    levelerGainDb: 0,
+    isPlaybackActive: false,
+    isVpioConverged: true,
+    isImpulseClamped: false,
+    ...overrides,
+  };
+}
+
+function makeConstantPcm16(
+  durationMs: number,
+  sampleValue: number,
+  sampleRate = 16000
+): Buffer {
+  const sampleCount = Math.round((durationMs / 1000) * sampleRate);
+  const buf = Buffer.alloc(sampleCount * 2);
+  for (let i = 0; i < sampleCount; i++) {
+    buf.writeInt16LE(sampleValue, i * 2);
   }
   return buf;
 }
@@ -1155,4 +1205,179 @@ test('estimateSpeakerPitchHz tracks -46/-48 dBFS soft voices after peak normaliz
       `white noise amplitude ${amplitude} must be unvoiced`
     );
   }
+});
+
+test('invertLevelerGainPcm16 inverts gain with rounding/clamping and leaves 0 dB or non-finite gain zero-copy unchanged', () => {
+  const pcm = Buffer.alloc(8);
+  pcm.writeInt16LE(1000, 0);
+  pcm.writeInt16LE(-1000, 2);
+  pcm.writeInt16LE(20000, 4);
+  pcm.writeInt16LE(-20000, 6);
+
+  assert.equal(invertLevelerGainPcm16(pcm, 0), pcm);
+  assert.equal(invertLevelerGainPcm16(pcm, 0.005), pcm);
+  assert.equal(invertLevelerGainPcm16(pcm, Number.NaN), pcm);
+  assert.equal(invertLevelerGainPcm16(pcm, Number.POSITIVE_INFINITY), pcm);
+  assert.equal(invertLevelerGainPcm16(pcm, Number.NEGATIVE_INFINITY), pcm);
+
+  const inverted12 = invertLevelerGainPcm16(pcm, 12);
+  assert.equal(inverted12.readInt16LE(0), 251);
+  assert.equal(inverted12.readInt16LE(2), -251);
+  assert.equal(inverted12.readInt16LE(4), 5024);
+  assert.equal(inverted12.readInt16LE(6), -5024);
+
+  // Negative leveler gain means attenuation was applied; inversion boosts and clamps.
+  const boosted = invertLevelerGainPcm16(pcm, -12);
+  assert.equal(boosted.readInt16LE(4), 32767);
+  assert.equal(boosted.readInt16LE(6), -32768);
+});
+
+test('SpeakerPcmRingBuffer filters KPA2 chunks by telemetry VAD/playback/impulse while preserving KPA1 legacy behavior', () => {
+  const ring = new SpeakerPcmRingBuffer({
+    maxDurationMs: 10_000,
+    sampleRate: 16000,
+  });
+  ring.pushPcm(makeConstantPcm16(500, 100), {
+    telemetry: makeTelemetry(),
+  }); // 0..500 clean
+  ring.pushPcm(makeConstantPcm16(500, 200), {
+    telemetry: makeTelemetry({
+      sileroSpeechProb: KPA2_CLEAN_SPEECH_MIN_PROB - 0.01,
+    }),
+  }); // 500..1000 low VAD excluded
+  ring.pushPcm(makeConstantPcm16(500, 300), {
+    telemetry: makeTelemetry({
+      sileroSpeechProb: KPA2_CLEAN_SPEECH_MIN_PROB,
+    }),
+  }); // 1000..1500 boundary clean included
+  ring.pushPcm(makeConstantPcm16(500, 400), {
+    telemetry: makeTelemetry({ isPlaybackActive: true }),
+  }); // 1500..2000 telemetry playback excluded
+  ring.pushPcm(makeConstantPcm16(500, 500), {
+    telemetry: makeTelemetry({ isImpulseClamped: true }),
+  }); // 2000..2500 impulse excluded
+  ring.pushPcm(makeConstantPcm16(500, 600), {
+    playbackActive: true,
+    telemetry: makeTelemetry(),
+  }); // 2500..3000 option playback excluded
+  ring.pushPcm(makeConstantPcm16(500, 700)); // 3000..3500 KPA1 legacy included
+
+  const extracted = ring.extractCleanRange(0, 3500);
+  assert.equal(extracted.durationMs, 1500);
+  assert.equal(extracted.pcm.byteLength, 1500 * 32);
+  assert.equal(extracted.telemetryFrameCount, 2);
+  assert.equal(extracted.pcm.readInt16LE(0), 100);
+  assert.equal(extracted.pcm.readInt16LE(16000), 300);
+  assert.equal(extracted.pcm.readInt16LE(32000), 700);
+  const expectedRms = Math.sqrt(
+    (100 ** 2 + 300 ** 2 + 700 ** 2) / (3 * 32768 ** 2)
+  );
+  assert.ok(
+    Math.abs((extracted.physicalRms ?? 0) - expectedRms) < 1e-6,
+    `Expected physicalRms ~${expectedRms}, got ${extracted.physicalRms}`
+  );
+
+  const strict = ring.extractCleanRange(0, 3500, { minSpeechProb: 0.99 });
+  assert.equal(strict.durationMs, 500);
+  assert.equal(strict.telemetryFrameCount, 0);
+  assert.equal(strict.pcm.readInt16LE(0), 700);
+  assert.ok(
+    Math.abs((strict.physicalRms ?? 0) - 700 / 32768) < 1e-6,
+    'physicalRms should reflect the retained KPA1 chunk'
+  );
+
+  // KPA1/legacy chunks (no telemetry) retain exact original result shape and behavior.
+  const legacy = new SpeakerPcmRingBuffer({
+    maxDurationMs: 5_000,
+    sampleRate: 16000,
+  });
+  const keep = makeConstantPcm16(500, 111);
+  legacy.pushPcm(keep, { playbackActive: false });
+  legacy.pushPcm(makeConstantPcm16(500, 222), { playbackActive: true });
+  const legacyOut = legacy.extractCleanRange(0, 1000);
+  assert.deepEqual(legacyOut, { pcm: keep, durationMs: 500 });
+  assert.equal('telemetryFrameCount' in legacyOut, false);
+  assert.equal('physicalRms' in legacyOut, false);
+});
+
+test('extractCleanRange inverts KPA2 leveler gain to preserve physical RMS for loudness, YIN pitch, and voice-clone harvesting', () => {
+  const sampleRate = 16000;
+  const physical = synthVoicedPcm16(120, 1000, sampleRate, 0.05);
+  const levelerGainDb = 12;
+  const leveled = scalePcm16(physical, 10 ** (levelerGainDb / 20));
+  const ring = new SpeakerPcmRingBuffer({
+    maxDurationMs: 5_000,
+    sampleRate,
+  });
+  ring.pushPcm(leveled, {
+    telemetry: makeTelemetry({
+      levelerGainDb,
+      sileroSpeechProb: 0.9,
+    }),
+  });
+
+  const extracted = ring.extractCleanRange(0, 1000);
+  const physicalRms = pcm16Rms(physical);
+  const extractedRms = pcm16Rms(extracted.pcm);
+  assert.ok(extracted.physicalRms !== undefined);
+  assert.ok(
+    Math.abs(extracted.physicalRms - physicalRms) / physicalRms < 0.01,
+    `Expected inverted physical RMS ~${physicalRms}, got ${extracted.physicalRms}`
+  );
+  assert.ok(
+    Math.abs(extractedRms - physicalRms) / physicalRms < 0.01,
+    `Expected extracted PCM RMS ~${physicalRms}, got ${extractedRms}`
+  );
+  assert.ok(
+    Math.abs(extracted.physicalRms - extractedRms) < 1e-12,
+    'physicalRms must equal RMS of the returned gain-inverted PCM'
+  );
+  assert.equal(extracted.telemetryFrameCount, 1);
+
+  // Explicit opt-out returns the boosted client audio for callers that want it.
+  const boosted = ring.extractCleanRange(0, 1000, {
+    invertLevelerGain: false,
+  });
+  const boostedRms = pcm16Rms(boosted.pcm);
+  assert.ok(
+    Math.abs(boostedRms / physicalRms - 10 ** (levelerGainDb / 20)) < 0.02,
+    `Expected boosted RMS ratio ~${10 ** (levelerGainDb / 20)}, got ${boostedRms / physicalRms}`
+  );
+  assert.ok((boosted.physicalRms ?? 0) > extracted.physicalRms * 3.9);
+
+  // 0 dB KPA2 telemetry leaves PCM bytes unchanged.
+  const zeroRing = new SpeakerPcmRingBuffer({
+    maxDurationMs: 5_000,
+    sampleRate,
+  });
+  zeroRing.pushPcm(physical, {
+    telemetry: makeTelemetry({ levelerGainDb: 0 }),
+  });
+  const zeroOut = zeroRing.extractCleanRange(0, 1000);
+  assert.equal(zeroOut.pcm.equals(physical), true);
+
+  // Gain-inverted KPA2 clean slices remain seamlessly usable by downstream
+  // Gathering speaker registry and Face-to-Face voice-clone harvesting.
+  const registry = new GatheringSpeakerRegistry({ cloneMinSpeechMs: 900 });
+  const speech = registry.recordSpeakerSpeech(
+    '1',
+    extracted.pcm,
+    sampleRate
+  );
+  assert.equal(speech.readyForClone, true);
+  assert.equal(Math.round(speech.profile.speechDurationMs), 1000);
+  assert.equal(speech.profile.gender, 'male');
+  assert.ok(
+    speech.profile.estimatedPitchHz !== undefined &&
+      Math.abs(speech.profile.estimatedPitchHz - 120) < 3
+  );
+  const tracker = new FaceToFaceVoiceCloneTracker({ cloneMinSpeechMs: 900 });
+  const clone = tracker.recordSpeech('f2f-partner', extracted.pcm, sampleRate);
+  assert.equal(clone.readyForClone, true);
+  assert.equal(clone.enrollmentPcm?.byteLength, 1000 * 32);
+  assert.ok(
+    Math.abs((clone.enrollmentPcm ? pcm16Rms(clone.enrollmentPcm) : 0) - physicalRms) /
+      physicalRms <
+      0.01
+  );
 });

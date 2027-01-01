@@ -1,3 +1,4 @@
+import type { LiveBinaryAudioFrameTelemetry } from '../../httpSecurity.ts';
 import type {
   GatheringSpeakerProfile,
   GatheringSpeakerVoiceStatus,
@@ -53,6 +54,7 @@ export const GATHERING_MAX_CLONED_SPEAKERS = 6;
 export const GATHERING_SPEAKER_COLOR_COUNT = 6;
 export const GATHERING_SPEAKER_FALLBACK_WINDOW_MS = 2500;
 export const GATHERING_RING_BUFFER_DEFAULT_MS = 45_000;
+export const KPA2_CLEAN_SPEECH_MIN_PROB = 0.6;
 
 const PITCH_MIN_HZ = 75;
 const PITCH_MAX_HZ = 340;
@@ -260,6 +262,7 @@ interface PcmRingChunk {
   endMs: number;
   pcm: Buffer;
   playbackActive: boolean;
+  telemetry?: LiveBinaryAudioFrameTelemetry;
 }
 
 export interface SpeakerPcmRingBufferOptions {
@@ -267,16 +270,78 @@ export interface SpeakerPcmRingBufferOptions {
   sampleRate?: 8000 | 16000;
 }
 
+export interface CleanPcmRangeOptions {
+  /**
+   * Minimum KPA2 Silero speech probability for a telemetry-bearing chunk to
+   * be included. Defaults to `KPA2_CLEAN_SPEECH_MIN_PROB` (0.6).
+   */
+  minSpeechProb?: number;
+  /**
+   * When true (default), KPA2 chunks are scaled by the inverse of their
+   * reported client leveler gain so voice-clone harvesting and physical
+   * loudness analysis reflect true acoustic amplitude. Set false to keep the
+   * client-boosted signal. Legacy/chunks without telemetry are never scaled.
+   */
+  invertLevelerGain?: boolean;
+}
+
 export interface CleanPcmRangeResult {
   pcm: Buffer;
   durationMs: number;
+  /** Number of telemetry-bearing KPA2 chunks included in the extracted range. */
+  telemetryFrameCount?: number;
+  /** RMS of the returned (gain-inverted for KPA2) PCM in normalized `[0..1]` units. */
+  physicalRms?: number;
+}
+
+/**
+ * Inverts a client KPA2 upward leveler gain on 16-bit PCM so the output
+ * reflects the true physical acoustic amplitude. Returns the original buffer
+ * unchanged (zero-copy) when the gain is effectively 0 dB or non-finite.
+ */
+export function invertLevelerGainPcm16(
+  pcm: Buffer,
+  levelerGainDb: number
+): Buffer {
+  if (!Number.isFinite(levelerGainDb) || Math.abs(levelerGainDb) < 0.01) {
+    return pcm;
+  }
+  const sampleCount = Math.floor(pcm.byteLength / 2);
+  if (sampleCount <= 0) return pcm;
+  const gain = 10 ** (-levelerGainDb / 20);
+  const source = new DataView(pcm.buffer, pcm.byteOffset, sampleCount * 2);
+  const output = Buffer.allocUnsafe(pcm.byteLength);
+  for (let i = 0; i < sampleCount; i++) {
+    const scaled = Math.round(source.getInt16(i * 2, true) * gain);
+    const clamped = Math.max(-32768, Math.min(32767, scaled));
+    output.writeInt16LE(clamped, i * 2);
+  }
+  if (pcm.byteLength % 2 === 1) {
+    output[pcm.byteLength - 1] = pcm[pcm.byteLength - 1] ?? 0;
+  }
+  return output;
+}
+
+function computeNormalizedPcm16Rms(pcm: Buffer): number {
+  const sampleCount = Math.floor(pcm.byteLength / 2);
+  if (sampleCount <= 0) return 0;
+  const view = new DataView(pcm.buffer, pcm.byteOffset, sampleCount * 2);
+  let sumSq = 0;
+  for (let i = 0; i < sampleCount; i++) {
+    const sample = view.getInt16(i * 2, true) / 32768;
+    sumSq += sample * sample;
+  }
+  return Math.sqrt(sumSq / sampleCount);
 }
 
 /**
  * Bounded rolling PCM16 audio ring buffer tracking cumulative stream timestamps
  * (`totalAudioMs`) so Gathering Mode can extract clean speaker audio ranges
  * corresponding to Soniox `[turnStartMs, turnEndMs]` windows while excluding
- * any chunks recorded during active loudspeaker playback.
+ * any chunks recorded during active loudspeaker playback. KPA2 telemetry
+ * chunks additionally require clean VAD/echo/impulse telemetry and have their
+ * client leveler gain inverted so downstream voice cloning, YIN F0, and
+ * loudness/speaker analysis see true physical acoustic amplitude.
  */
 export class SpeakerPcmRingBuffer {
   private readonly maxDurationMsValue: number;
@@ -308,7 +373,10 @@ export class SpeakerPcmRingBuffer {
 
   pushPcm(
     pcm: Buffer | Uint8Array,
-    options?: { playbackActive?: boolean }
+    options?: {
+      playbackActive?: boolean;
+      telemetry?: LiveBinaryAudioFrameTelemetry;
+    }
   ): void {
     const evenBytes = pcm.byteLength - (pcm.byteLength % 2);
     if (evenBytes <= 0) return;
@@ -324,6 +392,7 @@ export class SpeakerPcmRingBuffer {
       endMs,
       pcm: copied,
       playbackActive: Boolean(options?.playbackActive),
+      ...(options?.telemetry ? { telemetry: options.telemetry } : {}),
     });
 
     const cutoffMs = Math.max(0, this.totalAudioMsValue - this.maxDurationMsValue);
@@ -355,7 +424,11 @@ export class SpeakerPcmRingBuffer {
     }
   }
 
-  extractCleanRange(startMs: number, endMs: number): CleanPcmRangeResult {
+  extractCleanRange(
+    startMs: number,
+    endMs: number,
+    options: CleanPcmRangeOptions = {}
+  ): CleanPcmRangeResult {
     if (
       !Number.isFinite(startMs) ||
       !Number.isFinite(endMs) ||
@@ -364,10 +437,30 @@ export class SpeakerPcmRingBuffer {
       return { pcm: Buffer.alloc(0), durationMs: 0 };
     }
 
+    const minSpeechProb =
+      typeof options.minSpeechProb === 'number' &&
+      Number.isFinite(options.minSpeechProb)
+        ? options.minSpeechProb
+        : KPA2_CLEAN_SPEECH_MIN_PROB;
+    const invertLevelerGain = options.invertLevelerGain !== false;
     const slices: Buffer[] = [];
+    let sawTelemetry = false;
+    let telemetryFrameCount = 0;
     for (const chunk of this.chunks) {
       if (chunk.playbackActive) continue;
       if (chunk.endMs <= startMs || chunk.startMs >= endMs) continue;
+
+      const telemetry = chunk.telemetry;
+      if (telemetry) {
+        sawTelemetry = true;
+        if (
+          telemetry.isPlaybackActive === true ||
+          telemetry.isImpulseClamped === true ||
+          telemetry.sileroSpeechProb < minSpeechProb
+        ) {
+          continue;
+        }
+      }
 
       const ovStart = Math.max(chunk.startMs, startMs);
       const ovEnd = Math.min(chunk.endMs, endMs);
@@ -381,13 +474,29 @@ export class SpeakerPcmRingBuffer {
         Math.ceil(((ovEnd - chunk.startMs) / 1000) * this.sampleRateValue)
       );
       if (endSample > startSample) {
-        slices.push(chunk.pcm.subarray(startSample * 2, endSample * 2));
+        let slice = chunk.pcm.subarray(startSample * 2, endSample * 2);
+        if (telemetry) {
+          telemetryFrameCount += 1;
+          if (invertLevelerGain) {
+            slice = invertLevelerGainPcm16(slice, telemetry.levelerGainDb);
+          }
+        }
+        slices.push(slice);
       }
     }
 
     const pcm = slices.length > 0 ? Buffer.concat(slices) : Buffer.alloc(0);
     const durationMs = (pcm.byteLength / 2 / this.sampleRateValue) * 1000;
-    return { pcm, durationMs };
+    return {
+      pcm,
+      durationMs,
+      ...(sawTelemetry
+        ? {
+            telemetryFrameCount,
+            physicalRms: computeNormalizedPcm16Rms(pcm),
+          }
+        : {}),
+    };
   }
 
   clear(): void {
@@ -449,7 +558,9 @@ const FACE_TO_FACE_VOICE_SLOTS: readonly FaceToFaceVoiceSlot[] = [
  * Session-scoped Face-to-Face Auto Live ephemeral voice clone tracker.
  * Accumulates clean, echo-free PCM per speaker slot in RAM until enough speech
  * has been heard to enroll a zero-setup cloned voice, then tracks clone state
- * transitions independently for each side without blocking live TTS.
+ * transitions independently for each side without blocking live TTS. Slices
+ * harvested from `SpeakerPcmRingBuffer.extractCleanRange` have KPA2 client
+ * leveler gain inverted, so enrollment keeps true physical speech level.
  */
 export class FaceToFaceVoiceCloneTracker {
   private cloneMinSpeechMs: number;
@@ -694,6 +805,8 @@ function getSonioxPoolForGender(gender: SpeakerGender): readonly string[] {
  * Session-scoped Gathering Mode speaker registry managing diarized room speakers,
  * distinct Gemini & Soniox voice pools, pitch-based gender refinement, user name/gender
  * overrides, bounded clean enrollment PCM accumulation, and ephemeral clone quotas.
+ * KPA2 clean slices arrive gain-inverted so YIN pitch, acoustic preset matching,
+ * and enrollment amplitude all reflect the true physical acoustic level.
  */
 export class GatheringSpeakerRegistry {
   private readonly maxClonedSpeakers: number;
