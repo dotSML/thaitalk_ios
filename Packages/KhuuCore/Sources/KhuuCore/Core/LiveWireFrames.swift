@@ -1076,7 +1076,7 @@ public enum ServerLiveFrame: Sendable, Equatable {
     }
 }
 
-// MARK: - Negotiated KPA1 raw PCM16LE binary audio frames
+// MARK: - Negotiated KPA1/KPA2 raw PCM16LE binary audio frames
 
 public enum LiveBinaryAudioFrameCodecError: Error, Equatable, Sendable {
     case invalidMagic
@@ -1092,15 +1092,103 @@ public enum LiveBinaryAudioFrameCodecError: Error, Equatable, Sendable {
     case invalidBase64
 }
 
+/// KPA2 per-frame telemetry packed into header bytes 5..7 while keeping the
+/// sample rate, sequence, and payload offsets identical to KPA1.
+public struct Kpa2FrameTelemetry: Sendable, Equatable {
+    public static let flagPlaybackActive: UInt8 = 1 << 0
+    public static let flagVpioConverged: UInt8 = 1 << 1
+    public static let flagImpulseClamped: UInt8 = 1 << 2
+    public static let validFlagsMask: UInt8 = 0x07
+    public static let minLevelerGainDb = -32.0
+    public static let maxLevelerGainDb = 31.75
+
+    public let sileroSpeechProb: Double
+    public let levelerGainDb: Double
+    public let isPlaybackActive: Bool
+    public let isVpioConverged: Bool
+    public let isImpulseClamped: Bool
+
+    public init(
+        sileroSpeechProb: Double,
+        levelerGainDb: Double,
+        isPlaybackActive: Bool,
+        isVpioConverged: Bool,
+        isImpulseClamped: Bool
+    ) {
+        self.sileroSpeechProb = sileroSpeechProb
+        self.levelerGainDb = levelerGainDb
+        self.isPlaybackActive = isPlaybackActive
+        self.isVpioConverged = isVpioConverged
+        self.isImpulseClamped = isImpulseClamped
+    }
+
+    public var flags: UInt8 {
+        var flags: UInt8 = 0
+        if isPlaybackActive { flags |= Self.flagPlaybackActive }
+        if isVpioConverged { flags |= Self.flagVpioConverged }
+        if isImpulseClamped { flags |= Self.flagImpulseClamped }
+        return flags
+    }
+
+    /// Clamps and quantizes a Silero speech probability into the packed U8 range.
+    /// Uses `floor(x + 0.5)` quantization to match JS `Math.round` at .5 boundaries.
+    public static func quantizeSpeechProbability(_ probability: Double) -> UInt8 {
+        let clamped = clampFinite(probability, min: 0.0, max: 1.0)
+        let rounded = Int(floor(clamped * 255.0 + 0.5))
+        return UInt8(clamping: rounded)
+    }
+
+    /// Clamps and quantizes gain dB into 0.25 dB Int8 steps.
+    /// Uses `floor(x + 0.5)` quantization to match JS `Math.round` at .5 boundaries.
+    public static func quantizeLevelerGainDb(_ gainDb: Double) -> Int8 {
+        let clamped = clampFinite(
+            gainDb,
+            min: Self.minLevelerGainDb,
+            max: Self.maxLevelerGainDb
+        )
+        let rounded = Int(floor(clamped * 4.0 + 0.5))
+        return Int8(clamping: rounded)
+    }
+
+    public static func decodeSpeechProbability(_ byte: UInt8) -> Double {
+        Double(byte) / 255.0
+    }
+
+    public static func decodeLevelerGainDb(_ value: Int8) -> Double {
+        Double(value) / 4.0
+    }
+
+    private static func clampFinite(
+        _ value: Double,
+        min lower: Double,
+        max upper: Double
+    ) -> Double {
+        if value.isNaN {
+            return Swift.min(Swift.max(0.0, lower), upper)
+        }
+        if value == .infinity { return upper }
+        if value == -.infinity { return lower }
+        if value < lower { return lower }
+        if value > upper { return upper }
+        return value
+    }
+}
+
 /// Deterministic raw PCM16LE audio chunk frame for negotiated `binaryAudio=1` WebSockets.
-/// Wire layout matches backend `httpSecurity.ts` KPA1 parser:
-/// 0..3 "KPA1", 4 version=1, 5 frame type=1, 6..7 flags=0,
-/// 8..11 sampleRate LE (8000|16000), 12..15 sequence LE,
+/// Wire layout matches backend `httpSecurity.ts` KPA1/KPA2 parser:
+/// KPA1: 0..3 "KPA1", 4 version=1, 5 frame type=1, 6..7 flags=0.
+/// KPA2: 0..3 "KPA2", 4 version=2, 5 (1 << 4) | telemetry flags (bits 0..2),
+/// 6 sileroSpeechProb U8, 7 levelerGainDb Int8 (0.25 dB steps).
+/// Shared: 8..11 sampleRate LE (8000|16000), 12..15 sequence LE,
 /// 16..19 payload byte count LE, 20.. raw PCM16LE payload.
 public struct LiveBinaryAudioFrame: Sendable, Equatable {
     public static let magicBytes: [UInt8] = [0x4B, 0x50, 0x41, 0x31] // "KPA1"
     public static let magicString = "KPA1"
     public static let version: UInt8 = 1
+    public static let kpa2MagicBytes: [UInt8] = [0x4B, 0x50, 0x41, 0x32] // "KPA2"
+    public static let kpa2MagicString = "KPA2"
+    public static let kpa2Version: UInt8 = 2
+    public static let supportedVersions: [UInt8] = [1, 2]
     public static let pcm16FrameType: UInt8 = 1
     public static let headerByteCount = 20
     public static let supportedSampleRates: [Int] = [8_000, 16_000]
@@ -1112,11 +1200,13 @@ public struct LiveBinaryAudioFrame: Sendable, Equatable {
     public let sampleRate: Int
     public let sequence: UInt32
     public let pcm16LE: Data
+    public let telemetry: Kpa2FrameTelemetry?
 
     public init(
         sampleRate: Int = 16_000,
         sequence: UInt32 = 0,
-        pcm16LE: Data
+        pcm16LE: Data,
+        telemetry: Kpa2FrameTelemetry? = nil
     ) throws {
         guard Self.supportedSampleRates.contains(sampleRate) else {
             throw LiveBinaryAudioFrameCodecError.unsupportedSampleRate(
@@ -1138,6 +1228,11 @@ public struct LiveBinaryAudioFrame: Sendable, Equatable {
         self.sampleRate = sampleRate
         self.sequence = sequence
         self.pcm16LE = pcm16LE
+        self.telemetry = telemetry
+    }
+
+    public var protocolVersion: UInt8 {
+        telemetry == nil ? Self.version : Self.kpa2Version
     }
 
     public var base64PCM: String {
@@ -1154,10 +1249,26 @@ public struct LiveBinaryAudioFrame: Sendable, Equatable {
 
     public func encode() -> Data {
         var frame = Data(capacity: Self.headerByteCount + pcm16LE.count)
-        frame.append(contentsOf: Self.magicBytes)
-        frame.append(Self.version)
-        frame.append(Self.pcm16FrameType)
-        Self.appendUInt16LE(&frame, 0)
+        if let telemetry {
+            frame.append(contentsOf: Self.kpa2MagicBytes)
+            frame.append(Self.kpa2Version)
+            frame.append((Self.pcm16FrameType << 4) | telemetry.flags)
+            frame.append(
+                Kpa2FrameTelemetry.quantizeSpeechProbability(telemetry.sileroSpeechProb)
+            )
+            frame.append(
+                UInt8(
+                    bitPattern: Kpa2FrameTelemetry.quantizeLevelerGainDb(
+                        telemetry.levelerGainDb
+                    )
+                )
+            )
+        } else {
+            frame.append(contentsOf: Self.magicBytes)
+            frame.append(Self.version)
+            frame.append(Self.pcm16FrameType)
+            Self.appendUInt16LE(&frame, 0)
+        }
         appendUInt32LE(&frame, UInt32(sampleRate))
         appendUInt32LE(&frame, sequence)
         appendUInt32LE(&frame, UInt32(pcm16LE.count))
@@ -1177,6 +1288,20 @@ public struct LiveBinaryAudioFrame: Sendable, Equatable {
         ).encode()
     }
 
+    public static func encode(
+        pcm16LE: Data,
+        sampleRate: Int = 16_000,
+        sequence: UInt32 = 0,
+        telemetry: Kpa2FrameTelemetry?
+    ) throws -> Data {
+        try LiveBinaryAudioFrame(
+            sampleRate: sampleRate,
+            sequence: sequence,
+            pcm16LE: pcm16LE,
+            telemetry: telemetry
+        ).encode()
+    }
+
     public static func decode(_ data: Data) throws -> LiveBinaryAudioFrame {
         let bytes = [UInt8](data)
         let actualCount = bytes.count
@@ -1192,21 +1317,52 @@ public struct LiveBinaryAudioFrame: Sendable, Equatable {
                 max: maxPayloadBytes
             )
         }
-        guard bytes[0] == magicBytes[0],
-              bytes[1] == magicBytes[1],
-              bytes[2] == magicBytes[2],
-              bytes[3] == magicBytes[3] else {
+        let isKpa1 = bytes[0] == magicBytes[0]
+            && bytes[1] == magicBytes[1]
+            && bytes[2] == magicBytes[2]
+            && bytes[3] == magicBytes[3]
+        let isKpa2 = bytes[0] == kpa2MagicBytes[0]
+            && bytes[1] == kpa2MagicBytes[1]
+            && bytes[2] == kpa2MagicBytes[2]
+            && bytes[3] == kpa2MagicBytes[3]
+        guard isKpa1 || isKpa2 else {
             throw LiveBinaryAudioFrameCodecError.invalidMagic
         }
-        guard bytes[4] == version else {
+        let expectedVersion = isKpa2 ? kpa2Version : version
+        guard bytes[4] == expectedVersion else {
             throw LiveBinaryAudioFrameCodecError.unsupportedVersion(bytes[4])
         }
-        guard bytes[5] == pcm16FrameType else {
-            throw LiveBinaryAudioFrameCodecError.unsupportedFrameType(bytes[5])
-        }
-        let flags = UInt16(bytes[6]) | (UInt16(bytes[7]) << 8)
-        guard flags == 0 else {
-            throw LiveBinaryAudioFrameCodecError.unsupportedFlags(flags)
+        var telemetry: Kpa2FrameTelemetry?
+        if isKpa1 {
+            guard bytes[5] == pcm16FrameType else {
+                throw LiveBinaryAudioFrameCodecError.unsupportedFrameType(bytes[5])
+            }
+            let flags = UInt16(bytes[6]) | (UInt16(bytes[7]) << 8)
+            guard flags == 0 else {
+                throw LiveBinaryAudioFrameCodecError.unsupportedFlags(flags)
+            }
+        } else {
+            let headerByte = bytes[5]
+            let frameType = headerByte >> 4
+            guard frameType == pcm16FrameType else {
+                throw LiveBinaryAudioFrameCodecError.unsupportedFrameType(headerByte)
+            }
+            let flags = headerByte & 0x0F
+            guard (flags & ~Kpa2FrameTelemetry.validFlagsMask) == 0 else {
+                throw LiveBinaryAudioFrameCodecError.unsupportedFlags(UInt16(flags))
+            }
+            telemetry = Kpa2FrameTelemetry(
+                sileroSpeechProb: Kpa2FrameTelemetry.decodeSpeechProbability(bytes[6]),
+                levelerGainDb: Kpa2FrameTelemetry.decodeLevelerGainDb(
+                    Int8(bitPattern: bytes[7])
+                ),
+                isPlaybackActive:
+                    (flags & Kpa2FrameTelemetry.flagPlaybackActive) != 0,
+                isVpioConverged:
+                    (flags & Kpa2FrameTelemetry.flagVpioConverged) != 0,
+                isImpulseClamped:
+                    (flags & Kpa2FrameTelemetry.flagImpulseClamped) != 0
+            )
         }
         let rawSampleRate = readUInt32LE(bytes, 8)
         guard supportedSampleRates.contains(Int(rawSampleRate)) else {
@@ -1238,7 +1394,8 @@ public struct LiveBinaryAudioFrame: Sendable, Equatable {
         return try LiveBinaryAudioFrame(
             sampleRate: Int(rawSampleRate),
             sequence: sequence,
-            pcm16LE: payload
+            pcm16LE: payload,
+            telemetry: telemetry
         )
     }
 
@@ -1270,6 +1427,25 @@ public struct LiveBinaryAudioFrame: Sendable, Equatable {
         return payload.type == "ready"
             && payload.binaryAudio == true
             && payload.binaryAudioCapability?.negotiated == true
+    }
+
+    /// Returns true when a `ready` payload advertises KPA2 either through
+    /// `binaryAudioCapability.versions` containing 2 or a `version >= 2`.
+    public static func supportsKpa2(inReadyPayload json: [String: Any]) -> Bool {
+        guard let capability = json["binaryAudioCapability"] as? [String: Any] else {
+            return false
+        }
+        if let versions = capability["versions"] as? [Any] {
+            for entry in versions {
+                if let number = entry as? NSNumber, number.doubleValue >= 2.0 {
+                    return true
+                }
+            }
+        }
+        if let version = capability["version"] as? NSNumber, version.doubleValue >= 2.0 {
+            return true
+        }
+        return false
     }
 
     private static func appendUInt16LE(_ data: inout Data, _ value: UInt16) {

@@ -33,6 +33,7 @@ import {
 import { getLiveModelSpec, parseLiveModel } from './shared/utils/liveModels.ts';
 import {
   LIVE_BINARY_AUDIO_HEADER_BYTES,
+  LIVE_BINARY_AUDIO_SUPPORTED_VERSIONS,
   LIVE_BINARY_AUDIO_VERSION,
   MAX_LIVE_BINARY_AUDIO_FRAME_BYTES,
   MAX_LIVE_WS_BASE64_AUDIO_CHARS,
@@ -40,6 +41,7 @@ import {
   parseLiveBinaryAudioFrame,
   type LiveBinaryAudioFrameInput,
   type LiveBinaryAudioFrameParseRejectionReason,
+  type LiveBinaryAudioFrameTelemetry,
 } from './httpSecurity.ts';
 import { SlidingWindowRateLimiter } from './shared/utils/requestResilience.ts';
 import { defaultMetricsRegistry } from './metrics.ts';
@@ -322,6 +324,7 @@ export type UnifiedLiveBridgeOptions = ConnectUnifiedLiveBridgeOptions & {
 export interface LiveBinaryAudioCapability {
   readonly protocol: 'kpa1';
   readonly version: number;
+  readonly versions?: readonly number[];
   readonly negotiated: boolean;
   readonly sampleRate: 8000 | 16000;
   readonly frameHeaderBytes: number;
@@ -340,9 +343,11 @@ export type LiveBinaryAudioRejectionReason =
 export type LiveBinaryAudioIngestResult =
   | {
       accepted: true;
+      version?: 1 | 2;
       payloadBytes: number;
       sampleRate: number;
       sequence: number;
+      telemetry?: LiveBinaryAudioFrameTelemetry;
     }
   | {
       accepted: false;
@@ -381,6 +386,7 @@ function createLiveBinaryAudioCapability(
   return {
     protocol: 'kpa1',
     version: LIVE_BINARY_AUDIO_VERSION,
+    versions: LIVE_BINARY_AUDIO_SUPPORTED_VERSIONS,
     negotiated,
     sampleRate,
     frameHeaderBytes: LIVE_BINARY_AUDIO_HEADER_BYTES,
@@ -435,16 +441,20 @@ export function attachBinaryAudioSupport<T extends SonioxLiveBridgeController>(
     }
     // Prefer the zero-copy PCM16 path when the underlying controller supports it
     // (Soniox spine). Delegated Gemini bridges only implement sendAudioBase64.
-    if (typeof controller.sendAudioPcm16 === 'function') {
-      controller.sendAudioPcm16(parsed.pcm);
+    if (typeof controller.sendAudioBuffer === 'function') {
+      controller.sendAudioBuffer(parsed.pcm, parsed.telemetry);
+    } else if (typeof controller.sendAudioPcm16 === 'function') {
+      controller.sendAudioPcm16(parsed.pcm, parsed.telemetry);
     } else {
       controller.sendAudioBase64(parsed.pcm.toString('base64'));
     }
     return {
       accepted: true,
+      version: parsed.version,
       payloadBytes: parsed.payloadBytes,
       sampleRate: parsed.sampleRate,
       sequence: parsed.sequence,
+      ...(parsed.telemetry ? { telemetry: parsed.telemetry } : {}),
     };
   };
   return Object.assign(controller, {

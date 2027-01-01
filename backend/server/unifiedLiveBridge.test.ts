@@ -30,10 +30,15 @@ import type {
 import {
   LIVE_BINARY_AUDIO_HEADER_BYTES,
   LIVE_BINARY_AUDIO_MAGIC,
+  LIVE_BINARY_AUDIO_SUPPORTED_VERSIONS,
   LIVE_BINARY_AUDIO_VERSION,
+  LIVE_BINARY_AUDIO_V2_MAGIC,
+  LIVE_BINARY_AUDIO_V2_VERSION,
   MAX_LIVE_BINARY_AUDIO_FRAME_BYTES,
   MAX_LIVE_WS_BINARY_AUDIO_BYTES,
+  encodeLiveBinaryAudioFrameV2,
   wsRawDataToUtf8,
+  type LiveBinaryAudioFrameTelemetry,
 } from './httpSecurity.ts';
 import {
   MAX_LIVE_BINARY_AUDIO_FRAMES_PER_SECOND,
@@ -14226,6 +14231,7 @@ test('Unified Live negotiated KPA1 binary audio stays byte-equivalent to JSON ba
     assert.deepEqual(controller.binaryAudioCapability, {
       protocol: 'kpa1',
       version: LIVE_BINARY_AUDIO_VERSION,
+      versions: LIVE_BINARY_AUDIO_SUPPORTED_VERSIONS,
       negotiated: true,
       sampleRate: 16_000,
       frameHeaderBytes: LIVE_BINARY_AUDIO_HEADER_BYTES,
@@ -14251,12 +14257,24 @@ test('Unified Live negotiated KPA1 binary audio stays byte-equivalent to JSON ba
 
     assert.deepEqual(
       sendBinaryFrame(buildTestBinaryAudioFrame(pcmA, { sequence: 1 })),
-      { accepted: true, payloadBytes: 3200, sampleRate: 16_000, sequence: 1 }
+      {
+        accepted: true,
+        version: 1,
+        payloadBytes: 3200,
+        sampleRate: 16_000,
+        sequence: 1,
+      }
     );
     controller.sendAudioBase64(pcmB.toString('base64'));
     assert.deepEqual(
       sendBinaryFrame(buildTestBinaryAudioFrame(pcmC, { sequence: 2 })),
-      { accepted: true, payloadBytes: 960, sampleRate: 16_000, sequence: 2 }
+      {
+        accepted: true,
+        version: 1,
+        payloadBytes: 960,
+        sampleRate: 16_000,
+        sequence: 2,
+      }
     );
     await waitForCondition(
       () => upstreamAudio.length >= 3,
@@ -14417,6 +14435,7 @@ test('attachBinaryAudioSupport sends KPA1 PCM zero-copy to controllers with send
   );
   assert.deepEqual(zeroCopyResult, {
     accepted: true,
+    version: 1,
     payloadBytes: 64,
     sampleRate: 16_000,
     sequence: 1,
@@ -14444,12 +14463,125 @@ test('attachBinaryAudioSupport sends KPA1 PCM zero-copy to controllers with send
   );
   assert.deepEqual(fallbackResult, {
     accepted: true,
+    version: 1,
     payloadBytes: 64,
     sampleRate: 16_000,
     sequence: 2,
   });
   assert.deepEqual(fallbackBase64, [pcm.toString('base64')]);
   assert.equal(Buffer.from(fallbackBase64[0]!, 'base64').equals(pcm), true);
+});
+
+test('attachBinaryAudioSupport accepts KPA2 telemetry frames, forwards parsed telemetry, and keeps KPA1 capability backward compatible', () => {
+  const makeCallbacks = () => ({
+    onActivityEnd: () => {},
+    onAudioStreamEnd: () => {},
+    onToneUpdate: () => {},
+    onGenderUpdate: () => {},
+    onVoiceOutputUpdate: () => {},
+    onContextSeed: () => {},
+    onCancelPlayback: () => {},
+    onPlaybackState: () => {},
+    close: () => {},
+  });
+  const pcmSent: Array<{
+    pcm: Buffer;
+    telemetry: LiveBinaryAudioFrameTelemetry | undefined;
+  }> = [];
+  let base64Calls = 0;
+  const controller: SonioxLiveBridgeController = {
+    model: 'soniox-direct',
+    sendAudioBase64: () => {
+      base64Calls += 1;
+    },
+    sendAudioPcm16: (pcm, telemetry) => {
+      pcmSent.push({ pcm, telemetry });
+    },
+    ...makeCallbacks(),
+  };
+  const attached = attachBinaryAudioSupport(controller, {
+    binaryAudio: true,
+    sampleRate: 16_000,
+    isClosed: () => false,
+  });
+  assert.equal(attached.binaryAudioCapability?.protocol, 'kpa1');
+  assert.equal(attached.binaryAudioCapability?.version, 1);
+  assert.deepEqual(attached.binaryAudioCapability?.versions, [1, 2]);
+
+  const telemetry: LiveBinaryAudioFrameTelemetry = {
+    sileroSpeechProb: 0.75,
+    levelerGainDb: 9.25,
+    isPlaybackActive: true,
+    isVpioConverged: true,
+    isImpulseClamped: false,
+  };
+  const pcm = Buffer.from([0x01, 0x02, 0x04, 0x08]);
+  const frame = encodeLiveBinaryAudioFrameV2({
+    pcm,
+    sampleRate: 16_000,
+    sequence: 42,
+    telemetry,
+  });
+  assert.equal(frame.toString('ascii', 0, 4), LIVE_BINARY_AUDIO_V2_MAGIC);
+  assert.equal(frame[4], LIVE_BINARY_AUDIO_V2_VERSION);
+  assert.equal(
+    frame.toString('hex'),
+    '4b5041320213bf25803e00002a0000000400000001020408'
+  );
+
+  const result = attached.sendBinaryAudioFrame(frame);
+  assert.equal(result.accepted, true);
+  if (!result.accepted) return;
+  assert.equal(result.version, 2);
+  assert.equal(result.payloadBytes, 4);
+  assert.equal(result.sampleRate, 16_000);
+  assert.equal(result.sequence, 42);
+  assert.deepEqual(result.telemetry, {
+    sileroSpeechProb: 191 / 255,
+    levelerGainDb: 9.25,
+    isPlaybackActive: true,
+    isVpioConverged: true,
+    isImpulseClamped: false,
+  });
+  assert.equal(base64Calls, 0);
+  assert.equal(pcmSent.length, 1);
+  assert.deepEqual(pcmSent[0]?.pcm, pcm);
+  assert.deepEqual(pcmSent[0]?.telemetry, result.telemetry);
+
+  // KPA1 frames remain accepted and carry no telemetry.
+  const kpa1Frame = buildTestBinaryAudioFrame(Buffer.from([9, 10]), {
+    sequence: 7,
+  });
+  const kpa1Result = attached.sendBinaryAudioFrame(kpa1Frame);
+  assert.equal(kpa1Result.accepted, true);
+  if (!kpa1Result.accepted) return;
+  assert.equal(kpa1Result.version, 1);
+  assert.equal(kpa1Result.telemetry, undefined);
+  assert.equal(pcmSent[1]?.telemetry, undefined);
+
+  // `sendAudioBuffer` also receives parsed KPA2 telemetry.
+  const bufferSent: Array<{
+    pcm: Buffer;
+    telemetry: LiveBinaryAudioFrameTelemetry | undefined;
+  }> = [];
+  const bufferController: SonioxLiveBridgeController = {
+    model: 'soniox-direct',
+    sendAudioBase64: () => {},
+    sendAudioBuffer: (pcm16LE, frameTelemetry) => {
+      bufferSent.push({ pcm: pcm16LE, telemetry: frameTelemetry });
+    },
+    ...makeCallbacks(),
+  };
+  const bufferAttached = attachBinaryAudioSupport(bufferController, {
+    binaryAudio: true,
+    sampleRate: 16_000,
+    isClosed: () => false,
+  });
+  const bufferResult = bufferAttached.sendBinaryAudioFrame(frame);
+  assert.equal(bufferResult.accepted, true);
+  assert.equal(bufferSent.length, 1);
+  assert.deepEqual(bufferSent[0]?.pcm, pcm);
+  assert.deepEqual(bufferSent[0]?.telemetry, result.telemetry);
 });
 
 test('attachBinaryAudioSupport rejects isClosed() and local closed states, collapses repeated close(), and delegates Gemini controller close once', () => {
@@ -14487,6 +14619,7 @@ test('attachBinaryAudioSupport rejects isClosed() and local closed states, colla
   });
   assert.deepEqual(attached.sendBinaryAudioFrame(frame), {
     accepted: true,
+    version: 1,
     payloadBytes: 4,
     sampleRate: 16_000,
     sequence: 7,
@@ -14535,6 +14668,7 @@ test('attachBinaryAudioSupport rejects isClosed() and local closed states, colla
   });
   assert.deepEqual(delegated.sendBinaryAudioFrame(sample8kFrame), {
     accepted: true,
+    version: 1,
     payloadBytes: 4,
     sampleRate: 8_000,
     sequence: 11,
@@ -14603,6 +14737,7 @@ test('attachBinaryAudioSupport returns rate_limited with retryAfterMs after the 
   ) {
     assert.deepEqual(attached.sendBinaryAudioFrame(frame), {
       accepted: true,
+      version: 1,
       payloadBytes: 2,
       sampleRate: 16_000,
       sequence: 1,
@@ -21160,6 +21295,7 @@ test('attachBinaryAudioSupport validates KPA1 headers before burning rate-limit 
   ) {
     assert.deepEqual(attached.sendBinaryAudioFrame(validFrame), {
       accepted: true,
+      version: 1,
       payloadBytes: pcm.length,
       sampleRate: 16_000,
       sequence: 1,

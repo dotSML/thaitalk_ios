@@ -431,6 +431,107 @@ test('decodeKpaFrame rejects invalid KPA2 magic/version/type/flags/rate/payload 
   assert.equal(!mixedResult.ok && mixedResult.reason, 'unsupported_version');
 });
 
+test('KPA2 cross-language golden byte vector matches Swift/TS encode and decode with telemetry', () => {
+  const pcm = Buffer.from([0x01, 0x02, 0xfe, 0xff]);
+  const telemetry = {
+    sileroSpeechProb: 0.75,
+    levelerGainDb: 9.25,
+    isPlaybackActive: true,
+    isVpioConverged: true,
+    isImpulseClamped: false,
+  };
+  const goldenHex = '4b5041320213bf25803e00002a000000040000000102feff';
+  const encoded = encodeKpa2Frame({
+    pcm,
+    sampleRate: 16000,
+    sequence: 42,
+    telemetry,
+  });
+  assert.equal(encoded.length, 24);
+  assert.equal(encoded.toString('hex'), goldenHex);
+  assert.equal(encoded[5], 0x13);
+
+  const golden = Buffer.from(goldenHex, 'hex');
+  for (const input of [encoded, golden]) {
+    const decoded = decodeKpaFrame(input);
+    assert.equal(decoded.ok, true);
+    if (!decoded.ok) continue;
+    assert.equal(decoded.frame.protocol, 'kpa2');
+    assert.equal(decoded.frame.version, 2);
+    assert.equal(decoded.frame.sampleRate, 16000);
+    assert.equal(decoded.frame.sequence, 42);
+    assert.equal(decoded.frame.payloadBytes, 4);
+    assert.deepEqual(decoded.frame.pcm, pcm);
+    assert.deepEqual(decoded.frame.telemetry, {
+      sileroSpeechProb: 191 / 255,
+      levelerGainDb: 9.25,
+      isPlaybackActive: true,
+      isVpioConverged: true,
+      isImpulseClamped: false,
+    });
+
+    const prodParsed = parseLiveBinaryAudioFrame(input);
+    assert.equal(prodParsed.ok, true);
+    if (!prodParsed.ok) continue;
+    assert.equal(prodParsed.version, 2);
+    assert.equal(prodParsed.sequence, 42);
+    assert.deepEqual(prodParsed.pcm, pcm);
+    assert.deepEqual(prodParsed.telemetry, decoded.frame.telemetry);
+  }
+
+  // Negative gain: -2.5 dB -> Int8(-10) = 0xF6.
+  const negativeGain = encodeKpa2Frame({
+    pcm,
+    sampleRate: 16000,
+    sequence: 43,
+    telemetry: { ...telemetry, levelerGainDb: -2.5 },
+  });
+  assert.equal(negativeGain.readInt8(7), -10);
+  assert.equal(negativeGain[7], 0xf6);
+  const decodedNegative = decodeKpaFrame(negativeGain);
+  assert.equal(decodedNegative.ok, true);
+  if (decodedNegative.ok) {
+    assert.equal(decodedNegative.frame.telemetry?.levelerGainDb, -2.5);
+  }
+
+  // Out-of-range telemetry clamps.
+  const clamped = encodeKpa2Frame({
+    pcm,
+    sampleRate: 16000,
+    sequence: 44,
+    telemetry: {
+      sileroSpeechProb: 2,
+      levelerGainDb: -100,
+      isPlaybackActive: false,
+      isVpioConverged: false,
+      isImpulseClamped: true,
+    },
+  });
+  assert.equal(clamped[5], 0x14);
+  assert.equal(clamped[6], 255);
+  assert.equal(clamped.readInt8(7), -128);
+
+  // Reserved flag bit 3 is rejected by both decoders.
+  const reservedFlags = Buffer.from(goldenHex, 'hex');
+  reservedFlags[5] = (reservedFlags[5] ?? 0) | 0x08;
+  const reservedDecoded = decodeKpaFrame(reservedFlags);
+  assert.equal(reservedDecoded.ok, false);
+  if (!reservedDecoded.ok) assert.equal(reservedDecoded.reason, 'unsupported_flags');
+  const reservedProd = parseLiveBinaryAudioFrame(reservedFlags);
+  assert.equal(reservedProd.ok, false);
+  if (!reservedProd.ok) assert.equal(reservedProd.reason, 'unsupported_flags');
+
+  // KPA1 backward compatibility remains byte-identical and telemetry-free.
+  const kpa1 = encodeKpa1Frame({ pcm, sampleRate: 16000, sequence: 42 });
+  const decodedKpa1 = decodeKpaFrame(kpa1);
+  assert.equal(decodedKpa1.ok, true);
+  if (decodedKpa1.ok) {
+    assert.equal(decodedKpa1.frame.protocol, 'kpa1');
+    assert.equal(decodedKpa1.frame.version, 1);
+    assert.equal(decodedKpa1.frame.telemetry, undefined);
+  }
+});
+
 test('slicePcm16IntoFrames splits exact 20 ms frames and zero-pads a non-empty tail', () => {
   const input = patternPcm(640 + 100, 3);
   const frames16 = slicePcm16IntoFrames(input, 16000);

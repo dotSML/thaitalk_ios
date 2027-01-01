@@ -273,7 +273,13 @@ export const MAX_LIVE_WS_BINARY_AUDIO_BYTES = 256 * 1024;
  */
 export const LIVE_BINARY_AUDIO_MAGIC = 'KPA1';
 export const LIVE_BINARY_AUDIO_VERSION = 1;
+export const LIVE_BINARY_AUDIO_V2_MAGIC = 'KPA2';
+export const LIVE_BINARY_AUDIO_V2_VERSION = 2;
+export const LIVE_BINARY_AUDIO_SUPPORTED_VERSIONS = [1, 2] as const;
 export const LIVE_BINARY_AUDIO_TYPE_PCM16LE = 1;
+export const KPA2_FLAG_PLAYBACK_ACTIVE = 1 << 0;
+export const KPA2_FLAG_VPIO_CONVERGED = 1 << 1;
+export const KPA2_FLAG_IMPULSE_CLAMPED = 1 << 2;
 export const LIVE_BINARY_AUDIO_HEADER_BYTES = 20;
 export const MAX_LIVE_BINARY_AUDIO_FRAME_BYTES =
   LIVE_BINARY_AUDIO_HEADER_BYTES + MAX_LIVE_WS_BINARY_AUDIO_BYTES;
@@ -385,6 +391,14 @@ function toBufferView(input: LiveBinaryAudioFrameInput): Buffer | null {
   return null;
 }
 
+export interface LiveBinaryAudioFrameTelemetry {
+  sileroSpeechProb: number;
+  levelerGainDb: number;
+  isPlaybackActive: boolean;
+  isVpioConverged: boolean;
+  isImpulseClamped: boolean;
+}
+
 export type LiveBinaryAudioFrameParseRejectionReason =
   | 'invalid_input'
   | 'empty'
@@ -403,11 +417,13 @@ export type LiveBinaryAudioFrameParseRejectionReason =
 export type LiveBinaryAudioFrameParseResult =
   | {
       ok: true;
+      version: 1 | 2;
       sampleRate: number;
       sequence: number;
       payloadBytes: number;
       totalBytes: number;
       pcm: Buffer;
+      telemetry?: LiveBinaryAudioFrameTelemetry;
     }
   | {
       ok: false;
@@ -416,6 +432,91 @@ export type LiveBinaryAudioFrameParseResult =
       maxPayloadBytes: number;
       actualBytes?: number;
     };
+
+const KPA2_VALID_FLAGS_MASK =
+  KPA2_FLAG_PLAYBACK_ACTIVE |
+  KPA2_FLAG_VPIO_CONVERGED |
+  KPA2_FLAG_IMPULSE_CLAMPED;
+const KPA2_TYPE_SHIFT = 4;
+const KPA2_MIN_LEVELER_GAIN_DB = -32;
+const KPA2_MAX_LEVELER_GAIN_DB = 31.75;
+
+function clampFinite(value: number, min: number, max: number): number {
+  if (typeof value !== 'number' || Number.isNaN(value)) {
+    return Math.min(Math.max(0, min), max);
+  }
+  if (value === Infinity) return max;
+  if (value === -Infinity) return min;
+  if (value < min) return min;
+  if (value > max) return max;
+  return value;
+}
+
+export function encodeLiveBinaryAudioFrameV2(params: {
+  pcm: Buffer;
+  sampleRate?: 8000 | 16000;
+  sequence: number;
+  telemetry: LiveBinaryAudioFrameTelemetry;
+}): Buffer {
+  const pcm = params.pcm;
+  if (!Buffer.isBuffer(pcm)) {
+    throw new TypeError('KPA pcm payload must be a Buffer.');
+  }
+  if (pcm.length <= 0) {
+    throw new RangeError('KPA pcm payload must not be empty.');
+  }
+  if (pcm.length % 2 !== 0) {
+    throw new RangeError('KPA pcm payload must have an even byte length.');
+  }
+  if (pcm.length > MAX_LIVE_WS_BINARY_AUDIO_BYTES) {
+    throw new RangeError(
+      `KPA pcm payload ${pcm.length} bytes exceeds ${MAX_LIVE_WS_BINARY_AUDIO_BYTES} bytes.`
+    );
+  }
+  const sampleRate = params.sampleRate ?? 16_000;
+  if (sampleRate !== 8000 && sampleRate !== 16000) {
+    throw new RangeError(
+      `Unsupported KPA sample rate ${String(sampleRate)}; expected 8000 or 16000.`
+    );
+  }
+  const sequence = params.sequence;
+  if (
+    typeof sequence !== 'number' ||
+    !Number.isInteger(sequence) ||
+    sequence < 0 ||
+    sequence > 0xffffffff
+  ) {
+    throw new RangeError(
+      `Invalid KPA sequence ${String(sequence)}; expected uint32.`
+    );
+  }
+  const telemetry = params.telemetry;
+  const speechProbU8 = Math.round(
+    clampFinite(telemetry.sileroSpeechProb, 0, 1) * 255
+  );
+  const gainQuarterDb = Math.round(
+    clampFinite(
+      telemetry.levelerGainDb,
+      KPA2_MIN_LEVELER_GAIN_DB,
+      KPA2_MAX_LEVELER_GAIN_DB
+    ) * 4
+  );
+  let flags = 0;
+  if (telemetry.isPlaybackActive) flags |= KPA2_FLAG_PLAYBACK_ACTIVE;
+  if (telemetry.isVpioConverged) flags |= KPA2_FLAG_VPIO_CONVERGED;
+  if (telemetry.isImpulseClamped) flags |= KPA2_FLAG_IMPULSE_CLAMPED;
+  const frame = Buffer.allocUnsafe(LIVE_BINARY_AUDIO_HEADER_BYTES + pcm.length);
+  frame.write(LIVE_BINARY_AUDIO_V2_MAGIC, 0, 'ascii');
+  frame[4] = LIVE_BINARY_AUDIO_V2_VERSION;
+  frame[5] = (LIVE_BINARY_AUDIO_TYPE_PCM16LE << KPA2_TYPE_SHIFT) | flags;
+  frame[6] = speechProbU8;
+  frame.writeInt8(gainQuarterDb, 7);
+  frame.writeUInt32LE(sampleRate, 8);
+  frame.writeUInt32LE(sequence, 12);
+  frame.writeUInt32LE(pcm.length, 16);
+  pcm.copy(frame, LIVE_BINARY_AUDIO_HEADER_BYTES);
+  return frame;
+}
 
 export function parseLiveBinaryAudioFrame(
   input: LiveBinaryAudioFrameInput,
@@ -454,17 +555,44 @@ export function parseLiveBinaryAudioFrame(
   if (actualBytes < LIVE_BINARY_AUDIO_HEADER_BYTES) {
     return fail('truncated_header', actualBytes);
   }
-  if (buffer.toString('ascii', 0, 4) !== LIVE_BINARY_AUDIO_MAGIC) {
+  const magic = buffer.toString('ascii', 0, 4);
+  if (
+    magic !== LIVE_BINARY_AUDIO_MAGIC &&
+    magic !== LIVE_BINARY_AUDIO_V2_MAGIC
+  ) {
     return fail('invalid_magic', actualBytes);
   }
-  if (buffer[4] !== LIVE_BINARY_AUDIO_VERSION) {
+  const version: 1 | 2 = magic === LIVE_BINARY_AUDIO_V2_MAGIC ? 2 : 1;
+  if (
+    buffer[4] !==
+    (version === 2 ? LIVE_BINARY_AUDIO_V2_VERSION : LIVE_BINARY_AUDIO_VERSION)
+  ) {
     return fail('unsupported_version', actualBytes);
   }
-  if (buffer[5] !== LIVE_BINARY_AUDIO_TYPE_PCM16LE) {
-    return fail('unsupported_type', actualBytes);
-  }
-  if (buffer.readUInt16LE(6) !== 0) {
-    return fail('unsupported_flags', actualBytes);
+  let telemetry: LiveBinaryAudioFrameTelemetry | undefined;
+  if (version === 1) {
+    if (buffer[5] !== LIVE_BINARY_AUDIO_TYPE_PCM16LE) {
+      return fail('unsupported_type', actualBytes);
+    }
+    if (buffer.readUInt16LE(6) !== 0) {
+      return fail('unsupported_flags', actualBytes);
+    }
+  } else {
+    const headerByte = buffer[5] ?? 0;
+    if ((headerByte >> KPA2_TYPE_SHIFT) !== LIVE_BINARY_AUDIO_TYPE_PCM16LE) {
+      return fail('unsupported_type', actualBytes);
+    }
+    const flags = headerByte & 0x0f;
+    if ((flags & ~KPA2_VALID_FLAGS_MASK) !== 0) {
+      return fail('unsupported_flags', actualBytes);
+    }
+    telemetry = {
+      sileroSpeechProb: (buffer[6] ?? 0) / 255,
+      levelerGainDb: buffer.readInt8(7) / 4,
+      isPlaybackActive: (flags & KPA2_FLAG_PLAYBACK_ACTIVE) !== 0,
+      isVpioConverged: (flags & KPA2_FLAG_VPIO_CONVERGED) !== 0,
+      isImpulseClamped: (flags & KPA2_FLAG_IMPULSE_CLAMPED) !== 0,
+    };
   }
   const sampleRate = buffer.readUInt32LE(8);
   if (!allowedSampleRates.includes(sampleRate)) {
@@ -485,10 +613,12 @@ export function parseLiveBinaryAudioFrame(
   }
   return {
     ok: true,
+    version,
     sampleRate,
     sequence,
     payloadBytes: payloadLength,
     totalBytes: actualBytes,
+    ...(telemetry ? { telemetry } : {}),
     pcm: Buffer.from(
       buffer.subarray(
         LIVE_BINARY_AUDIO_HEADER_BYTES,

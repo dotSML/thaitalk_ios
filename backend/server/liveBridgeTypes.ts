@@ -1,7 +1,10 @@
 import type { GoogleGenAI, LiveServerMessage } from '@google/genai';
 import type { WebSocket } from 'ws';
 import type { OpenGeminiTranscribeSessionFn } from './geminiTranscribeSttSession.ts';
-import type { LiveBinaryAudioFrameInput } from './httpSecurity.ts';
+import type {
+  LiveBinaryAudioFrameInput,
+  LiveBinaryAudioFrameTelemetry,
+} from './httpSecurity.ts';
 import type {
   LiveBinaryAudioCapability,
   LiveBinaryAudioIngestResult,
@@ -171,7 +174,15 @@ export interface SonioxLiveBridgeController {
   readonly model: string;
   sendAudioBase64: (base64Pcm16k: string) => void;
   /** Zero-copy decoded PCM16LE ingestion; controllers without it fall back to `sendAudioBase64`. */
-  sendAudioPcm16?: (pcm: Buffer) => void;
+  sendAudioPcm16?: (
+    pcm: Buffer,
+    telemetry?: LiveBinaryAudioFrameTelemetry
+  ) => void;
+  /** Optional decoded PCM16LE buffer ingestion with KPA2 telemetry metadata. */
+  sendAudioBuffer?: (
+    pcm16LE: Buffer,
+    telemetry?: LiveBinaryAudioFrameTelemetry
+  ) => void;
   onActivityEnd: () => void;
   onAudioStreamEnd: () => void;
   onToneUpdate: (
@@ -206,9 +217,9 @@ export interface SonioxLiveBridgeController {
   getUsageStats?: () => UsageSessionStats;
   /** Additive negotiated `binaryAudio=1` capability state (Track H). */
   readonly binaryAudio?: boolean;
-  /** Additive KPA1 capability metadata surfaced on the ready frame. */
+  /** Additive KPA1/KPA2 capability metadata surfaced on the ready frame. */
   readonly binaryAudioCapability?: LiveBinaryAudioCapability;
-  /** Ingests one client KPA1 binary audio frame; absent on legacy controllers. */
+  /** Ingests one client KPA1/KPA2 binary audio frame; absent on legacy controllers. */
   sendBinaryAudioFrame?: (
     frame: LiveBinaryAudioFrameInput
   ) => LiveBinaryAudioIngestResult;
