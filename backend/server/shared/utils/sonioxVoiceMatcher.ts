@@ -152,10 +152,10 @@ const HOP_SECONDS = 0.015;
 const MAX_FRAMES = 240;
 const MIN_F0_HZ = 75;
 const MAX_F0_HZ = 340;
-const VOICED_RMS_MIN = 0.012;
+const VOICED_RMS_MIN = 0.0035;
 const YIN_ABSOLUTE_THRESHOLD = 0.15;
 const YIN_FALLBACK_THRESHOLD = 0.25;
-const SPEECH_BEARING_RMS_MIN = 0.008;
+const SPEECH_BEARING_RMS_MIN = 0.0035;
 const F2F_DEFAULT_MATCH_MIN_SPEECH_MS = 1800;
 const F2F_DEFAULT_MAX_BUFFERED_AUDIO_MS = 6000;
 const PCM_SUBFORMAT_GUID = Buffer.from(
@@ -239,7 +239,7 @@ function invertLevelerGainForProfile(
 
 /**
  * Pure TypeScript acoustic DSP extractor over 16-bit mono PCM.
- * Scans 30 ms voiced frames (`rms >= 0.012`) across 75–340 Hz using YIN F0
+ * Scans 30 ms voiced frames (`rms >= 0.0035`) across 75–340 Hz using YIN F0
  * estimation and returns median pitch, pitch spread (IQR in semitones),
  * median voiced RMS, voiced ratio, spectral brightness (median voiced
  * zero-crossing rate in Hz), and total voiced duration. Returns `null` when

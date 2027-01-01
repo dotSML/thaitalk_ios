@@ -633,7 +633,7 @@ test('FaceToFaceVoiceCloneTracker accumulates clean PCM per slot, caps enrollmen
 test('FaceToFaceVoiceCloneTracker ignores near-silent PCM chunks and only accumulates speech-bearing audio', () => {
   const tracker = new FaceToFaceVoiceCloneTracker({ cloneMinSpeechMs: 1000 });
 
-  // Pure silence and faint noise below RMS 0.008 are skipped without diluting samples
+  // Pure silence and faint noise below RMS 0.0035 are skipped without diluting samples
   const silent = tracker.recordSpeech(
     'f2f-partner',
     Buffer.alloc(16000 * 2),
@@ -700,7 +700,7 @@ test('FaceToFaceVoiceCloneTracker retries a failed clone once on fresh speech th
 test('GatheringSpeakerRegistry ignores near-silent PCM chunks and only accumulates speech-bearing audio', () => {
   const reg = new GatheringSpeakerRegistry({ cloneMinSpeechMs: 1000 });
 
-  // Pure silence and faint noise below RMS 0.008 are ignored without diluting enrollment
+  // Pure silence and faint noise below RMS 0.0035 are ignored without diluting enrollment
   const silent = reg.recordSpeakerSpeech(
     '1',
     Buffer.alloc(16000 * 2),
@@ -790,7 +790,7 @@ test('GatheringSpeakerRegistry voiceAutoMatch locks null-profile noisy speech an
     partnerLang: 'en',
   });
 
-  // 1800ms of DC offset noise at ~0.009 RMS passes the 0.008 speech-bearing gate but
+  // 1800ms of DC offset noise at ~0.009 RMS passes the 0.0035 speech-bearing gate but
   // has zero centered RMS so extractVoiceAcousticProfile returns null.
   const dc = synthDcOffsetPcm16(1800, 16000, 0.009);
   const noisy = reg.recordSpeakerSpeech('1', dc, 16000);
@@ -1379,5 +1379,93 @@ test('extractCleanRange inverts KPA2 leveler gain to preserve physical RMS for l
     Math.abs((clone.enrollmentPcm ? pcm16Rms(clone.enrollmentPcm) : 0) - physicalRms) /
       physicalRms <
       0.01
+  );
+});
+
+test('KPA2 soft-onset frames at 0.42 survive extractCleanRange while low-VAD 0.20 noise is excluded', () => {
+  assert.equal(KPA2_CLEAN_SPEECH_MIN_PROB, 0.35);
+  const ring = new SpeakerPcmRingBuffer({
+    maxDurationMs: 5_000,
+    sampleRate: 16000,
+  });
+  ring.pushPcm(makeConstantPcm16(500, 1000), {
+    telemetry: makeTelemetry({ sileroSpeechProb: 0.42 }),
+  });
+  ring.pushPcm(makeConstantPcm16(500, 2000), {
+    telemetry: makeTelemetry({ sileroSpeechProb: 0.2 }),
+  });
+
+  const extracted = ring.extractCleanRange(0, 1000);
+  assert.equal(extracted.durationMs, 500);
+  assert.equal(extracted.telemetryFrameCount, 1);
+  assert.equal(extracted.pcm.readInt16LE(0), 1000);
+});
+
+test('-46 dBFS far-side speaker boosted +12 dB survives KPA2 gain inversion and is accepted by tracker, registry, and YIN pitch', () => {
+  const sampleRate = 16000;
+  // -46 dBFS RMS (~0.0050): above the 0.0035 floor but below the old 0.008 floor.
+  const physical = synthVoicedPcm16(120, 1000, sampleRate, 0.01);
+  const physicalRms = pcm16Rms(physical);
+  assert.ok(physicalRms > 0.004 && physicalRms < 0.008);
+  const levelerGainDb = 12;
+  const leveled = scalePcm16(
+    physical,
+    10 ** (levelerGainDb / 20)
+  );
+  const ring = new SpeakerPcmRingBuffer({
+    maxDurationMs: 5_000,
+    sampleRate,
+  });
+  ring.pushPcm(leveled, {
+    telemetry: makeTelemetry({
+      sileroSpeechProb: 0.42,
+      levelerGainDb,
+    }),
+  });
+
+  const extracted = ring.extractCleanRange(0, 1000);
+  assert.equal(extracted.durationMs, 1000);
+  assert.ok(extracted.physicalRms !== undefined);
+  assert.ok(
+    Math.abs(extracted.physicalRms - physicalRms) / physicalRms < 0.02,
+    `Expected inverted RMS ~${physicalRms}, got ${extracted.physicalRms}`
+  );
+  assert.ok(extracted.physicalRms >= 0.0035 && extracted.physicalRms < 0.008);
+
+  const pitchHz = estimateSpeakerPitchHz(extracted.pcm, sampleRate);
+  assert.ok(
+    pitchHz !== null && Math.abs(pitchHz - 120) < 3,
+    `Expected ~120Hz, got ${pitchHz}`
+  );
+
+  const registry = new GatheringSpeakerRegistry({ cloneMinSpeechMs: 900 });
+  const speech = registry.recordSpeakerSpeech(
+    'far-1',
+    extracted.pcm,
+    sampleRate
+  );
+  assert.equal(Math.round(speech.profile.speechDurationMs), 1000);
+  assert.equal(speech.profile.gender, 'male');
+  assert.ok(
+    speech.profile.estimatedPitchHz !== undefined &&
+      Math.abs(speech.profile.estimatedPitchHz - 120) < 3
+  );
+  assert.equal(speech.readyForClone, true);
+  assert.ok(speech.enrollmentPcm);
+  assert.ok(
+    Math.abs(pcm16Rms(speech.enrollmentPcm) - physicalRms) / physicalRms < 0.02
+  );
+
+  const tracker = new FaceToFaceVoiceCloneTracker({ cloneMinSpeechMs: 900 });
+  const clone = tracker.recordSpeech(
+    'f2f-partner',
+    extracted.pcm,
+    sampleRate
+  );
+  assert.equal(clone.readyForClone, true);
+  assert.equal(clone.enrollmentPcm?.byteLength, 1000 * 32);
+  assert.ok(clone.enrollmentPcm);
+  assert.ok(
+    Math.abs(pcm16Rms(clone.enrollmentPcm) - physicalRms) / physicalRms < 0.02
   );
 });

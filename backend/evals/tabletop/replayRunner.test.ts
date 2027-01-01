@@ -8,6 +8,7 @@ import { buildReplayUrl, runTabletopReplay } from './replayRunner.ts';
 import type {
   IngestedTabletopSession,
   IngestedTabletopTurn,
+  Kpa2FrameTelemetry,
   StageEBargeInDuckEvent,
   StageETtsPlayoutEvent,
 } from './types.ts';
@@ -250,6 +251,19 @@ function synthSinePcm16(
     buf.writeInt16LE(Math.round(value * 32767), i * 2);
   }
   return buf;
+}
+
+function makeKpa2Telemetry(
+  overrides: Partial<Kpa2FrameTelemetry> = {}
+): Kpa2FrameTelemetry {
+  return {
+    sileroSpeechProb: 0.42,
+    levelerGainDb: 12,
+    isPlaybackActive: false,
+    isVpioConverged: true,
+    isImpulseClamped: false,
+    ...overrides,
+  };
 }
 
 test('offline_jsonl replay uses recorded hypotheses, phantom tokens, ERLE windows, and real gathering F0/harvest', async () => {
@@ -1254,4 +1268,179 @@ test('live_ws replay expires timed-out server turnIds and ignores stale or misma
   assert.equal(fresh.inputConfidence, 0.88);
   assert.equal(fresh.sttLatencyMs, 77);
   assert.equal(fresh.e2eLatencyMs, 222);
+});
+
+test('offline_jsonl gathering forwards KPA2 frame telemetry into ring filtering, gain inversion, and harvest predicate', async () => {
+  const firstTurnTelemetry: Kpa2FrameTelemetry[] = [];
+  for (let i = 0; i < 300; i += 1) {
+    if (i < 50) {
+      firstTurnTelemetry.push(
+        makeKpa2Telemetry({ sileroSpeechProb: 0.2 })
+      );
+    } else if (i < 75) {
+      firstTurnTelemetry.push(
+        makeKpa2Telemetry({
+          sileroSpeechProb: 0.9,
+          isImpulseClamped: true,
+        })
+      );
+    } else if (i < 100) {
+      firstTurnTelemetry.push(
+        makeKpa2Telemetry({
+          sileroSpeechProb: 0.9,
+          isPlaybackActive: true,
+        })
+      );
+    } else {
+      firstTurnTelemetry.push(makeKpa2Telemetry());
+    }
+  }
+  const secondTurnTelemetry: Kpa2FrameTelemetry[] = Array.from(
+    { length: 100 },
+    () => makeKpa2Telemetry()
+  );
+  // -34 dBFS client-leveled signal inverts by -12 dB to -46 dBFS physical speech.
+  const session = makeSession([
+    makeTurn({
+      turnId: 'telemetry-turn-1',
+      subcorpus: 'gathering_f0',
+      lang: 'en',
+      side: 'far',
+      startMs: 0,
+      endMs: 6000,
+      durationMs: 6000,
+      referenceText: 'Telemetry filtered male voice sample',
+      speakerId: 'far_telemetry',
+      groundTruthF0Hz: 120,
+      expectedSpeakerGender: 'male',
+      expectedDbfs: -46,
+      pcm16: synthSinePcm16(120, 6000, -34),
+      frameTelemetry: firstTurnTelemetry,
+    }),
+    makeTurn({
+      turnId: 'telemetry-turn-2',
+      subcorpus: 'gathering_f0',
+      lang: 'en',
+      side: 'far',
+      startMs: 6000,
+      endMs: 8000,
+      durationMs: 2000,
+      referenceText: 'Telemetry filtered second sample',
+      speakerId: 'far_telemetry',
+      groundTruthF0Hz: 120,
+      expectedSpeakerGender: 'male',
+      expectedDbfs: -46,
+      pcm16: synthSinePcm16(120, 2000, -34),
+      frameTelemetry: secondTurnTelemetry,
+    }),
+  ]);
+
+  const result = await runTabletopReplay(session, {
+    mode: 'offline_jsonl',
+    wireProtocol: 'kpa2',
+  });
+
+  const first = result.observations[0];
+  assert.ok(first?.gathering);
+  assert.equal(first.gathering.cleanDurationMs, 4000);
+  assert.ok(
+    first.gathering.estimatedF0Hz !== null &&
+      Math.abs(first.gathering.estimatedF0Hz - 120) < 3,
+    `expected ~120 Hz, got ${first.gathering.estimatedF0Hz}`
+  );
+  assert.ok(
+    first.gathering.rmsDbfs !== null &&
+      Math.abs(first.gathering.rmsDbfs - -46) < 1,
+    `expected ~-46 dBFS after inversion, got ${first.gathering.rmsDbfs}`
+  );
+  assert.equal(result.observations[1]?.gathering?.cleanDurationMs, 2000);
+  assert.equal(result.voiceCloneHarvest6sMsBySpeaker.far_telemetry, 8000);
+});
+
+test('live_ws KPA2 replay emits sensible default sileroSpeechProb when frameTelemetry is omitted', async () => {
+  const state = createMockState({
+    onTurnEnd: (turnOrdinal, opts) => {
+      opts.onInputTranscript('hello', turnOrdinal, {
+        sourceLang: 'en',
+        targetLang: 'th',
+      });
+      opts.onTurnComplete(false, turnOrdinal, {
+        sourceLang: 'en',
+        targetLang: 'th',
+        telemetry: { turnId: turnOrdinal },
+      });
+    },
+  });
+  const speechFrame = synthSinePcm16(120, 20, -46);
+  const silenceFrame = Buffer.alloc(KPA_FRAME_BYTES_16K);
+  const pcm = Buffer.concat([
+    speechFrame,
+    silenceFrame,
+    synthSinePcm16(120, 20, -46),
+  ]);
+  const session = makeSession(
+    [
+      makeTurn({
+        turnId: 'scripted-kpa2-turn',
+        lang: 'en',
+        partnerLang: 'en',
+        startMs: 0,
+        endMs: 60,
+        durationMs: 60,
+        referenceText: 'hello',
+        pcm16: pcm,
+      }),
+    ],
+    {
+      ttsPlayouts: [
+        {
+          type: 'tts_playout',
+          turnId: 'scripted-kpa2-turn',
+          ttsText: 'hello',
+          startedAtMs: 40,
+          endedAtMs: 60,
+        },
+      ],
+    }
+  );
+
+  await runTabletopReplay(session, {
+    mode: 'live_ws',
+    wireProtocol: 'kpa2',
+    chunkIntervalMs: 0,
+    readyTimeoutMs: 3000,
+    turnTimeoutMs: 3000,
+    sonioxApiKey: 'test-soniox-key',
+    geminiApiKey: 'test-gemini-key',
+    connectUnified: mockConnectUnified(state),
+  });
+
+  assert.equal(state.binaryFrames.length, 3);
+  const frames = state.binaryFrames.map((frame) => {
+    const decoded = decodeKpaFrame(frame);
+    if (!decoded.ok) {
+      throw new Error(`failed to decode KPA frame: ${decoded.reason}`);
+    }
+    return decoded.frame;
+  });
+  const telemetry0 = frames[0]?.telemetry;
+  const telemetry1 = frames[1]?.telemetry;
+  const telemetry2 = frames[2]?.telemetry;
+  assert.ok(telemetry0);
+  assert.ok(telemetry1);
+  assert.ok(telemetry2);
+  const quantized = (prob: number) => Math.round(prob * 255) / 255;
+  assert.ok(
+    Math.abs(telemetry0.sileroSpeechProb - quantized(0.85)) < 1e-9,
+    `expected speech default 0.85, got ${telemetry0.sileroSpeechProb}`
+  );
+  assert.ok(
+    Math.abs(telemetry1.sileroSpeechProb - quantized(0.1)) < 1e-9,
+    `expected silence default 0.10, got ${telemetry1.sileroSpeechProb}`
+  );
+  assert.ok(
+    Math.abs(telemetry2.sileroSpeechProb - quantized(0.05)) < 1e-9,
+    `expected playback default 0.05, got ${telemetry2.sileroSpeechProb}`
+  );
+  assert.equal(telemetry2.isPlaybackActive, true);
 });

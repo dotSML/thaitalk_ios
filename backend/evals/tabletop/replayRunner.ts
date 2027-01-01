@@ -6,6 +6,7 @@ import {
   isLiveModelId,
 } from '../../server/shared/utils/liveModels.ts';
 import {
+  KPA2_CLEAN_SPEECH_MIN_PROB,
   SpeakerPcmRingBuffer,
   estimateSpeakerPitchHz,
   inferGenderFromPitchHz,
@@ -242,8 +243,16 @@ function analyzeGathering(session: IngestedTabletopSession): GatheringAnalysis {
       const playbackActive = telemetry
         ? telemetry.isPlaybackActive
         : overlapsPlayout;
-      ring.pushPcm(chunk, { playbackActive });
-      if (!playbackActive) {
+      ring.pushPcm(chunk, {
+        playbackActive,
+        ...(telemetry ? { telemetry } : {}),
+      });
+      const cleanForHarvest = telemetry
+        ? !telemetry.isPlaybackActive &&
+          !telemetry.isImpulseClamped &&
+          telemetry.sileroSpeechProb >= KPA2_CLEAN_SPEECH_MIN_PROB
+        : !playbackActive;
+      if (cleanForHarvest) {
         const speakerId = turn.speakerId;
         const nextCleanMs =
           (accumulatedCleanMs.get(speakerId) ?? 0) + frameDurationMs;
@@ -627,12 +636,18 @@ async function streamTurnFrames(params: {
   maybeFinishPlayback();
   const resolveTelemetry = (
     frameIndex: number,
-    playbackActive: boolean
+    playbackActive: boolean,
+    pcmFrame: Buffer
   ): Kpa2FrameTelemetry => {
     const provided = turn.frameTelemetry?.[frameIndex];
     if (provided) return provided;
+    const frameRms = computePcm16RmsAndDbfs(pcmFrame).rms;
     return {
-      sileroSpeechProb: 0,
+      sileroSpeechProb: playbackActive
+        ? 0.05
+        : frameRms >= 0.003
+          ? 0.85
+          : 0.1,
       levelerGainDb: 0,
       isPlaybackActive: playbackActive,
       isVpioConverged: false,
@@ -660,7 +675,7 @@ async function streamTurnFrames(params: {
         ? frameGlobalMidMs >= playout.startedAtMs &&
           frameGlobalMidMs < playout.endedAtMs
         : hasPlayback && frameGlobalMidMs >= turn.startMs;
-    const telemetry = resolveTelemetry(i, playbackActive);
+    const telemetry = resolveTelemetry(i, playbackActive, pcmFrame);
     const frame =
       wireProtocol === 'kpa2'
         ? encodeKpa2Frame({
