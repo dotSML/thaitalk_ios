@@ -493,6 +493,9 @@ struct EngineState {
     var isMicModeProbeActive = false
     var isVoiceProcessingActive = false
     var isVpioConvergedOnCurrentRoute = false
+    /// Absolute monotonic ms timestamp when the cold-start VPIO convergence ramp completes
+    /// on the current route; 0 until the first speaker-audible buffer starts.
+    var vpioColdStartConvergesAtMs: Double = 0
     var didPrimeInputNodeBeforeStart = false
     var dualRouteChannelMapApplied = false
     var isMuted = false
@@ -624,6 +627,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         let config: AudioCaptureConfig
         let isVoiceProcessingActive: Bool
         let isVpioConvergedOnCurrentRoute: Bool
+        let vpioColdStartConvergesAtMs: Double
         let speakerPlaybackStartedAtMs: Double
         let modelResponding: Bool
         let modelRespondingAtMs: Double
@@ -787,6 +791,10 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         }
     }
 
+    public var isBenchmarkRecording: Bool {
+        benchmarkRecorder.isRecording
+    }
+
     /// Stops any active Stage E benchmark session and returns its directory URL.
     @discardableResult
     public func stopBenchmarkRecording() -> URL? {
@@ -821,12 +829,19 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         endedAtMs: Double
     ) {
         guard benchmarkRecorder.isRecording else { return }
+        let relativeStartedAtMs = benchmarkRecorder.relativeTimestampMs(
+            fromMonotonicMs: startedAtMs
+        )
+        let relativeEndedAtMs = max(
+            relativeStartedAtMs,
+            benchmarkRecorder.relativeTimestampMs(fromMonotonicMs: endedAtMs)
+        )
         benchmarkRecorder.recordTtsPlayout(
             StageETtsPlayoutEvent(
                 turnId: turnId,
                 ttsText: ttsText,
-                startedAtMs: startedAtMs,
-                endedAtMs: endedAtMs
+                startedAtMs: relativeStartedAtMs,
+                endedAtMs: relativeEndedAtMs
             )
         )
     }
@@ -885,6 +900,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     state.isVpioConvergedOnCurrentRoute
                 )
             }
+            guard snapshot.config.twoTierBargeInEnabled else { return }
             let update = self.capture.twoTierBargeIn.onNonEchoProvisionalUserTokens(
                 nowMs: nowMs,
                 isSpeakerPlaybackActive: snapshot.isSpeakerPlaybackActive,
@@ -895,7 +911,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             self.flushLivePlayback()
             self.emitBargeInStopRequested()
             self.recordBenchmarkBargeInEvent(
-                tier: .b,
+                tier: .B,
                 speechOnsetMs: update.speechOnsetMs,
                 appliedAtMs: nowMs
             )
@@ -909,6 +925,12 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         return "\(shortVersion) (\(buildNumber))"
     }
 
+    private static func tabletopAecBackend(vpioActive: Bool) -> TabletopAecBackend {
+        guard vpioActive else { return .none }
+        let sessionMode = AVAudioSession.sharedInstance().mode
+        return sessionMode == .voiceChat ? .vpioVoiceChat : .vpioVideoChat
+    }
+
     private func startBenchmarkSessionIfNeeded(
         config: AudioCaptureConfig,
         vpioActive: Bool
@@ -917,7 +939,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             if benchmarkRecorder.isRecording {
                 return state.currentSessionURL
             }
-            let backend: TabletopAecBackend = vpioActive ? .vpioVideoChat : .none
+            let backend = Self.tabletopAecBackend(vpioActive: vpioActive)
             let captureProfile: String
             if config.narrowbandMode {
                 captureProfile = "narrowband_8k"
@@ -931,7 +953,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 stageLabel: "Stage E Benchmark",
                 aecBackend: backend,
                 captureProfile: captureProfile,
-                dspDelayMs: 0.0
+                dspDelayMs: config.impulseClampEnabled ? 1.0 : 0.0
             )
             state.currentSessionURL = url
             if let url {
@@ -940,20 +962,6 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             state.lastShielded = false
             return url
         }
-    }
-
-    private func startBenchmarkRecordingIfEnabledByConfig() {
-        let snapshot = stateStore.withLockUnchecked { state -> (
-            config: AudioCaptureConfig,
-            vpioActive: Bool
-        ) in
-            (state.config, state.isVoiceProcessingActive)
-        }
-        guard snapshot.config.benchmarkRecordingEnabled else { return }
-        _ = startBenchmarkSessionIfNeeded(
-            config: snapshot.config,
-            vpioActive: snapshot.vpioActive
-        )
     }
 
     public var isDualRouteChannelMapApplied: Bool {
@@ -1596,6 +1604,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     public func notifyAudioRouteChanged() {
         stateStore.withLockUnchecked { state in
             state.isVpioConvergedOnCurrentRoute = false
+            state.vpioColdStartConvergesAtMs = 0
         }
     }
 
@@ -1617,9 +1626,10 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             cutoffChanged,
             captureRate,
             benchmarkWasEnabled,
-            vpioActiveNow
+            vpioActiveNow,
+            isCapturingNow
         ) = stateStore.withLockUnchecked {
-            state -> (Bool, Bool, Bool, Bool, Bool, Int, Bool, Bool) in
+            state -> (Bool, Bool, Bool, Bool, Bool, Int, Bool, Bool, Bool) in
             let cutoff = abs(state.config.highPassCutoffHz - config.highPassCutoffHz) > 0.1
                 || state.config.captureHpfOrder4 != config.captureHpfOrder4
             let split = state.config.dualRouteSplitActive != config.dualRouteSplitActive
@@ -1631,6 +1641,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             let sampleRate = state.captureSampleRate
             let benchmarkWasEnabled = state.config.benchmarkRecordingEnabled
             let vpioActiveNow = state.isVoiceProcessingActive
+            let isCapturingNow = state.isCapturing
             state.config = config
             return (
                 split,
@@ -1640,7 +1651,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 cutoff,
                 sampleRate,
                 benchmarkWasEnabled,
-                vpioActiveNow
+                vpioActiveNow,
+                isCapturingNow
             )
         }
         if cutoffChanged {
@@ -1648,8 +1660,14 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             let sampleRate = Double(captureRate)
             capture.updateHighPassCutoffOnDspQueue(cutoffHz: cutoffHz, sampleRate: sampleRate)
         }
+        let prewarmConfig = config
+        dspQueue.async { [weak self] in
+            self?.capture.prewarmSileroModelOnDspQueue(config: prewarmConfig)
+        }
         if config.benchmarkRecordingEnabled && !benchmarkWasEnabled {
-            _ = startBenchmarkSessionIfNeeded(config: config, vpioActive: vpioActiveNow)
+            if isCapturingNow {
+                _ = startBenchmarkSessionIfNeeded(config: config, vpioActive: vpioActiveNow)
+            }
         } else if !config.benchmarkRecordingEnabled
             && (benchmarkWasEnabled || benchmarkRecorder.isRecording) {
             _ = stopBenchmarkRecording()
@@ -2090,7 +2108,6 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             state.captureStallRecoveryAttempts = 0
             state.lastCaptureStallRecoveryConvertedFrameAtMs = 0
         }
-        startBenchmarkRecordingIfEnabledByConfig()
         let expectedGen = captureGeneration.withLock { generation -> UInt64 in
             generation &+= 1
             return generation
@@ -2349,6 +2366,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 state.isRunning = false
                 state.isVoiceProcessingActive = false
                 state.isVpioConvergedOnCurrentRoute = false
+                state.vpioColdStartConvergesAtMs = 0
                 state.dualRouteChannelMapApplied = false
             }
             state.speakerLane.resetForFlush()
@@ -2708,6 +2726,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                         state.isRunning = true
                         state.isVoiceProcessingActive = existingVPIO
                         state.isVpioConvergedOnCurrentRoute = false
+                        state.vpioColdStartConvergesAtMs = 0
                     }
                     if desiredAec && !existingVPIO {
                         scheduleVpioSelfHealIfNeededOnQueue()
@@ -2783,6 +2802,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 state.isRunning = true
                 state.isVoiceProcessingActive = vpioActiveNow
                 state.isVpioConvergedOnCurrentRoute = false
+                state.vpioColdStartConvergesAtMs = 0
             }
             if desiredAec && !vpioActiveNow {
                 scheduleVpioSelfHealIfNeededOnQueue()
@@ -3415,6 +3435,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 state.isRunning = eng.isRunning
                 state.isVoiceProcessingActive = vpioActiveNow
                 state.isVpioConvergedOnCurrentRoute = false
+                state.vpioColdStartConvergesAtMs = 0
             }
             if desiredAec && !vpioActiveNow {
                 scheduleVpioSelfHealIfNeededOnQueue()
@@ -3612,6 +3633,15 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         stateStore.withLockUnchecked { state in
             state.isRunning = eng.isRunning
             state.isVoiceProcessingActive = vpioActiveNow
+        }
+        let benchmarkSnapshot = stateStore.withLockUnchecked { state -> (Bool, AudioCaptureConfig) in
+            (state.config.benchmarkRecordingEnabled, state.config)
+        }
+        if benchmarkSnapshot.0 {
+            _ = startBenchmarkSessionIfNeeded(
+                config: benchmarkSnapshot.1,
+                vpioActive: vpioActiveNow
+            )
         }
         let isMutedNow = stateStore.withLockUnchecked { $0.isMuted }
         if !isMutedNow {
@@ -3995,19 +4025,23 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         appliedAtMs: Double
     ) {
         guard benchmarkRecorder.isRecording else { return }
-        let safeApplied = appliedAtMs.isFinite ? appliedAtMs : 0
-        let onset: Double
+        let relativeApplied = benchmarkRecorder.relativeTimestampMs(
+            fromMonotonicMs: appliedAtMs
+        )
+        let relativeOnset: Double
         if let speechOnsetMs, speechOnsetMs.isFinite {
-            onset = speechOnsetMs
+            relativeOnset = benchmarkRecorder.relativeTimestampMs(
+                fromMonotonicMs: speechOnsetMs
+            )
         } else {
-            onset = safeApplied
+            relativeOnset = relativeApplied
         }
-        let latency = max(0, safeApplied - onset)
+        let latency = max(0, relativeApplied - relativeOnset)
         benchmarkRecorder.recordBargeInDuck(
             StageEBargeInDuckEvent(
                 turnId: currentPlaybackTurnIdString(),
-                speechOnsetMs: onset,
-                duckAppliedMs: safeApplied,
+                speechOnsetMs: relativeOnset,
+                duckAppliedMs: relativeApplied,
                 latencyMs: latency.isFinite ? latency : 0,
                 tier: tier
             )
@@ -4028,7 +4062,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         guard changed else { return }
         benchmarkRecorder.recordEchoShieldEvent(
             StageEEchoShieldEvent(
-                tsMs: nowMs.isFinite ? nowMs : 0,
+                tsMs: benchmarkRecorder.relativeTimestampMs(fromMonotonicMs: nowMs),
                 turnId: currentPlaybackTurnIdString(),
                 halfDuplexFallbackEngaged: shielded,
                 reason: shielded ? reason.rawValue : "open"
@@ -4057,7 +4091,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             processedPCM16: processedPCM16,
             event: StageEAudioFrameEvent(
                 seq: benchmarkFrameSequence,
-                tsMs: nowMs.isFinite ? nowMs : 0,
+                tsMs: benchmarkRecorder.relativeTimestampMs(fromMonotonicMs: nowMs),
                 rms: frameRms.isFinite ? frameRms : 0,
                 medRms: medRms.isFinite ? medRms : 0,
                 sileroProb: finiteSileroProb,
@@ -4140,6 +4174,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     config: state.config,
                     isVoiceProcessingActive: state.isVoiceProcessingActive,
                     isVpioConvergedOnCurrentRoute: state.isVpioConvergedOnCurrentRoute,
+                    vpioColdStartConvergesAtMs: state.vpioColdStartConvergesAtMs,
                     speakerPlaybackStartedAtMs: state.speakerPlaybackStartedAtMs,
                     modelResponding: state.modelResponding,
                     modelRespondingAtMs: state.modelRespondingAtMs,
@@ -4172,7 +4207,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             let externalPlaybackEndedAtMs = extracted.externalPlaybackEndedAtMs
             let forcedHoldUntilMs = extracted.forcedHoldUntilMs
             let postPlaybackGateUntilMs = extracted.postPlaybackGateUntilMs
-            let isVpioConverged = extracted.isVpioConvergedOnCurrentRoute
+            let isVpioConvergedOnRoute = extracted.isVpioConvergedOnCurrentRoute
+            let vpioColdStartConvergesAtMs = extracted.vpioColdStartConvergesAtMs
 
             capture.ensureDspChainStateForGenerationOnDspQueue(generation)
             if dspTelemetryGeneration != generation {
@@ -4185,6 +4221,13 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 benchmarkRecordingActiveOnDspQueue = isBenchmarkRecordingNow
                 if isBenchmarkRecordingNow {
                     benchmarkFrameSequence = 0
+                    // Reset both FIFOs together so postVpioRaw.wav and processed.wav start on
+                    // the exact same sample boundary with zero offset.
+                    stateStore.withLockUnchecked { state in
+                        guard state.isCapturing, state.captureGeneration == generation else { return }
+                        state.pendingCaptureSamples.removeAll(keepingCapacity: true)
+                        state.pendingRawPostVpioCaptureSamples.removeAll(keepingCapacity: true)
+                    }
                 }
             }
 
@@ -4193,10 +4236,13 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 ? PCMCodec.encodeFloat32ToInt16DataWithMetrics(captureRawFrameScratch).pcm16
                 : nil
 
-            // 2. Sub-frame impulse clamp on the Float32 frame before PCM16 encoding.
+            // 2. Sub-frame impulse clamp on the Float32 frame before PCM16 encoding. The clamp
+            // is fixed for 16 kHz 20 ms frames (1 ms sub-frames, 16-sample lookahead); bypass it
+            // on narrowband 8 kHz capture so audio is never delayed/processed at 2x speed.
+            let useImpulseClamp = config.impulseClampEnabled && sampleRate == 16_000
             var medRms: Double
             var isImpulseClamped = false
-            if config.impulseClampEnabled {
+            if useImpulseClamp {
                 let clampResult = capture.subFrameImpulseClamp.processInPlace(&captureFrameScratch)
                 medRms = clampResult.medRms
                 isImpulseClamped = clampResult.isImpulseClamped
@@ -4205,24 +4251,36 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             }
             let encoded = PCMCodec.encodeFloat32ToInt16DataWithMetrics(captureFrameScratch)
             let frameRms = Double(encoded.rms)
-            if !config.impulseClampEnabled {
+            if !useImpulseClamp {
                 medRms = frameRms
             }
 
-            // 3. Advance Silero VAD framer on the post-clamp Float32 frame.
-            let vadOutcome = capture.advanceSileroVadOnDspQueue(
-                samples: captureFrameScratch,
-                generation: generation,
-                config: config
-            )
+            // 3. Advance Silero VAD framer on the post-clamp Float32 frame. Silero framing is
+            // fixed at 16 kHz, so disable it on 8 kHz narrowband capture.
+            let vadOutcome: (sileroProb: Double?, vadChunkAdvanced: Bool)
+            if sampleRate == 16_000 {
+                vadOutcome = capture.advanceSileroVadOnDspQueue(
+                    samples: captureFrameScratch,
+                    generation: generation,
+                    config: config,
+                    sampleRate: sampleRate
+                )
+            } else {
+                vadOutcome = (nil, false)
+            }
             let sileroProb = vadOutcome.sileroProb
             let vadChunkAdvanced = vadOutcome.vadChunkAdvanced
             telemetry.setAmbientLowDutyMode(sileroProb != nil)
 
             let currentFloor = telemetry.noiseFloor
             let nowMs = currentMonotonicNowMs()
+            let runtimeVpioConverged = isVpioConvergedOnRoute
+                && nowMs >= vpioColdStartConvergesAtMs
+            let isVpioConverged = runtimeVpioConverged
             if benchmarkRecorder.isRecording {
-                benchmarkRecorder.sampleSystemMetricsIfDue(tsMs: nowMs)
+                benchmarkRecorder.sampleSystemMetricsIfDue(
+                    tsMs: benchmarkRecorder.relativeTimestampMs(fromMonotonicMs: nowMs)
+                )
             }
             let postPlaybackHoldRemainingMs = !config.fullDuplex
                 ? max(0, postPlaybackGateUntilMs - nowMs)
@@ -4373,7 +4431,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     sampleRate: Double(sampleRate),
                     whisperSafe: config.whisperSafe,
                     aecConfirmedOn: runtimeAecConfirmedOn,
-                    coalescePreRoll: true,
+                    coalescePreRoll: !config.kpa2Enabled,
                     applyBoundaryFade: true,
                     config: config.speechGateConfig,
                     upstreamSilenceSuppressed: upstreamSilenceSuppressed,
@@ -4412,13 +4470,22 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 isImpulseClamped: isImpulseClamped
             )
             var appliedGainDbs = [Double](repeating: 0.0, count: framesToSendPCM16.count)
-            if config.upwardLevelerEnabled {
-                if gateResult.isNewTurnOnset {
+            var postLevelerFrames: [Data]? = nil
+            if gateResult.isNewTurnOnset {
+                if config.upwardLevelerEnabled {
                     _ = capture.upwardLeveler.initializeTurnFromPreRoll(
                         capture.levelerObservationHistory,
                         isPlaybackActive: playbackActiveNow
                     )
                 }
+                // Pre-roll observations were consumed by this turn; never let them leak
+                // into a later soft turn's initial-gain estimate.
+                capture.levelerObservationHistory.removeAll(keepingCapacity: true)
+            }
+            if !gateResult.gateOpen, previousGateOpen {
+                capture.levelerObservationHistory.removeAll(keepingCapacity: true)
+            }
+            if config.upwardLevelerEnabled {
                 _ = capture.upwardLeveler.stepGain(
                     rms: medRms,
                     sileroSpeechProb: effectiveSileroProb,
@@ -4436,20 +4503,24 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                         appliedGainDbs[index] = applied.appliedGainDb
                     }
                 }
+                postLevelerFrames = processedFrames
                 framesToSendPCM16 = processedFrames
             }
             let safeHistoryFrameDurationMs = (frameDurationMs.isFinite && frameDurationMs > 0)
                 ? frameDurationMs
                 : 20.0
             let observationHistoryCapacity = max(1, Int(ceil(400.0 / safeHistoryFrameDurationMs)))
-            capture.levelerObservationHistory.append(levelerObservation)
-            if capture.levelerObservationHistory.count > observationHistoryCapacity {
-                capture.levelerObservationHistory.removeFirst(
-                    capture.levelerObservationHistory.count - observationHistoryCapacity
-                )
+            if !previousGateOpen, !gateResult.isNewTurnOnset, !gateResult.gateOpen {
+                capture.levelerObservationHistory.append(levelerObservation)
+                if capture.levelerObservationHistory.count > observationHistoryCapacity {
+                    capture.levelerObservationHistory.removeFirst(
+                        capture.levelerObservationHistory.count - observationHistoryCapacity
+                    )
+                }
             }
 
             // 7. Aligned per-frame telemetry sidecar.
+            let fallbackTelemetrySileroProb = gateResult.isActiveSpeech ? 0.85 : 0.05
             var frameTelemetry: [CaptureFrameTelemetry] = []
             frameTelemetry.reserveCapacity(framesToSendPCM16.count)
             for index in framesToSendPCM16.indices {
@@ -4458,7 +4529,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     index < gateResult.frameProbabilities.count
                         ? gateResult.frameProbabilities[index]
                         : nil
-                ) ?? sileroProb ?? 0.0
+                ) ?? sileroProb ?? fallbackTelemetrySileroProb
                 let gainDb = index < appliedGainDbs.count ? appliedGainDbs[index] : 0.0
                 frameTelemetry.append(
                     CaptureFrameTelemetry(
@@ -4519,11 +4590,15 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             if benchmarkRecorder.isRecording {
                 let processedBenchmarkPCM16: Data
                 let benchmarkGainDb: Double
-                if config.upwardLevelerEnabled {
-                    var levelerCopy = capture.upwardLeveler
-                    let applied = levelerCopy.applyToPCM16LE(encoded.pcm16)
-                    processedBenchmarkPCM16 = applied.pcm16LE
-                    benchmarkGainDb = applied.appliedGainDb
+                if config.upwardLevelerEnabled,
+                   let postLevelerFrames,
+                   let lastIndex = postLevelerFrames.indices.last {
+                    // Record the actual post-leveler frame(s) produced above; re-running a
+                    // copied leveler after its ramp already advanced would double-apply gain.
+                    processedBenchmarkPCM16 = postLevelerFrames[lastIndex]
+                    benchmarkGainDb = lastIndex < appliedGainDbs.count
+                        ? appliedGainDbs[lastIndex]
+                        : 0.0
                 } else {
                     processedBenchmarkPCM16 = encoded.pcm16
                     benchmarkGainDb = 0.0
@@ -4563,7 +4638,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 )
                 if bargeUpdate.tierADuckJustEngaged {
                     recordBenchmarkBargeInEvent(
-                        tier: .a,
+                        tier: .A,
                         speechOnsetMs: bargeUpdate.speechOnsetMs,
                         appliedAtMs: nowMs
                     )
@@ -4572,12 +4647,13 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     flushLivePlayback()
                     emitBargeInStopRequested()
                     recordBenchmarkBargeInEvent(
-                        tier: .b,
+                        tier: .B,
                         speechOnsetMs: bargeUpdate.speechOnsetMs,
                         appliedAtMs: nowMs
                     )
                 }
             } else {
+                capture.twoTierBargeIn.reset()
                 playback.stepSpeakerDuckingOnDspQueue(
                     config: config,
                     simultaneousShouldDuck: shouldDuckSimultaneous,
@@ -4656,7 +4732,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 timestampMs: nowMs,
                 frameRms: frameRms,
                 medRms: medRms,
-                sileroSpeechProb: sileroProb ?? 0.0,
+                sileroSpeechProb: sileroProb ?? 0.85,
                 levelerGainDb: 0.0,
                 isPlaybackActive: playbackActiveNow,
                 isVpioConverged: isVpioConverged,
@@ -4789,7 +4865,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     timestampMs: nowMs,
                     frameRms: frameRms,
                     medRms: medRms,
-                    sileroSpeechProb: sileroProb ?? 0.0,
+                    sileroSpeechProb: sileroProb ?? 0.05,
                     levelerGainDb: 0.0,
                     isPlaybackActive: playbackActiveNow,
                     isVpioConverged: isVpioConverged,

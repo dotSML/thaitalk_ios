@@ -34,6 +34,8 @@ public final class TabletopBenchmarkRecorder: Sendable {
         (maxRecordingDurationMs / 1_000.0) * Double(sampleRateHz) * 2.0
     )
     private static let systemSampleIntervalMs: Double = 1_000.0
+    private static let minimumAbsoluteMonotonicTimestampMs: Double = 10_000.0
+    private static let absoluteTimestampSlackMs: Double = 1_000.0
 
     private struct RecorderState: Sendable {
         var activeSession: BenchmarkSession?
@@ -70,18 +72,32 @@ public final class TabletopBenchmarkRecorder: Sendable {
         lock.withLock { $0.latestCompletedSessionURL }
     }
 
+    /// Converts an absolute monotonic clock timestamp (ms since boot) into a session-relative
+    /// timestamp starting at 0 ms for the active recording session. Returns 0 when not recording.
+    public func relativeTimestampMs(fromMonotonicMs monotonicMs: Double) -> Double {
+        guard monotonicMs.isFinite else { return 0 }
+        return lock.withLock { state -> Double in
+            guard !state.isStopping, let session = state.activeSession else { return 0 }
+            return max(0, monotonicMs - session.sessionStartMonotonicMs)
+        }
+    }
+
     @discardableResult
     public func startSession(
         buildVersion: String,
         stageLabel: String,
         aecBackend: TabletopAecBackend,
         captureProfile: String,
-        dspDelayMs: Double
+        dspDelayMs: Double,
+        sessionStartMonotonicMs: Double? = nil
     ) -> URL? {
         let now = Date()
         let sessionId = Self.makeSessionId(for: now)
         let directoryURL = Self.benchmarksRootURL
             .appendingPathComponent(sessionId, isDirectory: true)
+        let resolvedSessionStartMonotonicMs = sessionStartMonotonicMs
+            .flatMap { $0.isFinite ? $0 : nil }
+            ?? (ProcessInfo.processInfo.systemUptime * 1000.0)
         let header = StageESessionHeader(
             schemaVersion: 1,
             sessionId: sessionId,
@@ -187,7 +203,8 @@ public final class TabletopBenchmarkRecorder: Sendable {
                 telemetryHandle: telemetryHandle,
                 processedWav: processedWriter,
                 postVpioRawWav: postVpioRawWriter,
-                ttsReferenceWav: ttsReferenceWriter
+                ttsReferenceWav: ttsReferenceWriter,
+                sessionStartMonotonicMs: resolvedSessionStartMonotonicMs
             )
             return directoryURL
         }
@@ -219,7 +236,11 @@ public final class TabletopBenchmarkRecorder: Sendable {
             session.processedWav.appendPCM16(processedPCM16)
             session.postVpioRawWav.appendPCM16(postVpioRawPCM16)
             session.frameCount += 1
-            writeTelemetryOnIOQueue(.audioFrame(event), to: session)
+            let normalized = Self.normalizedAudioFrameEvent(
+                event,
+                sessionStartMonotonicMs: session.sessionStartMonotonicMs
+            )
+            writeTelemetryOnIOQueue(.audioFrame(normalized), to: session)
         }
     }
 
@@ -237,7 +258,11 @@ public final class TabletopBenchmarkRecorder: Sendable {
         guard let sessionId = activeSessionIdForRecording() else { return }
         ioQueue.async { [self] in
             guard let session = activeSessionOnIOQueue(matching: sessionId) else { return }
-            writeTelemetryOnIOQueue(.ttsPlayout(event), to: session)
+            let normalized = Self.normalizedTtsPlayoutEvent(
+                event,
+                sessionStartMonotonicMs: session.sessionStartMonotonicMs
+            )
+            writeTelemetryOnIOQueue(.ttsPlayout(normalized), to: session)
         }
     }
 
@@ -245,7 +270,11 @@ public final class TabletopBenchmarkRecorder: Sendable {
         guard let sessionId = activeSessionIdForRecording() else { return }
         ioQueue.async { [self] in
             guard let session = activeSessionOnIOQueue(matching: sessionId) else { return }
-            writeTelemetryOnIOQueue(.bargeInDuck(event), to: session)
+            let normalized = Self.normalizedBargeInDuckEvent(
+                event,
+                sessionStartMonotonicMs: session.sessionStartMonotonicMs
+            )
+            writeTelemetryOnIOQueue(.bargeInDuck(normalized), to: session)
         }
     }
 
@@ -253,32 +282,135 @@ public final class TabletopBenchmarkRecorder: Sendable {
         guard let sessionId = activeSessionIdForRecording() else { return }
         ioQueue.async { [self] in
             guard let session = activeSessionOnIOQueue(matching: sessionId) else { return }
-            writeTelemetryOnIOQueue(.echoShieldEvent(event), to: session)
+            let normalized = Self.normalizedEchoShieldEvent(
+                event,
+                sessionStartMonotonicMs: session.sessionStartMonotonicMs
+            )
+            writeTelemetryOnIOQueue(.echoShieldEvent(normalized), to: session)
         }
     }
 
     public func sampleSystemMetricsIfDue(tsMs: Double) {
         guard tsMs.isFinite else { return }
-        let dueSessionId: String? = lock.withLock { state -> String? in
+        let dueSample: (sessionId: String, tsMs: Double)? = lock.withLock { state -> (String, Double)? in
             guard !state.isStopping, let session = state.activeSession else { return nil }
+            let normalizedTsMs = Self.normalizedRelativeTimestampMs(
+                tsMs,
+                sessionStartMonotonicMs: session.sessionStartMonotonicMs
+            )
             if let lastSampleTsMs = session.lastSystemSampleTsMs,
-               tsMs - lastSampleTsMs < Self.systemSampleIntervalMs {
+               normalizedTsMs - lastSampleTsMs < Self.systemSampleIntervalMs {
                 return nil
             }
-            session.lastSystemSampleTsMs = tsMs
-            return session.sessionId
+            session.lastSystemSampleTsMs = normalizedTsMs
+            return (session.sessionId, normalizedTsMs)
         }
-        guard let sessionId = dueSessionId else { return }
+        guard let dueSample else { return }
         ioQueue.async { [self] in
-            guard let session = activeSessionOnIOQueue(matching: sessionId) else { return }
+            guard let session = activeSessionOnIOQueue(matching: dueSample.sessionId) else { return }
             let cpuPct = Self.currentProcessCPUPercent()
             let event = StageESystemSampleEvent(
-                tsMs: tsMs,
+                tsMs: dueSample.tsMs,
                 cpuPct: cpuPct.isFinite ? max(0.0, cpuPct) : 0.0,
                 thermalState: Self.currentThermalState()
             )
             writeTelemetryOnIOQueue(.systemSample(event), to: session)
         }
+    }
+
+    // MARK: - Timestamp Normalization
+
+    private static func normalizedRelativeTimestampMs(
+        _ tsMs: Double,
+        sessionStartMonotonicMs: Double
+    ) -> Double {
+        guard tsMs.isFinite else { return 0 }
+        if sessionStartMonotonicMs > Self.minimumAbsoluteMonotonicTimestampMs,
+           tsMs >= sessionStartMonotonicMs - Self.absoluteTimestampSlackMs {
+            return max(0, tsMs - sessionStartMonotonicMs)
+        }
+        // Relative test/legacy timestamps remain unchanged, and are clamped non-negative.
+        return max(0, tsMs)
+    }
+
+    private static func normalizedAudioFrameEvent(
+        _ event: StageEAudioFrameEvent,
+        sessionStartMonotonicMs: Double
+    ) -> StageEAudioFrameEvent {
+        StageEAudioFrameEvent(
+            type: event.type,
+            seq: event.seq,
+            tsMs: normalizedRelativeTimestampMs(
+                event.tsMs,
+                sessionStartMonotonicMs: sessionStartMonotonicMs
+            ),
+            rms: event.rms,
+            medRms: event.medRms,
+            sileroProb: event.sileroProb,
+            levelerGainDb: event.levelerGainDb,
+            isPlaybackActive: event.isPlaybackActive,
+            isVpioConverged: event.isVpioConverged,
+            isImpulseClamped: event.isImpulseClamped
+        )
+    }
+
+    private static func normalizedTtsPlayoutEvent(
+        _ event: StageETtsPlayoutEvent,
+        sessionStartMonotonicMs: Double
+    ) -> StageETtsPlayoutEvent {
+        StageETtsPlayoutEvent(
+            type: event.type,
+            turnId: event.turnId,
+            ttsText: event.ttsText,
+            startedAtMs: normalizedRelativeTimestampMs(
+                event.startedAtMs,
+                sessionStartMonotonicMs: sessionStartMonotonicMs
+            ),
+            endedAtMs: normalizedRelativeTimestampMs(
+                event.endedAtMs,
+                sessionStartMonotonicMs: sessionStartMonotonicMs
+            ),
+            isQuietRoomSingleTalk: event.isQuietRoomSingleTalk,
+            adaptationWindowMs: event.adaptationWindowMs,
+            measureWindowMs: event.measureWindowMs,
+            phantomSttTokens: event.phantomSttTokens
+        )
+    }
+
+    private static func normalizedBargeInDuckEvent(
+        _ event: StageEBargeInDuckEvent,
+        sessionStartMonotonicMs: Double
+    ) -> StageEBargeInDuckEvent {
+        StageEBargeInDuckEvent(
+            type: event.type,
+            turnId: event.turnId,
+            speechOnsetMs: normalizedRelativeTimestampMs(
+                event.speechOnsetMs,
+                sessionStartMonotonicMs: sessionStartMonotonicMs
+            ),
+            duckAppliedMs: normalizedRelativeTimestampMs(
+                event.duckAppliedMs,
+                sessionStartMonotonicMs: sessionStartMonotonicMs
+            ),
+            latencyMs: event.latencyMs,
+            tier: event.tier
+        )
+    }
+
+    private static func normalizedEchoShieldEvent(
+        _ event: StageEEchoShieldEvent,
+        sessionStartMonotonicMs: Double
+    ) -> StageEEchoShieldEvent {
+        StageEEchoShieldEvent(
+            type: event.type,
+            tsMs: normalizedRelativeTimestampMs(
+                event.tsMs,
+                sessionStartMonotonicMs: sessionStartMonotonicMs
+            ),
+            turnId: event.turnId,
+            halfDuplexFallbackEngaged: event.halfDuplexFallbackEngaged,
+            reason: event.reason
+        )
     }
 
     // MARK: - Session Lifecycle Helpers
@@ -454,6 +586,7 @@ private final class BenchmarkSession: @unchecked Sendable {
     let processedWav: StreamingWavWriter
     let postVpioRawWav: StreamingWavWriter
     let ttsReferenceWav: StreamingWavWriter
+    let sessionStartMonotonicMs: Double
     var frameCount: Int = 0
     var lastSystemSampleTsMs: Double?
     var resampler = Linear24kTo16kResampler()
@@ -464,7 +597,8 @@ private final class BenchmarkSession: @unchecked Sendable {
         telemetryHandle: FileHandle,
         processedWav: StreamingWavWriter,
         postVpioRawWav: StreamingWavWriter,
-        ttsReferenceWav: StreamingWavWriter
+        ttsReferenceWav: StreamingWavWriter,
+        sessionStartMonotonicMs: Double
     ) {
         self.sessionId = sessionId
         self.directoryURL = directoryURL
@@ -472,6 +606,7 @@ private final class BenchmarkSession: @unchecked Sendable {
         self.processedWav = processedWav
         self.postVpioRawWav = postVpioRawWav
         self.ttsReferenceWav = ttsReferenceWav
+        self.sessionStartMonotonicMs = sessionStartMonotonicMs
     }
 }
 

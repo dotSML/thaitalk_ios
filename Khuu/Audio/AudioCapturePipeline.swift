@@ -190,6 +190,7 @@ final class AudioCapturePipeline: @unchecked Sendable {
     var sileroLoadedComputeUnits: SileroComputeUnitsMode?
     var sileroLoadAttempted: Bool = false
     private var sileroAttemptedComputeUnits: SileroComputeUnitsMode?
+    private var sileroFramerComputeUnits: SileroComputeUnitsMode?
     var upwardLeveler = TurnAwareUpwardLeveler()
     var levelerObservationHistory: [LevelerFrameObservation] = []
     var twoTierBargeIn = TwoTierBargeInController()
@@ -486,6 +487,8 @@ final class AudioCapturePipeline: @unchecked Sendable {
             self.captureHighPassFilter.reset()
             self.captureHighPassCascade.reset()
             self.resetDspChainStateOnDspQueue(generation: generation)
+            let currentConfig = self.stateStore.withLockUnchecked { $0.config }
+            self.prewarmSileroModelOnDspQueue(config: currentConfig)
             self.telemetry.resetThrottle()
             self.continuousClosedGateSilenceMs = 0
             self.isIdleSilencePaused = false
@@ -494,9 +497,20 @@ final class AudioCapturePipeline: @unchecked Sendable {
     }
 
     private func configureHighPassFiltersOnDspQueue(cutoffHz: Double, sampleRate: Double) {
-        captureHighPassFilter.configure(cutoffHz: cutoffHz, sampleRate: sampleRate)
+        // Tabletop guard on both filter orders: disabling captureHpfOrder4 must never allow
+        // an >= 100 Hz cutoff that strips Thai /b, d/ low-frequency cues.
+        let tabletopBoundedCutoffHz: Double
+        if cutoffHz.isFinite && cutoffHz > 0 {
+            tabletopBoundedCutoffHz = min(
+                cutoffHz,
+                CascadedButterworthHighPassFilter.tabletopMaximumCutoffHz
+            )
+        } else {
+            tabletopBoundedCutoffHz = cutoffHz
+        }
+        captureHighPassFilter.configure(cutoffHz: tabletopBoundedCutoffHz, sampleRate: sampleRate)
         captureHighPassCascade.configure(
-            cutoffHz: cutoffHz,
+            cutoffHz: tabletopBoundedCutoffHz,
             sampleRate: sampleRate,
             tabletopClamp: true
         )
@@ -534,22 +548,25 @@ final class AudioCapturePipeline: @unchecked Sendable {
         resetDspChainStateOnDspQueue(generation: generation)
     }
 
-    /// Lazily loads the bundled Silero CoreML model and advances the streaming framer on
-    /// the 20 ms post-clamp Float32 frame. Returns `(nil, false)` on the legacy fallback path.
-    func advanceSileroVadOnDspQueue(
-        samples: [Float],
-        generation: UInt64,
+    /// Ensures the bundled Silero CoreML model is loaded (or its one failed load attempt is
+    /// recorded) on `dspQueue` before the first live tap frame arrives.
+    func prewarmSileroModelOnDspQueue(config: AudioCaptureConfig) {
+        _ = ensureSileroModelLoadedOnDspQueue(config: config)
+    }
+
+    private func ensureSileroModelLoadedOnDspQueue(
         config: AudioCaptureConfig
-    ) -> (sileroProb: Double?, vadChunkAdvanced: Bool) {
-        guard config.sileroVadEnabled, config.neuralVadEnabled else {
-            return (nil, false)
+    ) -> SileroVadModel? {
+        guard config.sileroVadEnabled, config.neuralVadEnabled, !config.narrowbandMode else {
+            return nil
         }
-        let desiredComputeUnits = SileroComputeUnitsMode.fromConfigString(config.sileroComputeUnits)
+        let desiredComputeUnits = SileroComputeUnitsMode.fromConfigString(
+            config.sileroComputeUnits
+        )
         if let attempted = sileroAttemptedComputeUnits, attempted != desiredComputeUnits {
             sileroModel = nil
             sileroLoadedComputeUnits = nil
             sileroLoadAttempted = false
-            sileroFramer.reset(generation: generation)
         }
         if sileroModel == nil && !sileroLoadAttempted {
             sileroLoadAttempted = true
@@ -569,7 +586,33 @@ final class AudioCapturePipeline: @unchecked Sendable {
                 sileroLoadedComputeUnits = nil
             }
         }
-        guard let model = sileroModel else {
+        return sileroModel
+    }
+
+    /// Lazily loads the bundled Silero CoreML model and advances the streaming framer on
+    /// the 20 ms post-clamp Float32 frame. Returns `(nil, false)` on the legacy fallback path
+    /// or whenever the capture is not 16 kHz (Silero framer is fixed at 16 kHz).
+    func advanceSileroVadOnDspQueue(
+        samples: [Float],
+        generation: UInt64,
+        config: AudioCaptureConfig,
+        sampleRate: Int? = nil
+    ) -> (sileroProb: Double?, vadChunkAdvanced: Bool) {
+        let effectiveSampleRate = sampleRate ?? (config.narrowbandMode ? 8_000 : 16_000)
+        guard effectiveSampleRate == 16_000 else {
+            return (nil, false)
+        }
+        guard config.sileroVadEnabled, config.neuralVadEnabled else {
+            return (nil, false)
+        }
+        let desiredComputeUnits = SileroComputeUnitsMode.fromConfigString(config.sileroComputeUnits)
+        if let framerUnits = sileroFramerComputeUnits, framerUnits != desiredComputeUnits {
+            sileroFramer.reset(generation: generation)
+            sileroFramerComputeUnits = desiredComputeUnits
+        } else if sileroFramerComputeUnits == nil {
+            sileroFramerComputeUnits = desiredComputeUnits
+        }
+        guard let model = ensureSileroModelLoadedOnDspQueue(config: config) else {
             return (nil, false)
         }
         let probabilities = sileroFramer.push(

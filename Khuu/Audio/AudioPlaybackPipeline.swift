@@ -1244,8 +1244,16 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             // Mark the route's cold-start convergence ramp as consumed as soon as the first
             // speaker-audible utterance commits to the player (even for < 200 ms utterances);
             // `lane.activeTurnRampTotalSamples` preserves the full 200 ms ramp across any
-            // remaining chunks of that first utterance.
+            // remaining chunks of that first utterance. The runtime VPIO convergence deadline
+            // remains unconverged until that cold-start ramp window actually elapses.
             if speakerAudible {
+                if !state.isVpioConvergedOnCurrentRoute {
+                    let coldStartMs = state.config.vpioColdStartOnsetRampMs
+                    let safeColdStartMs = (coldStartMs.isFinite && coldStartMs >= 0)
+                        ? coldStartMs
+                        : 200.0
+                    state.vpioColdStartConvergesAtMs = nowAnchorMs + safeColdStartMs
+                }
                 state.isVpioConvergedOnCurrentRoute = true
             }
             return (
