@@ -36,6 +36,14 @@ private enum DevClientField: CaseIterable {
     case echoDecayMaxMs
     case echoPostPlaybackGateMs
     case playbackFirstBurstCushionMs
+    case sileroVadEnabled
+    case sileroComputeUnits
+    case captureHpfOrder4
+    case upwardLevelerEnabled
+    case impulseClampEnabled
+    case twoTierBargeInEnabled
+    case kpa2Enabled
+    case benchmarkRecordingEnabled
 
     var title: String {
         switch self {
@@ -72,6 +80,14 @@ private enum DevClientField: CaseIterable {
         case .echoDecayMaxMs: return "Echo Decay Max"
         case .echoPostPlaybackGateMs: return "Post-Playback Echo Gate"
         case .playbackFirstBurstCushionMs: return "First-Burst Cushion"
+        case .sileroVadEnabled: return "Silero VAD (CoreML)"
+        case .sileroComputeUnits: return "Silero Compute Units"
+        case .captureHpfOrder4: return "75 Hz 4th-Order Capture HPF"
+        case .upwardLevelerEnabled: return "Turn-Aware Upward Leveler"
+        case .impulseClampEnabled: return "Sub-Frame Impulse Clamp"
+        case .twoTierBargeInEnabled: return "Two-Tier Barge-In"
+        case .kpa2Enabled: return "KPA2 Wire Telemetry"
+        case .benchmarkRecordingEnabled: return "Tabletop Benchmark Mode (Stage E)"
         }
     }
 
@@ -110,6 +126,14 @@ private enum DevClientField: CaseIterable {
         case .echoDecayMaxMs: return !DevSettingCatalog.approxEqual(client.echoDecayMaxMs, def.echoDecayMaxMs)
         case .echoPostPlaybackGateMs: return !DevSettingCatalog.approxEqual(client.echoPostPlaybackGateMs, def.echoPostPlaybackGateMs)
         case .playbackFirstBurstCushionMs: return !DevSettingCatalog.approxEqual(client.playbackFirstBurstCushionMs, def.playbackFirstBurstCushionMs)
+        case .sileroVadEnabled: return client.sileroVadEnabled != def.sileroVadEnabled
+        case .sileroComputeUnits: return client.sileroComputeUnits != def.sileroComputeUnits
+        case .captureHpfOrder4: return client.captureHpfOrder4 != def.captureHpfOrder4
+        case .upwardLevelerEnabled: return client.upwardLevelerEnabled != def.upwardLevelerEnabled
+        case .impulseClampEnabled: return client.impulseClampEnabled != def.impulseClampEnabled
+        case .twoTierBargeInEnabled: return client.twoTierBargeInEnabled != def.twoTierBargeInEnabled
+        case .kpa2Enabled: return client.kpa2Enabled != def.kpa2Enabled
+        case .benchmarkRecordingEnabled: return client.benchmarkRecordingEnabled != def.benchmarkRecordingEnabled
         }
     }
 }
@@ -197,6 +221,17 @@ private enum DevFieldGroup {
         .playbackFirstBurstCushionMs,
     ]
 
+    static let tabletop: [DevClientField] = [
+        .sileroVadEnabled,
+        .sileroComputeUnits,
+        .captureHpfOrder4,
+        .upwardLevelerEnabled,
+        .impulseClampEnabled,
+        .twoTierBargeInEnabled,
+        .kpa2Enabled,
+        .benchmarkRecordingEnabled,
+    ]
+
     static let server: [DevServerField] = [
         .sonioxRegion,
         .geminiThinkingLevel,
@@ -240,7 +275,9 @@ public struct DevSettingsSheet: View {
     @State private var expandAudio: Bool = true
     @State private var expandGate: Bool = true
     @State private var expandEcho: Bool = true
+    @State private var expandTabletop: Bool = true
     @State private var expandServer: Bool = true
+    @State private var benchmarkSessionURL: URL? = nil
 
     public init(vm: ConversationViewModel) {
         self.vm = vm
@@ -283,6 +320,10 @@ public struct DevSettingsSheet: View {
 
     private var hasMatchingEchoRows: Bool {
         hasAnyMatchingClient(DevFieldGroup.echo)
+    }
+
+    private var hasMatchingTabletopRows: Bool {
+        hasAnyMatchingClient(DevFieldGroup.tabletop)
     }
 
     private var hasMatchingServerRows: Bool {
@@ -358,6 +399,7 @@ public struct DevSettingsSheet: View {
                 audioSection
                 gateSection
                 echoSection
+                tabletopSection
                 serverSection
                 emptyStateSection
                 resetSection
@@ -725,6 +767,117 @@ public struct DevSettingsSheet: View {
     }
 
     @ViewBuilder
+    private var tabletopSection: some View {
+        if hasMatchingTabletopRows {
+            DisclosureGroup("Tabletop Tier 2 DSP & Benchmark", isExpanded: $expandTabletop) {
+                toggleRow(
+                    DevClientField.sileroVadEnabled.title,
+                    isModified: clientIsModified(.sileroVadEnabled),
+                    isOn: $draftClient.sileroVadEnabled
+                ) {
+                    draftClient.sileroVadEnabled = defaultClient.sileroVadEnabled
+                }
+                pickerRow(
+                    DevClientField.sileroComputeUnits.title,
+                    isModified: clientIsModified(.sileroComputeUnits),
+                    selection: $draftClient.sileroComputeUnits,
+                    options: [
+                        ("cpuOnly", "CPU Only"),
+                        ("cpuAndNeuralEngine", "CPU + ANE"),
+                    ]
+                ) {
+                    draftClient.sileroComputeUnits = defaultClient.sileroComputeUnits
+                }
+                toggleRow(
+                    DevClientField.captureHpfOrder4.title,
+                    isModified: clientIsModified(.captureHpfOrder4),
+                    isOn: $draftClient.captureHpfOrder4
+                ) {
+                    draftClient.captureHpfOrder4 = defaultClient.captureHpfOrder4
+                }
+                toggleRow(
+                    DevClientField.upwardLevelerEnabled.title,
+                    isModified: clientIsModified(.upwardLevelerEnabled),
+                    isOn: $draftClient.upwardLevelerEnabled
+                ) {
+                    draftClient.upwardLevelerEnabled = defaultClient.upwardLevelerEnabled
+                }
+                toggleRow(
+                    DevClientField.impulseClampEnabled.title,
+                    isModified: clientIsModified(.impulseClampEnabled),
+                    isOn: $draftClient.impulseClampEnabled
+                ) {
+                    draftClient.impulseClampEnabled = defaultClient.impulseClampEnabled
+                }
+                toggleRow(
+                    DevClientField.twoTierBargeInEnabled.title,
+                    isModified: clientIsModified(.twoTierBargeInEnabled),
+                    isOn: $draftClient.twoTierBargeInEnabled
+                ) {
+                    draftClient.twoTierBargeInEnabled = defaultClient.twoTierBargeInEnabled
+                }
+                toggleRow(
+                    DevClientField.kpa2Enabled.title,
+                    isModified: clientIsModified(.kpa2Enabled),
+                    isOn: $draftClient.kpa2Enabled
+                ) {
+                    draftClient.kpa2Enabled = defaultClient.kpa2Enabled
+                }
+                Button {
+                    draftClient.applyLegacyTabletopDspRevert()
+                    commitDraftAndPersist()
+                } label: {
+                    Label("Revert Tabletop DSP to Legacy", systemImage: "arrow.uturn.backward.circle")
+                }
+                .accessibilityIdentifier("dev-settings-revert-tabletop-dsp")
+                toggleRow(
+                    DevClientField.benchmarkRecordingEnabled.title,
+                    isModified: clientIsModified(.benchmarkRecordingEnabled),
+                    isOn: $draftClient.benchmarkRecordingEnabled
+                ) {
+                    draftClient.benchmarkRecordingEnabled = defaultClient.benchmarkRecordingEnabled
+                }
+                if draftClient.benchmarkRecordingEnabled {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Recording to Documents/TabletopBenchmarks")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if let url = benchmarkSessionURL ?? vm.latestBenchmarkSessionURL {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Latest Session: \(url.lastPathComponent)")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                        HStack(spacing: 12) {
+                            Button {
+                                benchmarkSessionURL = vm.stopBenchmarkRecordingAndGetURL()
+                            } label: {
+                                Label("Stop & Finalize", systemImage: "stop.circle")
+                            }
+                            .buttonStyle(.bordered)
+                            ShareLink(item: url) {
+                                Label("Share Benchmark Session", systemImage: "square.and.arrow.up")
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                    }
+                } else if draftClient.benchmarkRecordingEnabled {
+                    Button {
+                        benchmarkSessionURL = vm.stopBenchmarkRecordingAndGetURL()
+                    } label: {
+                        Label("Stop Benchmark Recording", systemImage: "stop.circle")
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
     private var serverSection: some View {
         if hasMatchingServerRows {
             DisclosureGroup("Server Runtime Overrides", isExpanded: $expandServer) {
@@ -813,7 +966,7 @@ public struct DevSettingsSheet: View {
 
     @ViewBuilder
     private var emptyStateSection: some View {
-        if !hasMatchingAudioRows && !hasMatchingGateRows && !hasMatchingEchoRows && !hasMatchingServerRows {
+        if !hasMatchingAudioRows && !hasMatchingGateRows && !hasMatchingEchoRows && !hasMatchingTabletopRows && !hasMatchingServerRows {
             Section {
                 Text(modifiedOnly ? "No modified developer settings." : "No matching developer settings.")
                     .font(.subheadline)
@@ -833,6 +986,7 @@ public struct DevSettingsSheet: View {
     }
 
     private func loadAndSanitizeDraft() {
+        benchmarkSessionURL = vm.latestBenchmarkSessionURL
         draftClient = vm.sessionConnection.devSettings.client
         draftClient.outputBusGain = clamped(draftClient.outputBusGain, to: DevSettingBounds.outputBusGain)
         draftClient.playbackHighPassCutoffHz = clamped(draftClient.playbackHighPassCutoffHz, to: DevSettingBounds.playbackHighPassCutoffHz)
@@ -843,6 +997,9 @@ public struct DevSettingsSheet: View {
         draftClient.simultaneousSpeakerDuckGain = clamped(draftClient.simultaneousSpeakerDuckGain, to: DevSettingBounds.simultaneousSpeakerDuckGain)
         if draftClient.echoDecayMaxMs < draftClient.echoDecayMinMs {
             draftClient.echoDecayMaxMs = draftClient.echoDecayMinMs
+        }
+        if draftClient.sileroComputeUnits != "cpuOnly" && draftClient.sileroComputeUnits != "cpuAndNeuralEngine" {
+            draftClient.sileroComputeUnits = "cpuOnly"
         }
         draftServer = vm.sessionConnection.devSettings.server
         if draftServer.sonioxRegion != nil,
@@ -874,9 +1031,13 @@ public struct DevSettingsSheet: View {
         if cleanClient.echoDecayMaxMs < cleanClient.echoDecayMinMs {
             cleanClient.echoDecayMaxMs = cleanClient.echoDecayMinMs
         }
+        if cleanClient.sileroComputeUnits != "cpuOnly" && cleanClient.sileroComputeUnits != "cpuAndNeuralEngine" {
+            cleanClient.sileroComputeUnits = "cpuOnly"
+        }
         vm.sessionConnection.devSettings.client = cleanClient
         vm.sessionConnection.devSettings.server = draftServer
         vm.persistDevSettings()
+        benchmarkSessionURL = vm.latestBenchmarkSessionURL
     }
 
     private func shouldShow(_ title: String, isModified: Bool) -> Bool {

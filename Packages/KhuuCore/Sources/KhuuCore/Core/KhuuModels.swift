@@ -1293,7 +1293,7 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
     private static let supportedTabletopSessionModes: Set<String> = ["videoChat", "voiceChat"]
     private static let defaultNeuralVadEnabled = true
     private static let defaultAmbientSoundAnalysisEnabled = true
-    private static let defaultHighPassCutoffHz = 65.0
+    private static let defaultHighPassCutoffHz = 75.0
     private static let defaultWhisperSafeMode = "auto"
     private static let defaultSpeechGateIdleRmsMin = 0.0010
     private static let defaultSpeechGateIdleFloorMult = 1.35
@@ -1327,6 +1327,15 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
     private static let defaultComfortFloorGain = 0.0
     private static let minimumComfortFloorGain = 0.0
     private static let maximumComfortFloorGain = 0.5
+    private static let defaultSileroVadEnabled = true
+    private static let defaultSileroComputeUnits = "cpuOnly"
+    private static let supportedSileroComputeUnits: Set<String> = ["cpuOnly", "cpuAndNeuralEngine"]
+    private static let defaultCaptureHpfOrder4 = true
+    private static let defaultUpwardLevelerEnabled = true
+    private static let defaultImpulseClampEnabled = true
+    private static let defaultTwoTierBargeInEnabled = true
+    private static let defaultKpa2Enabled = true
+    private static let defaultBenchmarkRecordingEnabled = false
 
     public var echoCancellation: Bool = true
     public var voiceProcessingAGC: Bool = false
@@ -1334,7 +1343,7 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
     public var tabletopSessionMode: String = "videoChat"
     public var neuralVadEnabled: Bool = true
     public var ambientSoundAnalysisEnabled: Bool = true
-    public var highPassCutoffHz: Double = 65
+    public var highPassCutoffHz: Double = 75
     public var whisperSafeMode: String = "auto"
     public var speechGateIdleRmsMin: Double = 0.0010
     public var speechGateIdleFloorMult: Double = 1.35
@@ -1361,8 +1370,27 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
     public var openStreamDuringAecPlayback: Bool = false
     public var conversationalHoldMs: Double = 0
     public var comfortFloorGain: Double = 0.0
+    public var sileroVadEnabled: Bool = true
+    public var sileroComputeUnits: String = "cpuOnly"
+    public var captureHpfOrder4: Bool = true
+    public var upwardLevelerEnabled: Bool = true
+    public var impulseClampEnabled: Bool = true
+    public var twoTierBargeInEnabled: Bool = true
+    public var kpa2Enabled: Bool = true
+    public var benchmarkRecordingEnabled: Bool = false
 
     public init() {}
+
+    /// One-tap rollback to the legacy 65 Hz 2nd-order capture DSP and KPA1-only wire format.
+    public mutating func applyLegacyTabletopDspRevert() {
+        sileroVadEnabled = false
+        captureHpfOrder4 = false
+        highPassCutoffHz = 65.0
+        upwardLevelerEnabled = false
+        impulseClampEnabled = false
+        twoTierBargeInEnabled = false
+        kpa2Enabled = false
+    }
 
     private enum CodingKeys: String, CodingKey {
         case echoCancellation
@@ -1398,6 +1426,14 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
         case openStreamDuringAecPlayback
         case conversationalHoldMs
         case comfortFloorGain
+        case sileroVadEnabled
+        case sileroComputeUnits
+        case captureHpfOrder4
+        case upwardLevelerEnabled
+        case impulseClampEnabled
+        case twoTierBargeInEnabled
+        case kpa2Enabled
+        case benchmarkRecordingEnabled
     }
 
     private static func decodeValue<T: Decodable>(
@@ -1642,6 +1678,57 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
                 max(Self.minimumComfortFloorGain, rawComfortFloorGain)
             )
             : Self.defaultComfortFloorGain
+        sileroVadEnabled = try Self.decodeValue(
+            Bool.self,
+            forKey: .sileroVadEnabled,
+            from: c,
+            default: Self.defaultSileroVadEnabled
+        )
+        let rawSileroComputeUnits = try Self.decodeValue(
+            String.self,
+            forKey: .sileroComputeUnits,
+            from: c,
+            default: Self.defaultSileroComputeUnits
+        )
+        sileroComputeUnits = Self.supportedSileroComputeUnits.contains(rawSileroComputeUnits)
+            ? rawSileroComputeUnits
+            : Self.defaultSileroComputeUnits
+        captureHpfOrder4 = try Self.decodeValue(
+            Bool.self,
+            forKey: .captureHpfOrder4,
+            from: c,
+            default: Self.defaultCaptureHpfOrder4
+        )
+        upwardLevelerEnabled = try Self.decodeValue(
+            Bool.self,
+            forKey: .upwardLevelerEnabled,
+            from: c,
+            default: Self.defaultUpwardLevelerEnabled
+        )
+        impulseClampEnabled = try Self.decodeValue(
+            Bool.self,
+            forKey: .impulseClampEnabled,
+            from: c,
+            default: Self.defaultImpulseClampEnabled
+        )
+        twoTierBargeInEnabled = try Self.decodeValue(
+            Bool.self,
+            forKey: .twoTierBargeInEnabled,
+            from: c,
+            default: Self.defaultTwoTierBargeInEnabled
+        )
+        kpa2Enabled = try Self.decodeValue(
+            Bool.self,
+            forKey: .kpa2Enabled,
+            from: c,
+            default: Self.defaultKpa2Enabled
+        )
+        benchmarkRecordingEnabled = try Self.decodeValue(
+            Bool.self,
+            forKey: .benchmarkRecordingEnabled,
+            from: c,
+            default: Self.defaultBenchmarkRecordingEnabled
+        )
     }
 }
 

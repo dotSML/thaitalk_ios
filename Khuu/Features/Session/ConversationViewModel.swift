@@ -87,6 +87,9 @@ public final class ConversationViewModel {
     @ObservationIgnored private var wasGateOpenLastFrame = false
     @ObservationIgnored private var playbackProgressTask: Task<Void, Never>?
     @ObservationIgnored private var playbackProgressTracker = LivePlaybackProgressTracker()
+    @ObservationIgnored private var benchmarkPlayoutStartedAtMs: Double?
+    @ObservationIgnored private var benchmarkPlayoutTurnId: Int?
+    @ObservationIgnored private var benchmarkPlayoutText: String = ""
     @ObservationIgnored private var turnTargetLangById: [Int: LanguageCode] = [:]
     @ObservationIgnored private var completedOrRejectedTurnIds: [Int] = []
     @ObservationIgnored private var explicitlyBlockedTurnIds: [Int] = []
@@ -178,6 +181,20 @@ public final class ConversationViewModel {
 
     public var devSettings: DevSettingsState {
         get { sessionConnection.devSettings } set { sessionConnection.devSettings = newValue }
+    }
+
+    /// Latest on-device Stage E benchmark session folder under Documents/TabletopBenchmarks.
+    public var latestBenchmarkSessionURL: URL? {
+        audioEngine.latestBenchmarkSessionDirectoryURL
+    }
+
+    /// Finalizes any in-flight benchmark TTS playout event and stops the active recording session.
+    @discardableResult
+    public func stopBenchmarkRecordingAndGetURL() -> URL? {
+        finishBenchmarkTtsPlayoutIfNeeded(
+            atMs: ProcessInfo.processInfo.systemUptime * 1000.0
+        )
+        return audioEngine.stopBenchmarkRecording()
     }
 
     public var turns: [ConversationTurn] {
@@ -1491,7 +1508,52 @@ public final class ConversationViewModel {
         }
     }
 
+    private func handleTwoTierBargeInStopRequested() {
+        guard liveMode == "auto", !settings.simultaneousSpeech else { return }
+        interruptLivePlayback()
+    }
+
+    private func beginBenchmarkTtsPlayoutIfNeeded(
+        atMs: Double,
+        turnId: Int?,
+        text: String
+    ) {
+        guard benchmarkPlayoutStartedAtMs == nil else { return }
+        guard devSettings.client.benchmarkRecordingEnabled else { return }
+        benchmarkPlayoutStartedAtMs = atMs
+        benchmarkPlayoutTurnId = turnId
+        benchmarkPlayoutText = text
+    }
+
+    private func finishBenchmarkTtsPlayoutIfNeeded(
+        atMs: Double,
+        latestText: String? = nil
+    ) {
+        guard let startedAtMs = benchmarkPlayoutStartedAtMs else { return }
+        let endedAtMs = max(startedAtMs, atMs)
+        let resolvedText: String
+        if let latestText, !latestText.isEmpty {
+            resolvedText = latestText
+        } else {
+            resolvedText = benchmarkPlayoutText
+        }
+        let resolvedTurnId = benchmarkPlayoutTurnId.map { String($0) } ?? "0"
+        benchmarkPlayoutStartedAtMs = nil
+        benchmarkPlayoutTurnId = nil
+        benchmarkPlayoutText = ""
+        guard devSettings.client.benchmarkRecordingEnabled else { return }
+        audioEngine.recordBenchmarkTtsPlayout(
+            turnId: resolvedTurnId,
+            ttsText: resolvedText,
+            startedAtMs: startedAtMs,
+            endedAtMs: endedAtMs
+        )
+    }
+
     public func interruptLivePlayback() {
+        finishBenchmarkTtsPlayoutIfNeeded(
+            atMs: ProcessInfo.processInfo.systemUptime * 1000.0
+        )
         // Block every active/tracked turn so late in-flight KPT1/JSON audio AND late
         // outputTranscript frames cannot restart playback or resurrect captions after barging in.
         let activeSnapshots = turnBuffer.getActiveTurns()
@@ -1595,6 +1657,9 @@ public final class ConversationViewModel {
         deactivateAudioSession: Bool,
         endReason: String = "stop"
     ) {
+        finishBenchmarkTtsPlayoutIfNeeded(
+            atMs: ProcessInfo.processInfo.systemUptime * 1000.0
+        )
         let telemetry = captureSessionTeardownTelemetry()
         let hadPendingPlaybackTurns = playbackProgressTracker.hasPendingTurns
         let pendingPlaybackEnded = playbackProgressTracker.drainAllAsEnded()
@@ -1797,6 +1862,13 @@ public final class ConversationViewModel {
                       callbackEpochLock.withLock({ $0 }) == callbackEpoch else { return }
                 self.handleCaptureFrameFromAudioThread(event, callbackEpoch: callbackEpoch)
             },
+            onBargeInStopRequested: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.audioCallbackEpoch.withLock({ $0 }) == callbackEpoch else { return }
+                    self.handleTwoTierBargeInStopRequested()
+                }
+            },
             onPlaybackStateChanged: { [weak self] event in
             Task { @MainActor [weak self] in
                 guard let self,
@@ -1804,6 +1876,7 @@ public final class ConversationViewModel {
                 let isStandaloneReplayOnly = self.transcriptStage.replayingTurnId != nil
                     && !self.audioEngine.hasPendingLivePlayback
                     && self.activePlaybackTargetLang == nil
+                let wasPlayingLiveAudio = self.isPlayingLiveAudio
                 self.isPlayingLiveAudio = event.isPlaying
                 self.diagnostics.playbackUnderrunCount = event.underrunCount
                 if self.isAutoLiveActive {
@@ -1812,6 +1885,24 @@ public final class ConversationViewModel {
                 let playbackNowMs = ProcessInfo.processInfo.systemUptime * 1000.0
                 let pendingTurnIds = self.playbackProgressTracker.pendingTurnIds
                 let singleTurnId = pendingTurnIds.count == 1 ? pendingTurnIds.first : nil
+                let benchmarkTurnId = singleTurnId ?? pendingTurnIds.first
+                let benchmarkText = benchmarkTurnId.flatMap { self.turnBuffer.getTurn($0)?.output }
+                    ?? self.turnBuffer.getActiveTurns().first?.output
+                    ?? ""
+                if event.isPlaying {
+                    if !wasPlayingLiveAudio {
+                        self.beginBenchmarkTtsPlayoutIfNeeded(
+                            atMs: playbackNowMs,
+                            turnId: benchmarkTurnId,
+                            text: benchmarkText
+                        )
+                    }
+                } else {
+                    self.finishBenchmarkTtsPlayoutIfNeeded(
+                        atMs: playbackNowMs,
+                        latestText: benchmarkText
+                    )
+                }
                 if event.isPlaying {
                     let updates = self.playbackProgressTracker.setPlaybackActive(true, nowMs: playbackNowMs)
                     self.sendPlaybackProgressUpdates(updates)
@@ -2176,8 +2267,24 @@ public final class ConversationViewModel {
     ) {
         if !event.framesPCM16.isEmpty {
             let toSendPCM16 = handshakeBuffer.acceptCapturedPCM16Frames(event.framesPCM16)
-            for chunk in toSendPCM16 {
-                ws.sendAudioPCM16(chunk)
+            let telemetryFrames = event.frameTelemetry
+            let isTelemetryAligned = toSendPCM16.count == event.framesPCM16.count
+            for (index, chunk) in toSendPCM16.enumerated() {
+                if isTelemetryAligned, index < telemetryFrames.count {
+                    let telemetry = telemetryFrames[index]
+                    ws.sendAudioPCM16(
+                        chunk,
+                        telemetry: Kpa2FrameTelemetry(
+                            sileroSpeechProb: telemetry.sileroSpeechProb,
+                            levelerGainDb: telemetry.levelerGainDb,
+                            isPlaybackActive: telemetry.isPlaybackActive,
+                            isVpioConverged: telemetry.isVpioConverged,
+                            isImpulseClamped: telemetry.isImpulseClamped
+                        )
+                    )
+                } else {
+                    ws.sendAudioPCM16(chunk, telemetry: nil)
+                }
             }
         } else if !event.framesBase64.isEmpty {
             let toSend = handshakeBuffer.acceptCapturedFrames(event.framesBase64)
@@ -2589,6 +2696,10 @@ public final class ConversationViewModel {
                     sourceLang: sourceLang,
                     targetLang: targetLang
                 )
+                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   isPlayingLiveAudio || audioEngine.hasPendingLivePlayback {
+                    audioEngine.notifyProvisionalUserSpeechFromServer()
+                }
             } else if !text.isEmpty {
                 turnBuffer.appendInput(
                     text: text,

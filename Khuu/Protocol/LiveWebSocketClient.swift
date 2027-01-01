@@ -30,6 +30,7 @@ public struct LiveSessionStartOptions: Sendable {
     public let partnerProfile: PartnerProfile?
     public let simultaneousSpeech: Bool
     public let binaryAudioEnabled: Bool
+    public let kpa2Enabled: Bool
     public let enVoiceId: String?
     public let thVoiceId: String?
 
@@ -60,6 +61,7 @@ public struct LiveSessionStartOptions: Sendable {
         partnerProfile: PartnerProfile? = nil,
         simultaneousSpeech: Bool = false,
         binaryAudioEnabled: Bool = true,
+        kpa2Enabled: Bool = true,
         enVoiceId: String? = nil,
         thVoiceId: String? = nil,
         voiceAutoMatch: Bool = true
@@ -90,6 +92,7 @@ public struct LiveSessionStartOptions: Sendable {
         self.partnerProfile = partnerProfile
         self.simultaneousSpeech = simultaneousSpeech
         self.binaryAudioEnabled = binaryAudioEnabled
+        self.kpa2Enabled = kpa2Enabled
         self.enVoiceId = enVoiceId
         self.thVoiceId = thVoiceId
         self.voiceAutoMatch = voiceAutoMatch
@@ -126,6 +129,7 @@ public protocol LiveWebSocketProviding: AnyObject, Sendable {
     func forceReconnect(reason: LiveReconnectReason)
     func send(_ frame: ClientLiveFrame)
     func sendAudioPCM16(_ pcm16LE: Data)
+    func sendAudioPCM16(_ pcm16LE: Data, telemetry: Kpa2FrameTelemetry?)
     func currentRecoverySnapshot() -> WebSocketRecoverySnapshot
     func outboundBufferHealth() -> OutboundBufferHealth
     func probeLiveness()
@@ -165,6 +169,11 @@ public extension LiveWebSocketProviding {
     func sendAudioPCM16(_ pcm16LE: Data) {
         guard let base64 = PCMCodec.base64PCM16(fromPCM16Data: pcm16LE) else { return }
         send(.audio(base64Pcm: base64))
+    }
+
+    /// Default telemetry-aware send for fakes/mocks: preserves the existing one-argument path.
+    func sendAudioPCM16(_ pcm16LE: Data, telemetry: Kpa2FrameTelemetry?) {
+        sendAudioPCM16(pcm16LE)
     }
 }
 
@@ -210,6 +219,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         var lastForceReconnectUptime: TimeInterval = 0
         var lastSocketInputSampleRate: Int = 0
         var socketBinaryAudioEnabled: Bool = false
+        var socketKpa2Enabled: Bool = false
         var lastServerErrorMessage: String?
         var inFlightSends: Int = 0
         var handshakePending: Bool = false
@@ -222,6 +232,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         var inFlightFrames: [BufferedOutboundFrame] = []
         var nextFrameSequence: UInt64 = 0
         var binaryAudioNegotiated: Bool = false
+        var kpa2Negotiated: Bool = false
         var binaryTtsNegotiated: Bool = false
         var nextBinaryAudioSequence: UInt32 = 0
         var turnReplayGuard = TurnReplayGuard(maxEntries: 512)
@@ -460,8 +471,10 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.inFlightFrames.removeAll(keepingCapacity: false)
             state.nextFrameSequence = 0
             state.binaryAudioNegotiated = false
+            state.kpa2Negotiated = false
             state.binaryTtsNegotiated = false
             state.socketBinaryAudioEnabled = false
+            state.socketKpa2Enabled = false
             state.nextBinaryAudioSequence = 0
             state.turnReplayGuard.reset()
             state.recoveryPhase = .connecting
@@ -538,8 +551,10 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.outboundBuffer.reset()
             state.inFlightFrames.removeAll(keepingCapacity: false)
             state.binaryAudioNegotiated = false
+            state.kpa2Negotiated = false
             state.binaryTtsNegotiated = false
             state.socketBinaryAudioEnabled = false
+            state.socketKpa2Enabled = false
             state.nextBinaryAudioSequence = 0
             state.turnReplayGuard.reset()
             state.recoveryPhase = .idle
@@ -599,6 +614,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.deferredReconnectTask = nil
             state.currentSessionId = nil
             state.binaryAudioNegotiated = false
+            state.kpa2Negotiated = false
             state.binaryTtsNegotiated = false
             state.recoveryPhase = .reconnecting
             state.recoveryMessage = nil
@@ -753,6 +769,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         state.awaitingPongSinceUptime = nil
         state.lastFrameReceivedUptime = 0
         state.binaryAudioNegotiated = false
+        state.kpa2Negotiated = false
         state.binaryTtsNegotiated = false
         if configReconnect {
             // Sample-rate/server-config changes invalidate previously captured PCM.
@@ -1054,6 +1071,8 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         let isClosed: Bool
         let canBuffer: Bool
         let binaryNegotiated: Bool
+        let kpa2Negotiated: Bool
+        let socketKpa2Enabled: Bool
         let sampleRate: Int
     }
 
@@ -1064,6 +1083,8 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                 isClosed: state.isExplicitlyClosed,
                 canBuffer: Self.canBufferLocked(state),
                 binaryNegotiated: state.binaryAudioNegotiated,
+                kpa2Negotiated: state.kpa2Negotiated,
+                socketKpa2Enabled: state.socketKpa2Enabled,
                 sampleRate: rate
             )
         }
@@ -1092,6 +1113,25 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             sampleRate: sampleRate,
             sequence: 0,
             pcm16LE: pcm16LE
+        ) else { return nil }
+        return frame.encode()
+    }
+
+    /// Builds either a KPA2 (when negotiated + telemetry present) or KPA1 frame template
+    /// with sequence 0; bytes 12..15 are the shared sequence offset patched under the lock.
+    internal static func binaryAudioTemplate(
+        pcm16LE: Data,
+        sampleRate: Int,
+        telemetry: Kpa2FrameTelemetry?,
+        kpa2Negotiated: Bool,
+        socketKpa2Enabled: Bool = true
+    ) -> Data? {
+        let useKpa2 = kpa2Negotiated && socketKpa2Enabled && telemetry != nil
+        guard let frame = try? LiveBinaryAudioFrame(
+            sampleRate: sampleRate,
+            sequence: 0,
+            pcm16LE: pcm16LE,
+            telemetry: useKpa2 ? telemetry : nil
         ) else { return nil }
         return frame.encode()
     }
@@ -1170,6 +1210,36 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         send(.audio(base64Pcm: base64))
     }
 
+    /// KPA2-aware raw PCM16LE send: embeds telemetry when the server negotiated KPA2,
+    /// otherwise seamlessly falls back to the existing KPA1/JSON send path.
+    public func sendAudioPCM16(_ pcm16LE: Data, telemetry: Kpa2FrameTelemetry?) {
+        guard pcm16LE.count >= 2, pcm16LE.count % 2 == 0 else { return }
+        guard let telemetry else {
+            sendAudioPCM16(pcm16LE)
+            return
+        }
+        let snapshot = sendPathSnapshot()
+        guard !snapshot.isClosed, snapshot.canBuffer else { return }
+        if snapshot.binaryNegotiated,
+           snapshot.kpa2Negotiated,
+           snapshot.socketKpa2Enabled,
+           let template = Self.binaryAudioTemplate(
+               pcm16LE: pcm16LE,
+               sampleRate: snapshot.sampleRate,
+               telemetry: telemetry,
+               kpa2Negotiated: true,
+               socketKpa2Enabled: true
+           ),
+           enqueueNegotiatedAudioTemplate(
+               template,
+               pcmByteCount: pcm16LE.count,
+               expectedSampleRate: snapshot.sampleRate
+           ) {
+            return
+        }
+        sendAudioPCM16(pcm16LE)
+    }
+
     private func enqueueNegotiatedPCM(
         pcm16LE: Data,
         snapshot: SendPathSnapshot
@@ -1206,8 +1276,11 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             guard !state.isExplicitlyClosed, Self.canBufferLocked(state) else {
                 return (false, nil, false)
             }
+            let templateUsesKpa2 = template.count >= 4
+                && Array(template.prefix(4)) == LiveBinaryAudioFrame.kpa2MagicBytes
             guard state.binaryAudioNegotiated,
-                  Self.currentSampleRateLocked(state) == expectedSampleRate else {
+                  Self.currentSampleRateLocked(state) == expectedSampleRate,
+                  !templateUsesKpa2 || (state.kpa2Negotiated && state.socketKpa2Enabled) else {
                 return (false, nil, false)
             }
             let nextSequence = state.nextBinaryAudioSequence &+ 1
@@ -1599,6 +1672,10 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         LiveBinaryAudioFrame.readyNegotiatesBinaryAudio(from: data)
     }
 
+    internal static func readyNegotiatesKpa2(from data: Data) -> Bool {
+        LiveBinaryAudioFrame.readyNegotiatesKpa2(from: data)
+    }
+
     internal static func readySessionId(from data: Data) -> String? {
         ServerLiveFrame.readySessionId(from: data)
     }
@@ -1624,7 +1701,9 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                 state.inFlightFrames.removeAll(keepingCapacity: false)
                 state.nextBinaryAudioSequence = 0
                 state.socketBinaryAudioEnabled = false
+                state.socketKpa2Enabled = false
                 state.binaryAudioNegotiated = false
+                state.kpa2Negotiated = false
                 state.binaryTtsNegotiated = false
                 state.recoveryPhase = .degraded
                 state.recoveryMessage = "Invalid server URL."
@@ -1670,6 +1749,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.awaitingReady = true
             state.lastSocketInputSampleRate = options.inputSampleRate
             state.socketBinaryAudioEnabled = options.binaryAudioEnabled
+            state.socketKpa2Enabled = options.kpa2Enabled
             state.awaitingPongSinceUptime = nil
             state.lastPingSentUptime = 0
             state.lastFrameReceivedUptime = 0
@@ -1678,6 +1758,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.handshakePending = true
             state.nextScheduledWireSendUptime = 0
             state.binaryAudioNegotiated = false
+            state.kpa2Negotiated = false
             state.binaryTtsNegotiated = false
             state.nextBinaryAudioSequence = 0
             state.currentSessionId = nil
@@ -1985,14 +2066,17 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                 }
 
                 let readyBinaryAudioNegotiated: Bool
+                let readyKpa2Negotiated: Bool
                 let readyBinaryTtsNegotiated: Bool
                 let readySessionId: String?
                 if case .ready = frame {
                     readyBinaryAudioNegotiated = Self.readyNegotiatesBinaryAudio(from: data)
+                    readyKpa2Negotiated = Self.readyNegotiatesKpa2(from: data)
                     readyBinaryTtsNegotiated = Self.readyNegotiatesBinaryTts(from: data)
                     readySessionId = Self.readySessionId(from: data)
                 } else {
                     readyBinaryAudioNegotiated = false
+                    readyKpa2Negotiated = false
                     readyBinaryTtsNegotiated = false
                     readySessionId = nil
                 }
@@ -2041,6 +2125,9 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                         state.currentSessionId = readySessionId
                         state.binaryAudioNegotiated = state.socketBinaryAudioEnabled
                             && readyBinaryAudioNegotiated
+                        state.kpa2Negotiated = state.binaryAudioNegotiated
+                            && state.socketKpa2Enabled
+                            && readyKpa2Negotiated
                         state.binaryTtsNegotiated = state.socketBinaryAudioEnabled
                             && readyBinaryTtsNegotiated
                         if isInitialReadyNegotiation {
@@ -2096,8 +2183,10 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                             state.receiveLoopTask = nil
                             state.outboundBuffer.clearQueue()
                             state.binaryAudioNegotiated = false
+                            state.kpa2Negotiated = false
                             state.binaryTtsNegotiated = false
                             state.socketBinaryAudioEnabled = false
+                            state.socketKpa2Enabled = false
                             state.nextBinaryAudioSequence = 0
                             state.turnReplayGuard.reset()
                             state.recoveryPhase = .degraded
@@ -2219,8 +2308,13 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         renumbered.reserveCapacity(queued.count)
         for frame in queued {
             guard let binary = frame.binaryPayload,
-                  binary.count >= LiveBinaryAudioFrame.headerByteCount,
-                  Array(binary.prefix(4)) == LiveBinaryAudioFrame.magicBytes else {
+                  binary.count >= LiveBinaryAudioFrame.headerByteCount else {
+                renumbered.append(frame)
+                continue
+            }
+            let prefix = Array(binary.prefix(4))
+            guard prefix == LiveBinaryAudioFrame.magicBytes
+                    || prefix == LiveBinaryAudioFrame.kpa2MagicBytes else {
                 renumbered.append(frame)
                 continue
             }
@@ -2476,6 +2570,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         state.handshakePending = false
         state.nextScheduledWireSendUptime = 0
         state.binaryAudioNegotiated = false
+        state.kpa2Negotiated = false
         state.binaryTtsNegotiated = false
         let prevTask = state.task
         state.task = nil

@@ -504,6 +504,7 @@ public final class SessionConnectionStore {
             partnerProfile: currentSettings.partnerProfile,
             simultaneousSpeech: currentSettings.simultaneousSpeech && effectiveModel.supportsSimultaneousSpeech,
             binaryAudioEnabled: devSettings.enabled ? devSettings.client.binaryAudioEnabled : true,
+            kpa2Enabled: devSettings.enabled ? devSettings.client.kpa2Enabled : true,
             enVoiceId: savedEnVoiceId,
             thVoiceId: savedThVoiceId,
             voiceAutoMatch: currentSettings.voiceAutoMatch
@@ -923,8 +924,18 @@ public final class SessionConnectionStore {
         cfg.vpioAdvancedDucking = c.vpioAdvancedDucking
         cfg.neuralVadEnabled = c.neuralVadEnabled
         cfg.ambientSoundAnalysisEnabled = c.ambientSoundAnalysisEnabled
-        let cutoff = c.highPassCutoffHz.isFinite ? c.highPassCutoffHz : 65
+        let cutoff = c.highPassCutoffHz.isFinite ? c.highPassCutoffHz : 75
         cfg.highPassCutoffHz = max(40, min(250, cutoff))
+        cfg.sileroVadEnabled = c.sileroVadEnabled
+        cfg.sileroComputeUnits = c.sileroComputeUnits == "cpuAndNeuralEngine"
+            ? "cpuAndNeuralEngine"
+            : "cpuOnly"
+        cfg.captureHpfOrder4 = c.captureHpfOrder4
+        cfg.upwardLevelerEnabled = c.upwardLevelerEnabled
+        cfg.impulseClampEnabled = c.impulseClampEnabled
+        cfg.twoTierBargeInEnabled = c.twoTierBargeInEnabled
+        cfg.kpa2Enabled = c.kpa2Enabled
+        cfg.benchmarkRecordingEnabled = c.benchmarkRecordingEnabled
         switch c.whisperSafeMode {
         case "off": cfg.whisperSafe = false
         case "on": cfg.whisperSafe = true
@@ -985,6 +996,15 @@ public final class SessionConnectionStore {
         cfg.vpioColdStartOnsetRampMs = 200
         cfg.neuralVadEnabled = true
         cfg.ambientSoundAnalysisEnabled = true
+        cfg.sileroVadEnabled = true
+        cfg.sileroComputeUnits = "cpuOnly"
+        cfg.captureHpfOrder4 = true
+        cfg.highPassCutoffHz = 75.0
+        cfg.upwardLevelerEnabled = true
+        cfg.impulseClampEnabled = true
+        cfg.twoTierBargeInEnabled = true
+        cfg.kpa2Enabled = true
+        cfg.benchmarkRecordingEnabled = false
         cfg.whisperSafe = true
         cfg.speechGateConfig = LiveSpeechGateConfig(
             preRollMs: LiveSpeechGate.preRollMs,
