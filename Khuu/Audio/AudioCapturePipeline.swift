@@ -169,12 +169,32 @@ final class AudioCapturePipeline: @unchecked Sendable {
         cutoffHz: 65,
         sampleRate: AudioCapturePipeline.defaultCaptureSampleRate
     )
+    var captureHighPassCascade = CascadedButterworthHighPassFilter(
+        cutoffHz: 75.0,
+        sampleRate: AudioCapturePipeline.defaultCaptureSampleRate,
+        tabletopClamp: true
+    )
+    private var configuredHighPassCutoffHz: Double?
+    private var configuredHighPassSampleRate: Double?
     private var activeDspGeneration: UInt64 = 0
     private var silenceBase64Cache: [Int: String] = [:]
     private var captureScratchSamples: [Float] = []
     private var continuousClosedGateSilenceMs: Double = 0
     private var isIdleSilencePaused: Bool = false
     private var lastGateStreamState: SpeechGateStreamState = .closedSilence
+
+    // Tier 2 / T2.1-T2.4 capture DSP chain state, owned exclusively by dspQueue.
+    var subFrameImpulseClamp = SubFrameImpulseClamp()
+    var sileroFramer = StreamingVadFramer()
+    var sileroModel: SileroVadModel?
+    var sileroLoadedComputeUnits: SileroComputeUnitsMode?
+    var sileroLoadAttempted: Bool = false
+    private var sileroAttemptedComputeUnits: SileroComputeUnitsMode?
+    var upwardLeveler = TurnAwareUpwardLeveler()
+    var levelerObservationHistory: [LevelerFrameObservation] = []
+    var twoTierBargeIn = TwoTierBargeInController()
+    private var dspChainGeneration: UInt64 = 0
+    private var hasInitializedDspChain: Bool = false
 
     init(
         stateStore: AudioEngineStateStore,
@@ -462,8 +482,10 @@ final class AudioCapturePipeline: @unchecked Sendable {
             self.captureConverter = converterBox.value
             self.captureTargetFormat = targetFormatBox.value
             self.consecutiveConvertFailures = 0
-            self.captureHighPassFilter.configure(cutoffHz: cutoffHz, sampleRate: targetRate)
+            self.configureHighPassFiltersOnDspQueue(cutoffHz: cutoffHz, sampleRate: targetRate)
             self.captureHighPassFilter.reset()
+            self.captureHighPassCascade.reset()
+            self.resetDspChainStateOnDspQueue(generation: generation)
             self.telemetry.resetThrottle()
             self.continuousClosedGateSilenceMs = 0
             self.isIdleSilencePaused = false
@@ -471,16 +493,93 @@ final class AudioCapturePipeline: @unchecked Sendable {
         }
     }
 
+    private func configureHighPassFiltersOnDspQueue(cutoffHz: Double, sampleRate: Double) {
+        captureHighPassFilter.configure(cutoffHz: cutoffHz, sampleRate: sampleRate)
+        captureHighPassCascade.configure(
+            cutoffHz: cutoffHz,
+            sampleRate: sampleRate,
+            tabletopClamp: true
+        )
+        configuredHighPassCutoffHz = cutoffHz
+        configuredHighPassSampleRate = sampleRate
+    }
+
     func updateHighPassCutoffOnDspQueue(cutoffHz: Double, sampleRate: Double) {
         dspQueue.async { [weak self] in
-            self?.captureHighPassFilter.configure(cutoffHz: cutoffHz, sampleRate: sampleRate)
+            self?.configureHighPassFiltersOnDspQueue(cutoffHz: cutoffHz, sampleRate: sampleRate)
         }
     }
 
     func resetHighPassOnDspQueue() {
         dspQueue.async { [weak self] in
             self?.captureHighPassFilter.reset()
+            self?.captureHighPassCascade.reset()
         }
+    }
+
+    /// Resets all stateful Tier 2 capture DSP chain components for a new capture generation.
+    func resetDspChainStateOnDspQueue(generation: UInt64) {
+        hasInitializedDspChain = true
+        dspChainGeneration = generation
+        subFrameImpulseClamp.reset()
+        sileroFramer.reset(generation: generation)
+        upwardLeveler.reset()
+        levelerObservationHistory.removeAll(keepingCapacity: true)
+        twoTierBargeIn.reset()
+    }
+
+    /// Resets the DSP chain only on an actual generation change (or first use).
+    func ensureDspChainStateForGenerationOnDspQueue(_ generation: UInt64) {
+        guard !hasInitializedDspChain || dspChainGeneration != generation else { return }
+        resetDspChainStateOnDspQueue(generation: generation)
+    }
+
+    /// Lazily loads the bundled Silero CoreML model and advances the streaming framer on
+    /// the 20 ms post-clamp Float32 frame. Returns `(nil, false)` on the legacy fallback path.
+    func advanceSileroVadOnDspQueue(
+        samples: [Float],
+        generation: UInt64,
+        config: AudioCaptureConfig
+    ) -> (sileroProb: Double?, vadChunkAdvanced: Bool) {
+        guard config.sileroVadEnabled, config.neuralVadEnabled else {
+            return (nil, false)
+        }
+        let desiredComputeUnits = SileroComputeUnitsMode.fromConfigString(config.sileroComputeUnits)
+        if let attempted = sileroAttemptedComputeUnits, attempted != desiredComputeUnits {
+            sileroModel = nil
+            sileroLoadedComputeUnits = nil
+            sileroLoadAttempted = false
+            sileroFramer.reset(generation: generation)
+        }
+        if sileroModel == nil && !sileroLoadAttempted {
+            sileroLoadAttempted = true
+            sileroAttemptedComputeUnits = desiredComputeUnits
+            do {
+                let model = try SileroVadModel(
+                    bundle: .main,
+                    computeUnits: desiredComputeUnits
+                )
+                sileroModel = model
+                sileroLoadedComputeUnits = desiredComputeUnits
+            } catch {
+                Self.logger.warning(
+                    "Silero VAD model unavailable; falling back to RMS + SoundAnalysis (\(error.localizedDescription, privacy: .public))"
+                )
+                sileroModel = nil
+                sileroLoadedComputeUnits = nil
+            }
+        }
+        guard let model = sileroModel else {
+            return (nil, false)
+        }
+        let probabilities = sileroFramer.push(
+            samples: samples,
+            generation: generation,
+            model: model
+        )
+        let vadChunkAdvanced = !probabilities.isEmpty
+        let sileroProb = sileroFramer.currentProbability().map(Double.init)
+        return (sileroProb, vadChunkAdvanced)
     }
 
     func scheduleDspResetAfterStop(nextGeneration: UInt64) {
@@ -493,6 +592,9 @@ final class AudioCapturePipeline: @unchecked Sendable {
             guard self.activeDspGeneration < nextGeneration else { return }
             self.captureConverter = nil
             self.captureTargetFormat = nil
+            self.captureHighPassFilter.reset()
+            self.captureHighPassCascade.reset()
+            self.resetDspChainStateOnDspQueue(generation: nextGeneration)
         }
     }
 
@@ -715,8 +817,42 @@ final class AudioCapturePipeline: @unchecked Sendable {
         // Exact all-zero PCM never occurs on a live unmuted analog/MEMS mic due to ADC noise
         // floor; detect before the high-pass filter so a hardware-muted zero stream is counted.
         let isExactAllZero = !captureScratchSamples.contains { $0 != 0 }
+        let filterPlan = stateStore.withLockUnchecked { state -> (
+            useOrder4: Bool,
+            keepRawPostVpio: Bool,
+            cutoffHz: Double,
+            sampleRate: Double
+        ) in
+            let rate = state.captureSampleRate > 0
+                ? Double(state.captureSampleRate)
+                : Self.defaultCaptureSampleRate
+            return (
+                state.config.captureHpfOrder4,
+                state.config.benchmarkRecordingEnabled,
+                state.config.highPassCutoffHz,
+                rate
+            )
+        }
+        let needsHighPassReconfigure = configuredHighPassCutoffHz != filterPlan.cutoffHz
+            || configuredHighPassSampleRate != filterPlan.sampleRate
+        if filterPlan.cutoffHz.isFinite,
+           filterPlan.cutoffHz > 0,
+           needsHighPassReconfigure {
+            configureHighPassFiltersOnDspQueue(
+                cutoffHz: filterPlan.cutoffHz,
+                sampleRate: filterPlan.sampleRate
+            )
+        }
+        // Preserve the pre-HPF / post-VPIO stream for Stage E benchmark raw-vs-processed logging.
+        let rawPostVpioSamples: [Float]? = filterPlan.keepRawPostVpio
+            ? captureScratchSamples
+            : nil
         // High-pass filtering runs on dspQueue outside stateLock; only the small append is locked.
-        captureHighPassFilter.processInPlace(&captureScratchSamples)
+        if filterPlan.useOrder4 {
+            captureHighPassCascade.processInPlace(&captureScratchSamples)
+        } else {
+            captureHighPassFilter.processInPlace(&captureScratchSamples)
+        }
         return stateStore.withLockUnchecked { state -> (Bool, Bool, Int) in
             guard !state.isMuted, state.isCapturing, state.captureGeneration == generation else {
                 return (false, false, 0)
@@ -738,6 +874,12 @@ final class AudioCapturePipeline: @unchecked Sendable {
             let droppedBefore = state.pendingCaptureSamples.captureFifoDroppedSamples
             state.pendingCaptureSamples.append(captureScratchSamples, maxBuffered: max(1, sampleRate))
             let droppedDelta = state.pendingCaptureSamples.captureFifoDroppedSamples - droppedBefore
+            if let rawPostVpioSamples {
+                state.pendingRawPostVpioCaptureSamples.append(
+                    rawPostVpioSamples,
+                    maxBuffered: max(1, sampleRate)
+                )
+            }
             return (true, state.config.ambientSoundAnalysisEnabled, droppedDelta)
         }
     }

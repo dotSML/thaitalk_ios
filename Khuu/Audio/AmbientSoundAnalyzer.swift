@@ -181,10 +181,16 @@ private struct SendableAudioFormatBox: @unchecked Sendable {
 public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
     private static let maxInFlightBuffers = 4
     private static let staleResultIntervalMs: Double = 1_500
+    private static let lowDutyStaleResultIntervalMs: Double = 25_000
     private static let streamAnalysisWindowSeconds = 0.75
     private static let streamAnalysisWindowPreferredTimescale: Int32 = 1_000
     private static let streamAnalysisOverlapFactor = 0.5
     private static let analyzerRebuildCooldownMs: Double = 5_000
+    /// Low-duty cycle used while Silero VAD drives speech gating: analyze 2 s of audio,
+    /// then skip 18 s to keep periodic venue-noise classification alive without continuous
+    /// SoundAnalysis/CoreML battery and thermal load.
+    private static let lowDutyActiveWindowMs: Double = 2_000
+    private static let lowDutyCyclePeriodMs: Double = 20_000
 
     private struct State {
         var enabled: Bool = true
@@ -197,6 +203,8 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
         var latestNoiseFloor: Double = 0.005
         var lastResultAtMs: Double? = nil
         var inFlightBuffers: Int = 0
+        var lowDutyMode: Bool = false
+        var lowDutyWindowAnchorMs: Double? = nil
         var onAmbientNoisyChanged: (@Sendable (Bool) -> Void)? = nil
     }
 
@@ -238,10 +246,55 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
         let notifyClear: (@Sendable (Bool) -> Void)? = lock.withLockUnchecked { state in
             state.enabled = enabled
             guard !enabled else { return nil }
+            state.lowDutyWindowAnchorMs = nil
             // Keep the observer generation intact so re-enabling receives results again.
             return Self.clearClassificationStateLocked(&state)
         }
         notifyClear?(false)
+    }
+
+    /// Enables the 2 s / 20 s low-duty SoundAnalysis cycle used while Silero VAD is active.
+    /// Disabling restores the original continuous per-buffer analysis behavior.
+    public func setLowDutyMode(_ enabled: Bool) {
+        lock.withLockUnchecked { state in
+            guard state.lowDutyMode != enabled else { return }
+            state.lowDutyMode = enabled
+            state.lowDutyWindowAnchorMs = nil
+        }
+    }
+
+    public func setAmbientLowDutyMode(_ enabled: Bool) {
+        setLowDutyMode(enabled)
+    }
+
+    public var isLowDutyMode: Bool {
+        lock.withLockUnchecked { $0.lowDutyMode }
+    }
+
+    internal var isLowDutyModeForTesting: Bool {
+        isLowDutyMode
+    }
+
+    internal var lowDutyMode: Bool {
+        get { lock.withLockUnchecked { $0.lowDutyMode } }
+        set { setLowDutyMode(newValue) }
+    }
+
+    private static func shouldAdmitLowDutyBufferLocked(
+        _ state: inout State,
+        nowMs: Double
+    ) -> Bool {
+        let safeNow = nowMs.isFinite ? nowMs : Self.monotonicNowMs()
+        if let anchor = state.lowDutyWindowAnchorMs, anchor.isFinite {
+            let elapsed = safeNow - anchor
+            if elapsed >= 0 && elapsed < Self.lowDutyCyclePeriodMs {
+                let phase = elapsed.truncatingRemainder(dividingBy: Self.lowDutyCyclePeriodMs)
+                return phase < Self.lowDutyActiveWindowMs
+            }
+        }
+        // First buffer after enabling (or after a full idle cycle): open a fresh 2 s window.
+        state.lowDutyWindowAnchorMs = safeNow
+        return true
     }
 
     /// Suspends SoundAnalysis / CoreML Metal GPU submissions while the app is backgrounded
@@ -301,7 +354,10 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
         )
         let result: SnapshotResult = lock.withLockUnchecked { state -> SnapshotResult in
             guard state.enabled, !state.backgroundSuspended else { return (snapshot: .neutral, callback: nil) }
-            if let lastAt = state.lastResultAtMs, (nowMs - lastAt) > Self.staleResultIntervalMs {
+            let staleInterval = state.lowDutyMode
+                ? Self.lowDutyStaleResultIntervalMs
+                : Self.staleResultIntervalMs
+            if let lastAt = state.lastResultAtMs, (nowMs - lastAt) > staleInterval {
                 // Stale neural classifier results must never pin ambientNoisy=true forever.
                 return (snapshot: .neutral, callback: Self.clearClassificationStateLocked(&state))
             }
@@ -392,6 +448,8 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
         let notifyClear: (@Sendable (Bool) -> Void)? = lock.withLockUnchecked { state in
             state.generation &+= 1
             state.needsAnalyzerRebuild = false
+            state.lowDutyMode = false
+            state.lowDutyWindowAnchorMs = nil
             return Self.clearClassificationStateLocked(&state)
         }
         notifyClear?(false)
@@ -463,6 +521,12 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
             guard state.enabled,
                   !state.backgroundSuspended,
                   state.inFlightBuffers < Self.maxInFlightBuffers else { return false }
+            if state.lowDutyMode {
+                let nowMs = Self.monotonicNowMs()
+                guard Self.shouldAdmitLowDutyBufferLocked(&state, nowMs: nowMs) else {
+                    return false
+                }
+            }
             state.inFlightBuffers += 1
             return true
         }
