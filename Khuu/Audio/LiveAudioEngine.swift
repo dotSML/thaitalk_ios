@@ -312,6 +312,7 @@ public protocol LiveAudioEngineProviding: AnyObject, Sendable {
     func notifyAudioRouteChanged()
     func setBackgroundSuspended(_ suspended: Bool)
     func notifyProvisionalUserSpeechFromServer()
+    var isBenchmarkRecording: Bool { get }
     var latestBenchmarkSessionDirectoryURL: URL? { get }
     @discardableResult
     func stopBenchmarkRecording() -> URL?
@@ -322,6 +323,7 @@ public extension LiveAudioEngineProviding {
     var isCapturing: Bool { true }
     var isCaptureRequestedOrActive: Bool { isCapturing }
     var hasPendingLivePlayback: Bool { false }
+    var isBenchmarkRecording: Bool { false }
     var latestBenchmarkSessionDirectoryURL: URL? { nil }
 
     func notifyProvisionalUserSpeechFromServer() {}
