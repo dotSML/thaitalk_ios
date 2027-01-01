@@ -7,7 +7,13 @@ import {
   DEFAULT_WS_UPGRADE_RATE_LIMIT_PER_IP,
   DEFAULT_WS_UPGRADE_RATE_LIMIT_TOTAL,
   DEFAULT_WS_UPGRADE_RATE_WINDOW_MS,
+  KPA2_FLAG_IMPULSE_CLAMPED,
+  KPA2_FLAG_PLAYBACK_ACTIVE,
+  KPA2_FLAG_VPIO_CONVERGED,
   LIVE_BINARY_AUDIO_HEADER_BYTES,
+  LIVE_BINARY_AUDIO_SUPPORTED_VERSIONS,
+  LIVE_BINARY_AUDIO_V2_MAGIC,
+  LIVE_BINARY_AUDIO_V2_VERSION,
   LIVE_BINARY_TTS_HEADER_BYTES,
   LIVE_BINARY_TTS_MAGIC,
   LIVE_BINARY_TTS_SAMPLE_RATE,
@@ -24,6 +30,7 @@ import {
   asyncRoute,
   createResponseAbortController,
   createWalkieTokenCookieHeader,
+  encodeLiveBinaryAudioFrameV2,
   encodeLiveBinaryTtsFrame,
   extractBearerToken,
   extractWalkieMemberToken,
@@ -312,6 +319,148 @@ test('parseLiveBinaryAudioFrame accepts valid KPA1 PCM16LE frames and rejects ma
   reject(makeFrame(Buffer.alloc(3, 1)), 'odd_pcm16_length');
   reject(makeFrame(pcm, { payloadLength: 4 }), 'payload_length_mismatch');
   reject(makeFrame(Buffer.from(pcm.subarray(0, 4)), { payloadLength: 6 }), 'payload_length_mismatch');
+});
+
+test('KPA2 wire codec matches the cross-language golden byte vector, packs telemetry, and stays KPA1 backward compatible', () => {
+  assert.equal(LIVE_BINARY_AUDIO_V2_MAGIC, 'KPA2');
+  assert.equal(LIVE_BINARY_AUDIO_V2_VERSION, 2);
+  assert.deepEqual([...LIVE_BINARY_AUDIO_SUPPORTED_VERSIONS], [1, 2]);
+  assert.equal(KPA2_FLAG_PLAYBACK_ACTIVE, 0x01);
+  assert.equal(KPA2_FLAG_VPIO_CONVERGED, 0x02);
+  assert.equal(KPA2_FLAG_IMPULSE_CLAMPED, 0x04);
+
+  const pcm = Buffer.from([0x01, 0x02, 0xfe, 0xff]);
+  const telemetry = {
+    sileroSpeechProb: 0.75,
+    levelerGainDb: 9.25,
+    isPlaybackActive: true,
+    isVpioConverged: true,
+    isImpulseClamped: false,
+  };
+  const goldenHex = '4b5041320213bf25803e00002a000000040000000102feff';
+  const encoded = encodeLiveBinaryAudioFrameV2({
+    pcm,
+    sampleRate: 16_000,
+    sequence: 42,
+    telemetry,
+  });
+  assert.equal(encoded.length, 24);
+  assert.equal(encoded.toString('hex'), goldenHex);
+  assert.equal(encoded[5], 0x13);
+
+  for (const input of [encoded, Buffer.from(goldenHex, 'hex')]) {
+    const parsed = parseLiveBinaryAudioFrame(input);
+    assert.equal(parsed.ok, true);
+    if (!parsed.ok) continue;
+    assert.equal(parsed.version, 2);
+    assert.equal(parsed.sampleRate, 16_000);
+    assert.equal(parsed.sequence, 42);
+    assert.equal(parsed.payloadBytes, 4);
+    assert.equal(parsed.totalBytes, 24);
+    assert.deepEqual(parsed.pcm, pcm);
+    assert.deepEqual(parsed.telemetry, {
+      sileroSpeechProb: 191 / 255,
+      levelerGainDb: 9.25,
+      isPlaybackActive: true,
+      isVpioConverged: true,
+      isImpulseClamped: false,
+    });
+  }
+
+  // Negative gain encodes as signed Int8 in 0.25 dB steps (-2.5 * 4 = -10 = 0xF6).
+  const negativeGain = encodeLiveBinaryAudioFrameV2({
+    pcm,
+    sampleRate: 16_000,
+    sequence: 43,
+    telemetry: { ...telemetry, levelerGainDb: -2.5 },
+  });
+  assert.equal(negativeGain.readInt8(7), -10);
+  assert.equal(negativeGain[7], 0xf6);
+  const parsedNegative = parseLiveBinaryAudioFrame(negativeGain);
+  assert.equal(parsedNegative.ok, true);
+  if (parsedNegative.ok) {
+    assert.equal(parsedNegative.telemetry?.levelerGainDb, -2.5);
+  }
+
+  // Out-of-range telemetry clamps to the representable bounds.
+  const clampedLow = encodeLiveBinaryAudioFrameV2({
+    pcm,
+    sampleRate: 8_000,
+    sequence: 1,
+    telemetry: {
+      sileroSpeechProb: 2,
+      levelerGainDb: -100,
+      isPlaybackActive: false,
+      isVpioConverged: false,
+      isImpulseClamped: true,
+    },
+  });
+  assert.equal(clampedLow[5], 0x14);
+  assert.equal(clampedLow[6], 255);
+  assert.equal(clampedLow.readInt8(7), -128);
+  const clampedHigh = encodeLiveBinaryAudioFrameV2({
+    pcm,
+    sampleRate: 16_000,
+    sequence: 2,
+    telemetry: {
+      sileroSpeechProb: -1,
+      levelerGainDb: 100,
+      isPlaybackActive: true,
+      isVpioConverged: false,
+      isImpulseClamped: false,
+    },
+  });
+  assert.equal(clampedHigh[5], 0x11);
+  assert.equal(clampedHigh[6], 0);
+  assert.equal(clampedHigh.readInt8(7), 127);
+
+  // Reserved flag bit 3, bad frame type nibble, and magic/version mismatch reject.
+  const reservedFlags = Buffer.from(goldenHex, 'hex');
+  reservedFlags[5] = (reservedFlags[5] ?? 0) | 0x08;
+  const reservedResult = parseLiveBinaryAudioFrame(reservedFlags);
+  assert.equal(reservedResult.ok, false);
+  if (!reservedResult.ok) assert.equal(reservedResult.reason, 'unsupported_flags');
+
+  const badType = Buffer.from(goldenHex, 'hex');
+  badType[5] = 0x07;
+  const badTypeResult = parseLiveBinaryAudioFrame(badType);
+  assert.equal(badTypeResult.ok, false);
+  if (!badTypeResult.ok) assert.equal(badTypeResult.reason, 'unsupported_type');
+
+  const wrongVersion = Buffer.from(goldenHex, 'hex');
+  wrongVersion[4] = 1;
+  const wrongVersionResult = parseLiveBinaryAudioFrame(wrongVersion);
+  assert.equal(wrongVersionResult.ok, false);
+  if (!wrongVersionResult.ok) {
+    assert.equal(wrongVersionResult.reason, 'unsupported_version');
+  }
+
+  const kpa1MagicWithV2 = Buffer.from(goldenHex, 'hex');
+  kpa1MagicWithV2.write('KPA1', 0, 'ascii');
+  const kpa1MagicWithV2Result = parseLiveBinaryAudioFrame(kpa1MagicWithV2);
+  assert.equal(kpa1MagicWithV2Result.ok, false);
+  if (!kpa1MagicWithV2Result.ok) {
+    assert.equal(kpa1MagicWithV2Result.reason, 'unsupported_version');
+  }
+
+  // KPA1 remains unchanged and carries no telemetry.
+  const kpa1Frame = buildBinaryFrame({
+    headerBytes: LIVE_BINARY_AUDIO_HEADER_BYTES,
+    magic: 'KPA1',
+    version: 1,
+    type: 1,
+    sampleRate: 16_000,
+    sequenceOrTurnId: 42,
+    payload: pcm,
+  });
+  const parsedKpa1 = parseLiveBinaryAudioFrame(kpa1Frame);
+  assert.equal(parsedKpa1.ok, true);
+  if (parsedKpa1.ok) {
+    assert.equal(parsedKpa1.version, 1);
+    assert.equal(parsedKpa1.sequence, 42);
+    assert.equal(parsedKpa1.telemetry, undefined);
+    assert.deepEqual(parsedKpa1.pcm, pcm);
+  }
 });
 
 test('strict WS origin validation normalizes ALLOWED_WS_ORIGINS and enforces production semantics', () => {
