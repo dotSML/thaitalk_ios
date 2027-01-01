@@ -35,6 +35,16 @@ function synthVoicedPcm16(
   return buf;
 }
 
+function scalePcm16(pcm: Buffer, gain: number): Buffer {
+  const sampleCount = Math.floor(pcm.byteLength / 2);
+  const out = Buffer.allocUnsafe(pcm.byteLength);
+  for (let i = 0; i < sampleCount; i++) {
+    const scaled = Math.round(pcm.readInt16LE(i * 2) * gain);
+    out.writeInt16LE(Math.max(-32768, Math.min(32767, scaled)), i * 2);
+  }
+  return out;
+}
+
 function buildWavFromPcm16(
   pcm: Buffer,
   sampleRate: number,
@@ -1097,4 +1107,93 @@ test('FaceToFacePresetVoiceMatcher resets on sample-rate switch, rejects <400ms 
   assert.ok(voicedResult.voiceId);
   assert.ok(voicedResult.profile);
   assert.ok(Math.abs(voicedResult.profile.medianPitchHz - 120) < 8);
+});
+
+test('extractVoiceAcousticProfile and FaceToFacePresetVoiceMatcher invert optional levelerGainDb for consistent physical profiles', () => {
+  const sampleRate = 16000;
+  const physical = synthVoicedPcm16(145, 600, sampleRate, 0.18);
+  const levelerGainDb = 10;
+  const leveled = scalePcm16(physical, 10 ** (levelerGainDb / 20));
+
+  const physicalProfile = extractVoiceAcousticProfile(physical, sampleRate);
+  assert.ok(physicalProfile);
+  const invertedProfile = extractVoiceAcousticProfile(leveled, sampleRate, {
+    levelerGainDb,
+  });
+  assert.ok(invertedProfile);
+  const invertedNumberArg = extractVoiceAcousticProfile(
+    leveled,
+    sampleRate,
+    levelerGainDb
+  );
+  assert.deepEqual(invertedNumberArg, invertedProfile);
+
+  assert.ok(
+    Math.abs(invertedProfile.medianPitchHz - physicalProfile.medianPitchHz) < 1
+  );
+  assert.ok(
+    Math.abs(invertedProfile.pitchSpreadSemitones - physicalProfile.pitchSpreadSemitones) <
+      0.05
+  );
+  assert.ok(
+    Math.abs(invertedProfile.voicedRms - physicalProfile.voicedRms) /
+      physicalProfile.voicedRms <
+      0.02,
+    `Expected inverted RMS ~${physicalProfile.voicedRms}, got ${invertedProfile.voicedRms}`
+  );
+  assert.ok(
+    Math.abs(invertedProfile.voicedRatio - physicalProfile.voicedRatio) < 0.01
+  );
+  assert.ok(
+    Math.abs(
+      invertedProfile.spectralBrightness - physicalProfile.spectralBrightness
+    ) / physicalProfile.spectralBrightness <
+      0.02
+  );
+
+  // Boosting +10 dB without inversion materially skews voicedRms.
+  const boostedProfile = extractVoiceAcousticProfile(leveled, sampleRate);
+  assert.ok(boostedProfile);
+  assert.ok(
+    boostedProfile.voicedRms / physicalProfile.voicedRms > 2.5,
+    'Leveled profile should be skewed without levelerGainDb inversion'
+  );
+  // 0 dB / omitted leveler options preserve exact legacy results.
+  assert.deepEqual(
+    extractVoiceAcousticProfile(physical, sampleRate, { levelerGainDb: 0 }),
+    physicalProfile
+  );
+
+  const physicalMatcher = new FaceToFacePresetVoiceMatcher({
+    matchMinSpeechMs: 500,
+  });
+  const leveledMatcher = new FaceToFacePresetVoiceMatcher({
+    matchMinSpeechMs: 500,
+  });
+  const physicalResult = physicalMatcher.recordSpeech(
+    'f2f-partner',
+    physical,
+    sampleRate,
+    { gender: 'male', sourceLang: 'en' }
+  );
+  const leveledResult = leveledMatcher.ingestCleanAudio(
+    'f2f-partner',
+    leveled,
+    sampleRate,
+    { gender: 'male', sourceLang: 'en' },
+    levelerGainDb
+  );
+  assert.equal(physicalResult.newlyMatched, true);
+  assert.equal(leveledResult.newlyMatched, true);
+  assert.ok(physicalResult.profile && leveledResult.profile);
+  assert.ok(
+    Math.abs(leveledResult.profile.voicedRms - physicalResult.profile.voicedRms) /
+      physicalResult.profile.voicedRms <
+      0.02
+  );
+  assert.ok(
+    Math.abs(
+      leveledResult.profile.medianPitchHz - physicalResult.profile.medianPitchHz
+    ) < 1
+  );
 });

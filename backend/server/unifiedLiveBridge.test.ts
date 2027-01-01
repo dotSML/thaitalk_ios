@@ -49,6 +49,7 @@ import {
   attachBinaryAudioSupport,
   connectUnifiedLiveBridge,
   resetSonioxSttRegionPreferenceForTests,
+  type LiveBinaryAudioIngestResult,
 } from './unifiedLiveBridge.ts';
 import {
   SONIOX_TTS_STREAM_ABSOLUTE_MAX_TIMEOUT_MS,
@@ -14582,6 +14583,148 @@ test('attachBinaryAudioSupport accepts KPA2 telemetry frames, forwards parsed te
   assert.equal(bufferSent.length, 1);
   assert.deepEqual(bufferSent[0]?.pcm, pcm);
   assert.deepEqual(bufferSent[0]?.telemetry, result.telemetry);
+});
+
+test('Gathering Mode KPA2 binary frames filter low-VAD/playback/impulse audio from pcmRingBuffer while clean KPA2 frames are harvested', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const harness = await createGatheringSttHarness();
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null =
+    null;
+  try {
+    const speakerEvents: GatheringSpeakerProfile[] = [];
+    const completes: number[] = [];
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_kpa2_gathering_ring',
+      params: makeBaseParams({
+        direction: 'et-to-th',
+        partnerLang: 'et',
+        turnMode: 'auto',
+        textOnly: true,
+        gatheringMode: true,
+        gatheringAutoClone: false,
+      }),
+      binaryAudio: true,
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: (_empty, turnId) => completes.push(turnId),
+      onGatheringSpeaker: (speaker) => speakerEvents.push(speaker),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [
+        `ws://127.0.0.1:${harness.wsPort}/transcribe-websocket`,
+      ],
+      ttsCandidateUrls: [`ws://127.0.0.1:${harness.wsPort}/tts-websocket`],
+      streamTextTranslation: async (p) => {
+        const out = 'สวัสดีครับ';
+        p.onTextDelta(out);
+        return { producedOutput: true, fullText: out };
+      },
+    });
+    const sendFrame = controller.sendBinaryAudioFrame;
+    assert.ok(sendFrame);
+    assert.equal(controller.binaryAudio, true);
+
+    const sampleRate = 16_000;
+    const pcm = makeSinePcmBuffer(140, 500, sampleRate, 0.4);
+    const frames: LiveBinaryAudioFrameTelemetry[] = [
+      // 0..500ms: clean include
+      {
+        sileroSpeechProb: 0.9,
+        levelerGainDb: 0,
+        isPlaybackActive: false,
+        isVpioConverged: true,
+        isImpulseClamped: false,
+      },
+      // 500..1000ms: low VAD exclude
+      {
+        sileroSpeechProb: 0.2,
+        levelerGainDb: 0,
+        isPlaybackActive: false,
+        isVpioConverged: true,
+        isImpulseClamped: false,
+      },
+      // 1000..1500ms: telemetry playback exclude
+      {
+        sileroSpeechProb: 0.9,
+        levelerGainDb: 0,
+        isPlaybackActive: true,
+        isVpioConverged: true,
+        isImpulseClamped: false,
+      },
+      // 1500..2000ms: impulse clamp exclude
+      {
+        sileroSpeechProb: 0.9,
+        levelerGainDb: 0,
+        isPlaybackActive: false,
+        isVpioConverged: true,
+        isImpulseClamped: true,
+      },
+      // 2000..2500ms: clean boundary VAD include
+      {
+        sileroSpeechProb: 0.6,
+        levelerGainDb: 0,
+        isPlaybackActive: false,
+        isVpioConverged: true,
+        isImpulseClamped: false,
+      },
+    ];
+    for (let i = 0; i < frames.length; i++) {
+      const result: LiveBinaryAudioIngestResult = sendFrame(
+        encodeLiveBinaryAudioFrameV2({
+          pcm,
+          sampleRate,
+          sequence: i + 1,
+          telemetry: frames[i]!,
+        })
+      );
+      assert.equal(result.accepted, true, `KPA2 frame ${i + 1} must be accepted`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    requireWs(harness.getSttWs(), 'KPA2 Gathering STT').send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'Täna on Tallinnas väga ilus ilm ja meil on hea meel siin olla.',
+            is_final: true,
+            language: 'et',
+            speaker: '1',
+            confidence: 0.95,
+            start_ms: 0,
+            end_ms: 2500,
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(
+      () => completes.length === 1,
+      3_000,
+      'KPA2 Gathering turn complete'
+    );
+    await waitForCondition(
+      () => speakerEvents.some((s) => s.speakerId === '1' && s.speechDurationMs > 0),
+      2_000,
+      'KPA2 clean frames harvested into speaker profile'
+    );
+    const profiles = speakerEvents.filter((s) => s.speakerId === '1');
+    const latest = profiles[profiles.length - 1];
+    assert.equal(
+      latest?.speechDurationMs,
+      1000,
+      'Only the two clean KPA2 frames (2 x 500ms) belong in pcmRingBuffer'
+    );
+    assert.ok(
+      latest?.estimatedPitchHz !== undefined &&
+        Math.abs(latest.estimatedPitchHz - 140) < 4,
+      `Expected ~140Hz from clean KPA2 PCM, got ${latest?.estimatedPitchHz}`
+    );
+  } finally {
+    controller?.close();
+    await harness.close();
+  }
 });
 
 test('attachBinaryAudioSupport rejects isClosed() and local closed states, collapses repeated close(), and delegates Gemini controller close once', () => {

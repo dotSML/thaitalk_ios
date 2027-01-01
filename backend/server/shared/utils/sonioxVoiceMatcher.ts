@@ -31,6 +31,15 @@ export interface VoiceAcousticProfile {
   voicedDurationMs: number;
 }
 
+export interface VoiceAcousticProfileOptions {
+  /**
+   * Client KPA2 leveler gain applied to the PCM before inversion. When
+   * provided and non-zero, the inverse gain is applied before analysis so
+   * physical energy/profile matching is not skewed by upward leveling.
+   */
+  levelerGainDb?: number;
+}
+
 export interface MatchedSonioxPresetVoice {
   voiceId: string;
   accent: SonioxVoiceAccent;
@@ -47,6 +56,8 @@ export interface FaceToFacePresetMatcherOptions {
 export interface FaceToFacePresetRecordParams {
   gender: SpeakerGender;
   sourceLang?: LanguageCode;
+  /** Optional KPA2 leveler gain to invert before buffering/analysis. */
+  levelerGainDb?: number;
 }
 
 export interface FaceToFacePresetMatchResult {
@@ -199,22 +210,57 @@ function isSpeechBearingPcm16(pcm: Buffer | Uint8Array, evenBytes: number): bool
   return rms >= SPEECH_BEARING_RMS_MIN;
 }
 
+function invertLevelerGainForProfile(
+  pcm16: Buffer | Uint8Array,
+  levelerGainDb?: number
+): Buffer | Uint8Array {
+  if (
+    typeof levelerGainDb !== 'number' ||
+    !Number.isFinite(levelerGainDb) ||
+    Math.abs(levelerGainDb) < 0.01
+  ) {
+    return pcm16;
+  }
+  const sampleCount = Math.floor(pcm16.byteLength / 2);
+  if (sampleCount <= 0) return pcm16;
+  const gain = 10 ** (-levelerGainDb / 20);
+  const source = new DataView(pcm16.buffer, pcm16.byteOffset, sampleCount * 2);
+  const output = Buffer.allocUnsafe(pcm16.byteLength);
+  for (let i = 0; i < sampleCount; i++) {
+    const scaled = Math.round(source.getInt16(i * 2, true) * gain);
+    const clamped = Math.max(-32768, Math.min(32767, scaled));
+    output.writeInt16LE(clamped, i * 2);
+  }
+  if (pcm16.byteLength % 2 === 1) {
+    output[pcm16.byteLength - 1] = pcm16[pcm16.byteLength - 1] ?? 0;
+  }
+  return output;
+}
+
 /**
  * Pure TypeScript acoustic DSP extractor over 16-bit mono PCM.
  * Scans 30 ms voiced frames (`rms >= 0.012`) across 75–340 Hz using YIN F0
  * estimation and returns median pitch, pitch spread (IQR in semitones),
  * median voiced RMS, voiced ratio, spectral brightness (median voiced
  * zero-crossing rate in Hz), and total voiced duration. Returns `null` when
- * fewer than 3 voiced frames are found.
+ * fewer than 3 voiced frames are found. Accepts an optional `levelerGainDb`
+ * (either as options object or numeric third argument) to invert client
+ * KPA2 leveling before measuring physical energy.
  */
 export function extractVoiceAcousticProfile(
   pcm16: Buffer | Uint8Array,
-  sampleRate: number
+  sampleRate: number,
+  optionsOrLevelerGainDb?: VoiceAcousticProfileOptions | number
 ): VoiceAcousticProfile | null {
   if (!Number.isFinite(sampleRate) || sampleRate < 4000) {
     return null;
   }
-  const totalSamples = Math.floor(pcm16.byteLength / 2);
+  const levelerGainDb =
+    typeof optionsOrLevelerGainDb === 'number'
+      ? optionsOrLevelerGainDb
+      : optionsOrLevelerGainDb?.levelerGainDb;
+  const effectivePcm = invertLevelerGainForProfile(pcm16, levelerGainDb);
+  const totalSamples = Math.floor(effectivePcm.byteLength / 2);
   const frameSamples = Math.round(sampleRate * FRAME_SECONDS);
   if (frameSamples < 32 || totalSamples < frameSamples) {
     return null;
@@ -235,7 +281,11 @@ export function extractVoiceAcousticProfile(
       ? Math.max(baseHop, Math.ceil(maxStart / MAX_FRAMES))
       : baseHop;
 
-  const view = new DataView(pcm16.buffer, pcm16.byteOffset, totalSamples * 2);
+  const view = new DataView(
+    effectivePcm.buffer,
+    effectivePcm.byteOffset,
+    totalSamples * 2
+  );
   const frame = new Float64Array(frameSamples);
   const cmndf = new Float64Array(maxLag + 1);
 
@@ -845,11 +895,16 @@ export class FaceToFacePresetVoiceMatcher {
 
     const validSampleRate =
       Number.isFinite(sampleRate) && sampleRate >= 4000 ? sampleRate : 16000;
-    const evenBytes = pcm.byteLength - (pcm.byteLength % 2);
+    const effectivePcm = invertLevelerGainForProfile(
+      pcm,
+      params.levelerGainDb
+    );
+    const evenBytes =
+      effectivePcm.byteLength - (effectivePcm.byteLength % 2);
     if (evenBytes <= 0) {
       return { newlyMatched: false };
     }
-    if (!isSpeechBearingPcm16(pcm, evenBytes)) {
+    if (!isSpeechBearingPcm16(effectivePcm, evenBytes)) {
       return { newlyMatched: false };
     }
 
@@ -859,7 +914,13 @@ export class FaceToFacePresetVoiceMatcher {
 
     const maxTotalBytes =
       Math.floor((this.maxBufferedAudioMs / 1000) * validSampleRate) * 2;
-    this.appendSpeechPcm(state, pcm, evenBytes, validSampleRate, maxTotalBytes);
+    this.appendSpeechPcm(
+      state,
+      effectivePcm,
+      evenBytes,
+      validSampleRate,
+      maxTotalBytes
+    );
 
     if (state.accumulatedMs < this.matchMinSpeechMs) {
       return { newlyMatched: false };
@@ -909,6 +970,24 @@ export class FaceToFacePresetVoiceMatcher {
       voiceId: match.voiceId,
       profile,
     };
+  }
+
+  /**
+   * Clean-audio ingestion alias for `recordSpeech` supporting optional KPA2
+   * `levelerGainDb` inversion in `params` or as an explicit fifth argument.
+   */
+  ingestCleanAudio(
+    slot: FaceToFacePresetSlot,
+    pcm: Buffer | Uint8Array,
+    sampleRate: number,
+    params: FaceToFacePresetRecordParams = { gender: 'neutral' },
+    levelerGainDb?: number
+  ): FaceToFacePresetMatchResult {
+    const effectiveParams =
+      typeof levelerGainDb === 'number'
+        ? { ...params, levelerGainDb }
+        : params;
+    return this.recordSpeech(slot, pcm, sampleRate, effectiveParams);
   }
 
   getMatchedVoice(slot: FaceToFacePresetSlot): string | undefined {

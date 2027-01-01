@@ -3678,16 +3678,25 @@ export async function connectUnifiedLiveBridge(
     }
   };
 
-  const onSttPcmSent = (payload: Buffer, now: number): void => {
+  const onSttPcmSent = (
+    payload: Buffer,
+    now: number,
+    telemetry?: LiveBinaryAudioFrameTelemetry
+  ): void => {
     if (!pcmRingBuffer) return;
     pcmRingBuffer.pushPcm(payload, {
       playbackActive:
         isPlaybackActiveNow(now) ||
+        Boolean(telemetry?.isPlaybackActive) ||
         (devConfig.echoGuardEnabled && echoTracker.isEchoRisk('all', now)),
+      ...(telemetry ? { telemetry } : {}),
     });
   };
 
-  const sendAudioBase64Safe = (base64Pcm: string): void => {
+  const sendAudioBase64Safe = (
+    base64Pcm: string,
+    telemetry?: LiveBinaryAudioFrameTelemetry
+  ): void => {
     if (closed || isAborted()) return;
     // Keep every accepted base64 audio chunk (and any re-encoded JSON
     // envelope) safely below the Soniox hard 2,097,144-byte ceiling.
@@ -3700,18 +3709,31 @@ export async function connectUnifiedLiveBridge(
     const estimatedDecodedBytes =
       Math.floor(base64Pcm.length / 4) * 3 - base64Padding;
     if (estimatedDecodedBytes > MAX_LIVE_WS_BINARY_AUDIO_BYTES) return;
-    sttSession.sendAudioBase64(base64Pcm, onSttPcmSent);
+    const onPcmSent = telemetry
+      ? (payload: Buffer, now: number): void =>
+          onSttPcmSent(payload, now, telemetry)
+      : onSttPcmSent;
+    sttSession.sendAudioBase64(base64Pcm, onPcmSent);
   };
 
-  const sendAudioPcm16Safe = (pcm: Buffer): void => {
+  const sendAudioPcm16Safe = (
+    pcm: Buffer,
+    telemetry?: LiveBinaryAudioFrameTelemetry
+  ): void => {
     if (closed || isAborted()) return;
     if (pcm.length <= 0) return;
     if (pcm.length > MAX_LIVE_WS_BINARY_AUDIO_BYTES) return;
     if (typeof sttSession.sendAudioPcm16 === 'function') {
-      sttSession.sendAudioPcm16(pcm, onSttPcmSent);
+      sttSession.sendAudioPcm16(
+        pcm,
+        telemetry
+          ? (payload: Buffer, now: number): void =>
+              onSttPcmSent(payload, now, telemetry)
+          : onSttPcmSent
+      );
     } else {
       // Only reachable if effectiveStt resolves to a delegated/Gemini session.
-      sendAudioBase64Safe(pcm.toString('base64'));
+      sendAudioBase64Safe(pcm.toString('base64'), telemetry);
     }
   };
 
@@ -3721,6 +3743,7 @@ export async function connectUnifiedLiveBridge(
     },
     sendAudioBase64: sendAudioBase64Safe,
     sendAudioPcm16: sendAudioPcm16Safe,
+    sendAudioBuffer: sendAudioPcm16Safe,
     onActivityEnd: () => {
       triggerFinalize(true);
     },
