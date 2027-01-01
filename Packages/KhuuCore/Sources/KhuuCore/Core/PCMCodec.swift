@@ -125,6 +125,163 @@ public struct ButterworthHighPassFilter: Sendable {
     }
 }
 
+/// 4th-order Butterworth high-pass filter realized as two cascaded Direct Form II
+/// Transposed 2nd-order biquad sections in `Double` precision (default 75 Hz tabletop).
+public struct CascadedButterworthHighPassFilter: Sendable {
+    public static let defaultCutoffHz = 75.0
+    public static let minimumCutoffHz = 40.0
+    public static let tabletopMaximumCutoffHz = 85.0
+    public static let maximumCutoffHz = 250.0
+    public static let defaultSampleRateHz = 16_000.0
+    /// Lower-Q section first to avoid intermediate peaking.
+    public static let stage1Q = 0.5411961001461970
+    public static let stage2Q = 1.3065629648763766
+
+    private static let minimumSampleRateHz = 1_000.0
+    private static let nyquistHeadroomRatio = 0.48
+
+    private struct Biquad: Sendable {
+        private var b0: Double = 1
+        private var b1: Double = 0
+        private var b2: Double = 0
+        private var a1: Double = 0
+        private var a2: Double = 0
+        private var z1: Double = 0
+        private var z2: Double = 0
+
+        mutating func configure(cutoffHz: Double, sampleRate: Double, q: Double) {
+            let nyquist = sampleRate * CascadedButterworthHighPassFilter.nyquistHeadroomRatio
+            let freq = max(1.0, min(nyquist, cutoffHz))
+            let w0 = (2.0 * Double.pi * freq) / sampleRate
+            let cosW0 = cos(w0)
+            let sinW0 = sin(w0)
+            let alpha = sinW0 / (2.0 * q)
+            let a0 = 1.0 + alpha
+            let halfOnePlusCos = (1.0 + cosW0) * 0.5
+
+            b0 = halfOnePlusCos / a0
+            b1 = -(1.0 + cosW0) / a0
+            b2 = halfOnePlusCos / a0
+            a1 = (-2.0 * cosW0) / a0
+            a2 = (1.0 - alpha) / a0
+            z1 = 0
+            z2 = 0
+        }
+
+        mutating func reset() {
+            z1 = 0
+            z2 = 0
+        }
+
+        mutating func process(_ x: Double) -> Double? {
+            let y = b0 * x + z1
+            let nextZ1 = b1 * x - a1 * y + z2
+            let nextZ2 = b2 * x - a2 * y
+            guard y.isFinite && nextZ1.isFinite && nextZ2.isFinite else {
+                reset()
+                return nil
+            }
+            z1 = nextZ1
+            z2 = nextZ2
+            return y
+        }
+
+        func magnitudeSquared(atAngularFrequency w: Double) -> Double {
+            let cosW = cos(w)
+            let sinW = sin(w)
+            let cos2W = cos(2.0 * w)
+            let sin2W = sin(2.0 * w)
+            let numRe = b0 + b1 * cosW + b2 * cos2W
+            let numIm = -(b1 * sinW + b2 * sin2W)
+            let denRe = 1.0 + a1 * cosW + a2 * cos2W
+            let denIm = -(a1 * sinW + a2 * sin2W)
+            let den = denRe * denRe + denIm * denIm
+            guard den.isFinite, den > 0 else { return 0 }
+            return (numRe * numRe + numIm * numIm) / den
+        }
+    }
+
+    private var stage1 = Biquad()
+    private var stage2 = Biquad()
+    public private(set) var cutoffHz: Double
+    public private(set) var sampleRate: Double
+    public private(set) var tabletopClamp: Bool
+
+    public init(
+        cutoffHz: Double = 75.0,
+        sampleRate: Double = 16_000.0,
+        tabletopClamp: Bool = true
+    ) {
+        self.cutoffHz = Self.defaultCutoffHz
+        self.sampleRate = Self.defaultSampleRateHz
+        self.tabletopClamp = tabletopClamp
+        configure(cutoffHz: cutoffHz, sampleRate: sampleRate, tabletopClamp: tabletopClamp)
+    }
+
+    public mutating func configure(
+        cutoffHz: Double,
+        sampleRate: Double,
+        tabletopClamp: Bool = true
+    ) {
+        self.tabletopClamp = tabletopClamp
+        self.sampleRate = sampleRate.isFinite
+            ? max(Self.minimumSampleRateHz, sampleRate)
+            : Self.defaultSampleRateHz
+        let upperBound = tabletopClamp ? Self.tabletopMaximumCutoffHz : Self.maximumCutoffHz
+        let clampedCutoff: Double
+        if cutoffHz.isFinite && cutoffHz > 0 {
+            clampedCutoff = min(upperBound, max(Self.minimumCutoffHz, cutoffHz))
+        } else {
+            // Invalid settings fall back to the 75 Hz tabletop default rather than the
+            // 40 Hz floor so an invalid config never passes rumble through unattenuated.
+            clampedCutoff = Self.defaultCutoffHz
+        }
+        self.cutoffHz = clampedCutoff
+        stage1.configure(cutoffHz: clampedCutoff, sampleRate: self.sampleRate, q: Self.stage1Q)
+        stage2.configure(cutoffHz: clampedCutoff, sampleRate: self.sampleRate, q: Self.stage2Q)
+    }
+
+    public mutating func reset() {
+        stage1.reset()
+        stage2.reset()
+    }
+
+    public mutating func processInPlace(_ samples: inout [Float]) {
+        for i in samples.indices {
+            let raw = samples[i]
+            let x = raw.isFinite ? Double(raw) : 0.0
+            guard let y1 = stage1.process(x) else {
+                stage2.reset()
+                samples[i] = 0
+                continue
+            }
+            guard let y2 = stage2.process(y1) else {
+                stage1.reset()
+                samples[i] = 0
+                continue
+            }
+            let out = Float(y2)
+            if out.isFinite {
+                samples[i] = out
+            } else {
+                stage1.reset()
+                stage2.reset()
+                samples[i] = 0
+            }
+        }
+    }
+
+    /// Exact analytical `20 * log10(|H1(e^{jw}) * H2(e^{jw})|)` for the configured biquads.
+    public func magnitudeResponseDb(atFrequencyHz frequencyHz: Double) -> Double {
+        guard frequencyHz.isFinite, sampleRate > 0 else { return -.infinity }
+        let w = (2.0 * Double.pi * abs(frequencyHz)) / sampleRate
+        let magSq = stage1.magnitudeSquared(atAngularFrequency: w)
+            * stage2.magnitudeSquared(atAngularFrequency: w)
+        guard magSq.isFinite, magSq > 0 else { return -.infinity }
+        return 10.0 * log10(magSq)
+    }
+}
+
 /// Pure PCM16 / Float32 / RIFF-WAVE utilities matching `src/utils/audioCodec.ts`.
 public enum PCMCodec {
     private static let clipThreshold: Float = 0.98
