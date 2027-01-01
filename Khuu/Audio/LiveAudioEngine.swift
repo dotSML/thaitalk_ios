@@ -44,6 +44,10 @@ public struct CaptureFrameEvent: Sendable {
     public let rejectedNoiseConfidence: Double
     public let isAmbientNoisy: Bool
     public let shouldUpdateUI: Bool
+    /// Per-emitted-frame telemetry sidecar aligned 1-to-1 with `framesPCM16` (for KPA2 & Stage E).
+    public let frameTelemetry: [CaptureFrameTelemetry]
+    /// Latest Silero VAD speech probability in `[0, 1]` when Silero is active (`nil` on fallback).
+    public let sileroSpeechProb: Double?
 
     public init(
         framesBase64: [String],
@@ -62,7 +66,9 @@ public struct CaptureFrameEvent: Sendable {
         isAmbientNoisy: Bool,
         shouldUpdateUI: Bool = true,
         framesPCM16: [Data] = [],
-        isActiveSpeech: Bool? = nil
+        isActiveSpeech: Bool? = nil,
+        frameTelemetry: [CaptureFrameTelemetry] = [],
+        sileroSpeechProb: Double? = nil
     ) {
         self.framesBase64 = framesBase64
         self.framesPCM16 = framesPCM16
@@ -81,6 +87,8 @@ public struct CaptureFrameEvent: Sendable {
         self.rejectedNoiseConfidence = rejectedNoiseConfidence
         self.isAmbientNoisy = isAmbientNoisy
         self.shouldUpdateUI = shouldUpdateUI
+        self.frameTelemetry = frameTelemetry
+        self.sileroSpeechProb = sileroSpeechProb
     }
 }
 
@@ -303,12 +311,25 @@ public protocol LiveAudioEngineProviding: AnyObject, Sendable {
     func setExternalSpeechActive(_ active: Bool)
     func notifyAudioRouteChanged()
     func setBackgroundSuspended(_ suspended: Bool)
+    func notifyProvisionalUserSpeechFromServer()
+    var latestBenchmarkSessionDirectoryURL: URL? { get }
+    @discardableResult
+    func stopBenchmarkRecording() -> URL?
+    func recordBenchmarkTtsPlayout(turnId: String, ttsText: String, startedAtMs: Double, endedAtMs: Double)
 }
 
 public extension LiveAudioEngineProviding {
     var isCapturing: Bool { true }
     var isCaptureRequestedOrActive: Bool { isCapturing }
     var hasPendingLivePlayback: Bool { false }
+    var latestBenchmarkSessionDirectoryURL: URL? { nil }
+
+    func notifyProvisionalUserSpeechFromServer() {}
+
+    @discardableResult
+    func stopBenchmarkRecording() -> URL? { nil }
+
+    func recordBenchmarkTtsPlayout(turnId: String, ttsText: String, startedAtMs: Double, endedAtMs: Double) {}
 
     @discardableResult
     func acquireOwnership(_ owner: AudioEngineCallbackOwner, callbacks: AudioEngineCallbacks) -> AudioEngineOwnershipLease {

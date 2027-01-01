@@ -1429,6 +1429,15 @@ public struct LiveBinaryAudioFrame: Sendable, Equatable {
             && payload.binaryAudioCapability?.negotiated == true
     }
 
+    /// Returns true when a raw `ready` JSON frame negotiates binary audio AND advertises KPA2.
+    public static func readyNegotiatesKpa2(from data: Data) -> Bool {
+        guard readyNegotiatesBinaryAudio(from: data),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return false
+        }
+        return supportsKpa2(inReadyPayload: json)
+    }
+
     /// Returns true when a `ready` payload advertises KPA2 either through
     /// `binaryAudioCapability.versions` containing 2 or a `version >= 2`.
     public static func supportsKpa2(inReadyPayload json: [String: Any]) -> Bool {
