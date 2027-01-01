@@ -1197,3 +1197,46 @@ test('extractVoiceAcousticProfile and FaceToFacePresetVoiceMatcher invert option
     ) < 1
   );
 });
+
+test('extractVoiceAcousticProfile and FaceToFacePresetVoiceMatcher recover -46 dBFS far-side speech boosted +12 dB by KPA2 leveling', () => {
+  const sampleRate = 16000;
+  // -46 dBFS RMS (~0.0050), below the old 0.012 voiced floor and 0.008 speech floor.
+  const physical = synthVoicedPcm16(120, 1000, sampleRate, 0.01);
+  const physicalProfile = extractVoiceAcousticProfile(physical, sampleRate);
+  assert.ok(physicalProfile);
+  assert.ok(
+    physicalProfile.voicedRms >= 0.0035 && physicalProfile.voicedRms < 0.008,
+    `Expected physical voicedRms in soft speech range, got ${physicalProfile.voicedRms}`
+  );
+
+  const levelerGainDb = 12;
+  const leveled = scalePcm16(physical, 10 ** (levelerGainDb / 20));
+  const recovered = extractVoiceAcousticProfile(leveled, sampleRate, {
+    levelerGainDb,
+  });
+  assert.ok(recovered);
+  assert.ok(Math.abs(recovered.medianPitchHz - 120) < 4);
+  assert.ok(
+    Math.abs(recovered.voicedRms - physicalProfile.voicedRms) /
+      physicalProfile.voicedRms <
+      0.02,
+    `Expected recovered RMS ~${physicalProfile.voicedRms}, got ${recovered.voicedRms}`
+  );
+
+  const matcher = new FaceToFacePresetVoiceMatcher({ matchMinSpeechMs: 500 });
+  const matched = matcher.recordSpeech(
+    'f2f-partner',
+    leveled,
+    sampleRate,
+    { gender: 'male', sourceLang: 'en', levelerGainDb }
+  );
+  assert.equal(matched.newlyMatched, true);
+  assert.ok(matched.voiceId);
+  assert.ok(matched.profile);
+  assert.ok(Math.abs(matched.profile.medianPitchHz - 120) < 4);
+  assert.ok(
+    Math.abs(matched.profile.voicedRms - physicalProfile.voicedRms) /
+      physicalProfile.voicedRms <
+      0.02
+  );
+});

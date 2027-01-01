@@ -14727,6 +14727,139 @@ test('Gathering Mode KPA2 binary frames filter low-VAD/playback/impulse audio fr
   }
 });
 
+test('Gathering Mode KPA2 bridge preserves soft-onset 0.42 frames, excludes 0.20 VAD noise, and inverts +12 dB leveling for -46 dBFS far speech', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const harness = await createGatheringSttHarness();
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null =
+    null;
+  try {
+    const speakerEvents: GatheringSpeakerProfile[] = [];
+    const completes: number[] = [];
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_kpa2_soft_onset',
+      params: makeBaseParams({
+        direction: 'et-to-th',
+        partnerLang: 'et',
+        turnMode: 'auto',
+        textOnly: true,
+        gatheringMode: true,
+        gatheringAutoClone: false,
+      }),
+      binaryAudio: true,
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: (_empty, turnId) => completes.push(turnId),
+      onGatheringSpeaker: (speaker) => speakerEvents.push(speaker),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [
+        `ws://127.0.0.1:${harness.wsPort}/transcribe-websocket`,
+      ],
+      ttsCandidateUrls: [`ws://127.0.0.1:${harness.wsPort}/tts-websocket`],
+      streamTextTranslation: async (p) => {
+        const out = 'สวัสดีครับ';
+        p.onTextDelta(out);
+        return { producedOutput: true, fullText: out };
+      },
+    });
+    const sendFrame = controller.sendBinaryAudioFrame;
+    assert.ok(sendFrame);
+    assert.equal(controller.binaryAudio, true);
+
+    const sampleRate = 16_000;
+    // -46 dBFS physical far-side speech boosted +12 dB by the client leveler.
+    const physicalAmplitude = Math.SQRT2 * 10 ** (-46 / 20);
+    const boostedPcm = makeSinePcmBuffer(
+      140,
+      500,
+      sampleRate,
+      physicalAmplitude * 10 ** (12 / 20)
+    );
+    const frames: LiveBinaryAudioFrameTelemetry[] = [
+      {
+        sileroSpeechProb: 0.42,
+        levelerGainDb: 12,
+        isPlaybackActive: false,
+        isVpioConverged: true,
+        isImpulseClamped: false,
+      },
+      {
+        sileroSpeechProb: 0.2,
+        levelerGainDb: 12,
+        isPlaybackActive: false,
+        isVpioConverged: true,
+        isImpulseClamped: false,
+      },
+      {
+        sileroSpeechProb: 0.42,
+        levelerGainDb: 12,
+        isPlaybackActive: false,
+        isVpioConverged: true,
+        isImpulseClamped: false,
+      },
+    ];
+    for (let i = 0; i < frames.length; i++) {
+      const result: LiveBinaryAudioIngestResult = sendFrame(
+        encodeLiveBinaryAudioFrameV2({
+          pcm: boostedPcm,
+          sampleRate,
+          sequence: i + 1,
+          telemetry: frames[i]!,
+        })
+      );
+      assert.equal(result.accepted, true, `KPA2 frame ${i + 1} must be accepted`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    requireWs(harness.getSttWs(), 'KPA2 soft-onset Gathering STT').send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'Täna on Tallinnas väga ilus ilm ja meil on hea meel siin olla.',
+            is_final: true,
+            language: 'et',
+            speaker: '1',
+            confidence: 0.95,
+            start_ms: 0,
+            end_ms: 1500,
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(
+      () => completes.length === 1,
+      3_000,
+      'KPA2 soft-onset Gathering turn complete'
+    );
+    await waitForCondition(
+      () =>
+        speakerEvents.some(
+          (s) => s.speakerId === '1' && s.speechDurationMs > 0
+        ),
+      2_000,
+      'KPA2 soft-onset clean frames harvested'
+    );
+    const profiles = speakerEvents.filter((s) => s.speakerId === '1');
+    const latest = profiles[profiles.length - 1];
+    assert.equal(
+      latest?.speechDurationMs,
+      1000,
+      'Only the two 0.42 soft-onset frames belong in pcmRingBuffer; 0.20 noise is excluded'
+    );
+    assert.ok(
+      latest?.estimatedPitchHz !== undefined &&
+        Math.abs(latest.estimatedPitchHz - 140) < 4,
+      `Expected ~140Hz after +12 dB leveler inversion, got ${latest?.estimatedPitchHz}`
+    );
+  } finally {
+    controller?.close();
+    await harness.close();
+  }
+});
+
 test('attachBinaryAudioSupport rejects isClosed() and local closed states, collapses repeated close(), and delegates Gemini controller close once', () => {
   const makeCallbacks = () => ({
     onActivityEnd: () => {},

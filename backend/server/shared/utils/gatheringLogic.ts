@@ -54,13 +54,15 @@ export const GATHERING_MAX_CLONED_SPEAKERS = 6;
 export const GATHERING_SPEAKER_COLOR_COUNT = 6;
 export const GATHERING_SPEAKER_FALLBACK_WINDOW_MS = 2500;
 export const GATHERING_RING_BUFFER_DEFAULT_MS = 45_000;
-export const KPA2_CLEAN_SPEECH_MIN_PROB = 0.6;
+export const KPA2_CLEAN_SPEECH_MIN_PROB = 0.35;
 
 const PITCH_MIN_HZ = 75;
 const PITCH_MAX_HZ = 340;
 const PITCH_VOICED_RMS_MIN = 0.0035;
 const PITCH_SEGMENT_NORM_PEAK = 0.25;
-const FACE_TO_FACE_CLONE_SPEECH_RMS_MIN = 0.008;
+// Matches PITCH_VOICED_RMS_MIN so -46 dBFS far-side speech stays speech-bearing
+// after KPA2 leveler gain inversion while near-silent noise (< 0.0035 RMS) is skipped.
+const FACE_TO_FACE_CLONE_SPEECH_RMS_MIN = 0.0035;
 const FACE_TO_FACE_MAX_CLONE_ATTEMPTS = 2;
 const GATHERING_MAX_CLONE_ATTEMPTS = 2;
 const PITCH_FRAME_SECONDS = 0.03;
@@ -273,7 +275,7 @@ export interface SpeakerPcmRingBufferOptions {
 export interface CleanPcmRangeOptions {
   /**
    * Minimum KPA2 Silero speech probability for a telemetry-bearing chunk to
-   * be included. Defaults to `KPA2_CLEAN_SPEECH_MIN_PROB` (0.6).
+   * be included. Defaults to `KPA2_CLEAN_SPEECH_MIN_PROB` (0.35).
    */
   minSpeechProb?: number;
   /**
