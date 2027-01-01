@@ -152,6 +152,63 @@ final class TabletopTier2AndBenchmarkTests: XCTestCase {
         XCTAssertFalse(LiveWebSocketClient.readyNegotiatesKpa2(from: readyKpa1))
     }
 
+    func testLiveWebSocketClientDowngradesQueuedKPA2FramesToKPA1WhenServerIsKPA1Only() throws {
+        let pcm = Data((0..<640).map { UInt8(truncatingIfNeeded: $0 * 7) })
+        let telemetry = Kpa2FrameTelemetry(
+            sileroSpeechProb: 0.5,
+            levelerGainDb: -2.5,
+            isPlaybackActive: false,
+            isVpioConverged: true,
+            isImpulseClamped: false
+        )
+        let kpa2Template = try XCTUnwrap(
+            LiveWebSocketClient.binaryAudioTemplate(
+                pcm16LE: pcm,
+                sampleRate: 16_000,
+                telemetry: telemetry,
+                kpa2Negotiated: true,
+                socketKpa2Enabled: true
+            )
+        )
+        XCTAssertTrue(LiveWebSocketClient.isKpa2BinaryAudioFrame(kpa2Template))
+        let queued = BufferedOutboundFrame(
+            payload: "",
+            isAudio: true,
+            byteCount: kpa2Template.count,
+            durationMs: 20,
+            sequence: 42,
+            binaryPayload: kpa2Template
+        )
+
+        // Fresh ready on a KPA1-only backend must rewrite every queued KPA2 frame to KPA1.
+        let kpa1Only = LiveWebSocketClient.renumberBinaryAudioFrames(
+            [queued],
+            kpa2Negotiated: false
+        )
+        XCTAssertEqual(kpa1Only.nextSequence, 1)
+        let rewritten = try XCTUnwrap(kpa1Only.frames.first)
+        let downgraded = try XCTUnwrap(rewritten.binaryPayload)
+        XCTAssertEqual(Array(downgraded.prefix(4)), Array("KPA1".utf8))
+        XCTAssertFalse(LiveWebSocketClient.isKpa2BinaryAudioFrame(downgraded))
+        let decodedDowngraded = try LiveBinaryAudioFrame.decode(downgraded)
+        XCTAssertNil(decodedDowngraded.telemetry)
+        XCTAssertEqual(decodedDowngraded.pcm16LE, pcm)
+        XCTAssertEqual(decodedDowngraded.sequence, 1)
+        XCTAssertEqual(rewritten.sequence, 42)
+
+        // A KPA2-negotiated backend still gets telemetry intact with a fresh sequence.
+        let kpa2 = LiveWebSocketClient.renumberBinaryAudioFrames(
+            [queued],
+            kpa2Negotiated: true
+        )
+        let retainedFrame = try XCTUnwrap(kpa2.frames.first?.binaryPayload)
+        XCTAssertEqual(Array(retainedFrame.prefix(4)), Array("KPA2".utf8))
+        let decodedRetained = try LiveBinaryAudioFrame.decode(retainedFrame)
+        XCTAssertNotNil(decodedRetained.telemetry)
+        XCTAssertEqual(decodedRetained.pcm16LE, pcm)
+        XCTAssertEqual(decodedRetained.sequence, 1)
+    }
+
     // MARK: - Real CoreML Silero VAD Smoke Test
 
     func testSileroVadModelCoreMLRealInferenceSmoke() throws {
@@ -311,13 +368,17 @@ final class TabletopTier2AndBenchmarkTests: XCTestCase {
             .map(String.init)
         XCTAssertGreaterThanOrEqual(lines.count, 5)
         var decodedTypes: Set<String> = []
+        var firstAudioFrameTsMs: Double?
         for line in lines {
             let event = try StageETelemetryEvent.decodeJSONLine(line)
             switch event {
             case .sessionHeader:
                 decodedTypes.insert("session_header")
-            case .audioFrame:
+            case .audioFrame(let frame):
                 decodedTypes.insert("audio_frame")
+                if firstAudioFrameTsMs == nil {
+                    firstAudioFrameTsMs = frame.tsMs
+                }
             case .ttsPlayout:
                 decodedTypes.insert("tts_playout")
             case .bargeInDuck:
@@ -334,6 +395,14 @@ final class TabletopTier2AndBenchmarkTests: XCTestCase {
         XCTAssertTrue(decodedTypes.contains("barge_in_duck"))
         XCTAssertTrue(decodedTypes.contains("echo_shield_event"))
         XCTAssertTrue(decodedTypes.contains("system_sample"))
+
+        let audioFrameTsMs = try XCTUnwrap(firstAudioFrameTsMs)
+        XCTAssertGreaterThanOrEqual(audioFrameTsMs, 0)
+        XCTAssertLessThan(
+            audioFrameTsMs,
+            1_000,
+            "Stage E audio_frame timestamps must be session-relative (0..1000 ms), not uptime/wall-clock ms"
+        )
 
         for wavName in ["processed.wav", "postVpioRaw.wav", "ttsReference.wav"] {
             let data = try Data(contentsOf: directoryURL.appendingPathComponent(wavName))

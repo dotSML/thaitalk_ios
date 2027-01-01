@@ -1061,10 +1061,52 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
               let next = state.outboundBuffer.popFirst() else {
             return nil
         }
+        let (resolvedFrame, useBinary) = Self.downgradeQueuedKpa2FrameIfNeededLocked(next, state: state)
         state.inFlightSends += 1
-        state.inFlightFrames.append(next)
-        let useBinary = state.binaryAudioNegotiated && next.binaryPayload != nil
-        return (TaskBox(task), generation, next, useBinary)
+        state.inFlightFrames.append(resolvedFrame)
+        return (TaskBox(task), generation, resolvedFrame, useBinary)
+    }
+
+    /// Defensive dequeue-time guard: a KPA2 frame may only hit the wire when the fresh
+    /// `ready` handshake negotiated KPA2. On a KPA1-only backend (or when KPA2 is disabled
+    /// locally) rewrite queued KPA2 frames to KPA1, or fall back to JSON if binary audio
+    /// itself is no longer negotiated.
+    private static func downgradeQueuedKpa2FrameIfNeededLocked(
+        _ frame: BufferedOutboundFrame,
+        state: State
+    ) -> (BufferedOutboundFrame, Bool) {
+        let defaultUseBinary = state.binaryAudioNegotiated && frame.binaryPayload != nil
+        guard !state.kpa2Negotiated,
+              let binary = frame.binaryPayload,
+              Self.isKpa2BinaryAudioFrame(binary) else {
+            return (frame, defaultUseBinary)
+        }
+        if state.binaryAudioNegotiated,
+           let downgraded = Self.downgradeKpa2FrameToKpa1(binary) {
+            let rewritten = BufferedOutboundFrame(
+                payload: frame.payload,
+                isAudio: frame.isAudio,
+                isTurnBoundary: frame.isTurnBoundary,
+                byteCount: downgraded.count,
+                durationMs: frame.durationMs,
+                sequence: frame.sequence,
+                binaryPayload: downgraded
+            )
+            return (rewritten, true)
+        }
+        if let fallbackText = Self.jsonAudioFallback(fromBinaryPayload: binary) {
+            let rewritten = BufferedOutboundFrame(
+                payload: fallbackText,
+                isAudio: frame.isAudio,
+                isTurnBoundary: frame.isTurnBoundary,
+                byteCount: fallbackText.utf8.count,
+                durationMs: frame.durationMs,
+                sequence: frame.sequence,
+                binaryPayload: nil
+            )
+            return (rewritten, false)
+        }
+        return (frame, false)
     }
 
     private struct SendPathSnapshot: Sendable {
@@ -1440,19 +1482,40 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         generation: UInt64,
         useBinary: Bool
     ) {
-        guard lock.withLock({ state in
-            state.activeGeneration == generation
-                && !state.isExplicitlyClosed
-                && state.task === box.task
-        }) else {
+        let negotiation = lock.withLock { state -> (isCurrent: Bool, binaryNegotiated: Bool, kpa2Negotiated: Bool) in
+            (
+                state.activeGeneration == generation
+                    && !state.isExplicitlyClosed
+                    && state.task === box.task,
+                state.binaryAudioNegotiated,
+                state.kpa2Negotiated
+            )
+        }
+        guard negotiation.isCurrent else {
             return
         }
         let message: URLSessionWebSocketTask.Message
-        if useBinary, let binaryPayload = frame.binaryPayload, !binaryPayload.isEmpty {
+        let binaryPayload: Data? = frame.binaryPayload.flatMap { data -> Data? in
+            data.isEmpty ? nil : data
+        }
+        if let binaryPayload,
+           Self.isKpa2BinaryAudioFrame(binaryPayload),
+           !negotiation.kpa2Negotiated {
+            // Last-chance guard: never transmit KPA2 magic to a KPA1-only server.
+            if negotiation.binaryNegotiated,
+               let downgraded = Self.downgradeKpa2FrameToKpa1(binaryPayload) {
+                message = .data(downgraded)
+            } else if let fallbackText = Self.jsonAudioFallback(fromBinaryPayload: binaryPayload) {
+                message = .string(fallbackText)
+            } else {
+                dropQueuedFrame(frame, box: box, generation: generation)
+                return
+            }
+        } else if useBinary, let binaryPayload {
             message = .data(binaryPayload)
         } else if !frame.payload.isEmpty {
             message = .string(frame.payload)
-        } else if let binaryPayload = frame.binaryPayload,
+        } else if let binaryPayload,
                   let fallbackText = Self.jsonAudioFallback(fromBinaryPayload: binaryPayload) {
             // Reconnect-before-renegotiation: lazily rebuild JSON v1 off the hot path.
             message = .string(fallbackText)
@@ -2297,28 +2360,76 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         }
     }
 
-    private static func renumberQueuedBinaryAudioFramesLocked(_ state: inout State) {
-        let queued = state.outboundBuffer.drain()
-        guard !queued.isEmpty else {
-            state.nextBinaryAudioSequence = 0
-            return
+    internal static func isKpa2BinaryAudioFrame(_ payload: Data) -> Bool {
+        payload.count >= 4 && Array(payload.prefix(4)) == LiveBinaryAudioFrame.kpa2MagicBytes
+    }
+
+    /// Rewrites a KPA2 frame as a KPA1 frame with telemetry stripped, preserving PCM16LE.
+    /// `sequence` overrides the decoded sequence when renumbering a fresh server session.
+    internal static func downgradeKpa2FrameToKpa1(
+        _ payload: Data,
+        sequence: UInt32? = nil
+    ) -> Data? {
+        guard let decoded = try? LiveBinaryAudioFrame.decode(payload),
+              let frame = try? LiveBinaryAudioFrame(
+                  sampleRate: decoded.sampleRate,
+                  sequence: sequence ?? decoded.sequence,
+                  pcm16LE: decoded.pcm16LE,
+                  telemetry: nil
+              ) else {
+            return nil
         }
+        return frame.encode()
+    }
+
+    /// Renumbers queued binary audio frames to the fresh server-bridge sequence space.
+    /// When the fresh `ready` handshake did not negotiate KPA2, any queued KPA2 frame is
+    /// decoded and re-encoded as KPA1 (`telemetry: nil`) so an older KPA1-only backend
+    /// never receives KPA2 magic.
+    internal static func renumberBinaryAudioFrames(
+        _ frames: [BufferedOutboundFrame],
+        kpa2Negotiated: Bool
+    ) -> (frames: [BufferedOutboundFrame], nextSequence: UInt32) {
         var nextSequence: UInt32 = 0
         var renumbered: [BufferedOutboundFrame] = []
-        renumbered.reserveCapacity(queued.count)
-        for frame in queued {
+        renumbered.reserveCapacity(frames.count)
+        for frame in frames {
             guard let binary = frame.binaryPayload,
                   binary.count >= LiveBinaryAudioFrame.headerByteCount else {
                 renumbered.append(frame)
                 continue
             }
             let prefix = Array(binary.prefix(4))
-            guard prefix == LiveBinaryAudioFrame.magicBytes
-                    || prefix == LiveBinaryAudioFrame.kpa2MagicBytes else {
+            let isKpa1 = prefix == LiveBinaryAudioFrame.magicBytes
+            let isKpa2 = prefix == LiveBinaryAudioFrame.kpa2MagicBytes
+            guard isKpa1 || isKpa2 else {
                 renumbered.append(frame)
                 continue
             }
-            nextSequence &+= 1
+            let candidateSequence = nextSequence &+ 1
+            if isKpa2 && !kpa2Negotiated {
+                guard let downgraded = Self.downgradeKpa2FrameToKpa1(
+                    binary,
+                    sequence: candidateSequence
+                ) else {
+                    // Corrupt/undecodable KPA2 must never reach a KPA1-only backend.
+                    continue
+                }
+                nextSequence = candidateSequence
+                renumbered.append(
+                    BufferedOutboundFrame(
+                        payload: frame.payload,
+                        isAudio: frame.isAudio,
+                        isTurnBoundary: frame.isTurnBoundary,
+                        byteCount: downgraded.count,
+                        durationMs: frame.durationMs,
+                        sequence: frame.sequence,
+                        binaryPayload: downgraded
+                    )
+                )
+                continue
+            }
+            nextSequence = candidateSequence
             var patched = binary
             patchBinaryAudioSequenceInPlace(&patched, sequence: nextSequence)
             renumbered.append(
@@ -2333,8 +2444,21 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                 )
             )
         }
-        state.nextBinaryAudioSequence = nextSequence
-        state.outboundBuffer.prepend(contentsOf: renumbered)
+        return (renumbered, nextSequence)
+    }
+
+    private static func renumberQueuedBinaryAudioFramesLocked(_ state: inout State) {
+        let queued = state.outboundBuffer.drain()
+        guard !queued.isEmpty else {
+            state.nextBinaryAudioSequence = 0
+            return
+        }
+        let result = Self.renumberBinaryAudioFrames(
+            queued,
+            kpa2Negotiated: state.kpa2Negotiated
+        )
+        state.nextBinaryAudioSequence = result.nextSequence
+        state.outboundBuffer.prepend(contentsOf: result.frames)
     }
 
     /// Bounded handshake watchdog: a socket that never delivers `ready` within
