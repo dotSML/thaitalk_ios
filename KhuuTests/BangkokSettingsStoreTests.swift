@@ -15,7 +15,7 @@ final class BangkokSettingsStoreTests: XCTestCase {
         XCTAssertEqual(store.hydrationState, .failed)
         XCTAssertTrue(store.persistenceWarning)
 
-        store.setMood("formal")
+        store.update { $0.mood = "formal" }
         await store.flushPendingSave()
         XCTAssertEqual(api.updateSettingsCallCount, 0)
     }
