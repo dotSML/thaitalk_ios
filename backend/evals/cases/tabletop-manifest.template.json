@@ -1,0 +1,1997 @@
+{
+  "schemaVersion": 1,
+  "name": "khuu-tabletop-bilingual-v1",
+  "description": "Compact starter corpus template preserving every Section 4.2 category (FLEURS baseline, Central Thai five-tone/stop-voicing/final-particle stress, Estonian Q1/Q2/Q3 quantity, quiet-room ERLE, full-duplex -250 ms barge-in, and Gathering YIN F0/voice-clone harvest), every phonetic minimal set, and every acoustic test condition (ambient noise, far-side asymmetry, clean-speech reference, and -46/-48 dBFS gathering levels); ready to expand into the full 255-turn desk-rig run.",
+  "sampleRateHz": 16000,
+  "buildVersion": "template-v1",
+  "stageLabel": "stage_f_template",
+  "aecBackend": "vpio_videoChat",
+  "defaultLiveModel": "soniox_gemini_polish",
+  "defaultAmbientDba": 60,
+  "turns": [
+    {
+      "turnId": "fleurs_en_us_near_0db",
+      "subcorpus": "fleurs",
+      "lang": "en",
+      "partnerLang": "en",
+      "side": "near",
+      "asymmetryDb": 0,
+      "ambientDba": 35,
+      "referenceText": "The quick brown fox jumps over the lazy dog.",
+      "durationMs": 4200,
+      "sourceMode": "stereo_wav",
+      "stereoWav": "audio/tabletop/fleurs/en_us/near_0db.wav",
+      "notes": "FLEURS quiet clean-speech near-side 0 dB reference (35 dBA ambient) for the clean-speech non-regression gate.",
+      "expectedSpeakerGender": "male"
+    },
+    {
+      "turnId": "fleurs_en_us_far_0db",
+      "subcorpus": "fleurs",
+      "lang": "en",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": 0,
+      "ambientDba": 60,
+      "referenceText": "The quick brown fox jumps over the lazy dog.",
+      "durationMs": 4200,
+      "sourceMode": "dual_mono_wavs",
+      "nearWav": "audio/tabletop/fleurs/en_us/far_0db_near.wav",
+      "farWav": "audio/tabletop/fleurs/en_us/far_0db_far.wav",
+      "notes": "FLEURS baseline far-side 0 dB dual_mono_wavs at 60 dBA ambient noise.",
+      "expectedSpeakerGender": "female"
+    },
+    {
+      "turnId": "fleurs_en_us_far_m12db",
+      "subcorpus": "fleurs",
+      "lang": "en",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "The quick brown fox jumps over the lazy dog.",
+      "durationMs": 4200,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/fleurs/en_us/far_m12db.wav",
+      "notes": "FLEURS baseline far-side -12 dB mono_wav at 60 dBA ambient noise.",
+      "expectedSpeakerGender": "male"
+    },
+    {
+      "turnId": "fleurs_en_us_far_m18db",
+      "subcorpus": "fleurs",
+      "lang": "en",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -18,
+      "ambientDba": 60,
+      "referenceText": "The quick brown fox jumps over the lazy dog.",
+      "durationMs": 4200,
+      "sourceMode": "stereo_wav",
+      "stereoWav": "audio/tabletop/fleurs/en_us/far_m18db_stereo.wav",
+      "notes": "FLEURS baseline far-side -18 dB stereo_wav at 60 dBA ambient noise.",
+      "expectedSpeakerGender": "female"
+    },
+    {
+      "turnId": "fleurs_th_th_near_0db",
+      "subcorpus": "fleurs",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "near",
+      "asymmetryDb": 0,
+      "ambientDba": 35,
+      "referenceText": "สวัสดีครับ วันนี้อากาศดีมากและ مناسبสำหรับการเดินทาง",
+      "durationMs": 4200,
+      "sourceMode": "stereo_wav",
+      "stereoWav": "audio/tabletop/fleurs/th_th/near_0db.wav",
+      "notes": "FLEURS quiet clean-speech near-side 0 dB reference (35 dBA ambient) for the clean-speech non-regression gate.",
+      "expectedSpeakerGender": "male"
+    },
+    {
+      "turnId": "fleurs_th_th_far_0db",
+      "subcorpus": "fleurs",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": 0,
+      "ambientDba": 60,
+      "referenceText": "สวัสดีครับ วันนี้อากาศดีมากและ مناسبสำหรับการเดินทาง",
+      "durationMs": 4200,
+      "sourceMode": "dual_mono_wavs",
+      "nearWav": "audio/tabletop/fleurs/th_th/far_0db_near.wav",
+      "farWav": "audio/tabletop/fleurs/th_th/far_0db_far.wav",
+      "notes": "FLEURS baseline far-side 0 dB dual_mono_wavs at 60 dBA ambient noise.",
+      "expectedSpeakerGender": "female"
+    },
+    {
+      "turnId": "fleurs_th_th_far_m12db",
+      "subcorpus": "fleurs",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "สวัสดีครับ วันนี้อากาศดีมากและ مناسبสำหรับการเดินทาง",
+      "durationMs": 4200,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/fleurs/th_th/far_m12db.wav",
+      "notes": "FLEURS baseline far-side -12 dB mono_wav at 60 dBA ambient noise.",
+      "expectedSpeakerGender": "male"
+    },
+    {
+      "turnId": "fleurs_th_th_far_m18db",
+      "subcorpus": "fleurs",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -18,
+      "ambientDba": 60,
+      "referenceText": "สวัสดีครับ วันนี้อากาศดีมากและ مناسبสำหรับการเดินทาง",
+      "durationMs": 4200,
+      "sourceMode": "stereo_wav",
+      "stereoWav": "audio/tabletop/fleurs/th_th/far_m18db_stereo.wav",
+      "notes": "FLEURS baseline far-side -18 dB stereo_wav at 60 dBA ambient noise.",
+      "expectedSpeakerGender": "female"
+    },
+    {
+      "turnId": "fleurs_et_ee_near_0db",
+      "subcorpus": "fleurs",
+      "lang": "et",
+      "partnerLang": "et",
+      "side": "near",
+      "asymmetryDb": 0,
+      "ambientDba": 35,
+      "referenceText": "Täna on ilus päikeseline päev ja me läheme mere äärde.",
+      "durationMs": 4200,
+      "sourceMode": "stereo_wav",
+      "stereoWav": "audio/tabletop/fleurs/et_ee/near_0db.wav",
+      "notes": "FLEURS quiet clean-speech near-side 0 dB reference (35 dBA ambient) for the clean-speech non-regression gate.",
+      "expectedSpeakerGender": "male"
+    },
+    {
+      "turnId": "fleurs_et_ee_far_0db",
+      "subcorpus": "fleurs",
+      "lang": "et",
+      "partnerLang": "et",
+      "side": "far",
+      "asymmetryDb": 0,
+      "ambientDba": 60,
+      "referenceText": "Täna on ilus päikeseline päev ja me läheme mere äärde.",
+      "durationMs": 4200,
+      "sourceMode": "dual_mono_wavs",
+      "nearWav": "audio/tabletop/fleurs/et_ee/far_0db_near.wav",
+      "farWav": "audio/tabletop/fleurs/et_ee/far_0db_far.wav",
+      "notes": "FLEURS baseline far-side 0 dB dual_mono_wavs at 60 dBA ambient noise.",
+      "expectedSpeakerGender": "female"
+    },
+    {
+      "turnId": "fleurs_et_ee_far_m12db",
+      "subcorpus": "fleurs",
+      "lang": "et",
+      "partnerLang": "et",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "Täna on ilus päikeseline päev ja me läheme mere äärde.",
+      "durationMs": 4200,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/fleurs/et_ee/far_m12db.wav",
+      "notes": "FLEURS baseline far-side -12 dB mono_wav at 60 dBA ambient noise.",
+      "expectedSpeakerGender": "male"
+    },
+    {
+      "turnId": "fleurs_et_ee_far_m18db",
+      "subcorpus": "fleurs",
+      "lang": "et",
+      "partnerLang": "et",
+      "side": "far",
+      "asymmetryDb": -18,
+      "ambientDba": 60,
+      "referenceText": "Täna on ilus päikeseline päev ja me läheme mere äärde.",
+      "durationMs": 4200,
+      "sourceMode": "stereo_wav",
+      "stereoWav": "audio/tabletop/fleurs/et_ee/far_m18db_stereo.wav",
+      "notes": "FLEURS baseline far-side -18 dB stereo_wav at 60 dBA ambient noise.",
+      "expectedSpeakerGender": "female"
+    },
+    {
+      "turnId": "thai_tone_pa_1",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ปา ให้ชัดเจน",
+      "durationMs": 900,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/tones/pa_five_tone_1.wav",
+      "phoneticMeta": {
+        "thaiFiveTone": {
+          "setId": "pa_five_tone",
+          "targetWord": "ปา",
+          "distractors": [
+            "ป่า",
+            "ป้า",
+            "ป๊า",
+            "ป๋า"
+          ]
+        }
+      },
+      "notes": "Central Thai five-tone target \"ปา\" embedded in a natural carrier sentence at -12 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_tone_pa_1_m18db",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -18,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ปา ให้ชัดเจน",
+      "durationMs": 900,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/tones/pa_five_tone_1.wav",
+      "phoneticMeta": {
+        "thaiFiveTone": {
+          "setId": "pa_five_tone",
+          "targetWord": "ปา",
+          "distractors": [
+            "ป่า",
+            "ป้า",
+            "ป๊า",
+            "ป๋า"
+          ]
+        }
+      },
+      "notes": "Central Thai five-tone target \"ปา\" embedded in a natural carrier sentence at -18 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_tone_pa_2",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ป่า ให้ชัดเจน",
+      "durationMs": 900,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/tones/pa_five_tone_2.wav",
+      "phoneticMeta": {
+        "thaiFiveTone": {
+          "setId": "pa_five_tone",
+          "targetWord": "ป่า",
+          "distractors": [
+            "ปา",
+            "ป้า",
+            "ป๊า",
+            "ป๋า"
+          ]
+        }
+      },
+      "notes": "Central Thai five-tone target \"ป่า\" embedded in a natural carrier sentence at -12 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_tone_pa_2_m18db",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -18,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ป่า ให้ชัดเจน",
+      "durationMs": 900,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/tones/pa_five_tone_2.wav",
+      "phoneticMeta": {
+        "thaiFiveTone": {
+          "setId": "pa_five_tone",
+          "targetWord": "ป่า",
+          "distractors": [
+            "ปา",
+            "ป้า",
+            "ป๊า",
+            "ป๋า"
+          ]
+        }
+      },
+      "notes": "Central Thai five-tone target \"ป่า\" embedded in a natural carrier sentence at -18 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_tone_pa_3",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ป้า ให้ชัดเจน",
+      "durationMs": 900,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/tones/pa_five_tone_3.wav",
+      "phoneticMeta": {
+        "thaiFiveTone": {
+          "setId": "pa_five_tone",
+          "targetWord": "ป้า",
+          "distractors": [
+            "ปา",
+            "ป่า",
+            "ป๊า",
+            "ป๋า"
+          ]
+        }
+      },
+      "notes": "Central Thai five-tone target \"ป้า\" embedded in a natural carrier sentence at -12 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_tone_pa_3_m18db",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -18,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ป้า ให้ชัดเจน",
+      "durationMs": 900,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/tones/pa_five_tone_3.wav",
+      "phoneticMeta": {
+        "thaiFiveTone": {
+          "setId": "pa_five_tone",
+          "targetWord": "ป้า",
+          "distractors": [
+            "ปา",
+            "ป่า",
+            "ป๊า",
+            "ป๋า"
+          ]
+        }
+      },
+      "notes": "Central Thai five-tone target \"ป้า\" embedded in a natural carrier sentence at -18 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_tone_pa_4",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ป๊า ให้ชัดเจน",
+      "durationMs": 900,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/tones/pa_five_tone_4.wav",
+      "phoneticMeta": {
+        "thaiFiveTone": {
+          "setId": "pa_five_tone",
+          "targetWord": "ป๊า",
+          "distractors": [
+            "ปา",
+            "ป่า",
+            "ป้า",
+            "ป๋า"
+          ]
+        }
+      },
+      "notes": "Central Thai five-tone target \"ป๊า\" embedded in a natural carrier sentence at -12 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_tone_pa_4_m18db",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -18,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ป๊า ให้ชัดเจน",
+      "durationMs": 900,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/tones/pa_five_tone_4.wav",
+      "phoneticMeta": {
+        "thaiFiveTone": {
+          "setId": "pa_five_tone",
+          "targetWord": "ป๊า",
+          "distractors": [
+            "ปา",
+            "ป่า",
+            "ป้า",
+            "ป๋า"
+          ]
+        }
+      },
+      "notes": "Central Thai five-tone target \"ป๊า\" embedded in a natural carrier sentence at -18 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_tone_pa_5",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ป๋า ให้ชัดเจน",
+      "durationMs": 900,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/tones/pa_five_tone_5.wav",
+      "phoneticMeta": {
+        "thaiFiveTone": {
+          "setId": "pa_five_tone",
+          "targetWord": "ป๋า",
+          "distractors": [
+            "ปา",
+            "ป่า",
+            "ป้า",
+            "ป๊า"
+          ]
+        }
+      },
+      "notes": "Central Thai five-tone target \"ป๋า\" embedded in a natural carrier sentence at -12 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_tone_pa_5_m18db",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -18,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ป๋า ให้ชัดเจน",
+      "durationMs": 900,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/tones/pa_five_tone_5.wav",
+      "phoneticMeta": {
+        "thaiFiveTone": {
+          "setId": "pa_five_tone",
+          "targetWord": "ป๋า",
+          "distractors": [
+            "ปา",
+            "ป่า",
+            "ป้า",
+            "ป๊า"
+          ]
+        }
+      },
+      "notes": "Central Thai five-tone target \"ป๋า\" embedded in a natural carrier sentence at -18 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_tone_kha_1",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า คา ให้ชัดเจน",
+      "durationMs": 900,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/tones/kha_five_tone_1.wav",
+      "phoneticMeta": {
+        "thaiFiveTone": {
+          "setId": "kha_five_tone",
+          "targetWord": "คา",
+          "distractors": [
+            "ข่า",
+            "ค่า",
+            "ค้า",
+            "ขา"
+          ]
+        }
+      },
+      "notes": "Central Thai five-tone target \"คา\" embedded in a natural carrier sentence at -12 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_tone_kha_1_m18db",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -18,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า คา ให้ชัดเจน",
+      "durationMs": 900,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/tones/kha_five_tone_1.wav",
+      "phoneticMeta": {
+        "thaiFiveTone": {
+          "setId": "kha_five_tone",
+          "targetWord": "คา",
+          "distractors": [
+            "ข่า",
+            "ค่า",
+            "ค้า",
+            "ขา"
+          ]
+        }
+      },
+      "notes": "Central Thai five-tone target \"คา\" embedded in a natural carrier sentence at -18 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_tone_kha_2",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ข่า ให้ชัดเจน",
+      "durationMs": 900,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/tones/kha_five_tone_2.wav",
+      "phoneticMeta": {
+        "thaiFiveTone": {
+          "setId": "kha_five_tone",
+          "targetWord": "ข่า",
+          "distractors": [
+            "คา",
+            "ค่า",
+            "ค้า",
+            "ขา"
+          ]
+        }
+      },
+      "notes": "Central Thai five-tone target \"ข่า\" embedded in a natural carrier sentence at -12 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_tone_kha_2_m18db",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -18,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ข่า ให้ชัดเจน",
+      "durationMs": 900,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/tones/kha_five_tone_2.wav",
+      "phoneticMeta": {
+        "thaiFiveTone": {
+          "setId": "kha_five_tone",
+          "targetWord": "ข่า",
+          "distractors": [
+            "คา",
+            "ค่า",
+            "ค้า",
+            "ขา"
+          ]
+        }
+      },
+      "notes": "Central Thai five-tone target \"ข่า\" embedded in a natural carrier sentence at -18 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_tone_kha_3",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ค่า ให้ชัดเจน",
+      "durationMs": 900,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/tones/kha_five_tone_3.wav",
+      "phoneticMeta": {
+        "thaiFiveTone": {
+          "setId": "kha_five_tone",
+          "targetWord": "ค่า",
+          "distractors": [
+            "คา",
+            "ข่า",
+            "ค้า",
+            "ขา"
+          ]
+        }
+      },
+      "notes": "Central Thai five-tone target \"ค่า\" embedded in a natural carrier sentence at -12 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_tone_kha_3_m18db",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -18,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ค่า ให้ชัดเจน",
+      "durationMs": 900,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/tones/kha_five_tone_3.wav",
+      "phoneticMeta": {
+        "thaiFiveTone": {
+          "setId": "kha_five_tone",
+          "targetWord": "ค่า",
+          "distractors": [
+            "คา",
+            "ข่า",
+            "ค้า",
+            "ขา"
+          ]
+        }
+      },
+      "notes": "Central Thai five-tone target \"ค่า\" embedded in a natural carrier sentence at -18 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_tone_kha_4",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ค้า ให้ชัดเจน",
+      "durationMs": 900,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/tones/kha_five_tone_4.wav",
+      "phoneticMeta": {
+        "thaiFiveTone": {
+          "setId": "kha_five_tone",
+          "targetWord": "ค้า",
+          "distractors": [
+            "คา",
+            "ข่า",
+            "ค่า",
+            "ขา"
+          ]
+        }
+      },
+      "notes": "Central Thai five-tone target \"ค้า\" embedded in a natural carrier sentence at -12 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_tone_kha_4_m18db",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -18,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ค้า ให้ชัดเจน",
+      "durationMs": 900,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/tones/kha_five_tone_4.wav",
+      "phoneticMeta": {
+        "thaiFiveTone": {
+          "setId": "kha_five_tone",
+          "targetWord": "ค้า",
+          "distractors": [
+            "คา",
+            "ข่า",
+            "ค่า",
+            "ขา"
+          ]
+        }
+      },
+      "notes": "Central Thai five-tone target \"ค้า\" embedded in a natural carrier sentence at -18 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_tone_kha_5",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ขา ให้ชัดเจน",
+      "durationMs": 900,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/tones/kha_five_tone_5.wav",
+      "phoneticMeta": {
+        "thaiFiveTone": {
+          "setId": "kha_five_tone",
+          "targetWord": "ขา",
+          "distractors": [
+            "คา",
+            "ข่า",
+            "ค่า",
+            "ค้า"
+          ]
+        }
+      },
+      "notes": "Central Thai five-tone target \"ขา\" embedded in a natural carrier sentence at -12 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_tone_kha_5_m18db",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -18,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ขา ให้ชัดเจน",
+      "durationMs": 900,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/tones/kha_five_tone_5.wav",
+      "phoneticMeta": {
+        "thaiFiveTone": {
+          "setId": "kha_five_tone",
+          "targetWord": "ขา",
+          "distractors": [
+            "คา",
+            "ข่า",
+            "ค่า",
+            "ค้า"
+          ]
+        }
+      },
+      "notes": "Central Thai five-tone target \"ขา\" embedded in a natural carrier sentence at -18 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_tone_khao_1",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ข่าว ให้ชัดเจน",
+      "durationMs": 900,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/tones/khao_pair_1.wav",
+      "phoneticMeta": {
+        "thaiFiveTone": {
+          "setId": "khao_pair",
+          "targetWord": "ข่าว",
+          "distractors": [
+            "ข้าว"
+          ]
+        }
+      },
+      "notes": "Central Thai five-tone target \"ข่าว\" embedded in a natural carrier sentence at -12 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_tone_khao_1_m18db",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -18,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ข่าว ให้ชัดเจน",
+      "durationMs": 900,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/tones/khao_pair_1.wav",
+      "phoneticMeta": {
+        "thaiFiveTone": {
+          "setId": "khao_pair",
+          "targetWord": "ข่าว",
+          "distractors": [
+            "ข้าว"
+          ]
+        }
+      },
+      "notes": "Central Thai five-tone target \"ข่าว\" embedded in a natural carrier sentence at -18 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_tone_khao_2",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ข้าว ให้ชัดเจน",
+      "durationMs": 900,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/tones/khao_pair_2.wav",
+      "phoneticMeta": {
+        "thaiFiveTone": {
+          "setId": "khao_pair",
+          "targetWord": "ข้าว",
+          "distractors": [
+            "ข่าว"
+          ]
+        }
+      },
+      "notes": "Central Thai five-tone target \"ข้าว\" embedded in a natural carrier sentence at -12 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_tone_khao_2_m18db",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -18,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ข้าว ให้ชัดเจน",
+      "durationMs": 900,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/tones/khao_pair_2.wav",
+      "phoneticMeta": {
+        "thaiFiveTone": {
+          "setId": "khao_pair",
+          "targetWord": "ข้าว",
+          "distractors": [
+            "ข่าว"
+          ]
+        }
+      },
+      "notes": "Central Thai five-tone target \"ข้าว\" embedded in a natural carrier sentence at -18 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_stop_ba_pa_pha_ba",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า บา ให้ชัดเจน",
+      "durationMs": 800,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/stops/ba_pa_pha_ba.wav",
+      "phoneticMeta": {
+        "thaiStopVoicing": {
+          "targetWord": "บา",
+          "category": "voiced",
+          "devoicedConfusable": "ปา",
+          "aspiratedConfusable": "พา"
+        }
+      },
+      "notes": "Central Thai 3-way stop voicing target \"บา\" (voiced) embedded in a natural carrier sentence at -12 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_stop_ba_pa_pha_ba_m18db",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -18,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า บา ให้ชัดเจน",
+      "durationMs": 800,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/stops/ba_pa_pha_ba.wav",
+      "phoneticMeta": {
+        "thaiStopVoicing": {
+          "targetWord": "บา",
+          "category": "voiced",
+          "devoicedConfusable": "ปา",
+          "aspiratedConfusable": "พา"
+        }
+      },
+      "notes": "Central Thai 3-way stop voicing target \"บา\" (voiced) embedded in a natural carrier sentence at -18 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_stop_ba_pa_pha_pa",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ปา ให้ชัดเจน",
+      "durationMs": 800,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/stops/ba_pa_pha_pa.wav",
+      "phoneticMeta": {
+        "thaiStopVoicing": {
+          "targetWord": "ปา",
+          "category": "voiceless_unaspirated",
+          "aspiratedConfusable": "พา"
+        }
+      },
+      "notes": "Central Thai 3-way stop voicing target \"ปา\" (voiceless_unaspirated) embedded in a natural carrier sentence at -12 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_stop_ba_pa_pha_pa_m18db",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -18,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ปา ให้ชัดเจน",
+      "durationMs": 800,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/stops/ba_pa_pha_pa.wav",
+      "phoneticMeta": {
+        "thaiStopVoicing": {
+          "targetWord": "ปา",
+          "category": "voiceless_unaspirated",
+          "aspiratedConfusable": "พา"
+        }
+      },
+      "notes": "Central Thai 3-way stop voicing target \"ปา\" (voiceless_unaspirated) embedded in a natural carrier sentence at -18 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_stop_ba_pa_pha_pha",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า พา ให้ชัดเจน",
+      "durationMs": 800,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/stops/ba_pa_pha_pha.wav",
+      "phoneticMeta": {
+        "thaiStopVoicing": {
+          "targetWord": "พา",
+          "category": "voiceless_aspirated",
+          "devoicedConfusable": "บา"
+        }
+      },
+      "notes": "Central Thai 3-way stop voicing target \"พา\" (voiceless_aspirated) embedded in a natural carrier sentence at -12 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_stop_ba_pa_pha_pha_m18db",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -18,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า พา ให้ชัดเจน",
+      "durationMs": 800,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/stops/ba_pa_pha_pha.wav",
+      "phoneticMeta": {
+        "thaiStopVoicing": {
+          "targetWord": "พา",
+          "category": "voiceless_aspirated",
+          "devoicedConfusable": "บา"
+        }
+      },
+      "notes": "Central Thai 3-way stop voicing target \"พา\" (voiceless_aspirated) embedded in a natural carrier sentence at -18 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_stop_da_ta_tha_da",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ดา ให้ชัดเจน",
+      "durationMs": 800,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/stops/da_ta_tha_da.wav",
+      "phoneticMeta": {
+        "thaiStopVoicing": {
+          "targetWord": "ดา",
+          "category": "voiced",
+          "devoicedConfusable": "ตา",
+          "aspiratedConfusable": "ทา"
+        }
+      },
+      "notes": "Central Thai 3-way stop voicing target \"ดา\" (voiced) embedded in a natural carrier sentence at -12 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_stop_da_ta_tha_da_m18db",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -18,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ดา ให้ชัดเจน",
+      "durationMs": 800,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/stops/da_ta_tha_da.wav",
+      "phoneticMeta": {
+        "thaiStopVoicing": {
+          "targetWord": "ดา",
+          "category": "voiced",
+          "devoicedConfusable": "ตา",
+          "aspiratedConfusable": "ทา"
+        }
+      },
+      "notes": "Central Thai 3-way stop voicing target \"ดา\" (voiced) embedded in a natural carrier sentence at -18 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_stop_da_ta_tha_ta",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ตา ให้ชัดเจน",
+      "durationMs": 800,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/stops/da_ta_tha_ta.wav",
+      "phoneticMeta": {
+        "thaiStopVoicing": {
+          "targetWord": "ตา",
+          "category": "voiceless_unaspirated",
+          "aspiratedConfusable": "ทา"
+        }
+      },
+      "notes": "Central Thai 3-way stop voicing target \"ตา\" (voiceless_unaspirated) embedded in a natural carrier sentence at -12 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_stop_da_ta_tha_ta_m18db",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -18,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ตา ให้ชัดเจน",
+      "durationMs": 800,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/stops/da_ta_tha_ta.wav",
+      "phoneticMeta": {
+        "thaiStopVoicing": {
+          "targetWord": "ตา",
+          "category": "voiceless_unaspirated",
+          "aspiratedConfusable": "ทา"
+        }
+      },
+      "notes": "Central Thai 3-way stop voicing target \"ตา\" (voiceless_unaspirated) embedded in a natural carrier sentence at -18 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_stop_da_ta_tha_tha",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ทา ให้ชัดเจน",
+      "durationMs": 800,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/stops/da_ta_tha_tha.wav",
+      "phoneticMeta": {
+        "thaiStopVoicing": {
+          "targetWord": "ทา",
+          "category": "voiceless_aspirated",
+          "devoicedConfusable": "ดา"
+        }
+      },
+      "notes": "Central Thai 3-way stop voicing target \"ทา\" (voiceless_aspirated) embedded in a natural carrier sentence at -12 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_stop_da_ta_tha_tha_m18db",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -18,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ทา ให้ชัดเจน",
+      "durationMs": 800,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/stops/da_ta_tha_tha.wav",
+      "phoneticMeta": {
+        "thaiStopVoicing": {
+          "targetWord": "ทา",
+          "category": "voiceless_aspirated",
+          "devoicedConfusable": "ดา"
+        }
+      },
+      "notes": "Central Thai 3-way stop voicing target \"ทา\" (voiceless_aspirated) embedded in a natural carrier sentence at -18 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_stop_bai_pai_phai_bai",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ใบ ให้ชัดเจน",
+      "durationMs": 800,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/stops/bai_pai_phai_bai.wav",
+      "phoneticMeta": {
+        "thaiStopVoicing": {
+          "targetWord": "ใบ",
+          "category": "voiced",
+          "devoicedConfusable": "ไป",
+          "aspiratedConfusable": "ไพ"
+        }
+      },
+      "notes": "Central Thai 3-way stop voicing target \"ใบ\" (voiced) embedded in a natural carrier sentence at -12 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_stop_bai_pai_phai_bai_m18db",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -18,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ใบ ให้ชัดเจน",
+      "durationMs": 800,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/stops/bai_pai_phai_bai.wav",
+      "phoneticMeta": {
+        "thaiStopVoicing": {
+          "targetWord": "ใบ",
+          "category": "voiced",
+          "devoicedConfusable": "ไป",
+          "aspiratedConfusable": "ไพ"
+        }
+      },
+      "notes": "Central Thai 3-way stop voicing target \"ใบ\" (voiced) embedded in a natural carrier sentence at -18 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_stop_bai_pai_phai_pai",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ไป ให้ชัดเจน",
+      "durationMs": 800,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/stops/bai_pai_phai_pai.wav",
+      "phoneticMeta": {
+        "thaiStopVoicing": {
+          "targetWord": "ไป",
+          "category": "voiceless_unaspirated",
+          "aspiratedConfusable": "ไพ"
+        }
+      },
+      "notes": "Central Thai 3-way stop voicing target \"ไป\" (voiceless_unaspirated) embedded in a natural carrier sentence at -12 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_stop_bai_pai_phai_pai_m18db",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -18,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ไป ให้ชัดเจน",
+      "durationMs": 800,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/stops/bai_pai_phai_pai.wav",
+      "phoneticMeta": {
+        "thaiStopVoicing": {
+          "targetWord": "ไป",
+          "category": "voiceless_unaspirated",
+          "aspiratedConfusable": "ไพ"
+        }
+      },
+      "notes": "Central Thai 3-way stop voicing target \"ไป\" (voiceless_unaspirated) embedded in a natural carrier sentence at -18 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_stop_bai_pai_phai_phai",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ไพ ให้ชัดเจน",
+      "durationMs": 800,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/stops/bai_pai_phai_phai.wav",
+      "phoneticMeta": {
+        "thaiStopVoicing": {
+          "targetWord": "ไพ",
+          "category": "voiceless_aspirated",
+          "devoicedConfusable": "ใบ"
+        }
+      },
+      "notes": "Central Thai 3-way stop voicing target \"ไพ\" (voiceless_aspirated) embedded in a natural carrier sentence at -12 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_stop_bai_pai_phai_phai_m18db",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -18,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ไพ ให้ชัดเจน",
+      "durationMs": 800,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/stops/bai_pai_phai_phai.wav",
+      "phoneticMeta": {
+        "thaiStopVoicing": {
+          "targetWord": "ไพ",
+          "category": "voiceless_aspirated",
+          "devoicedConfusable": "ใบ"
+        }
+      },
+      "notes": "Central Thai 3-way stop voicing target \"ไพ\" (voiceless_aspirated) embedded in a natural carrier sentence at -18 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_stop_du_tu_thu_du",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ดู ให้ชัดเจน",
+      "durationMs": 800,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/stops/du_tu_thu_du.wav",
+      "phoneticMeta": {
+        "thaiStopVoicing": {
+          "targetWord": "ดู",
+          "category": "voiced",
+          "devoicedConfusable": "ตู",
+          "aspiratedConfusable": "ทู"
+        }
+      },
+      "notes": "Central Thai 3-way stop voicing target \"ดู\" (voiced) embedded in a natural carrier sentence at -12 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_stop_du_tu_thu_du_m18db",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -18,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ดู ให้ชัดเจน",
+      "durationMs": 800,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/stops/du_tu_thu_du.wav",
+      "phoneticMeta": {
+        "thaiStopVoicing": {
+          "targetWord": "ดู",
+          "category": "voiced",
+          "devoicedConfusable": "ตู",
+          "aspiratedConfusable": "ทู"
+        }
+      },
+      "notes": "Central Thai 3-way stop voicing target \"ดู\" (voiced) embedded in a natural carrier sentence at -18 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_stop_du_tu_thu_tu",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ตู ให้ชัดเจน",
+      "durationMs": 800,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/stops/du_tu_thu_tu.wav",
+      "phoneticMeta": {
+        "thaiStopVoicing": {
+          "targetWord": "ตู",
+          "category": "voiceless_unaspirated",
+          "aspiratedConfusable": "ทู"
+        }
+      },
+      "notes": "Central Thai 3-way stop voicing target \"ตู\" (voiceless_unaspirated) embedded in a natural carrier sentence at -12 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_stop_du_tu_thu_tu_m18db",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -18,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ตู ให้ชัดเจน",
+      "durationMs": 800,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/stops/du_tu_thu_tu.wav",
+      "phoneticMeta": {
+        "thaiStopVoicing": {
+          "targetWord": "ตู",
+          "category": "voiceless_unaspirated",
+          "aspiratedConfusable": "ทู"
+        }
+      },
+      "notes": "Central Thai 3-way stop voicing target \"ตู\" (voiceless_unaspirated) embedded in a natural carrier sentence at -18 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_stop_du_tu_thu_thu",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ทู ให้ชัดเจน",
+      "durationMs": 800,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/stops/du_tu_thu_thu.wav",
+      "phoneticMeta": {
+        "thaiStopVoicing": {
+          "targetWord": "ทู",
+          "category": "voiceless_aspirated",
+          "devoicedConfusable": "ดู"
+        }
+      },
+      "notes": "Central Thai 3-way stop voicing target \"ทู\" (voiceless_aspirated) embedded in a natural carrier sentence at -12 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_stop_du_tu_thu_thu_m18db",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -18,
+      "ambientDba": 60,
+      "referenceText": "วันนี้ฉันจะพูดคำว่า ทู ให้ชัดเจน",
+      "durationMs": 800,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/thai_stress/stops/du_tu_thu_thu.wav",
+      "phoneticMeta": {
+        "thaiStopVoicing": {
+          "targetWord": "ทู",
+          "category": "voiceless_aspirated",
+          "devoicedConfusable": "ดู"
+        }
+      },
+      "notes": "Central Thai 3-way stop voicing target \"ทู\" (voiceless_aspirated) embedded in a natural carrier sentence at -18 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "thai_particle_khrap",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "ขอบคุณครับ",
+      "durationMs": 1100,
+      "sourceMode": "stereo_wav",
+      "stereoWav": "audio/tabletop/thai_stress/particles/khrap_m12db_stereo.wav",
+      "phoneticMeta": {
+        "expectedThaiFinalParticles": [
+          "ครับ"
+        ]
+      },
+      "notes": "Final polite/question particle recall at -12 dB (far-side, 60 dBA ambient); trailing particle attenuated -8 dB relative to the carrier phrase."
+    },
+    {
+      "turnId": "thai_particle_khrap_m18db",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -18,
+      "ambientDba": 60,
+      "referenceText": "ขอบคุณครับ",
+      "durationMs": 1100,
+      "sourceMode": "stereo_wav",
+      "stereoWav": "audio/tabletop/thai_stress/particles/khrap_m12db_stereo.wav",
+      "phoneticMeta": {
+        "expectedThaiFinalParticles": [
+          "ครับ"
+        ]
+      },
+      "notes": "Final polite/question particle recall at -18 dB (far-side, 60 dBA ambient); trailing particle attenuated -8 dB relative to the carrier phrase."
+    },
+    {
+      "turnId": "thai_particle_kha",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "สวัสดีค่ะ",
+      "durationMs": 1100,
+      "sourceMode": "stereo_wav",
+      "stereoWav": "audio/tabletop/thai_stress/particles/kha_m12db_stereo.wav",
+      "phoneticMeta": {
+        "expectedThaiFinalParticles": [
+          "ค่ะ"
+        ]
+      },
+      "notes": "Final polite/question particle recall at -12 dB (far-side, 60 dBA ambient); trailing particle attenuated -8 dB relative to the carrier phrase."
+    },
+    {
+      "turnId": "thai_particle_kha_m18db",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -18,
+      "ambientDba": 60,
+      "referenceText": "สวัสดีค่ะ",
+      "durationMs": 1100,
+      "sourceMode": "stereo_wav",
+      "stereoWav": "audio/tabletop/thai_stress/particles/kha_m12db_stereo.wav",
+      "phoneticMeta": {
+        "expectedThaiFinalParticles": [
+          "ค่ะ"
+        ]
+      },
+      "notes": "Final polite/question particle recall at -18 dB (far-side, 60 dBA ambient); trailing particle attenuated -8 dB relative to the carrier phrase."
+    },
+    {
+      "turnId": "thai_particle_kha_question",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "จริงหรือคะ",
+      "durationMs": 1100,
+      "sourceMode": "stereo_wav",
+      "stereoWav": "audio/tabletop/thai_stress/particles/kha_question_m12db_stereo.wav",
+      "phoneticMeta": {
+        "expectedThaiFinalParticles": [
+          "คะ"
+        ]
+      },
+      "notes": "Final polite/question particle recall at -12 dB (far-side, 60 dBA ambient); trailing particle attenuated -8 dB relative to the carrier phrase."
+    },
+    {
+      "turnId": "thai_particle_kha_question_m18db",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -18,
+      "ambientDba": 60,
+      "referenceText": "จริงหรือคะ",
+      "durationMs": 1100,
+      "sourceMode": "stereo_wav",
+      "stereoWav": "audio/tabletop/thai_stress/particles/kha_question_m12db_stereo.wav",
+      "phoneticMeta": {
+        "expectedThaiFinalParticles": [
+          "คะ"
+        ]
+      },
+      "notes": "Final polite/question particle recall at -18 dB (far-side, 60 dBA ambient); trailing particle attenuated -8 dB relative to the carrier phrase."
+    },
+    {
+      "turnId": "thai_particle_na",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "ไปนะ",
+      "durationMs": 1100,
+      "sourceMode": "stereo_wav",
+      "stereoWav": "audio/tabletop/thai_stress/particles/na_m12db_stereo.wav",
+      "phoneticMeta": {
+        "expectedThaiFinalParticles": [
+          "นะ"
+        ]
+      },
+      "notes": "Final polite/question particle recall at -12 dB (far-side, 60 dBA ambient); trailing particle attenuated -8 dB relative to the carrier phrase."
+    },
+    {
+      "turnId": "thai_particle_na_m18db",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -18,
+      "ambientDba": 60,
+      "referenceText": "ไปนะ",
+      "durationMs": 1100,
+      "sourceMode": "stereo_wav",
+      "stereoWav": "audio/tabletop/thai_stress/particles/na_m12db_stereo.wav",
+      "phoneticMeta": {
+        "expectedThaiFinalParticles": [
+          "นะ"
+        ]
+      },
+      "notes": "Final polite/question particle recall at -18 dB (far-side, 60 dBA ambient); trailing particle attenuated -8 dB relative to the carrier phrase."
+    },
+    {
+      "turnId": "thai_particle_na_khrap",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "ขอบคุณนะครับ",
+      "durationMs": 1100,
+      "sourceMode": "stereo_wav",
+      "stereoWav": "audio/tabletop/thai_stress/particles/na_khrap_m12db_stereo.wav",
+      "phoneticMeta": {
+        "expectedThaiFinalParticles": [
+          "นะครับ"
+        ]
+      },
+      "notes": "Final polite/question particle recall at -12 dB (far-side, 60 dBA ambient); trailing particle attenuated -8 dB relative to the carrier phrase."
+    },
+    {
+      "turnId": "thai_particle_na_khrap_m18db",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -18,
+      "ambientDba": 60,
+      "referenceText": "ขอบคุณนะครับ",
+      "durationMs": 1100,
+      "sourceMode": "stereo_wav",
+      "stereoWav": "audio/tabletop/thai_stress/particles/na_khrap_m12db_stereo.wav",
+      "phoneticMeta": {
+        "expectedThaiFinalParticles": [
+          "นะครับ"
+        ]
+      },
+      "notes": "Final polite/question particle recall at -18 dB (far-side, 60 dBA ambient); trailing particle attenuated -8 dB relative to the carrier phrase."
+    },
+    {
+      "turnId": "thai_particle_na_kha_question",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "ไปนะคะ",
+      "durationMs": 1100,
+      "sourceMode": "stereo_wav",
+      "stereoWav": "audio/tabletop/thai_stress/particles/na_kha_question_m12db_stereo.wav",
+      "phoneticMeta": {
+        "expectedThaiFinalParticles": [
+          "นะคะ"
+        ]
+      },
+      "notes": "Final polite/question particle recall at -12 dB (far-side, 60 dBA ambient); trailing particle attenuated -8 dB relative to the carrier phrase."
+    },
+    {
+      "turnId": "thai_particle_na_kha_question_m18db",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -18,
+      "ambientDba": 60,
+      "referenceText": "ไปนะคะ",
+      "durationMs": 1100,
+      "sourceMode": "stereo_wav",
+      "stereoWav": "audio/tabletop/thai_stress/particles/na_kha_question_m12db_stereo.wav",
+      "phoneticMeta": {
+        "expectedThaiFinalParticles": [
+          "นะคะ"
+        ]
+      },
+      "notes": "Final polite/question particle recall at -18 dB (far-side, 60 dBA ambient); trailing particle attenuated -8 dB relative to the carrier phrase."
+    },
+    {
+      "turnId": "thai_particle_na_kha",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "สวัสดีนะค่ะ",
+      "durationMs": 1100,
+      "sourceMode": "stereo_wav",
+      "stereoWav": "audio/tabletop/thai_stress/particles/na_kha_m12db_stereo.wav",
+      "phoneticMeta": {
+        "expectedThaiFinalParticles": [
+          "นะค่ะ"
+        ]
+      },
+      "notes": "Final polite/question particle recall at -12 dB (far-side, 60 dBA ambient); trailing particle attenuated -8 dB relative to the carrier phrase."
+    },
+    {
+      "turnId": "thai_particle_na_kha_m18db",
+      "subcorpus": "thai_stress",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -18,
+      "ambientDba": 60,
+      "referenceText": "สวัสดีนะค่ะ",
+      "durationMs": 1100,
+      "sourceMode": "stereo_wav",
+      "stereoWav": "audio/tabletop/thai_stress/particles/na_kha_m12db_stereo.wav",
+      "phoneticMeta": {
+        "expectedThaiFinalParticles": [
+          "นะค่ะ"
+        ]
+      },
+      "notes": "Final polite/question particle recall at -18 dB (far-side, 60 dBA ambient); trailing particle attenuated -8 dB relative to the carrier phrase."
+    },
+    {
+      "turnId": "et_quantity_kala_q1",
+      "subcorpus": "estonian_quantity",
+      "lang": "et",
+      "partnerLang": "et",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "Ma söön värske kala ära.",
+      "durationMs": 3200,
+      "sourceMode": "stereo_wav",
+      "phoneticMeta": {
+        "estonianQuantity": {
+          "pairId": "kala_kalla",
+          "expectedQuantity": "Q1",
+          "targetForm": "kala",
+          "distractorForms": [
+            "kalla"
+          ]
+        }
+      },
+      "stereoWav": "audio/tabletop/estonian_quantity/kala_q1_stereo.wav",
+      "notes": "Estonian Q1 quantity target \"kala\" in a clean carrier sentence at -12 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "et_quantity_kalla_q2",
+      "subcorpus": "estonian_quantity",
+      "lang": "et",
+      "partnerLang": "et",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "Ta kutsus kalla õue mängima.",
+      "durationMs": 3200,
+      "sourceMode": "dual_mono_wavs",
+      "phoneticMeta": {
+        "estonianQuantity": {
+          "pairId": "kala_kalla",
+          "expectedQuantity": "Q2",
+          "targetForm": "kalla",
+          "distractorForms": [
+            "kala"
+          ]
+        }
+      },
+      "nearWav": "audio/tabletop/estonian_quantity/kalla_q2_near.wav",
+      "farWav": "audio/tabletop/estonian_quantity/kalla_q2_far.wav",
+      "notes": "Estonian Q2 quantity target \"kalla\" in a clean carrier sentence at -12 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "et_quantity_kalla_q3",
+      "subcorpus": "estonian_quantity",
+      "lang": "et",
+      "partnerLang": "et",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "Me jalutasime kalla tänaval.",
+      "durationMs": 3200,
+      "sourceMode": "dual_mono_wavs",
+      "phoneticMeta": {
+        "estonianQuantity": {
+          "pairId": "kala_kalla",
+          "expectedQuantity": "Q3",
+          "targetForm": "kalla",
+          "distractorForms": [
+            "kala"
+          ]
+        }
+      },
+      "nearWav": "audio/tabletop/estonian_quantity/kalla_q3_near.wav",
+      "farWav": "audio/tabletop/estonian_quantity/kalla_q3_far.wav",
+      "notes": "Estonian Q3 quantity target \"kalla\" in a clean carrier sentence at -12 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "et_quantity_saada_q2",
+      "subcorpus": "estonian_quantity",
+      "lang": "et",
+      "partnerLang": "et",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "Ma soovin saada uue raamatu.",
+      "durationMs": 3200,
+      "sourceMode": "mono_wav",
+      "phoneticMeta": {
+        "estonianQuantity": {
+          "pairId": "saada_saada",
+          "expectedQuantity": "Q2",
+          "targetForm": "saada",
+          "distractorForms": [
+            "saata"
+          ]
+        }
+      },
+      "monoWav": "audio/tabletop/estonian_quantity/saada_q2.wav",
+      "notes": "Estonian Q2 quantity target \"saada\" in a clean carrier sentence at -12 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "et_quantity_saada_q3",
+      "subcorpus": "estonian_quantity",
+      "lang": "et",
+      "partnerLang": "et",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "Ta plaanib saada paremaks lauljaks.",
+      "durationMs": 3200,
+      "sourceMode": "mono_wav",
+      "phoneticMeta": {
+        "estonianQuantity": {
+          "pairId": "saada_saada",
+          "expectedQuantity": "Q3",
+          "targetForm": "saada",
+          "distractorForms": [
+            "saata"
+          ]
+        }
+      },
+      "monoWav": "audio/tabletop/estonian_quantity/saada_q3.wav",
+      "notes": "Estonian Q3 quantity target \"saada\" in a clean carrier sentence at -12 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "et_quantity_sade_q1",
+      "subcorpus": "estonian_quantity",
+      "lang": "et",
+      "partnerLang": "et",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "Vihma sade tegi tänava märjaks.",
+      "durationMs": 3200,
+      "sourceMode": "stereo_wav",
+      "phoneticMeta": {
+        "estonianQuantity": {
+          "pairId": "sade_saate",
+          "expectedQuantity": "Q1",
+          "targetForm": "sade",
+          "distractorForms": [
+            "saate"
+          ]
+        }
+      },
+      "stereoWav": "audio/tabletop/estonian_quantity/sade_q1_stereo.wav",
+      "notes": "Estonian Q1 quantity target \"sade\" in a clean carrier sentence at -12 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "et_quantity_saate_q3",
+      "subcorpus": "estonian_quantity",
+      "lang": "et",
+      "partnerLang": "et",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 60,
+      "referenceText": "Kas te saate homme tulla?",
+      "durationMs": 3200,
+      "sourceMode": "dual_mono_wavs",
+      "phoneticMeta": {
+        "estonianQuantity": {
+          "pairId": "sade_saate",
+          "expectedQuantity": "Q3",
+          "targetForm": "saate",
+          "distractorForms": [
+            "sade"
+          ]
+        }
+      },
+      "nearWav": "audio/tabletop/estonian_quantity/saate_q3_near.wav",
+      "farWav": "audio/tabletop/estonian_quantity/saate_q3_far.wav",
+      "notes": "Estonian Q3 quantity target \"saate\" in a clean carrier sentence at -12 dB far-side asymmetry with 60 dBA ambient noise."
+    },
+    {
+      "turnId": "erle_quiet_room_12s_th",
+      "subcorpus": "erle_single_talk",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "near",
+      "asymmetryDb": 0,
+      "ambientDba": 35,
+      "referenceText": "สวัสดีค่ะ นี่คือการทดสอบเสียงพูดเดี่ยวในห้องเงียบเป็นเวลาสิบเจ็ดวินาที",
+      "durationMs": 17000,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/erle/quiet_room_12s_th/processed.wav",
+      "ttsReferenceWav": "audio/tabletop/erle/quiet_room_12s_th/tts_reference.wav",
+      "measurementRawWav": "audio/tabletop/erle/quiet_room_12s_th/measurement_raw.wav",
+      "postVpioRawWav": "audio/tabletop/erle/quiet_room_12s_th/post_vpio_raw.wav",
+      "ttsText": "สวัสดีค่ะ นี่คือการทดสอบเสียงพูดเดี่ยวในห้องเงียบเป็นเวลาสิบเจ็ดวินาที",
+      "isQuietRoomSingleTalk": true,
+      "adaptationWindowMs": 5000,
+      "measureWindowMs": 12000,
+      "notes": "Quiet-room ERLE at 35 dBA ambient: 17 s total with a 5 s adaptation window followed by a 12 s measurement window."
+    },
+    {
+      "turnId": "erle_quiet_room_12s_en",
+      "subcorpus": "erle_single_talk",
+      "lang": "en",
+      "partnerLang": "en",
+      "side": "near",
+      "asymmetryDb": 0,
+      "ambientDba": 35,
+      "referenceText": "Hello, this is a seventeen second single talk quiet room echo return loss test.",
+      "durationMs": 17000,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/erle/quiet_room_12s_en/processed.wav",
+      "ttsReferenceWav": "audio/tabletop/erle/quiet_room_12s_en/tts_reference.wav",
+      "measurementRawWav": "audio/tabletop/erle/quiet_room_12s_en/measurement_raw.wav",
+      "postVpioRawWav": "audio/tabletop/erle/quiet_room_12s_en/post_vpio_raw.wav",
+      "ttsText": "Hello, this is a seventeen second single talk quiet room echo return loss test.",
+      "isQuietRoomSingleTalk": true,
+      "adaptationWindowMs": 5000,
+      "measureWindowMs": 12000,
+      "notes": "Quiet-room ERLE at 35 dBA ambient: 17 s total with a 5 s adaptation window followed by a 12 s measurement window."
+    },
+    {
+      "turnId": "bargein_th_yes_kha",
+      "subcorpus": "barge_in_double_talk",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 32,
+      "referenceText": "ใช่ค่ะ",
+      "durationMs": 1600,
+      "sourceMode": "dual_mono_wavs",
+      "nearWav": "audio/tabletop/barge_in/th_yes_kha_near.wav",
+      "farWav": "audio/tabletop/barge_in/th_yes_kha_far.wav",
+      "ttsText": "สวัสดีค่ะ ยินดีต้อนรับสู่การทดสอบเสียงแบบเต็มดูเพล็กซ์",
+      "ttsReferenceWav": "audio/tabletop/barge_in/th_yes_kha_tts_reference.wav",
+      "overlapOffsetMs": -250,
+      "phoneticMeta": {
+        "expectedFirstWord": "ใช่ค่ะ"
+      },
+      "notes": "Full-duplex -250 ms TTS overlap barge-in interruption: \"ใช่ค่ะ\"."
+    },
+    {
+      "turnId": "bargein_th_khrap",
+      "subcorpus": "barge_in_double_talk",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 32,
+      "referenceText": "ครับ",
+      "durationMs": 1600,
+      "sourceMode": "dual_mono_wavs",
+      "nearWav": "audio/tabletop/barge_in/th_khrap_near.wav",
+      "farWav": "audio/tabletop/barge_in/th_khrap_far.wav",
+      "ttsText": "กรุณาฟังข้อความแปลนี้ให้จบก่อนนะคะ",
+      "ttsReferenceWav": "audio/tabletop/barge_in/th_khrap_tts_reference.wav",
+      "overlapOffsetMs": -250,
+      "phoneticMeta": {
+        "expectedFirstWord": "ครับ"
+      },
+      "notes": "Full-duplex -250 ms TTS overlap barge-in interruption: \"ครับ\"."
+    },
+    {
+      "turnId": "bargein_th_wait",
+      "subcorpus": "barge_in_double_talk",
+      "lang": "th",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 32,
+      "referenceText": "เดี๋ยวก่อน",
+      "durationMs": 1600,
+      "sourceMode": "dual_mono_wavs",
+      "nearWav": "audio/tabletop/barge_in/th_wait_near.wav",
+      "farWav": "audio/tabletop/barge_in/th_wait_far.wav",
+      "ttsText": "ระบบกำลังประมวลผลข้อความถัดไปค่ะ",
+      "ttsReferenceWav": "audio/tabletop/barge_in/th_wait_tts_reference.wav",
+      "overlapOffsetMs": -250,
+      "phoneticMeta": {
+        "expectedFirstWord": "เดี๋ยวก่อน"
+      },
+      "notes": "Full-duplex -250 ms TTS overlap barge-in interruption: \"เดี๋ยวก่อน\"."
+    },
+    {
+      "turnId": "bargein_et_oota",
+      "subcorpus": "barge_in_double_talk",
+      "lang": "et",
+      "partnerLang": "et",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 32,
+      "referenceText": "Oota",
+      "durationMs": 1600,
+      "sourceMode": "dual_mono_wavs",
+      "nearWav": "audio/tabletop/barge_in/et_oota_near.wav",
+      "farWav": "audio/tabletop/barge_in/et_oota_far.wav",
+      "ttsText": "Tere, tere tulemast täisduplekskõne testimisele.",
+      "ttsReferenceWav": "audio/tabletop/barge_in/et_oota_tts_reference.wav",
+      "overlapOffsetMs": -250,
+      "phoneticMeta": {
+        "expectedFirstWord": "Oota"
+      },
+      "notes": "Full-duplex -250 ms TTS overlap barge-in interruption: \"Oota\"."
+    },
+    {
+      "turnId": "bargein_et_jah",
+      "subcorpus": "barge_in_double_talk",
+      "lang": "et",
+      "partnerLang": "et",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 32,
+      "referenceText": "Jah",
+      "durationMs": 1600,
+      "sourceMode": "dual_mono_wavs",
+      "nearWav": "audio/tabletop/barge_in/et_jah_near.wav",
+      "farWav": "audio/tabletop/barge_in/et_jah_far.wav",
+      "ttsText": "Palun kuulake järgmine lause lõpuni.",
+      "ttsReferenceWav": "audio/tabletop/barge_in/et_jah_tts_reference.wav",
+      "overlapOffsetMs": -250,
+      "phoneticMeta": {
+        "expectedFirstWord": "Jah"
+      },
+      "notes": "Full-duplex -250 ms TTS overlap barge-in interruption: \"Jah\"."
+    },
+    {
+      "turnId": "bargein_en_wait",
+      "subcorpus": "barge_in_double_talk",
+      "lang": "en",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": -12,
+      "ambientDba": 32,
+      "referenceText": "Wait",
+      "durationMs": 1600,
+      "sourceMode": "dual_mono_wavs",
+      "nearWav": "audio/tabletop/barge_in/en_wait_near.wav",
+      "farWav": "audio/tabletop/barge_in/en_wait_far.wav",
+      "ttsText": "Hello, welcome to the full duplex barge-in evaluation.",
+      "ttsReferenceWav": "audio/tabletop/barge_in/en_wait_tts_reference.wav",
+      "overlapOffsetMs": -250,
+      "phoneticMeta": {
+        "expectedFirstWord": "Wait"
+      },
+      "notes": "Full-duplex -250 ms TTS overlap barge-in interruption: \"Wait\"."
+    },
+    {
+      "turnId": "gather_male_120hz_m46dbfs",
+      "subcorpus": "gathering_f0",
+      "lang": "en",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": 0,
+      "ambientDba": 26,
+      "referenceText": "This is a quiet gathering speaker sample for male pitch estimation at minus forty six dBFS.",
+      "durationMs": 6000,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/gathering/male_120hz_m46dbfs.wav",
+      "speakerId": "far_male_120hz",
+      "expectedSpeakerGender": "male",
+      "groundTruthF0Hz": 120,
+      "expectedDbfs": -46,
+      "notes": "Gathering Mode far-side clean voice sample for YIN F0 and voice-clone harvest."
+    },
+    {
+      "turnId": "gather_male_120hz_m48dbfs",
+      "subcorpus": "gathering_f0",
+      "lang": "en",
+      "partnerLang": "en",
+      "side": "far",
+      "asymmetryDb": 0,
+      "ambientDba": 26,
+      "referenceText": "This is another quiet gathering voice sample at minus forty eight dBFS.",
+      "durationMs": 6000,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/gathering/male_120hz_m48dbfs.wav",
+      "speakerId": "far_male_120hz",
+      "expectedSpeakerGender": "male",
+      "groundTruthF0Hz": 120,
+      "expectedDbfs": -48,
+      "notes": "Gathering Mode far-side clean voice sample for YIN F0 and voice-clone harvest."
+    },
+    {
+      "turnId": "gather_female_210hz_m46dbfs",
+      "subcorpus": "gathering_f0",
+      "lang": "et",
+      "partnerLang": "et",
+      "side": "far",
+      "asymmetryDb": 0,
+      "ambientDba": 26,
+      "referenceText": "See on vaikne koosoleku kõnenäidis naishääle kõrguse hindamiseks.",
+      "durationMs": 6000,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/gathering/female_210hz_m46dbfs.wav",
+      "speakerId": "far_female_210hz",
+      "expectedSpeakerGender": "female",
+      "groundTruthF0Hz": 210,
+      "expectedDbfs": -46,
+      "notes": "Gathering Mode far-side clean voice sample for YIN F0 and voice-clone harvest."
+    },
+    {
+      "turnId": "gather_female_210hz_m48dbfs",
+      "subcorpus": "gathering_f0",
+      "lang": "et",
+      "partnerLang": "et",
+      "side": "far",
+      "asymmetryDb": 0,
+      "ambientDba": 26,
+      "referenceText": "Veel üks vaikne naishääle näidis miinus nelikümmend kaheksa dBFS tasemel.",
+      "durationMs": 6000,
+      "sourceMode": "mono_wav",
+      "monoWav": "audio/tabletop/gathering/female_210hz_m48dbfs.wav",
+      "speakerId": "far_female_210hz",
+      "expectedSpeakerGender": "female",
+      "groundTruthF0Hz": 210,
+      "expectedDbfs": -48,
+      "notes": "Gathering Mode far-side clean voice sample for YIN F0 and voice-clone harvest."
+    }
+  ]
+}

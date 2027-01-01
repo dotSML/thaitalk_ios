@@ -146,8 +146,59 @@ public struct AudioCaptureConfig: Sendable {
     /// True in Auto mode when the active engine is Soniox STT-backed and keeps the
     /// socket alive via JSON ping/pong rather than requiring continuous audio frames.
     public var isSonioxIdlePauseEligible: Bool = false
+    /// Tier 2 / T3.1 / Stage E tabletop DSP & benchmark toggles (all default ON for tabletop/Gathering).
+    public var sileroVadEnabled: Bool = true
+    /// CoreML compute units for Silero VAD: "cpuOnly" (default) or "cpuAndNeuralEngine".
+    public var sileroComputeUnits: String = "cpuOnly"
+    /// Upgrade capture HPF from 65 Hz 2nd-order to 75 Hz 4th-order Butterworth cascade.
+    public var captureHpfOrder4: Bool = true
+    /// VAD-gated, turn-aware slow upward leveler (+12 dB max, unity >= -27 dBFS).
+    public var upwardLevelerEnabled: Bool = true
+    /// 1 ms sub-frame median outlier meter + isolated mechanical impulse clamp (<= 3 ms).
+    public var impulseClampEnabled: Bool = true
+    /// Two-tier barge-in controller (Tier A reversible duck 0.5x, Tier B sustained/token stop).
+    public var twoTierBargeInEnabled: Bool = true
+    /// Emit KPA2 frames with embedded VAD/leveler/status telemetry when server negotiates v2.
+    public var kpa2Enabled: Bool = true
+    /// Record on-device Stage E tabletop benchmark JSONL + WAVs under Documents/TabletopBenchmarks.
+    public var benchmarkRecordingEnabled: Bool = false
 
     public init() {}
+}
+
+/// Per-20ms-frame telemetry sidecar aligned with emitted PCM16 capture frames for KPA2 & Stage E logging.
+public struct CaptureFrameTelemetry: Sendable, Equatable {
+    public let sequence: UInt32
+    public let timestampMs: Double
+    public let frameRms: Double
+    public let medRms: Double
+    public let sileroSpeechProb: Double
+    public let levelerGainDb: Double
+    public let isPlaybackActive: Bool
+    public let isVpioConverged: Bool
+    public let isImpulseClamped: Bool
+
+    public init(
+        sequence: UInt32,
+        timestampMs: Double,
+        frameRms: Double,
+        medRms: Double,
+        sileroSpeechProb: Double,
+        levelerGainDb: Double,
+        isPlaybackActive: Bool,
+        isVpioConverged: Bool,
+        isImpulseClamped: Bool
+    ) {
+        self.sequence = sequence
+        self.timestampMs = timestampMs
+        self.frameRms = frameRms
+        self.medRms = medRms
+        self.sileroSpeechProb = sileroSpeechProb
+        self.levelerGainDb = levelerGainDb
+        self.isPlaybackActive = isPlaybackActive
+        self.isVpioConverged = isVpioConverged
+        self.isImpulseClamped = isImpulseClamped
+    }
 }
 
 /// Logical owner of the shared audio engine's single-slot callbacks.
@@ -169,6 +220,8 @@ public struct AudioEngineOwnershipLease: Sendable, Equatable {
 
 public struct AudioEngineCallbacks: Sendable {
     public var onCaptureFrame: (@Sendable (CaptureFrameEvent) -> Void)?
+    public var onCaptureFrameTelemetry: (@Sendable ([CaptureFrameTelemetry]) -> Void)?
+    public var onBargeInStopRequested: (@Sendable () -> Void)?
     public var onPlaybackStateChanged: (@Sendable (PlaybackStateEvent) -> Void)?
     public var onEngineError: (@Sendable (String) -> Void)?
     public var onMutedSpeechDetected: (@Sendable () -> Void)?
@@ -179,6 +232,8 @@ public struct AudioEngineCallbacks: Sendable {
 
     public init(
         onCaptureFrame: (@Sendable (CaptureFrameEvent) -> Void)? = nil,
+        onCaptureFrameTelemetry: (@Sendable ([CaptureFrameTelemetry]) -> Void)? = nil,
+        onBargeInStopRequested: (@Sendable () -> Void)? = nil,
         onPlaybackStateChanged: (@Sendable (PlaybackStateEvent) -> Void)? = nil,
         onEngineError: (@Sendable (String) -> Void)? = nil,
         onMutedSpeechDetected: (@Sendable () -> Void)? = nil,
@@ -186,6 +241,8 @@ public struct AudioEngineCallbacks: Sendable {
         onStateChanged: (@Sendable () -> Void)? = nil
     ) {
         self.onCaptureFrame = onCaptureFrame
+        self.onCaptureFrameTelemetry = onCaptureFrameTelemetry
+        self.onBargeInStopRequested = onBargeInStopRequested
         self.onPlaybackStateChanged = onPlaybackStateChanged
         self.onEngineError = onEngineError
         self.onMutedSpeechDetected = onMutedSpeechDetected

@@ -10,6 +10,7 @@
     "lint": "tsc --noEmit && oxlint --type-aware && eslint .",
     "test": "tsx --test \"server/**/*.test.ts\" && tsx --test \"evals/**/*.test.ts\"",
     "eval": "tsx evals/run.ts",
+    "eval:tabletop": "tsx evals/tabletop.ts",
     "eval:validate": "tsx evals/validate.ts",
     "eval:gate": "tsx evals/validate.ts --offline-gate"
   },

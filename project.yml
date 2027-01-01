@@ -43,7 +43,13 @@ targets:
           - App/Khuu.entitlements
           - App/Khuu.Sideload.entitlements
           - App/PrivacyInfo.xcprivacy
+          - Resources/Models
       - path: Khuu/App/PrivacyInfo.xcprivacy
+        buildPhase: resources
+      - path: Khuu/Resources/Models/SileroVAD.mlmodelc
+        buildPhase: resources
+        type: folder
+      - path: Khuu/Resources/Models/LICENSE-silero-vad.txt
         buildPhase: resources
     dependencies:
       - package: KhuuCore
