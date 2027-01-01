@@ -22,6 +22,10 @@ public struct LiveSpeechGateConfig: Sendable, Equatable {
     public var conversationalHoldMs: Double?
     public var comfortFloorGain: Double?
     public var comfortFloorCrossfadeMs: Double?
+    public var vadFastOnsetProb: Double?
+    public var vadSoftOnsetProb: Double?
+    public var vadSoftOnsetChunks: Int?
+    public var vadHangoverMs: Double?
 
     public init(
         idleRmsMin: Double? = nil,
@@ -35,7 +39,11 @@ public struct LiveSpeechGateConfig: Sendable, Equatable {
         postPlaybackOpenWindowMs: Double? = nil,
         conversationalHoldMs: Double? = nil,
         comfortFloorGain: Double? = nil,
-        comfortFloorCrossfadeMs: Double? = nil
+        comfortFloorCrossfadeMs: Double? = nil,
+        vadFastOnsetProb: Double? = nil,
+        vadSoftOnsetProb: Double? = nil,
+        vadSoftOnsetChunks: Int? = nil,
+        vadHangoverMs: Double? = nil
     ) {
         self.idleRmsMin = idleRmsMin
         self.idleFloorMult = idleFloorMult
@@ -49,6 +57,10 @@ public struct LiveSpeechGateConfig: Sendable, Equatable {
         self.conversationalHoldMs = conversationalHoldMs
         self.comfortFloorGain = comfortFloorGain
         self.comfortFloorCrossfadeMs = comfortFloorCrossfadeMs
+        self.vadFastOnsetProb = vadFastOnsetProb
+        self.vadSoftOnsetProb = vadSoftOnsetProb
+        self.vadSoftOnsetChunks = vadSoftOnsetChunks
+        self.vadHangoverMs = vadHangoverMs
     }
 }
 
@@ -76,6 +88,11 @@ public struct SpeechGateFrameInput: Sendable {
     /// Full-duplex live sessions with confirmed hardware AEC: speaker playback is acoustically
     /// cancelled, so it must never close an open gate or raise barge-in thresholds.
     public let fullDuplexAec: Bool
+    /// Neural VAD speech probability for this frame. When non-nil and finite the gate uses
+    /// VAD-driven onset/hangover policy instead of legacy RMS onset detection.
+    public let vadSpeechProbability: Double?
+    /// True when a new 32 ms VAD chunk was evaluated for this frame.
+    public let vadChunkAdvanced: Bool
 
     public init(
         pcmBase64: String,
@@ -95,7 +112,9 @@ public struct SpeechGateFrameInput: Sendable {
         coalescePreRoll: Bool = true,
         applyBoundaryFade: Bool = true,
         config: LiveSpeechGateConfig? = nil,
-        fullDuplexAec: Bool = false
+        fullDuplexAec: Bool = false,
+        vadSpeechProbability: Double? = nil,
+        vadChunkAdvanced: Bool = false
     ) {
         self.pcmBase64 = pcmBase64
         self.silenceBase64 = silenceBase64
@@ -115,6 +134,8 @@ public struct SpeechGateFrameInput: Sendable {
         self.applyBoundaryFade = applyBoundaryFade
         self.config = config
         self.fullDuplexAec = fullDuplexAec
+        self.vadSpeechProbability = vadSpeechProbability
+        self.vadChunkAdvanced = vadChunkAdvanced
     }
 }
 
@@ -143,6 +164,11 @@ public struct SpeechGateRawFrameInput: Sendable {
     /// Full-duplex live sessions with confirmed AEC: treat playback as acoustically cancelled
     /// so an open gate is never slammed shut when speaker playback starts mid-sentence.
     public let fullDuplexAec: Bool
+    /// Neural VAD speech probability for this frame. When non-nil and finite the gate uses
+    /// VAD-driven onset/hangover policy instead of legacy RMS onset detection.
+    public let vadSpeechProbability: Double?
+    /// True when a new 32 ms VAD chunk was evaluated for this frame.
+    public let vadChunkAdvanced: Bool
 
     public init(
         pcm16: Data,
@@ -163,7 +189,9 @@ public struct SpeechGateRawFrameInput: Sendable {
         applyBoundaryFade: Bool = true,
         config: LiveSpeechGateConfig? = nil,
         upstreamSilenceSuppressed: Bool = false,
-        fullDuplexAec: Bool = false
+        fullDuplexAec: Bool = false,
+        vadSpeechProbability: Double? = nil,
+        vadChunkAdvanced: Bool = false
     ) {
         self.pcm16 = pcm16
         self.silencePCM16 = silencePCM16
@@ -184,6 +212,8 @@ public struct SpeechGateRawFrameInput: Sendable {
         self.config = config
         self.upstreamSilenceSuppressed = upstreamSilenceSuppressed
         self.fullDuplexAec = fullDuplexAec
+        self.vadSpeechProbability = vadSpeechProbability
+        self.vadChunkAdvanced = vadChunkAdvanced
     }
 }
 
@@ -197,6 +227,14 @@ public struct SpeechGateFrameResult: Sendable, Equatable {
     /// hangover tail where `gateOpen` stays true while the gate drains.
     public let isActiveSpeech: Bool
     public let streamState: SpeechGateStreamState
+    /// True on the frame transitioning from idle/non-speech into active speech, flushing pre-roll.
+    public let isNewTurnOnset: Bool
+    /// Number of logical pre-roll frames prepended ahead of the current frame in the emitted
+    /// audio (`framesPCM16` / `framesToSend`).
+    public let flushedPreRollFrameCount: Int
+    /// Aligned one-to-one with emitted audio frames, carrying each frame's
+    /// `vadSpeechProbability` (`nil` when VAD probability was unavailable for that frame).
+    public let frameProbabilities: [Double?]
 
     public init(
         framesToSend: [String],
@@ -204,7 +242,10 @@ public struct SpeechGateFrameResult: Sendable, Equatable {
         gateOpen: Bool,
         hasSpeechInTurn: Bool,
         isActiveSpeech: Bool = false,
-        streamState: SpeechGateStreamState = .closedSilence
+        streamState: SpeechGateStreamState = .closedSilence,
+        isNewTurnOnset: Bool = false,
+        flushedPreRollFrameCount: Int = 0,
+        frameProbabilities: [Double?] = []
     ) {
         self.framesToSend = framesToSend
         self.framesPCM16 = framesPCM16
@@ -212,6 +253,9 @@ public struct SpeechGateFrameResult: Sendable, Equatable {
         self.hasSpeechInTurn = hasSpeechInTurn
         self.isActiveSpeech = isActiveSpeech
         self.streamState = streamState
+        self.isNewTurnOnset = isNewTurnOnset
+        self.flushedPreRollFrameCount = flushedPreRollFrameCount
+        self.frameProbabilities = frameProbabilities
     }
 }
 
@@ -229,30 +273,56 @@ public final class LiveSpeechGate: Sendable {
     public static let defaultConversationalHoldMs: Double = 0
     public static let defaultComfortFloorGain: Double = 0.0
     public static let defaultComfortFloorCrossfadeMs: Double = 30
+    public static let defaultVadFastOnsetProb: Double = 0.45
+    public static let defaultVadSoftOnsetProb: Double = 0.28
+    public static let defaultVadSoftOnsetChunks: Int = 2
+    public static let defaultVadHangoverMs: Double = 1_900
 
     private struct FramePayload: Sendable, Equatable {
         let pcm16: Data
         let originalBase64: String?
         let isDecodableBase64: Bool
+        /// Speech probability associated with this captured frame for output metadata alignment.
+        let vadProbability: Double?
 
-        static func raw(_ data: Data) -> FramePayload {
-            FramePayload(pcm16: data, originalBase64: nil, isDecodableBase64: true)
+        static func raw(_ data: Data, vadProbability: Double? = nil) -> FramePayload {
+            FramePayload(
+                pcm16: data,
+                originalBase64: nil,
+                isDecodableBase64: true,
+                vadProbability: vadProbability
+            )
         }
 
-        static func legacy(_ base64: String) -> FramePayload {
+        static func legacy(_ base64: String, vadProbability: Double? = nil) -> FramePayload {
             guard let decoded = Data(base64Encoded: base64) else {
-                return FramePayload(pcm16: Data(), originalBase64: base64, isDecodableBase64: false)
+                return FramePayload(
+                    pcm16: Data(),
+                    originalBase64: base64,
+                    isDecodableBase64: false,
+                    vadProbability: vadProbability
+                )
             }
             let canonical = decoded.base64EncodedString()
             return FramePayload(
                 pcm16: decoded,
                 originalBase64: canonical == base64 ? nil : base64,
-                isDecodableBase64: true
+                isDecodableBase64: true,
+                vadProbability: vadProbability
             )
         }
 
         var base64Representation: String {
             originalBase64 ?? pcm16.base64EncodedString()
+        }
+
+        func withVadProbability(_ probability: Double?) -> FramePayload {
+            FramePayload(
+                pcm16: pcm16,
+                originalBase64: originalBase64,
+                isDecodableBase64: isDecodableBase64,
+                vadProbability: probability
+            )
         }
     }
 
@@ -261,6 +331,9 @@ public final class LiveSpeechGate: Sendable {
         let samples: Int
         /// True when an idle silence frame was already sent upstream for this captured audio.
         let sentAsSilence: Bool
+        /// Speech probability observed on this buffered frame so pre-roll flushes keep
+        /// `frameProbabilities` aligned with emitted frames.
+        let vadProbability: Double?
     }
 
     private enum GatePhase: Equatable, Sendable {
@@ -299,6 +372,10 @@ public final class LiveSpeechGate: Sendable {
         var pendingSilenceSkipSamples: Int = 0
         var phase: GatePhase = .idle
         var consecutiveSoftMs: Double = 0
+        /// Consecutive soft-VAD chunks accumulated toward soft onset.
+        var vadConsecutiveSoftChunks: Int = 0
+        /// Accumulated duration of soft-VAD frames when the caller does not report chunk advance.
+        var vadSoftAccumulatedMs: Double = 0
         var lastGateOpenAtMs: Double = 0
         var wasPlaybackActive: Bool = false
         var streamingMode: StreamingMode = .legacy
@@ -359,6 +436,10 @@ public final class LiveSpeechGate: Sendable {
         let effectiveConversationalHoldMs: Double
         let effectiveComfortFloorGain: Double
         let effectiveComfortFloorCrossfadeMs: Double
+        let effectiveVadFastOnsetProb: Double
+        let effectiveVadSoftOnsetProb: Double
+        let effectiveVadSoftOnsetChunks: Int
+        let effectiveVadHangoverMs: Double
     }
 
     private let maxPlaybackPreRollSamples16k = Int(round((referenceSampleRate * playbackPreRollMs) / 1000.0))
@@ -411,6 +492,21 @@ public final class LiveSpeechGate: Sendable {
             Self.pickNonNegative(input.config?.conversationalHoldMs, config.conversationalHoldMs)
         let effectiveConversationalHoldMs = explicitConversationalHoldMs
             ?? (effectiveComfortFloorGain > 0 ? Self.defaultConversationalHoldMs : 0.0)
+        let effectiveVadFastOnsetProb =
+            Self.pickNonNegative(input.config?.vadFastOnsetProb, config.vadFastOnsetProb)
+            ?? Self.defaultVadFastOnsetProb
+        let effectiveVadSoftOnsetProb =
+            Self.pickNonNegative(input.config?.vadSoftOnsetProb, config.vadSoftOnsetProb)
+            ?? Self.defaultVadSoftOnsetProb
+        let inputVadSoftOnsetChunks = input.config?.vadSoftOnsetChunks.flatMap { $0 >= 0 ? $0 : nil }
+        let effectiveVadSoftOnsetChunks =
+            inputVadSoftOnsetChunks ?? config.vadSoftOnsetChunks ?? Self.defaultVadSoftOnsetChunks
+        let configuredVadHangoverMs =
+            Self.pickNonNegative(input.config?.vadHangoverMs, config.vadHangoverMs)
+            ?? Self.defaultVadHangoverMs
+        let effectiveVadHangoverMs = (input.playbackActive && !effectiveOpenStreamDuringAecPlayback)
+            ? effectivePlaybackHangoverMs
+            : configuredVadHangoverMs
 
         let safeNowMs = input.nowMs.isFinite ? input.nowMs : KhuuTiming.monotonicNowMs
         let frameRms = input.frameRms.isFinite ? input.frameRms : 0.0
@@ -520,7 +616,11 @@ public final class LiveSpeechGate: Sendable {
             effectivePostPlaybackOpenWindowMs: effectivePostPlaybackOpenWindowMs,
             effectiveConversationalHoldMs: effectiveConversationalHoldMs,
             effectiveComfortFloorGain: effectiveComfortFloorGain,
-            effectiveComfortFloorCrossfadeMs: effectiveComfortFloorCrossfadeMs
+            effectiveComfortFloorCrossfadeMs: effectiveComfortFloorCrossfadeMs,
+            effectiveVadFastOnsetProb: effectiveVadFastOnsetProb,
+            effectiveVadSoftOnsetProb: effectiveVadSoftOnsetProb,
+            effectiveVadSoftOnsetChunks: effectiveVadSoftOnsetChunks,
+            effectiveVadHangoverMs: effectiveVadHangoverMs
         )
     }
 
@@ -553,6 +653,18 @@ public final class LiveSpeechGate: Sendable {
             if let v = config.comfortFloorCrossfadeMs, v.isFinite, v >= 0 {
                 next.comfortFloorCrossfadeMs = v
             }
+            if let v = config.vadFastOnsetProb, v.isFinite, v >= 0 {
+                next.vadFastOnsetProb = v
+            }
+            if let v = config.vadSoftOnsetProb, v.isFinite, v >= 0 {
+                next.vadSoftOnsetProb = v
+            }
+            if let v = config.vadSoftOnsetChunks, v >= 0 {
+                next.vadSoftOnsetChunks = v
+            }
+            if let v = config.vadHangoverMs, v.isFinite, v >= 0 {
+                next.vadHangoverMs = v
+            }
         }
         let resolved = next
         lock.withLock { state in
@@ -568,6 +680,8 @@ public final class LiveSpeechGate: Sendable {
         state.preRoll.removeAll()
         state.preRollSamples = 0
         state.consecutiveSoftMs = 0
+        state.vadConsecutiveSoftChunks = 0
+        state.vadSoftAccumulatedMs = 0
         let hadSpeech = state.phase.hasSpeechInTurn
         state.phase = hadSpeech ? .closedAfterSpeech : .idle
         state.wasPlaybackActive = false
@@ -582,6 +696,8 @@ public final class LiveSpeechGate: Sendable {
             state.pendingSilenceSkipSamples = 0
             state.phase = .idle
             state.consecutiveSoftMs = 0
+            state.vadConsecutiveSoftChunks = 0
+            state.vadSoftAccumulatedMs = 0
             state.lastGateOpenAtMs = 0
             state.wasPlaybackActive = false
             state.streamingMode = .legacy
@@ -621,6 +737,8 @@ public final class LiveSpeechGate: Sendable {
             // ongoing turn; once the gate is fully closed, the next turn starts clean.
             if !state.phase.isOpen {
                 state.phase = .idle
+                state.vadConsecutiveSoftChunks = 0
+                state.vadSoftAccumulatedMs = 0
             }
         }
     }
@@ -668,9 +786,11 @@ public final class LiveSpeechGate: Sendable {
             gateOpen: Bool,
             hasSpeechInTurn: Bool,
             isActiveSpeech: Bool,
-            streamState: SpeechGateStreamState
+            streamState: SpeechGateStreamState,
+            isNewTurnOnset: Bool,
+            flushedPreRollFrameCount: Int
         )
-        case coalescePreRoll([FramePayload])
+        case coalescePreRoll([FramePayload], preRollFrameCount: Int)
         case boundaryFade(payload: FramePayload, sampleRate: Double, hasSpeechInTurn: Bool)
     }
 
@@ -680,6 +800,12 @@ public final class LiveSpeechGate: Sendable {
         let hasSpeechInTurn: Bool
         let isActiveSpeech: Bool
         let streamState: SpeechGateStreamState
+        let isNewTurnOnset: Bool
+        let flushedPreRollFrameCount: Int
+
+        var frameProbabilities: [Double?] {
+            frames.map(\.vadProbability)
+        }
     }
 
     private static func appendPreRollEntry(
@@ -698,7 +824,8 @@ public final class LiveSpeechGate: Sendable {
             PreRollEntry(
                 payload: payload,
                 samples: samples,
-                sentAsSilence: sentAsSilence
+                sentAsSilence: sentAsSilence,
+                vadProbability: payload.vadProbability
             )
         )
         state.preRollSamples += samples
@@ -732,7 +859,42 @@ public final class LiveSpeechGate: Sendable {
         if coalesced.count == raw.count, zip(coalesced, raw).allSatisfy({ $0 == $1 }) {
             return payloads
         }
-        return coalesced.map(FramePayload.raw)
+        // When frames are merged, attribute each output buffer the strongest (max) speech
+        // probability among the input frames contributing bytes to it. This keeps
+        // `frameProbabilities.count == emittedFrameCount` even in the coalesced onset flush.
+        let probabilities: [Double?]
+        if coalesced.count == 1 {
+            probabilities = [payloads.compactMap(\.vadProbability).max()]
+        } else {
+            var bucketValues = Array(repeating: [Double](), count: coalesced.count)
+            var offsets: [Int] = []
+            var runningOffset = 0
+            for data in coalesced {
+                offsets.append(runningOffset)
+                runningOffset += data.count
+            }
+            var inputOffset = 0
+            for payload in payloads {
+                let evenLength = payload.pcm16.count - (payload.pcm16.count % 2)
+                guard evenLength >= 2 else { continue }
+                let start = inputOffset
+                let end = inputOffset + evenLength
+                if let probability = payload.vadProbability {
+                    for index in 0..<coalesced.count {
+                        let outputStart = offsets[index]
+                        let outputEnd = outputStart + coalesced[index].count
+                        if start < outputEnd && end > outputStart {
+                            bucketValues[index].append(probability)
+                        }
+                    }
+                }
+                inputOffset = end
+            }
+            probabilities = bucketValues.map { $0.max() }
+        }
+        return zip(coalesced, probabilities).map { data, probability in
+            FramePayload.raw(data, vadProbability: probability)
+        }
     }
 
     private static func rawInput(
@@ -758,7 +920,9 @@ public final class LiveSpeechGate: Sendable {
             coalescePreRoll: input.coalescePreRoll,
             applyBoundaryFade: input.applyBoundaryFade,
             config: input.config,
-            fullDuplexAec: input.fullDuplexAec
+            fullDuplexAec: input.fullDuplexAec,
+            vadSpeechProbability: input.vadSpeechProbability,
+            vadChunkAdvanced: input.vadChunkAdvanced
         )
     }
 
@@ -783,7 +947,10 @@ public final class LiveSpeechGate: Sendable {
             gateOpen: outcome.gateOpen,
             hasSpeechInTurn: outcome.hasSpeechInTurn,
             isActiveSpeech: outcome.isActiveSpeech,
-            streamState: outcome.streamState
+            streamState: outcome.streamState,
+            isNewTurnOnset: outcome.isNewTurnOnset,
+            flushedPreRollFrameCount: outcome.flushedPreRollFrameCount,
+            frameProbabilities: outcome.frameProbabilities
         )
     }
 
@@ -800,7 +967,10 @@ public final class LiveSpeechGate: Sendable {
             gateOpen: outcome.gateOpen,
             hasSpeechInTurn: outcome.hasSpeechInTurn,
             isActiveSpeech: outcome.isActiveSpeech,
-            streamState: outcome.streamState
+            streamState: outcome.streamState,
+            isNewTurnOnset: outcome.isNewTurnOnset,
+            flushedPreRollFrameCount: outcome.flushedPreRollFrameCount,
+            frameProbabilities: outcome.frameProbabilities
         )
     }
 
@@ -809,6 +979,11 @@ public final class LiveSpeechGate: Sendable {
         pcmPayload: FramePayload,
         silencePayload: FramePayload
     ) -> RawGateOutcome {
+        // Non-finite probabilities are ignored so they can never poison gate state; the
+        // finite value is carried onto emitted payloads for 1:1 metadata alignment.
+        let frameVadProbability = input.vadSpeechProbability.flatMap { $0.isFinite ? $0 : nil }
+        let taggedPcmPayload = pcmPayload.withVadProbability(frameVadProbability)
+        let taggedSilencePayload = silencePayload.withVadProbability(frameVadProbability)
         let action: EvalAction = lock.withLock { state in
             let params = Self.resolveParameters(
                 input: input,
@@ -820,6 +995,8 @@ public final class LiveSpeechGate: Sendable {
 
             if params.effectivePlaybackActive && !state.wasPlaybackActive {
                 state.consecutiveSoftMs = 0
+                state.vadConsecutiveSoftChunks = 0
+                state.vadSoftAccumulatedMs = 0
                 while !state.preRoll.isEmpty && state.preRollSamples > params.maxPlaybackPreRollSamples {
                     let removed = state.preRoll.removeFirst()
                     state.preRollSamples = max(0, state.preRollSamples - removed.samples)
@@ -913,9 +1090,60 @@ public final class LiveSpeechGate: Sendable {
                 )
             }
 
+            let vadProbability: Double? = frameVadProbability.map { min(1.0, max(0.0, $0)) }
+            var vadActiveSpeech: Bool?
+            if let probability = vadProbability {
+                let meetsFast = probability >= params.effectiveVadFastOnsetProb
+                let meetsSoft = probability >= params.effectiveVadSoftOnsetProb
+                let counterCap = max(1, params.effectiveVadSoftOnsetChunks)
+                if !meetsSoft {
+                    state.vadConsecutiveSoftChunks = 0
+                    state.vadSoftAccumulatedMs = 0
+                } else if meetsFast {
+                    state.vadConsecutiveSoftChunks = 0
+                    state.vadSoftAccumulatedMs = 0
+                } else if input.vadChunkAdvanced {
+                    state.vadConsecutiveSoftChunks = min(counterCap, state.vadConsecutiveSoftChunks + 1)
+                    state.vadSoftAccumulatedMs = 0
+                } else {
+                    state.vadSoftAccumulatedMs += max(0, params.frameStepMs)
+                    if state.vadSoftAccumulatedMs >= 32.0 {
+                        let increments = max(
+                            1,
+                            Int(floor(state.vadSoftAccumulatedMs / 32.0))
+                        )
+                        state.vadConsecutiveSoftChunks = min(
+                            counterCap,
+                            state.vadConsecutiveSoftChunks + increments
+                        )
+                        state.vadSoftAccumulatedMs -= Double(increments) * 32.0
+                    }
+                }
+                let softOnsetReady = meetsSoft
+                    && state.vadConsecutiveSoftChunks >= params.effectiveVadSoftOnsetChunks
+                if wasOpenAtStart {
+                    vadActiveSpeech = meetsSoft || meetsFast
+                } else {
+                    vadActiveSpeech = meetsFast || softOnsetReady
+                }
+            }
+
             let activeSpeechDetected: Bool
             let frameIsActiveSpeech: Bool
-            if params.fullDuplexAecPlaybackActive {
+            if let vadActiveSpeech {
+                if params.fullDuplexAecPlaybackActive
+                    && wasOpenAtStart
+                    && !params.effectiveOpenStreamDuringAecPlayback {
+                    // Preserve legacy full-duplex behavior: an acoustically-cancelled
+                    // playback session never slams an already-open gate shut.
+                    activeSpeechDetected = true
+                    frameIsActiveSpeech = input.isProcessorSpeech
+                        || params.frameRms >= params.effectiveActiveThreshold
+                } else {
+                    activeSpeechDetected = vadActiveSpeech
+                    frameIsActiveSpeech = vadActiveSpeech
+                }
+            } else if params.fullDuplexAecPlaybackActive {
                 if wasOpenAtStart {
                     if params.effectiveOpenStreamDuringAecPlayback {
                         // In conversational open-stream mode keep the gate/UI speech flags
@@ -964,13 +1192,16 @@ public final class LiveSpeechGate: Sendable {
                 let wasClosed = !state.phase.isOpen
                 state.streamingMode = inPlaybackOpenWindow ? .playbackOpen : .legacy
                 state.phase = .open(
-                    hangoverRemainingMs: params.effectivePlaybackActive
-                        ? params.effectivePlaybackHangoverMs
-                        : params.effectiveHangoverMs
+                    hangoverRemainingMs: vadProbability != nil
+                        ? params.effectiveVadHangoverMs
+                        : (params.effectivePlaybackActive
+                            ? params.effectivePlaybackHangoverMs
+                            : params.effectiveHangoverMs)
                 )
                 state.lastGateOpenAtMs = params.safeNowMs
 
                 if wasClosed && !state.preRoll.isEmpty {
+                    let flushedPreRollFrameCount = state.preRoll.count
                     var flushed = state.preRoll.map(\.payload)
                     // Only frames whose time was already represented by upstream silence add to
                     // the audio-clock debt. Frames captured during debt repayment were never sent.
@@ -985,25 +1216,32 @@ public final class LiveSpeechGate: Sendable {
                     )
                     state.preRoll.removeAll()
                     state.preRollSamples = 0
-                    flushed.append(pcmPayload)
+                    flushed.append(taggedPcmPayload)
                     if input.coalescePreRoll {
-                        return .coalescePreRoll(flushed)
+                        return .coalescePreRoll(
+                            flushed,
+                            preRollFrameCount: flushedPreRollFrameCount
+                        )
                     }
                     return .direct(
                         frames: flushed,
                         gateOpen: true,
                         hasSpeechInTurn: true,
                         isActiveSpeech: frameIsActiveSpeech,
-                        streamState: .unitySpeech
+                        streamState: .unitySpeech,
+                        isNewTurnOnset: true,
+                        flushedPreRollFrameCount: flushedPreRollFrameCount
                     )
                 }
 
                 return .direct(
-                    frames: [pcmPayload],
+                    frames: [taggedPcmPayload],
                     gateOpen: true,
                     hasSpeechInTurn: true,
                     isActiveSpeech: frameIsActiveSpeech,
-                    streamState: .unitySpeech
+                    streamState: .unitySpeech,
+                    isNewTurnOnset: wasClosed,
+                    flushedPreRollFrameCount: 0
                 )
             }
 
@@ -1013,11 +1251,13 @@ public final class LiveSpeechGate: Sendable {
                     state.phase = .open(hangoverRemainingMs: hangoverRemainingMs)
                     state.lastGateOpenAtMs = params.safeNowMs
                     return .direct(
-                        frames: [pcmPayload],
+                        frames: [taggedPcmPayload],
                         gateOpen: true,
                         hasSpeechInTurn: state.phase.hasSpeechInTurn,
                         isActiveSpeech: false,
-                        streamState: .unitySpeech
+                        streamState: .unitySpeech,
+                        isNewTurnOnset: false,
+                        flushedPreRollFrameCount: 0
                     )
                 }
             }
@@ -1037,11 +1277,13 @@ public final class LiveSpeechGate: Sendable {
                 state.preRollSamples = 0
                 state.pendingSilenceSkipSamples = 0
                 return .direct(
-                    frames: [pcmPayload],
+                    frames: [taggedPcmPayload],
                     gateOpen: false,
                     hasSpeechInTurn: closedHasSpeechInTurn,
                     isActiveSpeech: false,
-                    streamState: .unityPlaybackOpen
+                    streamState: .unityPlaybackOpen,
+                    isNewTurnOnset: false,
+                    flushedPreRollFrameCount: 0
                 )
             }
 
@@ -1052,6 +1294,9 @@ public final class LiveSpeechGate: Sendable {
                 sampleRate: params.safeSampleRate
             )
             let hangoverExpiredThisFrame = wasOpenAtStart
+            let hangoverOffsetForHoldMs = vadProbability != nil
+                ? params.effectiveVadHangoverMs
+                : params.effectiveHangoverMs
             var startHoldRemainingMs: Double?
             var shouldStartCrossfade = false
             var shouldEmitFloorDirectly = false
@@ -1063,7 +1308,7 @@ public final class LiveSpeechGate: Sendable {
                     if params.effectiveConversationalHoldMs > 0 {
                         let remaining = max(
                             0,
-                            params.effectiveConversationalHoldMs - params.effectiveHangoverMs
+                            params.effectiveConversationalHoldMs - hangoverOffsetForHoldMs
                         )
                         if remaining > 0 {
                             startHoldRemainingMs = remaining
@@ -1090,11 +1335,13 @@ public final class LiveSpeechGate: Sendable {
                     state.preRoll.removeAll()
                     state.preRollSamples = 0
                     return .direct(
-                        frames: [pcmPayload],
+                        frames: [taggedPcmPayload],
                         gateOpen: false,
                         hasSpeechInTurn: closedHasSpeechInTurn,
                         isActiveSpeech: false,
-                        streamState: .unityConversationalHold
+                        streamState: .unityConversationalHold,
+                        isNewTurnOnset: false,
+                        flushedPreRollFrameCount: 0
                     )
                 }
                 if floorActive {
@@ -1110,7 +1357,7 @@ public final class LiveSpeechGate: Sendable {
                     shouldEmitFloorDirectly = true
                 } else {
                     let ramp = PCMCodec.applyGainRampPCM16(
-                        pcmPayload.pcm16,
+                        taggedPcmPayload.pcm16,
                         startGain: 1.0,
                         endGain: effectiveFloorGain,
                         rampTotalSamples: crossfadeTotal,
@@ -1121,11 +1368,18 @@ public final class LiveSpeechGate: Sendable {
                         ? .comfortFloor
                         : .comfortCrossfade(offsetSamples: nextOffset)
                     return .direct(
-                        frames: [FramePayload.raw(ramp.data)],
+                        frames: [
+                            FramePayload.raw(
+                                ramp.data,
+                                vadProbability: taggedPcmPayload.vadProbability
+                            )
+                        ],
                         gateOpen: false,
                         hasSpeechInTurn: closedHasSpeechInTurn,
                         isActiveSpeech: false,
-                        streamState: .comfortCrossfade
+                        streamState: .comfortCrossfade,
+                        isNewTurnOnset: false,
+                        flushedPreRollFrameCount: 0
                     )
                 }
             case .comfortFloor:
@@ -1139,7 +1393,7 @@ public final class LiveSpeechGate: Sendable {
                     if params.effectiveConversationalHoldMs > 0 {
                         let remaining = max(
                             0,
-                            params.effectiveConversationalHoldMs - params.effectiveHangoverMs
+                            params.effectiveConversationalHoldMs - hangoverOffsetForHoldMs
                         )
                         if remaining > 0 {
                             startHoldRemainingMs = remaining
@@ -1167,11 +1421,13 @@ public final class LiveSpeechGate: Sendable {
                 state.preRoll.removeAll()
                 state.preRollSamples = 0
                 return .direct(
-                    frames: [pcmPayload],
+                    frames: [taggedPcmPayload],
                     gateOpen: false,
                     hasSpeechInTurn: closedHasSpeechInTurn,
                     isActiveSpeech: false,
-                    streamState: .unityConversationalHold
+                    streamState: .unityConversationalHold,
+                    isNewTurnOnset: false,
+                    flushedPreRollFrameCount: 0
                 )
             }
 
@@ -1181,7 +1437,7 @@ public final class LiveSpeechGate: Sendable {
                     shouldEmitFloorDirectly = true
                 } else {
                     let ramp = PCMCodec.applyGainRampPCM16(
-                        pcmPayload.pcm16,
+                        taggedPcmPayload.pcm16,
                         startGain: 1.0,
                         endGain: effectiveFloorGain,
                         rampTotalSamples: crossfadeTotal,
@@ -1192,11 +1448,18 @@ public final class LiveSpeechGate: Sendable {
                         ? .comfortFloor
                         : .comfortCrossfade(offsetSamples: nextOffset)
                     return .direct(
-                        frames: [FramePayload.raw(ramp.data)],
+                        frames: [
+                            FramePayload.raw(
+                                ramp.data,
+                                vadProbability: taggedPcmPayload.vadProbability
+                            )
+                        ],
                         gateOpen: false,
                         hasSpeechInTurn: closedHasSpeechInTurn,
                         isActiveSpeech: false,
-                        streamState: .comfortCrossfade
+                        streamState: .comfortCrossfade,
+                        isNewTurnOnset: false,
+                        flushedPreRollFrameCount: 0
                     )
                 }
             }
@@ -1212,7 +1475,7 @@ public final class LiveSpeechGate: Sendable {
                 }
                 Self.appendPreRollEntry(
                     state: &state,
-                    payload: pcmPayload,
+                    payload: taggedPcmPayload,
                     samples: params.safeSamples,
                     limitSamples: params.maxIdlePreRollSamples,
                     sentAsSilence: !skipFrame && !input.upstreamSilenceSuppressed
@@ -1223,18 +1486,23 @@ public final class LiveSpeechGate: Sendable {
                         gateOpen: false,
                         hasSpeechInTurn: closedHasSpeechInTurn,
                         isActiveSpeech: false,
-                        streamState: .comfortFloor
+                        streamState: .comfortFloor,
+                        isNewTurnOnset: false,
+                        flushedPreRollFrameCount: 0
                     )
                 }
                 let scaled = FramePayload.raw(
-                    PCMCodec.scalePCM16(pcmPayload.pcm16, gain: effectiveFloorGain)
+                    PCMCodec.scalePCM16(taggedPcmPayload.pcm16, gain: effectiveFloorGain),
+                    vadProbability: taggedPcmPayload.vadProbability
                 )
                 return .direct(
                     frames: [scaled],
                     gateOpen: false,
                     hasSpeechInTurn: closedHasSpeechInTurn,
                     isActiveSpeech: false,
-                    streamState: .comfortFloor
+                    streamState: .comfortFloor,
+                    isNewTurnOnset: false,
+                    flushedPreRollFrameCount: 0
                 )
             }
 
@@ -1242,7 +1510,7 @@ public final class LiveSpeechGate: Sendable {
 
             if willApplyBoundaryFade {
                 return .boundaryFade(
-                    payload: pcmPayload,
+                    payload: taggedPcmPayload,
                     sampleRate: params.safeSampleRate,
                     hasSpeechInTurn: state.phase.hasSpeechInTurn
                 )
@@ -1261,9 +1529,10 @@ public final class LiveSpeechGate: Sendable {
             } else {
                 state.preRoll.append(
                     PreRollEntry(
-                        payload: pcmPayload,
+                        payload: taggedPcmPayload,
                         samples: params.safeSamples,
-                        sentAsSilence: !skipIdleSilence && !input.upstreamSilenceSuppressed
+                        sentAsSilence: !skipIdleSilence && !input.upstreamSilenceSuppressed,
+                        vadProbability: taggedPcmPayload.vadProbability
                     )
                 )
                 state.preRollSamples += params.safeSamples
@@ -1283,16 +1552,20 @@ public final class LiveSpeechGate: Sendable {
                     gateOpen: false,
                     hasSpeechInTurn: state.phase.hasSpeechInTurn,
                     isActiveSpeech: false,
-                    streamState: .closedSilence
+                    streamState: .closedSilence,
+                    isNewTurnOnset: false,
+                    flushedPreRollFrameCount: 0
                 )
             }
 
             return .direct(
-                frames: [silencePayload],
+                frames: [taggedSilencePayload],
                 gateOpen: false,
                 hasSpeechInTurn: state.phase.hasSpeechInTurn,
                 isActiveSpeech: false,
-                streamState: .closedSilence
+                streamState: .closedSilence,
+                isNewTurnOnset: false,
+                flushedPreRollFrameCount: 0
             )
         }
 
@@ -1302,22 +1575,28 @@ public final class LiveSpeechGate: Sendable {
             let gateOpen,
             let hasSpeechInTurn,
             let isActiveSpeech,
-            let streamState
+            let streamState,
+            let isNewTurnOnset,
+            let flushedPreRollFrameCount
         ):
             return RawGateOutcome(
                 frames: frames,
                 gateOpen: gateOpen,
                 hasSpeechInTurn: hasSpeechInTurn,
                 isActiveSpeech: isActiveSpeech,
-                streamState: streamState
+                streamState: streamState,
+                isNewTurnOnset: isNewTurnOnset,
+                flushedPreRollFrameCount: flushedPreRollFrameCount
             )
-        case .coalescePreRoll(let flushed):
+        case .coalescePreRoll(let flushed, let preRollFrameCount):
             return RawGateOutcome(
                 frames: Self.coalescePayloads(flushed),
                 gateOpen: true,
                 hasSpeechInTurn: true,
                 isActiveSpeech: true,
-                streamState: .unitySpeech
+                streamState: .unitySpeech,
+                isNewTurnOnset: true,
+                flushedPreRollFrameCount: preRollFrameCount
             )
         case .boundaryFade(let payload, let sampleRate, let hasSpeechInTurn):
             let faded: FramePayload
@@ -1327,7 +1606,8 @@ public final class LiveSpeechGate: Sendable {
                         payload.pcm16,
                         fadeMs: Self.boundaryFadeMs,
                         sampleRate: sampleRate
-                    )
+                    ),
+                    vadProbability: payload.vadProbability
                 )
             } else {
                 faded = payload
@@ -1337,7 +1617,9 @@ public final class LiveSpeechGate: Sendable {
                 gateOpen: false,
                 hasSpeechInTurn: hasSpeechInTurn,
                 isActiveSpeech: false,
-                streamState: .closedSilence
+                streamState: .closedSilence,
+                isNewTurnOnset: false,
+                flushedPreRollFrameCount: 0
             )
         }
     }
