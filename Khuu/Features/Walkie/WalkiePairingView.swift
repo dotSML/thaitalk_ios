@@ -12,6 +12,7 @@ public struct WalkiePairingView: View {
     public let partnerLanguage: PartnerLanguage
     public let defaultTone: ToneRegister
     public let hapticsEnabled: Bool
+    public let showsHubDock: Bool
     public let onBack: () -> Void
 
     @State private var roomCodeInput: String = ""
@@ -24,6 +25,7 @@ public struct WalkiePairingView: View {
         partnerLanguage: PartnerLanguage,
         defaultTone: ToneRegister,
         hapticsEnabled: Bool = true,
+        showsHubDock: Bool = false,
         onBack: @escaping () -> Void
     ) {
         self.walkieVM = walkieVM
@@ -31,6 +33,7 @@ public struct WalkiePairingView: View {
         self.partnerLanguage = partnerLanguage
         self.defaultTone = defaultTone
         self.hapticsEnabled = hapticsEnabled
+        self.showsHubDock = showsHubDock
         self.onBack = onBack
     }
 
@@ -142,7 +145,9 @@ public struct WalkiePairingView: View {
                 }
                 .frame(maxWidth: 540)
                 .frame(maxWidth: .infinity)
-                .padding(16)
+                .padding(.horizontal, 16)
+                .padding(.top, 16)
+                .padding(.bottom, showsHubDock ? BangkokMetrics.hubDockBottomClearance : 16)
             }
         }
         .background(KhuuTheme.canvasBackground(colorScheme))
@@ -410,7 +415,7 @@ public struct WalkiePairingView: View {
                     }
                     .foregroundStyle(KhuuTheme.accentText(for: .en, colorScheme))
                     .frame(width: 64, height: 50)
-                    .background(Tw.blue600.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .background(Tw.teal600.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(copy.scanTitle)

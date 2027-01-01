@@ -1,0 +1,34 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "bangkok.nav.primary" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Primary" } },
+        "et" : { "stringUnit" : { "state" : "translated", "value" : "Peamine" } },
+        "th" : { "stringUnit" : { "state" : "translated", "value" : "เมนูหลัก" } }
+      }
+    },
+    "bangkok.tab.live" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Live" } },
+        "et" : { "stringUnit" : { "state" : "translated", "value" : "Otsetõlge" } },
+        "th" : { "stringUnit" : { "state" : "translated", "value" : "ไลฟ์" } }
+      }
+    },
+    "bangkok.tab.translate" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Translate" } },
+        "et" : { "stringUnit" : { "state" : "translated", "value" : "Tõlgi" } },
+        "th" : { "stringUnit" : { "state" : "translated", "value" : "แปล" } }
+      }
+    },
+    "bangkok.tab.walkie" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Walkie" } },
+        "et" : { "stringUnit" : { "state" : "translated", "value" : "Walkie" } },
+        "th" : { "stringUnit" : { "state" : "translated", "value" : "วอล์กกี้" } }
+      }
+    }
+  },
+  "version" : "1.0"
+}

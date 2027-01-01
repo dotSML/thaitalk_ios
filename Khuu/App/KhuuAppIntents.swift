@@ -8,6 +8,7 @@ public final class AppIntentLaunchCoordinator {
     public static let shared = AppIntentLaunchCoordinator()
 
     public enum PendingAction: Sendable, Equatable {
+        case openTranslate(prefillText: String?)
         case startLive
         case startGathering
         case openWalkie
@@ -72,6 +73,23 @@ public struct StartKhuuGatheringIntent: AppIntent {
     @MainActor
     public func perform() async throws -> some IntentResult {
         AppIntentLaunchCoordinator.shared.trigger(.startGathering)
+        return .result()
+    }
+}
+
+public struct OpenKhuuTextTranslateIntent: AppIntent {
+    public static let title: LocalizedStringResource = "Open Text Translate"
+    public static let description = IntentDescription("Opens Khuu Text Translate powered by Bangkok.")
+    public static let openAppWhenRun: Bool = true
+
+    @Parameter(title: "Text to Translate")
+    public var text: String?
+
+    public init() {}
+
+    @MainActor
+    public func perform() async throws -> some IntentResult {
+        AppIntentLaunchCoordinator.shared.trigger(.openTranslate(prefillText: text))
         return .result()
     }
 }

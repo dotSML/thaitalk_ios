@@ -245,7 +245,7 @@ public struct PartnerTurnStageView: View {
         let emphasizesSourceWhileTranslating = isIncoming && !hasPrimary && !secondaryText.isEmpty
         let fullLen = max(maxLiveLen, committed.count + provisional.count)
         let size = displaySize(forLength: fullLen)
-        let dotColor = isIncoming ? Tw.emerald500 : (lang == .th ? Tw.teal500 : Tw.blue500)
+        let dotColor = isIncoming ? Tw.emerald500 : (lang == .th ? KhuuTheme.sunsetAccent(colorScheme) : Tw.teal500)
 
         if hasPrimary {
             HStack(alignment: .lastTextBaseline, spacing: 6) {

@@ -213,6 +213,7 @@ public struct CaptureFrameTelemetry: Sendable, Equatable {
 public enum AudioEngineCallbackOwner: String, Sendable, Equatable {
     case conversation
     case walkie
+    case textTranslateDictation
 }
 
 /// Lease proving a ViewModel currently owns the engine's callback slots.

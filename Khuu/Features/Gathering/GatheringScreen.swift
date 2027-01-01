@@ -9,6 +9,7 @@ public struct GatheringScreen: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Bindable public var vm: ConversationViewModel
     public let onExitGathering: () -> Void
+    public let onOpenTranslate: () -> Void
     public let onOpenLiveSettings: () -> Void
     public let onOpenServerSettings: () -> Void
     public let onOpenDevSettings: () -> Void
@@ -22,12 +23,14 @@ public struct GatheringScreen: View {
     public init(
         vm: ConversationViewModel,
         onExitGathering: @escaping () -> Void,
+        onOpenTranslate: @escaping () -> Void = {},
         onOpenLiveSettings: @escaping () -> Void,
         onOpenServerSettings: @escaping () -> Void,
         onOpenDevSettings: @escaping () -> Void = {}
     ) {
         self.vm = vm
         self.onExitGathering = onExitGathering
+        self.onOpenTranslate = onOpenTranslate
         self.onOpenLiveSettings = onOpenLiveSettings
         self.onOpenServerSettings = onOpenServerSettings
         self.onOpenDevSettings = onOpenDevSettings
@@ -250,6 +253,9 @@ public struct GatheringScreen: View {
 
     private var overflowMenu: some View {
         Menu {
+            Button(action: onOpenTranslate) {
+                Label(uiLang == .th ? "แปลข้อความ" : (uiLang == .et ? "Tekstitõlge" : "Text Translate"), systemImage: "character.bubble")
+            }
             Button(action: onOpenServerSettings) {
                 Label(spineCopy.serverAudioLabel, systemImage: "server.rack")
             }

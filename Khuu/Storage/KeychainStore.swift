@@ -159,6 +159,7 @@ internal final class InMemoryKeychainBacking: KeychainBacking, @unchecked Sendab
 public final class KeychainStore: Sendable {
     public enum SecretKey: Sendable {
         case serverBaseURL
+        case bangkokBaseURL
         case backendAPIToken
         case deviceId
         case walkieMemberToken(roomCode: String, serverScope: String)
@@ -167,6 +168,8 @@ public final class KeychainStore: Sendable {
             switch self {
             case .serverBaseURL:
                 return "ee.personal.khuu.server_base_url"
+            case .bangkokBaseURL:
+                return "ee.personal.khuu.bangkok_base_url"
             case .backendAPIToken:
                 return "ee.personal.khuu.backend_api_token"
             case .deviceId:

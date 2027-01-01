@@ -48,6 +48,7 @@ public struct CenterControlSpineView: View {
     public let onToggleLayout: () -> Void
     public let onToggleGathering: () -> Void
     public let onOpenWalkie: () -> Void
+    public let onOpenTranslate: () -> Void
     public let onOpenServerSettings: () -> Void
     public let onClearTurns: () -> Void
     public let onToggleKeepScreenAwake: () -> Void
@@ -81,6 +82,7 @@ public struct CenterControlSpineView: View {
         onToggleLayout: @escaping () -> Void,
         onToggleGathering: @escaping () -> Void,
         onOpenWalkie: @escaping () -> Void,
+        onOpenTranslate: @escaping () -> Void = {},
         onOpenServerSettings: @escaping () -> Void,
         onClearTurns: @escaping () -> Void,
         keepScreenAwake: Bool = false,
@@ -126,6 +128,7 @@ public struct CenterControlSpineView: View {
         self.onToggleLayout = onToggleLayout
         self.onToggleGathering = onToggleGathering
         self.onOpenWalkie = onOpenWalkie
+        self.onOpenTranslate = onOpenTranslate
         self.onOpenServerSettings = onOpenServerSettings
         self.onClearTurns = onClearTurns
         self.onToggleKeepScreenAwake = onToggleKeepScreenAwake
@@ -245,6 +248,7 @@ public struct CenterControlSpineView: View {
 
     private var fullVerticalContent: some View {
         VStack(spacing: 8) {
+            translateButton(width: 44)
             toneButton(compact: false, vertical: true)
             voiceButton(width: 44)
             liveSettingsButton(width: 44)
@@ -272,9 +276,10 @@ public struct CenterControlSpineView: View {
             toneButton(compact: false, vertical: true)
 
             HStack(spacing: 4) {
+                translateButton(width: buttonWidth)
                 voiceButton(width: buttonWidth)
-                liveSettingsButton(width: buttonWidth)
             }
+            liveSettingsButton(width: Self.verticalWidth - 6)
 
             liveHeroGroupVertical
                 .padding(.vertical, 2)
@@ -307,6 +312,7 @@ public struct CenterControlSpineView: View {
     private var leftCluster: some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 5) {
+                translateButton(width: 44)
                 toneButton(compact: hSizeClass != .regular, vertical: false)
                 voiceButton(width: 44)
                 liveSettingsButton(width: 44)
@@ -315,6 +321,7 @@ public struct CenterControlSpineView: View {
                 }
             }
             HStack(spacing: 3) {
+                translateButton(width: 34)
                 toneButton(compact: true, vertical: false)
                 voiceButton(width: 33)
                 liveSettingsButton(width: 33)
@@ -323,11 +330,13 @@ public struct CenterControlSpineView: View {
                 }
             }
             HStack(spacing: 3) {
+                translateButton(width: 34)
                 toneButton(compact: true, vertical: false)
                 voiceButton(width: 32)
                 liveSettingsButton(width: 32)
             }
             HStack(spacing: 3) {
+                translateButton(width: 34)
                 toneButton(compact: true, vertical: false)
                 voiceButton(width: 32)
             }
@@ -600,8 +609,26 @@ public struct CenterControlSpineView: View {
         .accessibilityAddTraits(gatheringMode ? .isSelected : [])
     }
 
+    private func translateButton(width: CGFloat = 36) -> some View {
+        Button(action: onOpenTranslate) {
+            controlChrome(
+                Image(systemName: "character.bubble")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(KhuuTheme.sunsetAccentText(colorScheme)),
+                width: width,
+                fill: KhuuTheme.sunsetAccentGlow(colorScheme),
+                stroke: KhuuTheme.sunsetAccent(colorScheme).opacity(0.38)
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(mainLang == .th ? "กลับไปแปลข้อความ" : (mainLang == .et ? "Tekstitõlge" : "Text Translate"))
+    }
+
     private func moreMenuButton(width: CGFloat = 34, includeShortcuts: Bool = false) -> some View {
         Menu {
+            Button(action: onOpenTranslate) {
+                Label(mainLang == .th ? "แปลข้อความ" : (mainLang == .et ? "Tekstitõlge" : "Text Translate"), systemImage: "character.bubble")
+            }
             if includeShortcuts {
                 Button(action: onOpenWalkie) {
                     Label(copy.walkieLabel, systemImage: "iphone.radiowaves.left.and.right")

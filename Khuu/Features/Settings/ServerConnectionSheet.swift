@@ -115,27 +115,39 @@ internal enum ServerCleartextPolicy {
     }
 }
 
-/// Server URL, Keychain Bearer API token ("Khuu Access"), iOS 26.2 audio route profile, and live provider status badges.
+/// Server URLs (Khuu Live + Bangkok Text), shared Keychain Bearer API token ("Khuu Access"), iOS 26.2 audio route profile, and live provider status badges.
 public struct ServerConnectionSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Bindable public var vm: ConversationViewModel
     public var offlineService: OfflineTranslationService?
+    public var bangkokAPI: (any BangkokAPIProviding)?
+    public var onBangkokCredentialsSaved: (() -> Void)?
 
     @State private var baseURLDraft: String = ""
+    @State private var bangkokURLDraft: String = ""
     @State private var tokenDraft: String = ""
     @State private var showToken: Bool = false
     @State private var isTesting: Bool = false
     @State private var isPreparingOffline: Bool = false
     @State private var statusMessage: String? = nil
     @State private var statusSuccess: Bool = false
+    @State private var bangkokStatusMessage: String? = nil
+    @State private var bangkokStatusSuccess: Bool = false
     @State private var testTask: Task<Void, Never>?
     @State private var showUnsavedConfirm: Bool = false
     @State private var dismissAfterSave: Bool = false
 
-    public init(vm: ConversationViewModel, offlineService: OfflineTranslationService? = nil) {
+    public init(
+        vm: ConversationViewModel,
+        offlineService: OfflineTranslationService? = nil,
+        bangkokAPI: (any BangkokAPIProviding)? = nil,
+        onBangkokCredentialsSaved: (() -> Void)? = nil
+    ) {
         self.vm = vm
         self.offlineService = offlineService
+        self.bangkokAPI = bangkokAPI
+        self.onBangkokCredentialsSaved = onBangkokCredentialsSaved
     }
 
     nonisolated public static func formatSampleRate(_ hz: Int) -> String {
@@ -148,10 +160,12 @@ public struct ServerConnectionSheet: View {
 
     private var cleartextPolicyMessage: String? {
         ServerCleartextPolicy.violation(for: baseURLDraft)
+            ?? (bangkokAPI != nil ? ServerCleartextPolicy.violation(for: bangkokURLDraft) : nil)
     }
 
     private var isCleartextDraft: Bool {
         ServerCleartextPolicy.normalizedURLAndComponents(for: baseURLDraft)?.scheme == "http"
+            || (bangkokAPI != nil && ServerCleartextPolicy.normalizedURLAndComponents(for: bangkokURLDraft)?.scheme == "http")
     }
 
     private var isCleartextTokenTransmission: Bool {
@@ -164,7 +178,13 @@ public struct ServerConnectionSheet: View {
         let savedToken = vm.api.currentAPIToken().trimmingCharacters(in: .whitespacesAndNewlines)
         let draftURL = KhuuURLBuilder.normalizeBaseURLString(baseURLDraft, allowBareHost: true) ?? baseURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         let draftToken = tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        return draftURL != savedURL || draftToken != savedToken
+        var changed = draftURL != savedURL || draftToken != savedToken
+        if let bangkokAPI {
+            let savedBangkokURL = bangkokAPI.currentBaseURLString()
+            let draftBangkokURL = KhuuURLBuilder.normalizeBaseURLString(bangkokURLDraft, allowBareHost: true) ?? bangkokURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            changed = changed || draftBangkokURL != savedBangkokURL
+        }
+        return changed
     }
 
     private var sharedAirPodsSplitStatus: String {
@@ -226,6 +246,7 @@ public struct ServerConnectionSheet: View {
             }
             .onAppear {
                 baseURLDraft = vm.api.currentBaseURLString()
+                bangkokURLDraft = bangkokAPI?.currentBaseURLString() ?? BangkokAPIClient.defaultBaseURL
                 tokenDraft = vm.api.currentAPIToken()
                 vm.audioRoute.refreshRouteSnapshot()
             }
@@ -241,9 +262,9 @@ public struct ServerConnectionSheet: View {
         Section {
             KhuuSheetHeader(
                 icon: "lock.shield.fill",
-                tint: KhuuTheme.deepTeal,
+                tint: KhuuTheme.sunsetAccent(colorScheme),
                 title: "Khuu Access",
-                subtitle: "Connect to your self-hosted Khuu translation server"
+                subtitle: "One shared token unlocks Khuu Live and Bangkok Text"
             )
         }
     }
@@ -267,7 +288,7 @@ public struct ServerConnectionSheet: View {
     }
 
     private var backendServerSection: some View {
-        Section("Khuu Backend Server") {
+        Section("Backends & Shared Auth") {
             if let policyMessage = cleartextPolicyMessage {
                 KhuuAlertBanner(
                     tone: .error,
@@ -288,18 +309,36 @@ public struct ServerConnectionSheet: View {
                 .listRowBackground(Color.clear)
             }
 
-            TextField("https://khuu.sml.ee", text: $baseURLDraft)
-                .keyboardType(.URL)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .disabled(isTesting)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Khuu Live Server")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                TextField("https://khuu.sml.ee", text: $baseURLDraft)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .disabled(isTesting)
+            }
+
+            if bangkokAPI != nil {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Bangkok Text Server")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    TextField("https://bangkok-api.sml.ee", text: $bangkokURLDraft)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .disabled(isTesting)
+                }
+            }
 
             HStack(spacing: 8) {
                 Group {
                     if showToken {
-                        TextField("API Access Token (KHUU_API_TOKEN)", text: $tokenDraft)
+                        TextField("Shared API Token (KHUU_API_TOKEN)", text: $tokenDraft)
                     } else {
-                        SecureField("API Access Token (KHUU_API_TOKEN)", text: $tokenDraft)
+                        SecureField("Shared API Token (KHUU_API_TOKEN)", text: $tokenDraft)
                     }
                 }
                 .textContentType(.password)
@@ -339,7 +378,7 @@ public struct ServerConnectionSheet: View {
                 HStack {
                     Spacer()
                     if isTesting {
-                        ProgressView().controlSize(.small).tint(.white)
+                        ProgressView().controlSize(.small).tint(KhuuTheme.sunsetAccentInk(colorScheme))
                         Text("Testing & Unlocking…")
                             .fontWeight(.semibold)
                     } else {
@@ -348,16 +387,24 @@ public struct ServerConnectionSheet: View {
                     }
                     Spacer()
                 }
+                .foregroundStyle(KhuuTheme.sunsetAccentInk(colorScheme))
                 .padding(.vertical, 4)
             }
             .buttonStyle(.borderedProminent)
-            .tint(KhuuTheme.deepTeal)
+            .tint(KhuuTheme.sunsetAccent(colorScheme))
             .disabled(isTesting)
 
             if let statusMessage {
                 KhuuAlertBanner(
                     tone: statusSuccess ? .success : .error,
                     message: statusMessage
+                )
+            }
+
+            if let bangkokStatusMessage {
+                KhuuAlertBanner(
+                    tone: bangkokStatusSuccess ? .success : .warning,
+                    message: bangkokStatusMessage
                 )
             }
         }
@@ -565,9 +612,42 @@ public struct ServerConnectionSheet: View {
         )
     }
 
+    private func verifyKhuuConnection(
+        baseURL: String,
+        token: String
+    ) async throws -> (HealthResponseDTO, LiveCapabilities) {
+        let health = try await vm.api.checkHealth(baseURLOverride: baseURL)
+        guard health.ok else {
+            throw KhuuAPIError.httpStatus(503, "Khuu health check returned ok=false.")
+        }
+        let caps = try await vm.api.fetchLiveCapabilities(
+            baseURLOverride: baseURL,
+            tokenOverride: token
+        )
+        return (health, caps)
+    }
+
+    private func verifyBangkokConnection(
+        baseURL: String?,
+        token: String
+    ) async -> Result<BangkokAuthStatusDTO, Error>? {
+        guard let bangkokAPI, let baseURL else { return nil }
+        do {
+            _ = try await bangkokAPI.ping(baseURLOverride: baseURL)
+            let auth = try await bangkokAPI.fetchAuthStatus(
+                baseURLOverride: baseURL,
+                tokenOverride: token
+            )
+            return .success(auth)
+        } catch {
+            return .failure(error)
+        }
+    }
+
     /// Validates and tests connectivity BEFORE persisting to Keychain so broken inputs never overwrite working credentials.
     private func testAndSaveConnection() async {
         statusMessage = nil
+        bangkokStatusMessage = nil
         guard let normalizedURL = KhuuURLBuilder.normalizeBaseURLString(baseURLDraft, allowBareHost: true) else {
             statusSuccess = false
             statusMessage = KhuuAPIError.invalidBaseURL.localizedDescription
@@ -578,10 +658,26 @@ public struct ServerConnectionSheet: View {
             statusMessage = policyMessage
             return
         }
+
+        var normalizedBangkokURL: String? = nil
+        if bangkokAPI != nil {
+            guard let bkkURL = KhuuURLBuilder.normalizeBaseURLString(bangkokURLDraft, allowBareHost: true) else {
+                bangkokStatusSuccess = false
+                bangkokStatusMessage = BangkokAPIError.invalidBaseURL.localizedDescription
+                return
+            }
+            if let policyMessage = ServerCleartextPolicy.violation(for: bkkURL) {
+                bangkokStatusSuccess = false
+                bangkokStatusMessage = policyMessage
+                return
+            }
+            normalizedBangkokURL = bkkURL
+        }
+
         let tokenToCheck = tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !tokenToCheck.isEmpty else {
             statusSuccess = false
-            statusMessage = "Enter the server API access token (KHUU_API_TOKEN) to continue."
+            statusMessage = "Enter the shared API access token (KHUU_API_TOKEN) to continue."
             return
         }
 
@@ -589,33 +685,37 @@ public struct ServerConnectionSheet: View {
         defer { isTesting = false }
 
         do {
-            let health = try await vm.api.checkHealth(baseURLOverride: normalizedURL)
-            guard !Task.isCancelled else { return }
-            guard health.ok else {
-                statusSuccess = false
-                statusMessage = "Server health check returned ok=false."
-                return
-            }
-            let caps = try await vm.api.fetchLiveCapabilities(
-                baseURLOverride: normalizedURL,
-                tokenOverride: tokenToCheck
-            )
+            async let khuuCheck = verifyKhuuConnection(baseURL: normalizedURL, token: tokenToCheck)
+            async let bangkokCheck = verifyBangkokConnection(baseURL: normalizedBangkokURL, token: tokenToCheck)
+
+            let (_, caps) = try await khuuCheck
+            let bangkokResult = await bangkokCheck
             guard !Task.isCancelled else { return }
 
             let prevURL = vm.api.currentBaseURLString()
+            let prevBangkokURL = bangkokAPI?.currentBaseURLString()
             let prevToken = vm.api.currentAPIToken()
             let prevRawSavedURL = vm.keychain.readString(for: .serverBaseURL)
+            let prevRawSavedBangkokURL = vm.keychain.readString(for: .bangkokBaseURL)
             let prevRawSavedToken = vm.keychain.readString(for: .backendAPIToken)
 
             // Persist verified credentials only after health + capabilities succeed; surface Keychain errors.
             do {
                 try vm.keychain.saveString(normalizedURL, for: .serverBaseURL)
                 try vm.keychain.saveString(tokenToCheck, for: .backendAPIToken)
+                if let normalizedBangkokURL {
+                    try vm.keychain.saveString(normalizedBangkokURL, for: .bangkokBaseURL)
+                }
             } catch {
                 if let prevRawSavedURL {
                     try? vm.keychain.saveString(prevRawSavedURL, for: .serverBaseURL)
                 } else {
                     vm.keychain.delete(for: .serverBaseURL)
+                }
+                if let prevRawSavedBangkokURL {
+                    try? vm.keychain.saveString(prevRawSavedBangkokURL, for: .bangkokBaseURL)
+                } else {
+                    vm.keychain.delete(for: .bangkokBaseURL)
                 }
                 if let prevRawSavedToken {
                     try? vm.keychain.saveString(prevRawSavedToken, for: .backendAPIToken)
@@ -628,17 +728,36 @@ public struct ServerConnectionSheet: View {
                 return
             }
             baseURLDraft = normalizedURL
+            if let normalizedBangkokURL {
+                bangkokURLDraft = normalizedBangkokURL
+            }
             tokenDraft = tokenToCheck
 
-            // Reuse fetched capabilities directly (no duplicate network round-trip).
             vm.applyCapabilities(caps)
             if prevURL != normalizedURL || prevToken != tokenToCheck {
                 vm.handleServerSettingsChanged()
             }
+            if prevBangkokURL != normalizedBangkokURL || prevToken != tokenToCheck {
+                onBangkokCredentialsSaved?()
+            }
 
             let activeCount = caps.models.filter(\.available).count
             statusSuccess = true
-            statusMessage = "Connected! \(activeCount) live models ready."
+            statusMessage = "Khuu Live: Connected! \(activeCount) live models ready."
+
+            if let bangkokResult {
+                switch bangkokResult {
+                case .success(let auth):
+                    let roleLabel = auth.isAdmin ? "Admin" : "User"
+                    let userLabel = auth.username ?? "account"
+                    bangkokStatusSuccess = true
+                    bangkokStatusMessage = "Bangkok Text: Connected as \(userLabel) (\(roleLabel))."
+                case .failure(let error):
+                    bangkokStatusSuccess = false
+                    bangkokStatusMessage = "Bangkok Text: \(error.localizedDescription)"
+                }
+            }
+
             if dismissAfterSave {
                 dismissAfterSave = false
                 dismiss()
@@ -647,7 +766,7 @@ public struct ServerConnectionSheet: View {
             return
         } catch {
             statusSuccess = false
-            statusMessage = error.localizedDescription
+            statusMessage = "Khuu Live: \(error.localizedDescription)"
         }
     }
 }

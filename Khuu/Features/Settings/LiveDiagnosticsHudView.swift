@@ -26,7 +26,7 @@ public struct LiveDiagnosticsHudView: View {
 
     private var stateDotColor: Color {
         if diagnostics.gateOpen { return Tw.emerald400 }
-        if diagnostics.sessionModel != nil { return Tw.blue400 }
+        if diagnostics.sessionModel != nil { return KhuuTheme.templeGold }
         return Tw.slate400
     }
 

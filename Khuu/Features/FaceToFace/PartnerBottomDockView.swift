@@ -471,7 +471,7 @@ public struct PartnerBottomDockView: View {
 
             let ringColor: Color = {
                 if mic.isRecordingHere { return Tw.rose300 }
-                if isYourTurn { return lang == .th ? Tw.teal300 : Tw.blue300 }
+                if isYourTurn { return lang == .th ? KhuuTheme.sunsetAccent(colorScheme).opacity(0.65) : Tw.teal300 }
                 return .clear
             }()
 

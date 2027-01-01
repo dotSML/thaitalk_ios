@@ -10,7 +10,7 @@ public extension Color {
     }
 }
 
-/// Exact Tailwind v4 color tokens mirrored from the original Khuu design system.
+/// Exact Tailwind v4 color tokens mirrored for compatibility, plus warm Stone neutrals for Bangkok Sunset.
 public enum Tw {
     public static let teal50  = Color(hex: 0xF0FDFA)
     public static let teal200 = Color(hex: 0x99F6E4)
@@ -30,6 +30,15 @@ public enum Tw {
     public static let blue700 = Color(hex: 0x1D4ED8)
     public static let blue800 = Color(hex: 0x1E40AF)
     public static let blue900 = Color(hex: 0x1E3A8A)
+
+    public static let orange50  = Color(hex: 0xFFF7ED)
+    public static let orange200 = Color(hex: 0xFED7AA)
+    public static let orange300 = Color(hex: 0xFDBA74)
+    public static let orange500 = Color(hex: 0xF97316)
+    public static let orange600 = Color(hex: 0xEA580C)
+    public static let orange700 = Color(hex: 0xC2410C)
+    public static let orange800 = Color(hex: 0x9A3412)
+    public static let orange950 = Color(hex: 0x431407)
 
     public static let rose50  = Color(hex: 0xFFF1F2)
     public static let rose200 = Color(hex: 0xFECDD3)
@@ -51,6 +60,7 @@ public enum Tw {
     public static let amber50  = Color(hex: 0xFFFBEB)
     public static let amber200 = Color(hex: 0xFDE68A)
     public static let amber300 = Color(hex: 0xFCD34D)
+    public static let amber400 = Color(hex: 0xFBBF24)
     public static let amber500 = Color(hex: 0xF59E0B)
     public static let amber600 = Color(hex: 0xD97706)
     public static let amber800 = Color(hex: 0x92400E)
@@ -71,14 +81,28 @@ public enum Tw {
     public static let indigo600 = Color(hex: 0x4F46E5)
     public static let indigo800 = Color(hex: 0x3730A3)
 
-    public static let slate100 = Color(hex: 0xF1F5F9)
-    public static let slate200 = Color(hex: 0xE2E8F0)
-    public static let slate300 = Color(hex: 0xCBD5E1)
-    public static let slate400 = Color(hex: 0x94A3B8)
-    public static let slate600 = Color(hex: 0x475569)
-    public static let slate700 = Color(hex: 0x334155)
-    public static let slate800 = Color(hex: 0x1E293B)
-    public static let slate900 = Color(hex: 0x0F172A)
+    // Warm Bangkok Sunset Stone Scale
+    public static let stone50  = Color(hex: 0xF6F4F1)
+    public static let stone100 = Color(hex: 0xF1EDE7)
+    public static let stone200 = Color(hex: 0xE7E2DA)
+    public static let stone300 = Color(hex: 0xD6CFC5)
+    public static let stone400 = Color(hex: 0x8C847C)
+    public static let stone500 = Color(hex: 0x79716B)
+    public static let stone600 = Color(hex: 0x57534E)
+    public static let stone700 = Color(hex: 0x2A2522)
+    public static let stone800 = Color(hex: 0x262220)
+    public static let stone900 = Color(hex: 0x1C1917)
+    public static let stone950 = Color(hex: 0x0C0A09)
+
+    // Legacy aliases mapped to warm stone so existing UI harmonizes automatically
+    public static let slate100 = stone100
+    public static let slate200 = stone200
+    public static let slate300 = stone300
+    public static let slate400 = stone400
+    public static let slate600 = stone600
+    public static let slate700 = stone700
+    public static let slate800 = stone800
+    public static let slate900 = stone900
 }
 
 public enum PaneBorderState: Sendable {
@@ -90,18 +114,25 @@ public enum PaneBorderState: Sendable {
     case recording
 }
 
-/// ThaiTalk Khuu design palette matching the web app's refined sapphire, jade-teal, and couple-rose visual language.
+/// Unified "Bangkok Sunset" design palette: warm porcelain + burnt marigold (light) and warm obsidian + temple gold (dark),
+/// paired with Jade Teal as the complementary partner language accent.
 public enum KhuuTheme {
     // Primary Brand Colors
-    public static let sapphire = Tw.blue600
-    public static let deepSapphire = Tw.blue700
+    public static let burntMarigold = Color(hex: KhuuColorTokens.lightAccentFill)
+    public static let deepMarigold = Color(hex: KhuuColorTokens.lightAccentText)
+    public static let templeGold = Color(hex: KhuuColorTokens.darkAccentFill)
+    public static let templeGoldHover = Tw.amber400
+    public static let templeGoldInk = Color(hex: KhuuColorTokens.darkAccentInk)
+
+    public static let sapphire = Tw.teal600
+    public static let deepSapphire = Tw.teal700
     public static let teal = Tw.teal600
     public static let deepTeal = Tw.teal700
     public static let coupleRose = Tw.rose600
     public static let emerald = Tw.emerald600
-    public static let dangerRed = Tw.rose600
+    public static let dangerRed = Color(hex: KhuuColorTokens.lightDangerFill)
 
-    // Gathering 6-Speaker Palette (violet, sky, amber, rose, emerald, indigo — no teal so Thai side stays distinct)
+    // Gathering 6-Speaker Palette (distinct from warm marigold/gold and jade teal)
     public static let speakerPalette: [Color] = [
         Tw.violet600,
         Tw.sky600,
@@ -139,26 +170,53 @@ public enum KhuuTheme {
         speakerColor(index: index).opacity(scheme == .dark ? 0.20 : 0.10)
     }
 
+    // MARK: - Bangkok Sunset Brand Accent
+
+    public static func sunsetAccent(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? templeGold : burntMarigold
+    }
+
+    public static func sunsetAccentHover(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? templeGoldHover : deepMarigold
+    }
+
+    public static func sunsetAccentInk(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? templeGoldInk : .white
+    }
+
+    public static func sunsetAccentText(_ scheme: ColorScheme) -> Color {
+        adaptiveColor(light: KhuuColorTokens.lightAccentText, dark: KhuuColorTokens.darkAccentText, scheme)
+    }
+
+    public static func sunsetAccentGlow(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(hex: KhuuColorTokens.darkAccentFill, alpha: 0.14)
+            : Color(hex: KhuuColorTokens.lightAccentFill, alpha: 0.10)
+    }
+
+    // MARK: - Language Accents (Thai = Burnt Marigold / Gold, Partner = Jade Teal)
+
     public static func accent(for lang: LanguageCode) -> Color {
-        lang == .th ? deepTeal : deepSapphire
+        lang == .th ? burntMarigold : deepTeal
     }
 
     public static func accentFill(for lang: LanguageCode, _ scheme: ColorScheme) -> Color {
         if lang == .th {
-            return tealFill(scheme)
+            // Solid pill buttons across Khuu pair accentFill with white text; deepMarigold (7.2:1) keeps white crisp in both modes.
+            return scheme == .dark ? Color(hex: 0xB45309) : burntMarigold
         }
-        return infoFill(scheme)
+        return tealFill(scheme)
     }
 
     public static func accentText(for lang: LanguageCode, _ scheme: ColorScheme) -> Color {
         if lang == .th {
-            return tealText(scheme)
+            return sunsetAccentText(scheme)
         }
-        return infoText(scheme)
+        return tealText(scheme)
     }
 
     public static func phoneticText(_ scheme: ColorScheme) -> Color {
-        tealText(scheme)
+        sunsetAccentText(scheme)
     }
 
     private static func adaptiveColor(light: UInt32, dark: UInt32, _ scheme: ColorScheme) -> Color {
@@ -209,8 +267,34 @@ public enum KhuuTheme {
         adaptiveColor(light: KhuuColorTokens.lightTealFill, dark: KhuuColorTokens.darkTealFill, scheme)
     }
 
+    public static func successGlow(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(hex: 0x34D399, alpha: 0.14) : Color(hex: 0x047857, alpha: 0.12)
+    }
+
+    public static func dangerGlow(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(hex: 0xF87171, alpha: 0.12) : Color(hex: 0xDC2626, alpha: 0.10)
+    }
+
+    // MARK: - Borders & Surfaces
+
+    public static func subtleBorder(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(hex: 0xF5F0EB, alpha: 0.09)
+            : Color(hex: 0x1C1917, alpha: 0.08)
+    }
+
+    public static func strongBorder(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(hex: 0xF5F0EB, alpha: 0.18)
+            : Color(hex: 0x1C1917, alpha: 0.16)
+    }
+
     public static func controlBorder(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Tw.slate700 : Tw.slate300
+        strongBorder(scheme)
+    }
+
+    public static func fieldBackground(_ scheme: ColorScheme) -> Color {
+        adaptiveColor(light: KhuuColorTokens.lightField, dark: KhuuColorTokens.darkField, scheme)
     }
 
     public static func paneBackground(for lang: LanguageCode, _ scheme: ColorScheme) -> Color {
@@ -236,16 +320,16 @@ public enum KhuuTheme {
         adaptiveColor(light: KhuuColorTokens.white, dark: KhuuColorTokens.darkWalkieIncomingBubble, scheme)
     }
 
-    public static func subtleBorder(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Tw.slate800 : Tw.slate200
-    }
-
     public static func primaryText(_ scheme: ColorScheme) -> Color {
         adaptiveColor(light: KhuuColorTokens.lightPrimaryText, dark: KhuuColorTokens.darkPrimaryText, scheme)
     }
 
     public static func secondaryText(_ scheme: ColorScheme) -> Color {
         adaptiveColor(light: KhuuColorTokens.lightSecondaryText, dark: KhuuColorTokens.darkSecondaryText, scheme)
+    }
+
+    public static func mutedText(_ scheme: ColorScheme) -> Color {
+        adaptiveColor(light: KhuuColorTokens.lightMutedText, dark: KhuuColorTokens.darkMutedText, scheme)
     }
 
     public static func turnBorderColor(_ state: PaneBorderState, lang: LanguageCode, _ scheme: ColorScheme) -> Color {
@@ -257,24 +341,24 @@ public enum KhuuTheme {
         case .receivingOrSpeaking:
             return Tw.emerald500
         case .autoSpeakingHere:
-            return lang == .th ? Tw.teal500 : Tw.blue500
+            return lang == .th ? sunsetAccent(scheme) : Tw.teal500
         case .autoIdle:
             if lang == .th {
-                return scheme == .dark ? Tw.teal900 : Tw.teal200
+                return scheme == .dark ? Tw.amber800.opacity(0.6) : Tw.orange200
             }
-            return scheme == .dark ? Tw.blue900 : Tw.blue200
+            return scheme == .dark ? Tw.teal900 : Tw.teal200
         case .yourTurn:
             if lang == .th {
-                return scheme == .dark ? Tw.teal800 : Tw.teal300
+                return scheme == .dark ? Tw.amber500.opacity(0.7) : Tw.orange300
             }
-            return scheme == .dark ? Tw.blue800 : Tw.blue300
+            return scheme == .dark ? Tw.teal800 : Tw.teal300
         }
     }
 
     public static func toneColor(_ tone: ToneRegister) -> Color {
         switch tone {
         case .couple: return coupleRose
-        case .casual: return Tw.slate600
+        case .casual: return Tw.stone600
         case .polite: return deepTeal
         }
     }
@@ -282,7 +366,7 @@ public enum KhuuTheme {
     public static func toneText(_ tone: ToneRegister, _ scheme: ColorScheme) -> Color {
         switch tone {
         case .couple: return scheme == .dark ? Tw.rose300 : Tw.rose800
-        case .casual: return scheme == .dark ? Tw.slate300 : Tw.slate700
+        case .casual: return secondaryText(scheme)
         case .polite: return scheme == .dark ? Tw.teal300 : Tw.teal800
         }
     }

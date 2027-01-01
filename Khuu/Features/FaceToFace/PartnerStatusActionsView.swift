@@ -387,12 +387,12 @@ public struct PartnerStatusActionsView: View {
         }
         .padding(2)
         .background(
-            colorScheme == .dark ? Tw.slate900 : Color.white,
+            colorScheme == .dark ? Tw.stone900 : Color.white,
             in: RoundedRectangle(cornerRadius: 10, style: .continuous)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(colorScheme == .dark ? Tw.slate700 : Tw.blue200, lineWidth: 1)
+                .stroke(colorScheme == .dark ? Tw.stone700 : KhuuTheme.subtleBorder(colorScheme), lineWidth: 1)
         )
         .fixedSize()
         .accessibilityElement(children: .contain)

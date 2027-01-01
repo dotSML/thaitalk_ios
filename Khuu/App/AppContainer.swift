@@ -4,6 +4,7 @@ import UIKit
 import os
 
 public enum AppScreenMode: Sendable, Equatable {
+    case translate
     case faceToFace
     case gathering
     case walkie
@@ -56,6 +57,16 @@ public final class AppContainer {
     public let conversationVM: ConversationViewModel
     public let walkieVM: WalkieViewModel
 
+    // Bangkok Text Translate stack (shares Keychain KHUU_API_TOKEN & single LiveAudioEngine lease)
+    public let bangkokAPI: BangkokAPIClient
+    public let bangkokSettings: BangkokSettingsStore
+    public let bangkokPersonalization: BangkokPersonalizationStore
+    public let bangkokPromptStore: BangkokPromptStore
+    public let bangkokStatsStore: BangkokStatsStore
+    public let bangkokSpeech: BangkokSpeechController
+    public let bangkokDictation: BangkokDictationController
+    public let bangkokTranslateVM: BangkokTranslateViewModel
+
     /// Narrow observable stores owned by the session/walkie facades. App-level
     /// composition reads these directly so isolated state (connection, transcript,
     /// audio meter, surface sync, room, voice) does not require observing the
@@ -67,11 +78,17 @@ public final class AppContainer {
     public var walkieRoom: WalkieRoomStore { walkieVM.roomStore }
     public var walkieVoice: WalkieVoiceStore { walkieVM.voiceStore }
 
-    public var screenMode: AppScreenMode = .faceToFace {
+    public var screenMode: AppScreenMode = .translate {
         didSet {
             walkieRoom.isWalkieVisible = (screenMode == .walkie)
+            if screenMode == .translate {
+                bangkokSettings.startPingPolling()
+            } else {
+                bangkokSettings.stopPingPolling()
+            }
         }
     }
+    public var walkieReturnDestination: AppScreenMode = .translate
     public var activeSheet: AppRootSheet? = nil
     private var pendingSheet: AppRootSheet? = nil
     public var showServerSetupSheet: Bool {
@@ -180,18 +197,54 @@ public final class AppContainer {
         // which is constructed inside WalkieViewModel.
         self.walkieVM.voiceStore.adoptIdleTimer(idleTimer)
 
-        if conversationVM.settings.gatheringMode {
-            screenMode = .gathering
-        }
+        // Initialize Bangkok Text Translate stack sharing Keychain + LiveAudioEngine
+        let bangkokAPI = BangkokAPIClient(keychain: keychain)
+        let bangkokSettings = BangkokSettingsStore(api: bangkokAPI)
+        let bangkokPersonalization = BangkokPersonalizationStore(api: bangkokAPI)
+        let bangkokPromptStore = BangkokPromptStore(api: bangkokAPI)
+        let bangkokStatsStore = BangkokStatsStore(api: bangkokAPI)
+        let bangkokSpeech = BangkokSpeechController()
+        let bangkokDictation = BangkokDictationController(audioEngine: sharedAudioEngine, audioRoute: audioRoute)
+        let bangkokTranslateVM = BangkokTranslateViewModel(
+            api: bangkokAPI,
+            settingsStore: bangkokSettings,
+            personalizationStore: bangkokPersonalization,
+            promptStore: bangkokPromptStore,
+            statsStore: bangkokStatsStore,
+            speech: bangkokSpeech,
+            dictation: bangkokDictation
+        )
+        self.bangkokAPI = bangkokAPI
+        self.bangkokSettings = bangkokSettings
+        self.bangkokPersonalization = bangkokPersonalization
+        self.bangkokPromptStore = bangkokPromptStore
+        self.bangkokStatsStore = bangkokStatsStore
+        self.bangkokSpeech = bangkokSpeech
+        self.bangkokDictation = bangkokDictation
+        self.bangkokTranslateVM = bangkokTranslateVM
+
         walkieRoom.isWalkieVisible = (screenMode == .walkie)
         sessionConnection.onServerSettingsChanged = { [weak self] in
             self?.walkieRoom.handleServerSettingsChanged()
+            self?.bangkokTranslateVM.handleCredentialsChanged()
         }
         sessionConnection.onUnauthorized = { [weak self] in
             self?.showServerSetupSheet = true
         }
         walkieRoom.onUnauthorized = { [weak self] in
             self?.sessionConnection.handleUnauthorized()
+        }
+        bangkokSettings.onUnauthorized = { [weak self] in
+            self?.showServerSetupSheet = true
+        }
+        bangkokPersonalization.onUnauthorized = { [weak self] in
+            self?.showServerSetupSheet = true
+        }
+        bangkokPromptStore.onUnauthorized = { [weak self] in
+            self?.showServerSetupSheet = true
+        }
+        bangkokTranslateVM.onUnauthorized = { [weak self] in
+            self?.showServerSetupSheet = true
         }
 
         wireSystemIntegrations()
@@ -204,9 +257,27 @@ public final class AppContainer {
         carPlayWidgetSync.markSessionEndedIfIdle()
         audioRoute.refreshRouteSnapshot()
         audioRoute.syncAutoCarAudioProfileIfNeeded()
+        if screenMode == .translate {
+            bangkokSettings.startPingPolling()
+        }
         await offlineService.refreshPackStatus()
-        await sessionConnection.refreshCapabilities()
-        if (sessionConnection.authUnauthorized || (api.currentAPIToken().isEmpty && sessionConnection.capabilities == nil)) && networkMonitor.isConnected {
+        async let khuuCapsTask: Void = sessionConnection.refreshCapabilities()
+        async let bangkokAuthTask: Void = bangkokSettings.refreshAuthAndSettings()
+        _ = await (khuuCapsTask, bangkokAuthTask)
+
+        if !api.currentAPIToken().isEmpty && !bangkokSettings.authUnauthorized {
+            async let p: Void = bangkokPersonalization.refreshAll()
+            async let h: Void = bangkokTranslateVM.fetchHistory()
+            _ = await (p, h)
+            if bangkokSettings.isAdmin {
+                await bangkokPromptStore.load()
+            }
+        }
+
+        if (sessionConnection.authUnauthorized
+            || bangkokSettings.authUnauthorized
+            || (api.currentAPIToken().isEmpty && sessionConnection.capabilities == nil))
+            && networkMonitor.isConnected {
             showServerSetupSheet = true
         }
         isAppLaunched = true
@@ -217,7 +288,38 @@ public final class AppContainer {
         }
     }
 
+    public func openTranslateMode() {
+        conversationVM.cancelPendingTextWork()
+        conversationVM.stopLiveSession()
+        conversationVM.releaseAudioEngineOwnership()
+        walkieVoice.cancelVoiceRecording()
+        walkieVoice.stopReplay()
+        sharedAudioEngine.stopAll()
+        screenMode = .translate
+        Task { await bangkokSettings.checkPing() }
+    }
+
+    public func openLiveMode() {
+        bangkokTranslateVM.stopActiveAudio()
+        walkieVoice.cancelVoiceRecording()
+        walkieVoice.stopReplay()
+        sharedAudioEngine.stopAll()
+        conversationVM.bindAudioEngineCallbacks()
+        screenMode = conversationVM.settings.gatheringMode ? .gathering : .faceToFace
+        sessionConnection.syncAudioConfig()
+    }
+
     public func openWalkieMode() {
+        openWalkieMode(from: nil)
+    }
+
+    public func openWalkieMode(from source: AppScreenMode?) {
+        if let source, source != .walkie {
+            walkieReturnDestination = source
+        } else if screenMode != .walkie {
+            walkieReturnDestination = screenMode
+        }
+        bangkokTranslateVM.stopActiveAudio()
         conversationVM.cancelPendingTextWork()
         conversationVM.stopLiveSession()
         conversationVM.releaseAudioEngineOwnership()
@@ -225,8 +327,17 @@ public final class AppContainer {
         screenMode = .walkie
     }
 
+    public func returnFromWalkie() {
+        if walkieReturnDestination == .translate {
+            openTranslateMode()
+        } else {
+            returnToFaceToFace()
+        }
+    }
+
     public func returnToFaceToFace() {
         let comingFromGathering = (screenMode == .gathering)
+        bangkokTranslateVM.stopActiveAudio()
         walkieVoice.cancelVoiceRecording()
         walkieVoice.stopReplay()
         sharedAudioEngine.stopAll()
@@ -248,13 +359,17 @@ public final class AppContainer {
         let scheme = url.scheme?.lowercased()
         let host = url.host?.lowercased()
         if scheme == "khuu" {
-            guard host == "live" || host == "walkie" else { return }
-            if host == "live" {
-                if screenMode == .walkie {
-                    returnToFaceToFace()
+            guard host == "live" || host == "walkie" || host == "translate" else { return }
+            if host == "translate" {
+                openTranslateMode()
+                if let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+                   let text = items.first(where: { $0.name == "text" })?.value {
+                    bangkokTranslateVM.applyPrefilledText(text)
                 }
-                screenMode = conversationVM.settings.gatheringMode ? .gathering : .faceToFace
-                sessionConnection.syncAudioConfig()
+                return
+            }
+            if host == "live" {
+                openLiveMode()
                 return
             }
             openWalkieRoom(from: url)
@@ -282,6 +397,9 @@ public final class AppContainer {
         nearbyDiscovery.resumeIfNeeded()
         walkieRoom.isWalkieVisible = (screenMode == .walkie)
         walkieRoom.reconnectNowIfNeeded()
+        if screenMode == .translate {
+            bangkokSettings.startPingPolling()
+        }
         idleTimer.setSceneActive(true)
         if sessionConnection.isAutoLiveActive,
            !sessionConnection.isAutoLivePausedForOffline,
@@ -302,6 +420,12 @@ public final class AppContainer {
         // Keep active background audio running, pause GPU-backed SoundAnalysis, and allow display sleep.
         sharedAudioEngine.setBackgroundSuspended(true)
         idleTimer.setSceneActive(false)
+        bangkokTranslateVM.stopActiveAudio()
+        bangkokSettings.stopPingPolling()
+        Task { @MainActor [weak self] in
+            await self?.bangkokSettings.flushPendingSave()
+            await self?.bangkokPersonalization.flushAllPendingSaves()
+        }
         conversationVM.handleAppDidEnterBackground()
         walkieRoom.isWalkieVisible = false
         nearbyDiscovery.pauseForBackground()
@@ -513,12 +637,18 @@ public final class AppContainer {
 
     private func handleAppIntentAction(_ action: AppIntentLaunchCoordinator.PendingAction) {
         switch action {
+        case .openTranslate(let prefillText):
+            openTranslateMode()
+            if let prefillText, !prefillText.isEmpty {
+                bangkokTranslateVM.applyPrefilledText(prefillText)
+            }
         case .startLive:
             prepareForExternalStartLive()
             if !sessionConnection.isAutoLiveActive {
                 Task { await conversationVM.startAutoLive() }
             }
         case .startGathering:
+            bangkokTranslateVM.stopActiveAudio()
             if screenMode == .walkie {
                 returnToFaceToFace()
             }

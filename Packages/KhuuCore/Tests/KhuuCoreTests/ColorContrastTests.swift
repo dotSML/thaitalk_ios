@@ -36,10 +36,12 @@ struct ColorContrastTests {
     @Test("Thai pane accents and phonetic text pass AA in both schemes")
     func thaiPaneAccentsPassAA() {
         let pairs: [(foreground: UInt32, background: UInt32, label: String)] = [
-            (KhuuColorTokens.lightTealText, KhuuColorTokens.lightPaneThai, "light Thai accent"),
-            (KhuuColorTokens.darkTealText, KhuuColorTokens.darkPaneThai, "dark Thai accent"),
-            (KhuuColorTokens.lightInfoText, KhuuColorTokens.lightPanePartner, "light partner accent"),
-            (KhuuColorTokens.darkInfoText, KhuuColorTokens.darkPanePartner, "dark partner accent"),
+            (KhuuColorTokens.lightAccentText, KhuuColorTokens.lightPaneThai, "light Thai Sunset accent"),
+            (KhuuColorTokens.darkAccentText, KhuuColorTokens.darkPaneThai, "dark Thai Sunset accent"),
+            (KhuuColorTokens.lightTealText, KhuuColorTokens.lightPanePartner, "light partner teal accent"),
+            (KhuuColorTokens.darkTealText, KhuuColorTokens.darkPanePartner, "dark partner teal accent"),
+            (KhuuColorTokens.lightInfoText, KhuuColorTokens.lightPanePartner, "light info accent"),
+            (KhuuColorTokens.darkInfoText, KhuuColorTokens.darkPanePartner, "dark info accent"),
             (KhuuColorTokens.lightVioletText, KhuuColorTokens.lightElevatedSurface, "light Gathering accent"),
             (KhuuColorTokens.darkVioletText, KhuuColorTokens.darkElevatedSurface, "dark Gathering accent"),
         ]
@@ -47,6 +49,14 @@ struct ColorContrastTests {
             let ratio = KhuuContrast.ratio(pair.foreground, pair.background)
             #expect(ratio >= 4.5, "\(pair.label) contrast = \(ratio)")
         }
+    }
+
+    @Test("Bangkok Sunset accent fills keep their paired inks readable and visible on canvas")
+    func sunsetAccentFillsPassAA() {
+        #expect(KhuuContrast.ratio(KhuuColorTokens.white, KhuuColorTokens.lightAccentFill) >= 4.5)
+        #expect(KhuuContrast.ratio(KhuuColorTokens.darkAccentInk, KhuuColorTokens.darkAccentFill) >= 4.5)
+        #expect(KhuuContrast.ratio(KhuuColorTokens.lightAccentFill, KhuuColorTokens.lightCanvas) >= 3.0)
+        #expect(KhuuContrast.ratio(KhuuColorTokens.darkAccentFill, KhuuColorTokens.darkCanvas) >= 3.0)
     }
 
     @Test("solid fills keep white text readable and stay visible against canvas")

@@ -1,47 +1,53 @@
 import Foundation
 
-/// Canonical semantic palette hex values for Khuu's design tokens.
+/// Canonical semantic palette hex values for Khuu's "Bangkok Sunset" design tokens.
 /// UI layers map these values to platform colors; contrast tests guard them in `KhuuCoreTests`.
 public enum KhuuColorTokens {
-    // MARK: Surfaces
+    // MARK: Surfaces (Bangkok Sunset warm porcelain / warm obsidian)
 
-    public static let lightCanvas: UInt32 = 0xF8F9FA
+    public static let lightCanvas: UInt32 = 0xF6F4F1
     public static let lightSurface: UInt32 = 0xFFFFFF
-    public static let lightElevatedSurface: UInt32 = 0xF1F5F9
-    public static let lightPaneThai: UInt32 = 0xF6FAF9
-    public static let lightPanePartner: UInt32 = 0xF8FAFC
-    public static let darkCanvas: UInt32 = 0x0B1117
-    public static let darkSurface: UInt32 = 0x111923
-    public static let darkElevatedSurface: UInt32 = 0x1B2634
-    public static let darkPaneThai: UInt32 = 0x0D1519
-    public static let darkPanePartner: UInt32 = 0x0B1117
-    public static let darkWalkieIncomingBubble: UInt32 = 0x15202E
+    public static let lightElevatedSurface: UInt32 = 0xF1EDE7
+    public static let lightField: UInt32 = 0xF4F1EC
+    public static let lightPaneThai: UInt32 = 0xF7F1EB
+    public static let lightPanePartner: UInt32 = 0xF4F3F0
+    public static let darkCanvas: UInt32 = 0x0C0A09
+    public static let darkSurface: UInt32 = 0x1C1917
+    public static let darkElevatedSurface: UInt32 = 0x2A2522
+    public static let darkField: UInt32 = 0x262220
+    public static let darkPaneThai: UInt32 = 0x161210
+    public static let darkPanePartner: UInt32 = 0x0C0A09
+    public static let darkWalkieIncomingBubble: UInt32 = 0x241F1C
 
     public static let lightSurfaces: [UInt32] = [
-        lightCanvas, lightSurface, lightElevatedSurface, lightPaneThai, lightPanePartner,
+        lightCanvas, lightSurface, lightElevatedSurface, lightField, lightPaneThai, lightPanePartner,
     ]
 
     public static let darkSurfaces: [UInt32] = [
-        darkCanvas, darkSurface, darkElevatedSurface, darkPaneThai, darkPanePartner, darkWalkieIncomingBubble,
+        darkCanvas, darkSurface, darkElevatedSurface, darkField, darkPaneThai, darkPanePartner, darkWalkieIncomingBubble,
     ]
 
     // MARK: Semantic foreground text (WCAG AA >= 4.5:1 on every matching surface)
 
-    public static let lightPrimaryText: UInt32 = 0x0F172A // slate-900
-    public static let lightSecondaryText: UInt32 = 0x334155 // slate-700
-    public static let darkPrimaryText: UInt32 = 0xF4F7FB
-    public static let darkSecondaryText: UInt32 = 0xCBD5E1 // slate-300
+    public static let lightPrimaryText: UInt32 = 0x1C1917 // warm near-black ink
+    public static let lightSecondaryText: UInt32 = 0x57534E // warm stone-600
+    public static let lightMutedText: UInt32 = 0x79716B // metadata/eyebrows (>= 4.10:1)
+    public static let darkPrimaryText: UInt32 = 0xF7F5F2 // warm off-white ink
+    public static let darkSecondaryText: UInt32 = 0xB8B0A9 // warm stone-300
+    public static let darkMutedText: UInt32 = 0x8C847C // metadata/eyebrows (>= 4.12:1)
 
+    public static let lightAccentText: UInt32 = 0x9A3412 // deep burnt marigold
     public static let lightSuccessText: UInt32 = 0x047857 // emerald-700
     public static let lightWarningText: UInt32 = 0x92400E // amber-800
-    public static let lightDangerText: UInt32 = 0xBE123C // rose-700
+    public static let lightDangerText: UInt32 = 0xB91C1C // red-700
     public static let lightInfoText: UInt32 = 0x1D4ED8 // blue-700
     public static let lightVioletText: UInt32 = 0x6D28D9 // violet-700
     public static let lightTealText: UInt32 = 0x115E59 // teal-800
 
-    public static let darkSuccessText: UInt32 = 0x6EE7B7 // emerald-300
+    public static let darkAccentText: UInt32 = 0xF59E0B // temple gold
+    public static let darkSuccessText: UInt32 = 0x34D399 // emerald-400
     public static let darkWarningText: UInt32 = 0xFCD34D // amber-300
-    public static let darkDangerText: UInt32 = 0xFDA4AF // rose-300
+    public static let darkDangerText: UInt32 = 0xF87171 // red-400
     public static let darkInfoText: UInt32 = 0x93C5FD // blue-300
     public static let darkVioletText: UInt32 = 0xC4B5FD // violet-300
     public static let darkTealText: UInt32 = 0x5EEAD4 // teal-300
@@ -49,6 +55,7 @@ public enum KhuuColorTokens {
     public static let semanticTextTokens: [(light: UInt32, dark: UInt32)] = [
         (lightPrimaryText, darkPrimaryText),
         (lightSecondaryText, darkSecondaryText),
+        (lightAccentText, darkAccentText),
         (lightSuccessText, darkSuccessText),
         (lightWarningText, darkWarningText),
         (lightDangerText, darkDangerText),
@@ -57,18 +64,24 @@ public enum KhuuColorTokens {
         (lightTealText, darkTealText),
     ]
 
+    // MARK: Primary Sunset Accent Fills
+
+    public static let lightAccentFill: UInt32 = 0xC2410C // burnt marigold (white ink = 5.18:1)
+    public static let darkAccentFill: UInt32 = 0xF59E0B // temple gold (darkAccentInk = 8.44:1)
+    public static let darkAccentInk: UInt32 = 0x211303 // warm espresso ink on gold
+
     // MARK: Solid fills paired with white foreground text (>= 4.5:1)
 
     public static let lightSuccessFill: UInt32 = 0x047857 // emerald-700
     public static let lightWarningFill: UInt32 = 0xB45309 // amber-700
-    public static let lightDangerFill: UInt32 = 0xBE123C // rose-700
+    public static let lightDangerFill: UInt32 = 0xB91C1C // red-700
     public static let lightInfoFill: UInt32 = 0x1D4ED8 // blue-700
     public static let lightVioletFill: UInt32 = 0x7C3AED // violet-600
     public static let lightTealFill: UInt32 = 0x0F766E // teal-700
 
     public static let darkSuccessFill: UInt32 = 0x047857 // emerald-700
     public static let darkWarningFill: UInt32 = 0xB45309 // amber-700
-    public static let darkDangerFill: UInt32 = 0xE11D48 // rose-600
+    public static let darkDangerFill: UInt32 = 0xDC2626 // red-600
     public static let darkInfoFill: UInt32 = 0x2563EB // blue-600
     public static let darkVioletFill: UInt32 = 0x7C3AED // violet-600
     public static let darkTealFill: UInt32 = 0x0F766E // teal-700

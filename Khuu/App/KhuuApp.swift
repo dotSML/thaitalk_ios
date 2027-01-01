@@ -44,9 +44,10 @@ enum KhuuAppBootstrap {
 
 private enum PrivacyShield {
     private static let overlayTag = 0x4B485555
-    private static let shieldRed: CGFloat = 0.043
-    private static let shieldGreen: CGFloat = 0.067
-    private static let shieldBlue: CGFloat = 0.090
+    // Bangkok Sunset warm obsidian #0C0A09
+    private static let shieldRed: CGFloat = 0.047
+    private static let shieldGreen: CGFloat = 0.039
+    private static let shieldBlue: CGFloat = 0.035
     private static let shieldAlpha: CGFloat = 1.0
     private static let shieldLabel = "Khuu"
     private static let shieldFontSize: CGFloat = 24
@@ -155,46 +156,103 @@ private struct RootContentView: View {
         container.screenMode == .faceToFace && container.conversationVM.sideBySide
     }
 
+    private var showsHubDock: Bool {
+        container.screenMode == .translate
+            || (container.screenMode == .walkie && container.walkieRoom.room == nil)
+    }
+
+    private var selectedHubTab: BangkokHubTab {
+        switch container.screenMode {
+        case .translate: return .translate
+        case .faceToFace, .gathering: return .live
+        case .walkie: return .walkie
+        }
+    }
+
+    private var bangkokCopy: BangkokCopy {
+        BangkokCopy.make(locale: container.bangkokSettings.settings.locale)
+    }
+
     var body: some View {
-        Group {
-            switch container.screenMode {
-            case .faceToFace:
-                FaceToFaceScreen(
-                    vm: container.conversationVM,
-                    walkieRoomPaired: container.walkieRoom.room != nil || container.walkieRoom.savedRoomCode != nil,
-                    onOpenWalkie: { container.openWalkieMode() },
-                    onOpenLiveSettings: { container.showLiveSettingsSheet = true },
-                    onOpenServerSettings: { container.showServerSetupSheet = true },
-                    onOpenDevSettings: { container.showDevSettingsSheet = true }
-                )
-            case .gathering:
-                GatheringScreen(
-                    vm: container.conversationVM,
-                    onExitGathering: { container.returnToFaceToFace() },
-                    onOpenLiveSettings: { container.showLiveSettingsSheet = true },
-                    onOpenServerSettings: { container.showServerSetupSheet = true },
-                    onOpenDevSettings: { container.showDevSettingsSheet = true }
-                )
-            case .walkie:
-                if container.walkieRoom.room != nil {
-                    WalkieRoomView(
-                        walkieVM: container.walkieVM,
-                        nearbyDiscovery: container.nearbyDiscovery,
-                        speakerMemory: container.conversationVM.speakerMemory,
-                        showPhonetics: container.conversationVM.settings.showPhonetics,
-                        hapticsEnabled: container.conversationVM.settings.hapticsEnabled,
-                        onBack: { container.returnToFaceToFace() }
+        ZStack(alignment: .bottom) {
+            Group {
+                switch container.screenMode {
+                case .translate:
+                    TextTranslateScreen(
+                        vm: container.bangkokTranslateVM,
+                        appearance: container.conversationVM.settings.appearance,
+                        onToggleAppearance: {
+                            container.conversationVM.settings.appearance =
+                                container.conversationVM.settings.appearance == .dark ? .light : .dark
+                            container.conversationVM.persistSettings()
+                        },
+                        onOpenServerSettings: { container.showServerSetupSheet = true },
+                        onOpenLiveSettings: { container.showLiveSettingsSheet = true },
+                        toastCenter: container.toastCenter
                     )
-                } else {
-                    WalkiePairingView(
-                        walkieVM: container.walkieVM,
-                        nearbyDiscovery: container.nearbyDiscovery,
-                        partnerLanguage: container.conversationVM.settings.partnerLanguage,
-                        defaultTone: container.conversationVM.settings.defaultTone,
-                        hapticsEnabled: container.conversationVM.settings.hapticsEnabled,
-                        onBack: { container.returnToFaceToFace() }
+                case .faceToFace:
+                    FaceToFaceScreen(
+                        vm: container.conversationVM,
+                        walkieRoomPaired: container.walkieRoom.room != nil || container.walkieRoom.savedRoomCode != nil,
+                        onOpenWalkie: { container.openWalkieMode(from: .faceToFace) },
+                        onOpenTranslate: { container.openTranslateMode() },
+                        onOpenLiveSettings: { container.showLiveSettingsSheet = true },
+                        onOpenServerSettings: { container.showServerSetupSheet = true },
+                        onOpenDevSettings: { container.showDevSettingsSheet = true }
                     )
+                case .gathering:
+                    GatheringScreen(
+                        vm: container.conversationVM,
+                        onExitGathering: { container.returnToFaceToFace() },
+                        onOpenTranslate: { container.openTranslateMode() },
+                        onOpenLiveSettings: { container.showLiveSettingsSheet = true },
+                        onOpenServerSettings: { container.showServerSetupSheet = true },
+                        onOpenDevSettings: { container.showDevSettingsSheet = true }
+                    )
+                case .walkie:
+                    if container.walkieRoom.room != nil {
+                        WalkieRoomView(
+                            walkieVM: container.walkieVM,
+                            nearbyDiscovery: container.nearbyDiscovery,
+                            speakerMemory: container.conversationVM.speakerMemory,
+                            showPhonetics: container.conversationVM.settings.showPhonetics,
+                            hapticsEnabled: container.conversationVM.settings.hapticsEnabled,
+                            onBack: { container.returnFromWalkie() }
+                        )
+                    } else {
+                        WalkiePairingView(
+                            walkieVM: container.walkieVM,
+                            nearbyDiscovery: container.nearbyDiscovery,
+                            partnerLanguage: container.conversationVM.settings.partnerLanguage,
+                            defaultTone: container.conversationVM.settings.defaultTone,
+                            hapticsEnabled: container.conversationVM.settings.hapticsEnabled,
+                            showsHubDock: showsHubDock,
+                            onBack: { container.returnFromWalkie() }
+                        )
+                    }
                 }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if showsHubDock {
+                BangkokHubTabDock(
+                    selectedTab: selectedHubTab,
+                    walkieRoomPaired: container.walkieRoom.room != nil || container.walkieRoom.savedRoomCode != nil,
+                    translateTitle: bangkokCopy.tabTranslate,
+                    liveTitle: bangkokCopy.tabLive,
+                    walkieTitle: bangkokCopy.tabWalkie,
+                    navAccessibilityLabel: bangkokCopy.primaryNavLabel,
+                    onSelectTab: { tab in
+                        switch tab {
+                        case .translate:
+                            container.openTranslateMode()
+                        case .live:
+                            container.openLiveMode()
+                        case .walkie:
+                            container.openWalkieMode(from: .translate)
+                        }
+                    }
+                )
             }
         }
         .onAppear {
@@ -204,7 +262,7 @@ private struct RootContentView: View {
             AppOrientationPolicy.apply(sideBySide: locksLandscape)
         }
         .onChange(of: container.conversationVM.settings.gatheringMode) { _, enabled in
-            if container.screenMode != .walkie {
+            if container.screenMode == .faceToFace || container.screenMode == .gathering {
                 container.screenMode = enabled ? .gathering : .faceToFace
                 container.sessionConnection.syncAudioConfig()
             }
@@ -245,7 +303,11 @@ private struct RootContentView: View {
             case .serverSetup:
                 ServerConnectionSheet(
                     vm: container.conversationVM,
-                    offlineService: container.offlineService
+                    offlineService: container.offlineService,
+                    bangkokAPI: container.bangkokAPI,
+                    onBangkokCredentialsSaved: {
+                        container.bangkokTranslateVM.handleCredentialsChanged()
+                    }
                 )
             case .liveSettings:
                 LiveSettingsSheet(

@@ -9,6 +9,7 @@ public struct FaceToFaceScreen: View {
     @Bindable public var vm: ConversationViewModel
     public let walkieRoomPaired: Bool
     public let onOpenWalkie: () -> Void
+    public let onOpenTranslate: () -> Void
     public let onOpenLiveSettings: () -> Void
     public let onOpenServerSettings: () -> Void
     public let onOpenDevSettings: () -> Void
@@ -21,6 +22,7 @@ public struct FaceToFaceScreen: View {
         vm: ConversationViewModel,
         walkieRoomPaired: Bool = false,
         onOpenWalkie: @escaping () -> Void,
+        onOpenTranslate: @escaping () -> Void = {},
         onOpenLiveSettings: @escaping () -> Void,
         onOpenServerSettings: @escaping () -> Void,
         onOpenDevSettings: @escaping () -> Void = {}
@@ -28,6 +30,7 @@ public struct FaceToFaceScreen: View {
         self.vm = vm
         self.walkieRoomPaired = walkieRoomPaired
         self.onOpenWalkie = onOpenWalkie
+        self.onOpenTranslate = onOpenTranslate
         self.onOpenLiveSettings = onOpenLiveSettings
         self.onOpenServerSettings = onOpenServerSettings
         self.onOpenDevSettings = onOpenDevSettings
@@ -258,6 +261,7 @@ public struct FaceToFaceScreen: View {
             onToggleLayout: { vm.toggleSideBySide() },
             onToggleGathering: { vm.setGatheringMode(!vm.settings.gatheringMode) },
             onOpenWalkie: onOpenWalkie,
+            onOpenTranslate: onOpenTranslate,
             onOpenServerSettings: onOpenServerSettings,
             onClearTurns: { showClearConfirm = true },
             keepScreenAwake: vm.settings.keepScreenAwake,

@@ -675,17 +675,17 @@ enum KhuuWidgetType {
 }
 
 enum KhuuCarPalette {
-    static let canvas = Color(red: 0.043, green: 0.067, blue: 0.090)       // #0B1117
+    static let canvas = Color(red: 0.047, green: 0.039, blue: 0.035)       // #0C0A09 (Bangkok Sunset warm obsidian)
     static let teal = Color(red: 0.078, green: 0.722, blue: 0.651)         // #14B8A6
     static let tealBright = Color(red: 0.369, green: 0.918, blue: 0.831)   // #5EEAD4
-    static let sapphire = Color(red: 0.231, green: 0.510, blue: 0.965)     // #3B82F6
-    static let emerald = Color(red: 0.063, green: 0.725, blue: 0.506)      // #10B981
-    static let amber = Color(red: 0.961, green: 0.620, blue: 0.043)        // #F59E0B
+    static let sapphire = Color(red: 0.761, green: 0.255, blue: 0.047)     // #C2410C (burnt marigold)
+    static let emerald = Color(red: 0.204, green: 0.827, blue: 0.600)      // #34D399
+    static let amber = Color(red: 0.961, green: 0.620, blue: 0.043)        // #F59E0B (temple gold)
     static let amberSoft = Color(red: 0.992, green: 0.902, blue: 0.541)    // #FDE68A
-    static let rose = Color(red: 0.882, green: 0.114, blue: 0.282)         // #E11D48
-    static let roseBright = Color(red: 0.984, green: 0.443, blue: 0.522)   // #FB7185
-    static let violetBright = Color(red: 0.655, green: 0.545, blue: 0.980) // #A78BFA
-    static let mutedText = Color(red: 0.580, green: 0.639, blue: 0.722)    // #94A3B8
+    static let rose = Color(red: 0.863, green: 0.149, blue: 0.149)         // #DC2626
+    static let roseBright = Color(red: 0.973, green: 0.443, blue: 0.443)   // #F87171
+    static let violetBright = Color(red: 0.769, green: 0.710, blue: 0.992) // #C4B5FD
+    static let mutedText = Color(red: 0.549, green: 0.518, blue: 0.486)    // #8C847C (warm muted stone)
 
     static func accent(for state: KhuuLiveActivityAttributes.ContentState) -> Color {
         if state.isMuted {
