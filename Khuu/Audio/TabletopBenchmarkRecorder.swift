@@ -508,12 +508,13 @@ public final class TabletopBenchmarkRecorder: Sendable {
         guard sysctlbyname("hw.machine", nil, &size, nil, 0) == 0, size > 1 else {
             return nil
         }
-        var buffer = [CChar](repeating: 0, count: size)
+        var buffer = [UInt8](repeating: 0, count: size)
         let result = buffer.withUnsafeMutableBytes { rawBuffer -> Int32 in
             sysctlbyname("hw.machine", rawBuffer.baseAddress, &size, nil, 0)
         }
         guard result == 0 else { return nil }
-        return String(cString: buffer)
+        let utf8Bytes = buffer.prefix { $0 != 0 }
+        return String(decoding: utf8Bytes, as: UTF8.self)
     }
 
     private static func iosVersionString() -> String {
@@ -549,11 +550,14 @@ public final class TabletopBenchmarkRecorder: Sendable {
             _ = vm_deallocate(task, vm_address_t(bitPattern: threads), threadListSize)
         }
 
+        let basicInfoCount = mach_msg_type_number_t(
+            MemoryLayout<thread_basic_info_data_t>.size / MemoryLayout<natural_t>.size
+        )
         var totalCPUUsage: Double = 0.0
         for index in 0..<Int(threadCount) {
             let thread = threads[index]
             var info = thread_basic_info_data_t()
-            var count = mach_msg_type_number_t(THREAD_BASIC_INFO_COUNT)
+            var count = basicInfoCount
             let infoResult = withUnsafeMutablePointer(to: &info) { infoPointer in
                 infoPointer.withMemoryRebound(
                     to: integer_t.self,
