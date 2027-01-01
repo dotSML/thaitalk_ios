@@ -67,6 +67,8 @@ Commands:
     --ready-timeout-ms <ms>        Live ready timeout, 1000..120000 (default: 15000)
     --turn-timeout-ms <ms>         Live per-turn timeout, 1000..180000 (default: 20000)
     --trailing-silence-ms <ms>     Auto-mode trailing silence, 0..10000 (default: 1200)
+    --turns <rig-script.jsonl>     Merge desk-rig turn_marker lines into Stage E telemetry
+    --turns-offset-ms <ms>         Offset applied to --turns startMs/endMs (default: 0)
     --baseline <scorecard.json>    Baseline scorecard for A/B ship-gate evaluation
     --out <file.json>              Write candidate scorecard JSON
     --markdown-out <file.md>       Write rendered Markdown report
@@ -622,11 +624,17 @@ async function runRun(
     min: 0,
     max: 10_000,
   });
+  const turnsOffsetParse = parseIntFlag(parsed, 'turns-offset-ms', {
+    fallback: 0,
+    min: -3_600_000,
+    max: 3_600_000,
+  });
   const integerErrors = [
     chunkParse.error,
     readyParse.error,
     turnTimeoutParse.error,
     trailingParse.error,
+    turnsOffsetParse.error,
   ].filter((error): error is string => Boolean(error));
   if (integerErrors.length > 0) {
     for (const error of integerErrors) {
@@ -667,10 +675,16 @@ async function runRun(
     return 1;
   }
 
+  const turnsRaw = cliGetOne(parsed, 'turns');
+  const turnsPath =
+    turnsRaw !== undefined ? path.resolve(process.cwd(), turnsRaw) : undefined;
   const sourcePath = path.resolve(process.cwd(), sourceRaw);
   let session;
   try {
-    session = ingestTabletopSource(sourcePath);
+    session = ingestTabletopSource(sourcePath, {
+      ...(turnsPath !== undefined ? { turnsPath } : {}),
+      turnsOffsetMs: turnsOffsetParse.value,
+    });
   } catch (err) {
     stderr(`error: ${errorMessage(err)}\n`);
     return 1;
@@ -790,6 +804,8 @@ export async function runTabletopCli(
         'ready-timeout-ms',
         'turn-timeout-ms',
         'trailing-silence-ms',
+        'turns',
+        'turns-offset-ms',
         'baseline',
         'out',
         'markdown-out',

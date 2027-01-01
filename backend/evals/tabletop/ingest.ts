@@ -688,8 +688,81 @@ function readFileBuffer(filePath: string, label: string): Buffer {
 
 // MARK: - Stage E telemetry folder
 
+function telemetrySourceError(source: string, line: number, message: string): never {
+  throw new Error(`${source} line ${line}: ${message}`);
+}
+
 function telemetryError(line: number, message: string): never {
-  throw new Error(`telemetry.jsonl line ${line}: ${message}`);
+  telemetrySourceError('telemetry.jsonl', line, message);
+}
+
+function validateTurnMarkerEvent(
+  raw: unknown,
+  source: string,
+  line: number
+): StageETurnMarkerEvent {
+  if (!isRecord(raw)) {
+    telemetrySourceError(source, line, 'event must be a JSON object.');
+  }
+  if (raw.type !== 'turn_marker') {
+    telemetrySourceError(source, line, 'turn_marker event type must be "turn_marker".');
+  }
+  if (!isNonEmptyString(raw.turnId)) {
+    telemetrySourceError(source, line, 'turn_marker turnId is required.');
+  }
+  if (!isTabletopSubcorpus(raw.subcorpus)) {
+    telemetrySourceError(source, line, 'turn_marker subcorpus is invalid.');
+  }
+  if (!isTabletopLang(raw.lang)) {
+    telemetrySourceError(source, line, 'turn_marker lang is invalid.');
+  }
+  if (raw.partnerLang !== undefined && !isPartnerLanguage(raw.partnerLang)) {
+    telemetrySourceError(source, line, 'turn_marker partnerLang is invalid.');
+  }
+  if (!isTabletopSide(raw.side)) {
+    telemetrySourceError(source, line, 'turn_marker side is invalid.');
+  }
+  if (!isFiniteNumber(raw.asymmetryDb)) {
+    telemetrySourceError(source, line, 'turn_marker asymmetryDb is required.');
+  }
+  if (!isFiniteNumber(raw.startMs) || raw.startMs < 0) {
+    telemetrySourceError(source, line, 'turn_marker startMs must be >= 0.');
+  }
+  if (!isFiniteNumber(raw.endMs) || raw.endMs <= raw.startMs) {
+    telemetrySourceError(source, line, 'turn_marker endMs must be > startMs.');
+  }
+  if (typeof raw.referenceText !== 'string') {
+    telemetrySourceError(source, line, 'turn_marker referenceText must be a string.');
+  }
+  if (raw.ambientDba !== undefined && !isFiniteNumber(raw.ambientDba)) {
+    telemetrySourceError(source, line, '"ambientDba" must be a finite number.');
+  }
+  if (raw.hypothesisText !== undefined && typeof raw.hypothesisText !== 'string') {
+    telemetrySourceError(source, line, '"hypothesisText" must be a string.');
+  }
+  if (raw.speakerId !== undefined && typeof raw.speakerId !== 'string') {
+    telemetrySourceError(source, line, '"speakerId" must be a string.');
+  }
+  if (raw.expectedSpeakerGender !== undefined && !isGender(raw.expectedSpeakerGender)) {
+    telemetrySourceError(source, line, 'turn_marker expectedSpeakerGender is invalid.');
+  }
+  for (const field of [
+    'groundTruthF0Hz',
+    'expectedDbfs',
+    'overlapOffsetMs',
+    'sttLatencyMs',
+    'e2eLatencyMs',
+  ] as const) {
+    if (raw[field] !== undefined && !isFiniteNumber(raw[field])) {
+      telemetrySourceError(source, line, `"${field}" must be a finite number.`);
+    }
+  }
+  if (raw.phoneticMeta !== undefined) {
+    const errors: string[] = [];
+    validatePhoneticMeta(raw.phoneticMeta, `line ${line}`, errors);
+    if (errors.length > 0) telemetrySourceError(source, line, errors.join('; '));
+  }
+  return raw as unknown as StageETurnMarkerEvent;
 }
 
 function validateOptionalString(
@@ -753,39 +826,7 @@ function validateTelemetryEvent(
       break;
     }
     case 'turn_marker': {
-      if (!isNonEmptyString(raw.turnId)) telemetryError(line, 'turn_marker turnId is required.');
-      if (!isTabletopSubcorpus(raw.subcorpus)) telemetryError(line, 'turn_marker subcorpus is invalid.');
-      if (!isTabletopLang(raw.lang)) telemetryError(line, 'turn_marker lang is invalid.');
-      if (raw.partnerLang !== undefined && !isPartnerLanguage(raw.partnerLang)) {
-        telemetryError(line, 'turn_marker partnerLang is invalid.');
-      }
-      if (!isTabletopSide(raw.side)) telemetryError(line, 'turn_marker side is invalid.');
-      if (!isFiniteNumber(raw.asymmetryDb)) telemetryError(line, 'turn_marker asymmetryDb is required.');
-      if (!isFiniteNumber(raw.startMs) || raw.startMs < 0) {
-        telemetryError(line, 'turn_marker startMs must be >= 0.');
-      }
-      if (!isFiniteNumber(raw.endMs) || raw.endMs <= raw.startMs) {
-        telemetryError(line, 'turn_marker endMs must be > startMs.');
-      }
-      if (typeof raw.referenceText !== 'string') {
-        telemetryError(line, 'turn_marker referenceText must be a string.');
-      }
-      validateOptionalFiniteNumber(raw, 'ambientDba', line);
-      validateOptionalString(raw, 'hypothesisText', line);
-      validateOptionalString(raw, 'speakerId', line);
-      if (raw.expectedSpeakerGender !== undefined && !isGender(raw.expectedSpeakerGender)) {
-        telemetryError(line, 'turn_marker expectedSpeakerGender is invalid.');
-      }
-      validateOptionalFiniteNumber(raw, 'groundTruthF0Hz', line);
-      validateOptionalFiniteNumber(raw, 'expectedDbfs', line);
-      validateOptionalFiniteNumber(raw, 'overlapOffsetMs', line);
-      validateOptionalFiniteNumber(raw, 'sttLatencyMs', line);
-      validateOptionalFiniteNumber(raw, 'e2eLatencyMs', line);
-      if (raw.phoneticMeta !== undefined) {
-        const errors: string[] = [];
-        validatePhoneticMeta(raw.phoneticMeta, `line ${line}`, errors);
-        if (errors.length > 0) telemetryError(line, errors.join('; '));
-      }
+      validateTurnMarkerEvent(raw, 'telemetry.jsonl', line);
       break;
     }
     case 'audio_frame': {
@@ -946,9 +987,87 @@ function buildTurnFrameTelemetry(
   return resolved;
 }
 
+export interface StageETurnsOptions {
+  turnsPath?: string;
+  turnsOffsetMs?: number;
+}
+
+function parseTurnsFile(
+  turnsPath: string,
+  turnsOffsetMs: number,
+  baseDir?: string
+): StageETurnMarkerEvent[] {
+  if (!isFiniteNumber(turnsOffsetMs)) {
+    throw new Error(
+      `Invalid --turns-offset-ms value: ${String(turnsOffsetMs)}.`
+    );
+  }
+  const cwdResolved = path.resolve(turnsPath);
+  const baseResolved =
+    baseDir !== undefined && !path.isAbsolute(turnsPath)
+      ? path.resolve(baseDir, turnsPath)
+      : cwdResolved;
+  const resolvedTurnsPath =
+    fs.existsSync(cwdResolved) || !fs.existsSync(baseResolved)
+      ? cwdResolved
+      : baseResolved;
+  if (
+    !fs.existsSync(resolvedTurnsPath) ||
+    !fs.statSync(resolvedTurnsPath).isFile()
+  ) {
+    throw new Error(`Turns file not found: ${turnsPath}`);
+  }
+  const rawText = fs.readFileSync(resolvedTurnsPath, 'utf8');
+  const lines = rawText.split(/\r?\n/);
+  const markers: StageETurnMarkerEvent[] = [];
+  const seenTurnIds = new Set<string>();
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]?.trim() ?? '';
+    if (!line) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch (err) {
+      throw new Error(
+        `turns.jsonl line ${i + 1}: invalid JSON (${
+          err instanceof Error ? err.message : String(err)
+        })`
+      );
+    }
+    const marker = validateTurnMarkerEvent(parsed, 'turns.jsonl', i + 1);
+    const startMs = marker.startMs + turnsOffsetMs;
+    const endMs = marker.endMs + turnsOffsetMs;
+    if (!Number.isFinite(startMs) || startMs < 0) {
+      throw new Error(
+        `turns.jsonl line ${i + 1}: turn_marker "${marker.turnId}" startMs ${startMs} must be >= 0 after applying turnsOffsetMs ${turnsOffsetMs}.`
+      );
+    }
+    if (!Number.isFinite(endMs) || endMs <= startMs) {
+      throw new Error(
+        `turns.jsonl line ${i + 1}: turn_marker "${marker.turnId}" endMs ${endMs} must be > startMs ${startMs} after applying turnsOffsetMs ${turnsOffsetMs}.`
+      );
+    }
+    if (seenTurnIds.has(marker.turnId)) {
+      throw new Error(
+        `turns.jsonl line ${i + 1}: duplicate turn_marker turnId "${marker.turnId}".`
+      );
+    }
+    seenTurnIds.add(marker.turnId);
+    markers.push({ ...marker, startMs, endMs });
+  }
+  return markers;
+}
+
 export function loadStageESessionFolder(
-  folderPath: string
+  folderPath: string,
+  options: StageETurnsOptions = {}
 ): IngestedTabletopSession {
+  const turnsOffsetMs = options.turnsOffsetMs ?? 0;
+  if (!isFiniteNumber(turnsOffsetMs)) {
+    throw new Error(
+      `Invalid --turns-offset-ms value: ${String(options.turnsOffsetMs)}.`
+    );
+  }
   const root = path.resolve(folderPath);
   if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) {
     throw new Error(`Stage E session folder not found: ${folderPath}`);
@@ -1019,9 +1138,36 @@ export function loadStageESessionFolder(
     ? loadWavChannel(header.files.ttsReferenceWav, 'ttsReferenceWav')
     : undefined;
 
-  const turnMarkers = events.filter(
+  const telemetryTurnMarkers = events.filter(
     (event): event is StageETurnMarkerEvent => event.type === 'turn_marker'
   );
+  const turnsFileMarkers =
+    options.turnsPath !== undefined
+      ? parseTurnsFile(options.turnsPath, turnsOffsetMs, root)
+      : [];
+  if (telemetryTurnMarkers.length === 0 && options.turnsPath === undefined) {
+    throw new Error(
+      'telemetry.jsonl contains zero turn_marker events; pass --turns <rig-script.jsonl> to supply the rig ground-truth turns.'
+    );
+  }
+  const turnMarkers: StageETurnMarkerEvent[] = [
+    ...telemetryTurnMarkers,
+    ...turnsFileMarkers,
+  ];
+  if (turnMarkers.length === 0) {
+    throw new Error(
+      'No turn_marker events found in telemetry.jsonl or turns file; pass --turns <rig-script.jsonl> with at least one turn_marker line.'
+    );
+  }
+  const seenTurnIds = new Set<string>();
+  for (const marker of turnMarkers) {
+    if (seenTurnIds.has(marker.turnId)) {
+      throw new Error(
+        `Duplicate turn_marker turnId "${marker.turnId}" across telemetry.jsonl and --turns input.`
+      );
+    }
+    seenTurnIds.add(marker.turnId);
+  }
   const audioFrames = events.filter(
     (event): event is StageEAudioFrameEvent => event.type === 'audio_frame'
   );
@@ -1513,7 +1659,8 @@ export function loadScriptedManifest(
 }
 
 export function ingestTabletopSource(
-  sourcePath: string
+  sourcePath: string,
+  options: StageETurnsOptions = {}
 ): IngestedTabletopSession {
   let stat: fs.Stats;
   try {
@@ -1526,10 +1673,15 @@ export function ingestTabletopSource(
     );
   }
   if (stat.isDirectory()) {
-    return loadStageESessionFolder(sourcePath);
+    return loadStageESessionFolder(sourcePath, options);
   }
   if (stat.isFile()) {
     if (path.extname(sourcePath).toLowerCase() === '.json') {
+      if (options.turnsPath !== undefined) {
+        throw new Error(
+          '--turns is only supported for Stage E session folders, not scripted manifests.'
+        );
+      }
       return loadScriptedManifest(sourcePath);
     }
     throw new Error(

@@ -23,6 +23,8 @@ const TEMPLATE_PATH = path.join(
   'cases',
   'tabletop-manifest.template.json'
 );
+const STAGE_E_SAMPLE_DIR = path.join(HERE, 'fixtures', 'stage-e-sample');
+const STAGE_E_SAMPLE_TURNS = path.join(STAGE_E_SAMPLE_DIR, 'turns.jsonl');
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -1151,6 +1153,17 @@ test('ingestTabletopSource auto-detects Stage E folders and JSON manifests', (t)
       sampleRateHz: 16000,
       files: { processedWav: 'processed.wav' },
     },
+    {
+      type: 'turn_marker',
+      turnId: 'detect-turn',
+      subcorpus: 'fleurs',
+      lang: 'en',
+      side: 'near',
+      asymmetryDb: 0,
+      startMs: 0,
+      endMs: 20,
+      referenceText: 'hello',
+    },
   ]);
   const folderSession = ingestTabletopSource(folder);
   assert.equal(folderSession.metadata.sourceKind, 'stage_e_folder');
@@ -1475,4 +1488,328 @@ test('loadScriptedManifest reconciles explicit durationMs by padding silence or 
     session.warnings.some((warning) => /small-diff-turn/.test(warning)),
     false
   );
+});
+
+test('loadStageESessionFolder and ingestTabletopSource merge the golden Stage E sample turns', () => {
+  const session = loadStageESessionFolder(STAGE_E_SAMPLE_DIR, {
+    turnsPath: STAGE_E_SAMPLE_TURNS,
+  });
+  assert.equal(session.metadata.sourceKind, 'stage_e_folder');
+  assert.equal(session.metadata.sessionId, 'stage-e-sample-001');
+  assert.equal(session.metadata.recordedAt, '2026-12-30T10:00:00.000Z');
+  assert.equal(session.metadata.buildVersion, '1.9.134-stage-e');
+  assert.equal(session.metadata.stageLabel, 'Stage E Benchmark');
+  assert.equal(session.metadata.aecBackend, 'vpio_videoChat');
+  assert.equal(session.metadata.deviceModel, 'iPhone17,1');
+  assert.equal(session.metadata.iosVersion, '26.2');
+  assert.equal(session.metadata.captureProfile, 'voiceChat');
+  assert.equal(session.metadata.sampleRateHz, 16000);
+  assert.equal(session.metadata.dspDelayMs, 12.5);
+  assert.equal(session.warnings.length, 0);
+  assert.equal(session.sessionProcessedPcm16?.length, 32000);
+  assert.equal(session.sessionPostVpioRawPcm16?.length, 32000);
+  assert.equal(session.sessionAudioFrames?.length, 50);
+  assert.ok(
+    session.sessionAudioFrames?.some((frame) => frame.isPlaybackActive)
+  );
+  assert.ok(
+    session.sessionAudioFrames?.some(
+      (frame) =>
+        !frame.isPlaybackActive &&
+        !frame.isImpulseClamped &&
+        (frame.sileroProb ?? 0) > 0.5
+    )
+  );
+  assert.ok(
+    session.sessionAudioFrames?.some((frame) => frame.isImpulseClamped)
+  );
+  assert.equal(session.ttsPlayouts.length, 1);
+  assert.equal(session.ttsPlayouts[0]?.turnId, 'turn-near-en');
+  assert.equal(session.ttsPlayouts[0]?.ttsText, 'สวัสดีจากผู้พูดฝั่งใกล้');
+  assert.equal(session.ttsPlayouts[0]?.startedAtMs, 0);
+  assert.equal(session.ttsPlayouts[0]?.endedAtMs, 400);
+  assert.equal(session.ttsPlayouts[0]?.isQuietRoomSingleTalk, false);
+  assert.equal(session.ttsPlayouts[0]?.adaptationWindowMs, 120);
+  assert.equal(session.ttsPlayouts[0]?.measureWindowMs, 280);
+  assert.deepEqual(session.ttsPlayouts[0]?.phantomSttTokens, ['ครับ']);
+  assert.equal(session.bargeInDucks.length, 1);
+  assert.equal(session.bargeInDucks[0]?.turnId, 'turn-far-th');
+  assert.equal(session.bargeInDucks[0]?.speechOnsetMs, 520);
+  assert.equal(session.bargeInDucks[0]?.duckAppliedMs, 550);
+  assert.equal(session.bargeInDucks[0]?.latencyMs, 30);
+  assert.equal(session.bargeInDucks[0]?.tier, 'A');
+  assert.equal(session.echoShieldEvents.length, 1);
+  assert.equal(session.echoShieldEvents[0]?.tsMs, 720);
+  assert.equal(session.echoShieldEvents[0]?.turnId, 'turn-far-th');
+  assert.equal(
+    session.echoShieldEvents[0]?.halfDuplexFallbackEngaged,
+    false
+  );
+  assert.equal(
+    session.echoShieldEvents[0]?.reason,
+    'echo_residual_below_threshold'
+  );
+  assert.equal(session.systemSamples.length, 2);
+  assert.equal(session.systemSamples[0]?.tsMs, 0);
+  assert.equal(session.systemSamples[0]?.cpuPct, 12.5);
+  assert.equal(session.systemSamples[0]?.thermalState, 'nominal');
+  assert.equal(session.systemSamples[1]?.tsMs, 500);
+  assert.equal(session.systemSamples[1]?.cpuPct, 18.75);
+  assert.equal(session.systemSamples[1]?.thermalState, 'fair');
+
+  assert.equal(session.turns.length, 2);
+  const nearTurn = session.turns[0];
+  assert.ok(nearTurn);
+  assert.equal(nearTurn.turnId, 'turn-near-en');
+  assert.equal(nearTurn.subcorpus, 'fleurs');
+  assert.equal(nearTurn.lang, 'en');
+  assert.equal(nearTurn.partnerLang, 'en');
+  assert.equal(nearTurn.side, 'near');
+  assert.equal(nearTurn.asymmetryDb, 0);
+  assert.equal(nearTurn.ambientDba, 32);
+  assert.equal(nearTurn.startMs, 0);
+  assert.equal(nearTurn.endMs, 500);
+  assert.equal(nearTurn.durationMs, 500);
+  assert.equal(
+    nearTurn.referenceText,
+    'The quick brown fox jumps over the lazy dog.'
+  );
+  assert.equal(
+    nearTurn.recordedHypothesisText,
+    'The quick brown fox jumps over the lazy dog.'
+  );
+  assert.equal(nearTurn.speakerId, 'near');
+  assert.equal(nearTurn.recordedSttLatencyMs, 120);
+  assert.equal(nearTurn.recordedE2eLatencyMs, 320);
+  assert.equal(nearTurn.pcm16.length, 16000);
+  assert.equal(nearTurn.postVpioRawPcm16?.length, 16000);
+  assert.equal(nearTurn.ttsText, 'สวัสดีจากผู้พูดฝั่งใกล้');
+  assert.equal(nearTurn.isQuietRoomSingleTalk, false);
+  assert.equal(nearTurn.adaptationWindowMs, 120);
+  assert.equal(nearTurn.measureWindowMs, 280);
+  assert.equal(nearTurn.frameTelemetry?.length, 25);
+  assert.equal(nearTurn.frameTelemetry?.[0]?.isPlaybackActive, true);
+  assert.equal(nearTurn.frameTelemetry?.[0]?.sileroSpeechProb, 0.05);
+  assert.equal(nearTurn.frameTelemetry?.[0]?.levelerGainDb, -1.5);
+  assert.equal(nearTurn.frameTelemetry?.[0]?.isVpioConverged, true);
+
+  const farTurn = session.turns[1];
+  assert.ok(farTurn);
+  assert.equal(farTurn.turnId, 'turn-far-th');
+  assert.equal(farTurn.subcorpus, 'thai_stress');
+  assert.equal(farTurn.lang, 'th');
+  assert.equal(farTurn.partnerLang, 'en');
+  assert.equal(farTurn.side, 'far');
+  assert.equal(farTurn.asymmetryDb, -12);
+  assert.equal(farTurn.ambientDba, 60);
+  assert.equal(farTurn.startMs, 500);
+  assert.equal(farTurn.endMs, 1000);
+  assert.equal(farTurn.durationMs, 500);
+  assert.equal(farTurn.referenceText, 'ขอบคุณครับ');
+  assert.equal(farTurn.recordedHypothesisText, 'ขอบคุณครับ');
+  assert.equal(farTurn.speakerId, 'far');
+  assert.deepEqual(farTurn.phoneticMeta, {
+    expectedThaiFinalParticles: ['ครับ'],
+  });
+  assert.equal(farTurn.pcm16.length, 16000);
+  assert.equal(farTurn.postVpioRawPcm16?.length, 16000);
+  assert.equal(farTurn.frameTelemetry?.length, 25);
+  assert.equal(farTurn.frameTelemetry?.[0]?.isPlaybackActive, false);
+  assert.equal(farTurn.frameTelemetry?.[0]?.sileroSpeechProb, 0.85);
+  assert.equal(farTurn.frameTelemetry?.[20]?.isImpulseClamped, true);
+  assert.equal(farTurn.frameTelemetry?.[20]?.levelerGainDb, -8);
+  assert.equal(farTurn.frameTelemetry?.[21]?.isImpulseClamped, true);
+  assert.equal(farTurn.frameTelemetry?.[24]?.sileroSpeechProb, 0.06);
+
+  const viaSource = ingestTabletopSource(STAGE_E_SAMPLE_DIR, {
+    turnsPath: STAGE_E_SAMPLE_TURNS,
+    turnsOffsetMs: 0,
+  });
+  assert.equal(viaSource.turns.length, 2);
+  assert.equal(viaSource.metadata.sessionId, 'stage-e-sample-001');
+
+  const folderRelativeTurns = loadStageESessionFolder(STAGE_E_SAMPLE_DIR, {
+    turnsPath: 'turns.jsonl',
+  });
+  assert.equal(folderRelativeTurns.turns.length, 2);
+});
+
+test('loadStageESessionFolder throws when telemetry has zero turn_markers and --turns is omitted', () => {
+  assert.throws(
+    () => loadStageESessionFolder(STAGE_E_SAMPLE_DIR),
+    (err: unknown) =>
+      err instanceof Error &&
+      err.message.includes('--turns <rig-script.jsonl>')
+  );
+  assert.throws(
+    () => ingestTabletopSource(STAGE_E_SAMPLE_DIR),
+    /--turns <rig-script\.jsonl>/
+  );
+});
+
+test('loadStageESessionFolder merges --turns markers with telemetry markers and applies turnsOffsetMs', (t) => {
+  const dir = makeTempDir('khuu-stage-e-turns-offset-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(
+    path.join(dir, 'processed.wav'),
+    encodeMonoPcm16Wav(constPcm(32000, 1000))
+  );
+  writeTelemetry(dir, [
+    {
+      type: 'session_header',
+      schemaVersion: 1,
+      sessionId: 'turns-offset-session',
+      recordedAt: '2026-12-30T10:00:00.000Z',
+      buildVersion: 'b1',
+      stageLabel: 'stage_e',
+      aecBackend: 'none',
+      sampleRateHz: 16000,
+      files: { processedWav: 'processed.wav' },
+    },
+    {
+      type: 'turn_marker',
+      turnId: 'from-telemetry',
+      subcorpus: 'fleurs',
+      lang: 'en',
+      side: 'near',
+      asymmetryDb: 0,
+      startMs: 0,
+      endMs: 400,
+      referenceText: 'telemetry turn',
+    },
+  ]);
+  const turnsPath = path.join(dir, 'turns.jsonl');
+  fs.writeFileSync(
+    turnsPath,
+    `${JSON.stringify({
+      type: 'turn_marker',
+      turnId: 'from-rig',
+      subcorpus: 'fleurs',
+      lang: 'th',
+      partnerLang: 'en',
+      side: 'far',
+      asymmetryDb: -12,
+      startMs: 100,
+      endMs: 500,
+      referenceText: 'ข้อความจากริก',
+    })}\n`,
+    'utf8'
+  );
+
+  const session = loadStageESessionFolder(dir, {
+    turnsPath,
+    turnsOffsetMs: 300,
+  });
+  assert.equal(session.turns.length, 2);
+  assert.equal(session.turns[0]?.turnId, 'from-telemetry');
+  assert.equal(session.turns[0]?.startMs, 0);
+  assert.equal(session.turns[0]?.endMs, 400);
+  const rigTurn = session.turns[1];
+  assert.ok(rigTurn);
+  assert.equal(rigTurn.turnId, 'from-rig');
+  assert.equal(rigTurn.startMs, 400);
+  assert.equal(rigTurn.endMs, 800);
+  assert.equal(rigTurn.durationMs, 400);
+  assert.equal(rigTurn.pcm16.length, 12800);
+  assert.equal(rigTurn.speakerId, 'far');
+
+  assert.throws(
+    () => loadStageESessionFolder(dir, { turnsPath, turnsOffsetMs: -200 }),
+    /startMs -100 must be >= 0 after applying turnsOffsetMs -200/
+  );
+  assert.throws(
+    () =>
+      loadStageESessionFolder(dir, {
+        turnsPath: path.join(dir, 'missing-turns.jsonl'),
+      }),
+    /Turns file not found/
+  );
+});
+
+test('loadStageESessionFolder rejects duplicate turnIds and invalid turns.jsonl lines', (t) => {
+  const dir = makeTempDir('khuu-stage-e-turns-invalid-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(
+    path.join(dir, 'processed.wav'),
+    encodeMonoPcm16Wav(constPcm(32000, 1000))
+  );
+  const header = {
+    type: 'session_header',
+    schemaVersion: 1,
+    sessionId: 'turns-invalid-session',
+    recordedAt: '2026-12-30T10:00:00.000Z',
+    buildVersion: 'b1',
+    stageLabel: 'stage_e',
+    aecBackend: 'none',
+    sampleRateHz: 16000,
+    files: { processedWav: 'processed.wav' },
+  };
+  const marker = (overrides: Record<string, unknown> = {}) => ({
+    type: 'turn_marker',
+    turnId: 'rig-turn',
+    subcorpus: 'fleurs',
+    lang: 'en',
+    side: 'near',
+    asymmetryDb: 0,
+    startMs: 0,
+    endMs: 400,
+    referenceText: 'hello',
+    ...overrides,
+  });
+  const turnsPath = path.join(dir, 'turns.jsonl');
+  const writeTurns = (lines: readonly string[]): void => {
+    fs.writeFileSync(turnsPath, `${lines.join('\n')}\n`, 'utf8');
+  };
+
+  writeTelemetry(dir, [header]);
+  writeTurns([
+    JSON.stringify(marker()),
+    JSON.stringify(marker({ endMs: 800 })),
+  ]);
+  assert.throws(
+    () => loadStageESessionFolder(dir, { turnsPath }),
+    /duplicate turn_marker turnId "rig-turn"/
+  );
+
+  writeTelemetry(dir, [header, marker({ turnId: 'shared-turn' })]);
+  writeTurns([JSON.stringify(marker({ turnId: 'shared-turn' }))]);
+  assert.throws(
+    () => loadStageESessionFolder(dir, { turnsPath }),
+    /Duplicate turn_marker turnId "shared-turn"/
+  );
+
+  writeTelemetry(dir, [header]);
+  writeTurns(['{not-json}']);
+  assert.throws(
+    () => loadStageESessionFolder(dir, { turnsPath }),
+    /turns\.jsonl line 1: invalid JSON/
+  );
+
+  writeTurns([
+    JSON.stringify({ type: 'audio_frame', seq: 1, tsMs: 0, rms: 0.1 }),
+  ]);
+  assert.throws(
+    () => loadStageESessionFolder(dir, { turnsPath }),
+    /turns\.jsonl line 1: turn_marker event type must be "turn_marker"/
+  );
+
+  writeTurns([
+    JSON.stringify(marker({ referenceText: undefined })),
+  ]);
+  assert.throws(
+    () => loadStageESessionFolder(dir, { turnsPath }),
+    /turns\.jsonl line 1: turn_marker referenceText must be a string/
+  );
+
+  writeTurns([JSON.stringify(marker({ startMs: 500, endMs: 400 }))]);
+  assert.throws(
+    () => loadStageESessionFolder(dir, { turnsPath }),
+    /turns\.jsonl line 1: turn_marker endMs must be > startMs/
+  );
+
+  // Blank lines in turns.jsonl are ignored.
+  writeTurns(['', JSON.stringify(marker())]);
+  const okSession = loadStageESessionFolder(dir, { turnsPath });
+  assert.equal(okSession.turns.length, 1);
+  assert.equal(okSession.turns[0]?.turnId, 'rig-turn');
 });
